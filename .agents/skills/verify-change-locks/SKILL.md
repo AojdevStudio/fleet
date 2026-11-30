@@ -12,7 +12,7 @@ Checks the TLA+ model of Runner Dashboard's `change.lock` and per-folder `.Runne
 
 ## Coverage record
 
-**Synced commit:** `586c602d483bea2e0e890091cd83d5bfa9433cbc`
+**Synced commit:** `d206debe31a615f8ddf9e7300dbd7a7b941afc36`
 
 Check whether your change touches any of these files or symbols:
 
@@ -32,7 +32,7 @@ Check whether your change touches any of these files or symbols:
 Check whether covered code drifted since the synced commit (including uncommitted edits):
 
 ```sh
-git diff --stat 586c602d483bea2e0e890091cd83d5bfa9433cbc -- \
+git diff --stat d206debe31a615f8ddf9e7300dbd7a7b941afc36 -- \
   crates/fleet/src/engine_desired.rs \
   crates/fleet/src/desired/mod.rs \
   crates/fleet/src/desired/process.rs \
