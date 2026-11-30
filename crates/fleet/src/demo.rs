@@ -11,6 +11,27 @@ use crate::model::*;
 
 const ORG: &str = "acme-demo";
 
+/// The demo `FleetView` at a fixed time, as the JSON in `src/fixtures/demo-fleet.json`.
+/// The frontend tests and the browser preview read that file, so `tests/demo_fixture.rs`
+/// fails when it no longer matches this.
+pub fn fixture_json() -> String {
+    use chrono::TimeZone;
+    let now = Utc
+        .with_ymd_and_hms(2026, 10, 3, 12, 0, 0)
+        .single()
+        .expect("a valid fixed time");
+    let (config, obs) = dataset(now);
+    let view = crate::derive::derive(
+        &config,
+        &obs,
+        &crate::demo_desired::plan_inputs(now),
+        now,
+        DataSource::Demo,
+    );
+    let json = serde_json::to_string_pretty(&view).expect("a FleetView always serializes");
+    format!("{json}\n")
+}
+
 pub fn dataset(now: DateTime<Utc>) -> (AppConfig, Observations) {
     let ago = |s: i64| now - Duration::seconds(s);
     let added = now - Duration::days(12);

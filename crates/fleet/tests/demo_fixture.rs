@@ -1,0 +1,13 @@
+//! The checked-in demo fixture matches what the Rust view produces now.
+
+const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../src/fixtures/demo-fleet.json");
+
+#[test]
+fn checked_in_demo_fixture_matches_the_demo_view() {
+    let checked_in = std::fs::read_to_string(FIXTURE).unwrap_or_default();
+    assert!(
+        checked_in == fleet::demo::fixture_json(),
+        "src/fixtures/demo-fleet.json is out of date with the demo view. Regenerate it and commit the result:\n  \
+         cargo run -q -p fleet --example demo_json > src/fixtures/demo-fleet.json"
+    );
+}
