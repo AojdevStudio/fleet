@@ -10,8 +10,10 @@ export type QueuedJobView = { org: string, job: JobView, createdAt: string | nul
  */
 compatibleRunners: Array<string>, compatibleOnline: number, compatibleIdle: number, 
 /**
- * False until GitHub returns the organization's runner list. Until then no
- * runner is matched and the job is never marked stuck.
+ * False until GitHub returns a current runner list for the organization
+ * (including after a failed runner poll). While false, the job is never
+ * marked stuck, though `compatible_runners`, `compatible_online` and
+ * `compatible_idle` may still reflect the last cached runner list.
  */
 runnersKnown: boolean, 
 /**

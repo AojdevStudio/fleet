@@ -483,7 +483,7 @@ fn operation_issues(view: &FleetView) -> Vec<FleetIssue> {
 ///   violations; the kind of SSH failure for a machine that couldn't be checked;
 ///   the error text for everything else.
 /// - Runner: the kind of each warning (not configured, not running).
-/// - Queue: the stuck reason, or that the runner list hasn't arrived.
+/// - Queue: the stuck reason, or that a current runner list is unavailable.
 /// - Github, Tailnet, Storage: the error text. Operation: the error text and the start
 ///   time, so a retry that fails the same way is a new problem.
 pub(crate) mod rules {
