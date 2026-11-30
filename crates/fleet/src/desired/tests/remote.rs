@@ -1144,11 +1144,11 @@ kill -TERM "$$"
 
     // 3. Read-only host lock dir (`0555`, like root-owned Linux `/run/lock`):
     //    (a) First use with `/bin/sh` denied in sudo provisions `runner-fleet-mutation.lock`
-    //        via narrow `touch` (no privileged shell), and different POSIX logins /
+    //        via narrow `touch` + `chmod 0644` (no privileged shell), and different POSIX logins /
     //        `XDG_STATE_HOME` / runner paths all share that one lock inode read-only.
-    //    (b) With the lock pre-provisioned by boot-time tmpfiles (`0644`), a strictly scoped
-    //        sudo policy allowing ONLY `./svc.sh` (denying `/bin/sh`, `touch`, and
-    //        `systemd-tmpfiles`) succeeds on first use and serializes concurrent logins.
+    //    (b) With the lock pre-provisioned by boot-time tmpfiles (`0644`), the narrowly scoped
+    //        sudo policy documented in docs/FLEET.md (`true` probe + `./svc.sh`, denying `/bin/sh`,
+    //        `touch`, `chmod`, and `systemd-tmpfiles`) succeeds on first use and runs the service.
     let ro_lock_dir = dir.path().join("ro-run-lock");
     std::fs::create_dir_all(&ro_lock_dir).unwrap();
     std::fs::set_permissions(&ro_lock_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
@@ -1268,6 +1268,122 @@ exit 1
         String::from_utf8_lossy(&strict_out.stderr)
     );
     assert_eq!(std::fs::read_to_string(&strict_svc_ran).unwrap(), "./svc.sh start");
+
+    // Step 3c: Unreadable lock repair only runs on a non-symlink in a non-writable directory:
+    // - A pre-created mode `000` regular file or symlink in a writable directory stays mode `000`
+    //   and the worker exits 1 even when `sudo chmod` is allowed (never adopts a planted path or
+    //   follows a symlink as root).
+    // - A pre-created mode `000` regular file in a `0555` directory is repaired in-place to `0644`
+    //   on the same inode and succeeds.
+    use std::os::unix::fs::MetadataExt;
+    let writable_lock_dir = dir.path().join("writable-lock-dir");
+    std::fs::create_dir_all(&writable_lock_dir).unwrap();
+    let planted_lock = writable_lock_dir.join("runner-fleet-mutation.lock");
+    std::fs::write(&planted_lock, "").unwrap();
+    std::fs::set_permissions(&planted_lock, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let writable_lock_sh = test_mutation_lock(&writable_lock_dir);
+    let repair_script = format!("set -euo pipefail\n{run_as_root_sh}\n{writable_lock_sh}\necho REPAIRED\n");
+    let mut planted_proc = std::process::Command::new("/bin/bash")
+        .arg("-s")
+        .env("HOME", &home_a)
+        .env("PATH", &path_env)
+        .env("RO_LOCK_DIR", &writable_lock_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    planted_proc
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(repair_script.as_bytes())
+        .unwrap();
+    let planted_out = planted_proc.wait_with_output().unwrap();
+    let planted_mode = std::fs::metadata(&planted_lock).unwrap().permissions().mode() & 0o777;
+    std::fs::set_permissions(&planted_lock, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(
+        planted_out.status.code(),
+        Some(1),
+        "mode 000 file in writable dir must fail closed (exit 1): stdout={} stderr={}",
+        String::from_utf8_lossy(&planted_out.stdout),
+        String::from_utf8_lossy(&planted_out.stderr)
+    );
+    assert_eq!(
+        planted_mode, 0o000,
+        "writable-dir mode 000 file must not be chmodded by root"
+    );
+
+    std::fs::remove_file(&planted_lock).unwrap();
+    let outside_target = dir.path().join("outside-secret");
+    std::fs::write(&outside_target, "secret").unwrap();
+    std::fs::set_permissions(&outside_target, std::fs::Permissions::from_mode(0o000)).unwrap();
+    std::os::unix::fs::symlink(&outside_target, &planted_lock).unwrap();
+    let mut symlink_proc = std::process::Command::new("/bin/bash")
+        .arg("-s")
+        .env("HOME", &home_a)
+        .env("PATH", &path_env)
+        .env("RO_LOCK_DIR", &writable_lock_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    symlink_proc
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(repair_script.as_bytes())
+        .unwrap();
+    let symlink_out = symlink_proc.wait_with_output().unwrap();
+    let outside_mode = std::fs::metadata(&outside_target).unwrap().permissions().mode() & 0o777;
+    std::fs::set_permissions(&outside_target, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(
+        symlink_out.status.code(),
+        Some(1),
+        "symlink in writable dir must fail closed (exit 1): stderr={}",
+        String::from_utf8_lossy(&symlink_out.stderr)
+    );
+    assert_eq!(
+        outside_mode, 0o000,
+        "symlink target outside lock dir must stay mode 000"
+    );
+
+    let ro_lock_file = ro_lock_dir.join("runner-fleet-mutation.lock");
+    std::fs::set_permissions(&ro_lock_file, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let ino_before = std::fs::metadata(&ro_lock_file).unwrap().ino();
+    std::fs::set_permissions(&ro_lock_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let ro_repair_script = format!("set -euo pipefail\n{run_as_root_sh}\n{ro_lock_sh}\necho RO_REPAIRED\n");
+    let mut ro_repair_proc = std::process::Command::new("/bin/bash")
+        .arg("-s")
+        .env("HOME", &home_a)
+        .env("PATH", &path_env)
+        .env("RO_LOCK_DIR", &ro_lock_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    ro_repair_proc
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(ro_repair_script.as_bytes())
+        .unwrap();
+    let ro_repair_out = ro_repair_proc.wait_with_output().unwrap();
+    std::fs::set_permissions(&ro_lock_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let ro_meta_after = std::fs::metadata(&ro_lock_file).unwrap();
+    assert!(
+        ro_repair_out.status.success(),
+        "mode 000 regular file in 0555 dir must be repaired in-place: stderr={}",
+        String::from_utf8_lossy(&ro_repair_out.stderr)
+    );
+    assert_eq!(ro_meta_after.ino(), ino_before, "repair must preserve the lock inode");
+    assert_eq!(
+        ro_meta_after.permissions().mode() & 0o777,
+        0o644,
+        "repair in 0555 dir must set mode 0644"
+    );
 
     // Production POSIX preamble prefers `/run/lock` and `/run`, never invokes a privileged shell.
     assert!(super::super::remote::POSIX_MUTATION_LOCK_SH.contains("/run/lock"));

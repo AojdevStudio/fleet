@@ -47,25 +47,25 @@ fi
 "#,
     r#"_rf_lock="$_rf_lock_dir/runner-fleet-mutation.lock"
 if [ ! -r "$_rf_lock" ]; then
-  if [ ! -e "$_rf_lock" ] && [ -w "$_rf_lock_dir" ]; then
+  if [ ! -e "$_rf_lock" ] && [ ! -L "$_rf_lock" ] && [ -w "$_rf_lock_dir" ]; then
     _rf_tmp="$(mktemp "$_rf_lock_dir/.runner-fleet-mutation.lock.XXXXXX")" || exit 1
     chmod 0644 "$_rf_tmp" 2>/dev/null || true
     ln "$_rf_tmp" "$_rf_lock" 2>/dev/null || true
     rm -f "$_rf_tmp"
-  elif declare -F run_as_root >/dev/null 2>&1; then
+  elif [ ! -w "$_rf_lock_dir" ] && [ ! -L "$_rf_lock" ] && declare -F run_as_root >/dev/null 2>&1; then
     if [ -f /etc/tmpfiles.d/runner-fleet.conf ] && command -v systemd-tmpfiles >/dev/null 2>&1; then
       run_as_root systemd-tmpfiles --create /etc/tmpfiles.d/runner-fleet.conf || true
     fi
-    if [ ! -e "$_rf_lock" ]; then
+    if [ ! -e "$_rf_lock" ] && [ ! -L "$_rf_lock" ]; then
       if run_as_root touch "$_rf_lock"; then
         run_as_root chmod 0644 "$_rf_lock" || true
       fi
-    elif [ ! -r "$_rf_lock" ]; then
+    elif [ ! -r "$_rf_lock" ] && [ ! -L "$_rf_lock" ]; then
       run_as_root chmod 0644 "$_rf_lock" || true
     fi
   fi
 fi
-if [ ! -r "$_rf_lock" ]; then
+if [ -L "$_rf_lock" ] || [ ! -r "$_rf_lock" ]; then
   echo "Cannot access machine-wide worker lock $_rf_lock. Provision it at boot with /etc/tmpfiles.d/runner-fleet.conf ('f $_rf_lock 0644 root root -') and run systemd-tmpfiles --create /etc/tmpfiles.d/runner-fleet.conf." >&2
   exit 1
 fi
