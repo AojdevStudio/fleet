@@ -18,14 +18,21 @@
 set -eu
 
 APP="Runner Dashboard.app"
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# A relative INSTALL_DIR is relative to the checkout, as before. One absolute path serves
+# both the lock and the install.
 DEST_DIR="${INSTALL_DIR:-/Applications}"
+case "$DEST_DIR" in
+  /*) ;;
+  *) DEST_DIR="$ROOT/$DEST_DIR" ;;
+esac
 
 # One install at a time into a folder, from Terminal or from the app's Update button, so two
 # installs never stage or swap the same bundle.
 if [ -z "${RUNNER_DASHBOARD_INSTALL_LOCKED:-}" ]; then
-  script="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
   status=0
-  RUNNER_DASHBOARD_INSTALL_LOCKED=1 lockf -k -t 0 "$DEST_DIR/.$APP.install-lock" sh "$script" "$@" || status=$?
+  INSTALL_DIR="$DEST_DIR" RUNNER_DASHBOARD_INSTALL_LOCKED=1 \
+    lockf -k -t 0 "$DEST_DIR/.$APP.install-lock" sh "$ROOT/scripts/install-app.sh" "$@" || status=$?
   [ "$status" = 75 ] && echo "error: another install of Runner Dashboard into $DEST_DIR is running. Try again after it finishes." >&2
   exit "$status"
 fi
