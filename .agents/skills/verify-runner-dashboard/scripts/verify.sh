@@ -43,6 +43,9 @@ need_name() {
 # Everything this script reads or writes lives under VRD_ROOT, so it must be a real directory
 # that only the current user controls. A new one is made private (0700).
 ensure_root() {
+  while [ "$VRD_ROOT" != "/" ] && [ "${VRD_ROOT%/}" != "$VRD_ROOT" ]; do
+    VRD_ROOT="${VRD_ROOT%/}"
+  done
   mkdir -p -- "$(dirname -- "$VRD_ROOT")"
   mkdir -m 0700 -- "$VRD_ROOT" 2>/dev/null || true
   [ -d "$VRD_ROOT" ] && [ ! -L "$VRD_ROOT" ] && [ -O "$VRD_ROOT" ] ||
@@ -315,16 +318,20 @@ cmd_browser() {
 cmd_capture() {
   load_state
   [ $# -eq 2 ] || die "usage: capture <feature-id> <label>"
-  local feature="$1" label="$2" out head requests url foreign part
+  local feature="$1" label="$2" out head requests url foreign part manifest
   need_name feature "$feature"
   need_name label "$label"
   head="$(head_now)"
   [ "$head" = "$REV" ] ||
     die "HEAD moved from $REV to $head since launch, so this run's proof would name the wrong revision. Clean up this run and launch a new one."
   out="$(evidence_dir)/$feature"
+  manifest="$(evidence_dir)/manifest.tsv"
   mkdir -p "$out"
+  if [ -e "$manifest" ] && [ ! -w "$manifest" ]; then
+    die "manifest $manifest is not writable"
+  fi
   # Files are written to a staging folder and replace earlier proof under this label only after
-  # every check passes, so a failed retry never overwrites accepted evidence.
+  # every check passes, with rollback on publish failure so accepted evidence is never half-replaced.
   STAGE="$(mktemp -d "$out/.stage-XXXXXX")"
   trap 'rm -rf "$STAGE"' EXIT
   ab screenshot "$STAGE/$label.png" >/dev/null
@@ -338,10 +345,32 @@ cmd_capture() {
   [ -z "$foreign" ] ||
     die "the page contacted a host other than 127.0.0.1:$PORT ($(echo "$foreign" | tr '\n' ' '))"
   url="$(ab get url | tr -d '[:space:]')" || die "agent-browser could not read the page URL"
+  mkdir -p "$STAGE/backup"
   for part in png aria.txt main.txt hosts.txt; do
-    mv -f "$STAGE/$label.$part" "$out/$label.$part" || die "could not move $label.$part into $out"
+    if [ -e "$out/$label.$part" ]; then
+      cp -p "$out/$label.$part" "$STAGE/backup/$label.$part" || die "could not back up $label.$part"
+    fi
   done
-  printf '%s\t%s\t%s\t%s\t%s\n' "$(date -u +%FT%TZ)" "$feature" "$label" "$url" "$REV" >>"$(evidence_dir)/manifest.tsv"
+  restore_capture_backup() {
+    local b
+    for b in png aria.txt main.txt hosts.txt; do
+      if [ -e "$STAGE/backup/$label.$b" ]; then
+        mv -f "$STAGE/backup/$label.$b" "$out/$label.$b" 2>/dev/null || true
+      else
+        rm -f "$out/$label.$b" 2>/dev/null || true
+      fi
+    done
+  }
+  for part in png aria.txt main.txt hosts.txt; do
+    if ! mv -f "$STAGE/$label.$part" "$out/$label.$part"; then
+      restore_capture_backup
+      die "could not move $label.$part into $out"
+    fi
+  done
+  if ! printf '%s\t%s\t%s\t%s\t%s\n' "$(date -u +%FT%TZ)" "$feature" "$label" "$url" "$REV" >>"$manifest"; then
+    restore_capture_backup
+    die "could not append manifest $manifest"
+  fi
   ls -1 "$out/$label".*
 }
 
@@ -374,9 +403,24 @@ cmd_cleanup() {
   fi
 
   release_port "$PORT" || die "could not release port $PORT. Run state kept at $(run_dir)"
-  rm -rf "$(run_dir)" || true
-  [ ! -e "$(run_dir)" ] ||
-    die "stopped processes ${pids:-none} and released port $PORT, but could not delete $(run_dir). Run cleanup again, or delete it by hand."
+  local rdir entry
+  rdir="$(run_dir)"
+  for entry in "$rdir"/* "$rdir"/.[!.]* "$rdir"/..?*; do
+    [ -e "$entry" ] || [ -L "$entry" ] || continue
+    [ "$(basename -- "$entry")" = "run.env" ] && continue
+    rm -rf -- "$entry" 2>/dev/null || true
+  done
+  if [ "$(find "$rdir" -mindepth 1 -maxdepth 1 ! -name 'run.env' | wc -l | tr -d ' ')" != "0" ]; then
+    die "stopped processes ${pids:-none} and released port $PORT, but could not delete files inside $rdir. Run state kept at $rdir/run.env; run cleanup again after fixing permissions."
+  fi
+  rm -f -- "$rdir/run.env" 2>/dev/null || true
+  rmdir -- "$rdir" 2>/dev/null || true
+  if [ -e "$rdir" ]; then
+    if [ -f "$rdir/run.env" ]; then
+      die "stopped processes ${pids:-none} and released port $PORT, but could not delete $rdir. Run cleanup again, or delete it by hand."
+    fi
+    die "stopped processes ${pids:-none} and released port $PORT, but could not delete $rdir (run.env was already removed). Delete $rdir by hand."
+  fi
   echo "stopped run $VRD_RUN (processes: ${pids:-none}), port $PORT released"
   echo "evidence kept: $(evidence_dir)"
 }
