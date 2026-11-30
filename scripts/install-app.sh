@@ -7,8 +7,9 @@
 # the last build without rebuilding.
 #
 # The app is built with its Git commit (RUNNER_DASHBOARD_COMMIT, "-dirty" when tracked
-# files had uncommitted changes) and the repository's HTTPS URL (RUNNER_DASHBOARD_REPO,
-# taken from origin unless set). Its Update button compares that commit with main.
+# files had uncommitted changes) and its public GitHub URL (RUNNER_DASHBOARD_REPO), taken
+# from origin unless set. Its Update button compares that commit with main. A build whose
+# origin isn't a plain GitHub repository gets no URL, so it shows no Update button.
 # RELAUNCH=1 opens the app after installing it.
 #
 # The new copy is staged next to the destination, then swapped in with two
@@ -19,44 +20,49 @@ set -eu
 
 APP="Runner Dashboard.app"
 ROOT="$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)"
-# A relative INSTALL_DIR is relative to the checkout, as before. One absolute path serves
-# both the lock and the install.
+cd "$ROOT"
+# A relative INSTALL_DIR is relative to the checkout.
 DEST_DIR="${INSTALL_DIR:-/Applications}"
 case "$DEST_DIR" in
   /*) ;;
   *) DEST_DIR="$ROOT/$DEST_DIR" ;;
 esac
-
-# One install at a time into a folder, from Terminal or from the app's Update button, so two
-# installs never stage or swap the same bundle.
-if [ -z "${RUNNER_DASHBOARD_INSTALL_LOCKED:-}" ]; then
-  status=0
-  INSTALL_DIR="$DEST_DIR" RUNNER_DASHBOARD_INSTALL_LOCKED=1 \
-    lockf -k -t 0 "$DEST_DIR/.$APP.install-lock" sh "$ROOT/scripts/install-app.sh" "$@" || status=$?
-  [ "$status" = 75 ] && echo "error: another install of Runner Dashboard into $DEST_DIR is running. Try again after it finishes." >&2
-  exit "$status"
-fi
-
-cd "$(dirname "$0")/.."
 BUILT="target/release/bundle/macos/$APP"
-
-if [ "${SKIP_BUILD:-0}" != 1 ]; then
-  pnpm install --frozen-lockfile
-  commit=$(git rev-parse HEAD)
-  git diff --quiet HEAD || commit="$commit-dirty"
-  repo="${RUNNER_DASHBOARD_REPO:-$(git remote get-url origin | sed -E 's#^(ssh://)?git@github\.com[:/]#https://github.com/#')}"
-  case "$repo" in
-    http://*@* | https://*@*) echo "error: the repository URL has credentials in it. Use an SSH remote or Git's credential helper." >&2; exit 1 ;;
-  esac
-  RUNNER_DASHBOARD_COMMIT=$commit RUNNER_DASHBOARD_REPO=$repo pnpm tauri build
-fi
-[ -d "$BUILT" ] || { echo "error: $BUILT wasn't built" >&2; exit 1; }
-codesign --verify --deep --strict "$BUILT"
 
 if [ ! -w "$DEST_DIR" ]; then
   echo "error: $DEST_DIR isn't writable by $(id -un)" >&2
   exit 1
 fi
+
+# One install at a time into a folder, from Terminal or from the app's Update button, so two
+# installs never stage or swap the same bundle. This shell holds the lock on fd 9 until it
+# exits, so no other process has to stay alive for the lock to hold.
+exec 9>"$DEST_DIR/.$APP.install-lock"
+if ! lockf -s -t 0 9; then
+  echo "error: another install of Runner Dashboard into $DEST_DIR is running. Try again after it finishes." >&2
+  exit 1
+fi
+
+# Only a plain github.com repository, as its public HTTPS URL. Anything else (another host,
+# a port, credentials, an SSH alias) gets no URL rather than a wrong or secret one.
+github_url() {
+  printf '%s\n' "$1" | sed -nE 's#^(https://github\.com/|git@github\.com:|ssh://git@github\.com/)([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)$#https://github.com/\2#p'
+}
+
+if [ "${SKIP_BUILD:-0}" != 1 ]; then
+  pnpm install --frozen-lockfile
+  commit=$(git rev-parse HEAD)
+  git diff --quiet HEAD || commit="$commit-dirty"
+  repo="$(github_url "${RUNNER_DASHBOARD_REPO:-$(git remote get-url origin 2>/dev/null || true)}")"
+  if [ -n "$repo" ]; then
+    RUNNER_DASHBOARD_COMMIT=$commit RUNNER_DASHBOARD_REPO=$repo pnpm tauri build
+  else
+    echo "warning: origin isn't a plain github.com repository, so this build has no Update button." >&2
+    RUNNER_DASHBOARD_COMMIT=$commit pnpm tauri build
+  fi
+fi
+[ -d "$BUILT" ] || { echo "error: $BUILT wasn't built" >&2; exit 1; }
+codesign --verify --deep --strict "$BUILT"
 
 staged="$DEST_DIR/.$APP.installing"
 old="$DEST_DIR/.$APP.previous"
