@@ -8,7 +8,7 @@ use fleet::engine::{Engine, EngineError};
 use fleet::fleet_plan::ChangeRequest;
 use fleet::model::{AppConfig, FleetView, OrgAuth, RepoScope};
 use fleet::sync::MutexExt;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State};
 
 use crate::poller::{Poller, emit_view};
 
@@ -240,4 +240,15 @@ pub async fn set_desktop_notifications(app: AppHandle, engine: EngineState<'_>, 
 #[tauri::command]
 pub fn test_desktop_notification(app: AppHandle) -> Result<()> {
     crate::notifications::test(&app).map_err(AppError::Invalid)
+}
+
+#[tauri::command]
+pub async fn check_app_update() -> crate::app_update::AppUpdate {
+    crate::app_update::check().await
+}
+
+#[tauri::command]
+pub async fn install_app_update(app: AppHandle) -> Result<()> {
+    let log_dir = app.path().app_log_dir().map_err(|e| AppError::Invalid(e.to_string()))?;
+    crate::app_update::install(log_dir).await.map_err(AppError::Invalid)
 }

@@ -7,7 +7,9 @@
 # the last build without rebuilding.
 #
 # The build's Git commit goes in the app's build number (CFBundleVersion), with
-# "-dirty" when the checkout had uncommitted changes. scripts/update-app.sh reads it.
+# "-dirty" when the checkout had uncommitted changes. scripts/update-app.sh reads it,
+# and the app reads RUNNER_DASHBOARD_COMMIT to offer updates. RELAUNCH=1 opens the
+# app after installing it.
 #
 # The new copy is staged next to the destination, then swapped in with two
 # renames, so a failed build or copy leaves the installed app untouched.
@@ -23,7 +25,7 @@ BUILT="target/release/bundle/macos/$APP"
 if [ "${SKIP_BUILD:-0}" != 1 ]; then
   pnpm install --frozen-lockfile
   commit=$(git describe --always --dirty --abbrev=12)
-  pnpm tauri build --config "{\"bundle\":{\"macOS\":{\"bundleVersion\":\"$commit\"}}}"
+  RUNNER_DASHBOARD_COMMIT=$commit pnpm tauri build --config "{\"bundle\":{\"macOS\":{\"bundleVersion\":\"$commit\"}}}"
 fi
 [ -d "$BUILT" ] || { echo "error: $BUILT wasn't built" >&2; exit 1; }
 codesign --verify --deep --strict "$BUILT"
@@ -60,4 +62,7 @@ plist="$DEST_DIR/$APP/Contents/Info.plist"
 version=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$plist")
 build=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$plist")
 echo "Installed Runner Dashboard $version ($build) at $DEST_DIR/$APP"
+if [ "${RELAUNCH:-0}" = 1 ]; then
+  open "$DEST_DIR/$APP"
+fi
 echo "Note: it's ad-hoc signed (no Developer ID), so after an update macOS may ask once to let it read the GitHub tokens you pasted into Settings."
