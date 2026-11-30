@@ -17,9 +17,20 @@
 # ~/Library/Application Support, not in the app, so they survive reinstalls.
 set -eu
 
-cd "$(dirname "$0")/.."
 APP="Runner Dashboard.app"
 DEST_DIR="${INSTALL_DIR:-/Applications}"
+
+# One install at a time into a folder, from Terminal or from the app's Update button, so two
+# installs never stage or swap the same bundle.
+if [ -z "${RUNNER_DASHBOARD_INSTALL_LOCKED:-}" ]; then
+  script="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+  status=0
+  RUNNER_DASHBOARD_INSTALL_LOCKED=1 lockf -k -t 0 "$DEST_DIR/.$APP.install-lock" sh "$script" "$@" || status=$?
+  [ "$status" = 75 ] && echo "error: another install of Runner Dashboard into $DEST_DIR is running. Try again after it finishes." >&2
+  exit "$status"
+fi
+
+cd "$(dirname "$0")/.."
 BUILT="target/release/bundle/macos/$APP"
 
 if [ "${SKIP_BUILD:-0}" != 1 ]; then
