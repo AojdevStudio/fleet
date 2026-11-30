@@ -430,7 +430,7 @@ perl -MPOSIX -e '
   close($f);
   open(STDOUT, ">", "/dev/null");
   open(STDERR, ">", "/dev/null");
-  sleep 1;
+  sleep 5;
   open(my $m, ">", $ENV{SURVIVED_MARKER});
   print $m "setsid-closefds-wrote";
   close($m);
@@ -445,14 +445,14 @@ perl -MPOSIX -e '
   open(STDIN, "<", "/dev/null");
   open(STDOUT, ">", "/dev/null");
   open(STDERR, ">", "/dev/null");
-  sleep 1;
+  sleep 5;
   open(my $m, ">", $ENV{SURVIVED_MARKER});
   print $m "setsid-devnull-wrote";
   close($m);
   sleep 20;
 ' &
 echo "BUILD_STARTED"
-sleep 1
+sleep 5
 printf 'survived' > "$SURVIVED_MARKER"
 exit 42
 "#,
