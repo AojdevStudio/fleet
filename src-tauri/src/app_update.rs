@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
+use fleet::engine::desired::ChangeLock;
 use serde::Serialize;
 use tokio::process::Command;
 
@@ -127,41 +128,12 @@ fn install_dir() -> Result<PathBuf, String> {
         .ok_or_else(|| "The running app has no parent folder.".into())
 }
 
-fn lock_path(cache_dir: &Path) -> PathBuf {
-    cache_dir.join("update.pid")
-}
-
-fn alive(pid: u32) -> bool {
-    std::process::Command::new("/bin/kill")
-        .args(["-0", &pid.to_string()])
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
-}
-
-/// The process ID of an update that is still installing, started by this copy or an earlier one.
-pub fn running_update(cache_dir: &Path) -> Option<u32> {
-    let pid = std::fs::read_to_string(lock_path(cache_dir))
-        .ok()?
-        .trim()
-        .parse()
-        .ok()?;
-    alive(pid).then_some(pid)
-}
-
-pub async fn wait_for_exit(pid: u32) {
-    while alive(pid) {
-        tokio::time::sleep(Duration::from_secs(2)).await;
-    }
-}
-
 /// Builds `main` and installs it over the running bundle. On success the installer quits this
 /// app and opens the new one, so this returns only when the update failed before the app quit.
-pub async fn install(cache_dir: PathBuf, log_dir: PathBuf) -> Result<(), String> {
+/// The update and every process it starts hold `lock`, so no fleet change or second update can
+/// start in any copy of the app until the installer is done.
+pub async fn install(lock: ChangeLock, cache_dir: PathBuf, log_dir: PathBuf) -> Result<(), String> {
     let build = build().ok_or("This build didn't come from install-app.sh, so it can't update itself.")?;
-    if running_update(&cache_dir).is_some() {
-        return Err("An update is already installing. The app closes and opens again when it's ready.".into());
-    }
     let install_dir = install_dir()?;
     std::fs::create_dir_all(&log_dir).map_err(|e| format!("Couldn't create {}: {e}", log_dir.display()))?;
     let log_path = log_dir.join("update.log");
@@ -172,12 +144,15 @@ pub async fn install(cache_dir: PathBuf, log_dir: PathBuf) -> Result<(), String>
         .env("PATH", tool_path())
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("SOURCE", cache_dir.join("source"))
-        .env("LOCK", lock_path(&cache_dir))
         .env("REPO", build.repo)
         .env("RUNNER_DASHBOARD_REPO", build.repo)
         .env("INSTALL_DIR", &install_dir)
         .env("RELAUNCH", "1")
-        .stdin(Stdio::null())
+        // The lock as stdin, so the update and its children share it. Nothing reads it.
+        .stdin(
+            lock.share()
+                .map_err(|e| format!("Couldn't share the change lock: {e}"))?,
+        )
         .stdout(log)
         .stderr(log_err)
         // Its own process group, so the installer outlives this app when it quits it.
@@ -201,21 +176,6 @@ pub async fn install(cache_dir: PathBuf, log_dir: PathBuf) -> Result<(), String>
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn only_a_live_installer_counts_as_a_running_update() {
-        let dir = std::env::temp_dir().join(format!("runner-dashboard-update-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        assert_eq!(running_update(&dir), None);
-        std::fs::write(lock_path(&dir), std::process::id().to_string()).unwrap();
-        assert_eq!(running_update(&dir), Some(std::process::id()));
-        let mut child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
-        let finished = child.id();
-        child.wait().unwrap();
-        std::fs::write(lock_path(&dir), finished.to_string()).unwrap();
-        assert_eq!(running_update(&dir), None);
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
 
     const MAIN: &str = "ad93dbb0d054c074089e1664f52afa9a7096eae5";
 

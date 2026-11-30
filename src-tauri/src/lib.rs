@@ -132,16 +132,6 @@ pub fn run() {
             app.manage(engine.clone());
             let api = local_api::start(engine.clone(), app.path().app_config_dir()?);
             app.manage(api);
-            // An update started by an earlier copy will quit this one, so no change may start
-            // until that installer is done.
-            if let Some(pid) = app_update::running_update(&app.path().app_cache_dir()?) {
-                let hold = engine.hold_changes_for_update()?;
-                tracing::info!(pid, "an update is installing; fleet changes wait for it");
-                tauri::async_runtime::spawn(async move {
-                    app_update::wait_for_exit(pid).await;
-                    drop(hold);
-                });
-            }
             let poller = poller::start(app.handle().clone(), engine);
             app.manage(poller);
 

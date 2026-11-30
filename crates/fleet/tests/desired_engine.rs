@@ -12,7 +12,7 @@ use fleet::desired::model::{FleetPlanAction, GithubRunner, LocalRunner};
 use fleet::desired::remote::{InstallRequest, Transient};
 use fleet::desired::testing::{FakeFleet, no_sleep};
 use fleet::engine::desired::{ChangeSecrets, DesiredIo, SshTransportIdentity};
-use fleet::engine::{Engine, MemorySecrets};
+use fleet::engine::{Engine, EngineError, MemorySecrets};
 use fleet::fleet_plan::{ChangeRequest, MachineDesired, OperationStatus, OperationView};
 use fleet::model::{DataSource, MachineConnection, MachineView};
 use fleet::sync::MutexExt;
@@ -604,38 +604,28 @@ async fn a_second_execute_waits_its_turn_and_keeps_its_review() {
 }
 
 #[tokio::test]
-async fn an_app_update_and_a_change_never_overlap() {
+async fn an_app_update_and_a_change_never_overlap_across_copies() {
     let f = fixture(INVENTORY);
-    let review = review_restart(&f).await;
-    let hold = f.engine.hold_changes_for_update().unwrap();
-    let refused = f
-        .engine
-        .desired_execute(&review.id, no_secrets(), None)
-        .await
-        .unwrap_err();
-    assert!(refused.to_string().contains("is updating"), "{refused}");
-    let Err(second) = f.engine.hold_changes_for_update() else {
-        panic!("a second update must not take the hold")
-    };
-    assert!(second.to_string().contains("already installing"), "{second}");
-    drop(second);
-    let review = review_restart(&f).await;
-    let refused = f
-        .engine
-        .desired_execute(&review.id, no_secrets(), None)
-        .await
-        .unwrap_err();
-    assert!(refused.to_string().contains("is updating"), "{refused}");
-    drop(hold);
+    // A second copy of the app reads the same config folder, and so shares the lock.
+    let other = Engine::load(f._tmp.path().join("config.json"), Arc::new(MemorySecrets::default())).unwrap();
+    let busy = |e: EngineError| assert!(e.to_string().contains("Runner Dashboard is updating"), "{e}");
 
     let review = review_restart(&f).await;
+    let update = other.hold_changes_for_update().unwrap();
+    busy(
+        f.engine
+            .desired_execute(&review.id, no_secrets(), None)
+            .await
+            .unwrap_err(),
+    );
+    busy(f.engine.hold_changes_for_update().unwrap_err());
+    drop(update);
+
+    // The refused change kept its review.
     f.engine.desired_execute(&review.id, no_secrets(), None).await.unwrap();
-    let Err(refused) = f.engine.hold_changes_for_update() else {
-        panic!("a running change blocks the update")
-    };
-    assert!(refused.to_string().contains("change is running"), "{refused}");
+    busy(other.hold_changes_for_update().unwrap_err());
     assert_eq!(wait_done(&f.engine).await.status, OperationStatus::Succeeded);
-    f.engine.hold_changes_for_update().unwrap();
+    other.hold_changes_for_update().unwrap();
 }
 
 #[tokio::test]

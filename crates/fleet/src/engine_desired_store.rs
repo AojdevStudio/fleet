@@ -27,8 +27,6 @@ pub struct DesiredStore {
     pub(super) operation: Option<OperationView>,
     /// An execute is between taking its review and starting its operation.
     pub(super) starting: bool,
-    /// The app is updating itself and will quit, so no change may start.
-    pub(super) updating: bool,
     /// The last SSH resolution. Its `this_mac` set belongs to the inventory it
     /// resolved, so the view classifies the inventory it shows again.
     pub(super) ssh: SshResolution,

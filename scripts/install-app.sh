@@ -28,7 +28,7 @@ if [ "${SKIP_BUILD:-0}" != 1 ]; then
   git diff --quiet HEAD || commit="$commit-dirty"
   repo="${RUNNER_DASHBOARD_REPO:-$(git remote get-url origin | sed -E 's#^(ssh://)?git@github\.com[:/]#https://github.com/#')}"
   case "$repo" in
-    *://*@*) echo "error: the repository URL has credentials in it. Use an SSH remote or Git's credential helper." >&2; exit 1 ;;
+    http://*@* | https://*@*) echo "error: the repository URL has credentials in it. Use an SSH remote or Git's credential helper." >&2; exit 1 ;;
   esac
   RUNNER_DASHBOARD_COMMIT=$commit RUNNER_DASHBOARD_REPO=$repo pnpm tauri build
 fi
@@ -61,7 +61,12 @@ fi
 if [ -d "$DEST_DIR/$APP" ]; then
   mv "$DEST_DIR/$APP" "$old"
 fi
-mv "$staged" "$DEST_DIR/$APP"
+if ! mv "$staged" "$DEST_DIR/$APP"; then
+  echo "error: couldn't move the new copy into place. Putting the old one back." >&2
+  [ -d "$old" ] && mv "$old" "$DEST_DIR/$APP"
+  [ "${RELAUNCH:-0}" = 1 ] && open "$DEST_DIR/$APP"
+  exit 1
+fi
 rm -rf "$old"
 
 version=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$DEST_DIR/$APP/Contents/Info.plist")

@@ -252,9 +252,8 @@ pub async fn install_app_update(app: AppHandle, engine: EngineState<'_>) -> Resu
     let path = |p: tauri::Result<std::path::PathBuf>| p.map_err(|e| AppError::Invalid(e.to_string()));
     let cache_dir = path(app.path().app_cache_dir())?;
     let log_dir = path(app.path().app_log_dir())?;
-    // Held until the app quits on success, or released here when the update fails.
-    let _hold = engine.hold_changes_for_update()?;
-    crate::app_update::install(cache_dir, log_dir)
+    let lock = engine.hold_changes_for_update()?;
+    crate::app_update::install(lock, cache_dir, log_dir)
         .await
         .map_err(AppError::Invalid)
 }
