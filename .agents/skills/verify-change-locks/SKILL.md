@@ -12,7 +12,7 @@ Checks the TLA+ model of Runner Dashboard's `change.lock` and per-folder `.Runne
 
 ## Coverage record
 
-**Synced commit:** `11dcdf4e441dbdb613786c26650c9f17fc27bbba`
+**Synced commit:** `e3f7e3490787df2f106e3403199d31875078ae13`
 
 Check whether your change touches any of these files or symbols:
 
@@ -21,7 +21,7 @@ Check whether your change touches any of these files or symbols:
 | `crates/fleet/src/engine_desired.rs` | `ChangeLock`, `ChangeLock::path`, `ChangeLock::share`, `Engine::desired_execute`, `Engine::hold_changes_for_update`, `Engine::take_change_lock`, `Engine::take_review`, `Engine::spawn_change` | Acquiring `change.lock` (`flock` non-blocking) and cloning a shared handle before `take_review`, holding across `recheck().await` and `spawn_change`'s `run_blocking`, passing the shared lock to boundaries, dropping `lock` before updating `store.operation`, and releasing on error. |
 | `crates/fleet/src/desired/mod.rs` | `real_boundaries_with_lock` | Wiring `LockedSubprocessRunner` into mutating fleet-change boundaries while read-only paths use `SubprocessRunner`. |
 | `crates/fleet/src/desired/process.rs` | `LockedSubprocessRunner::run`, `LOCK_SUPERVISOR_PERL`, `run_subprocess` | Running fleet-change commands under a Perl supervisor in `process_group(0)` with `change.lock` duplicated to an fd >= 3 (`FD_CLOEXEC` cleared across `exec` of Perl, then re-marked `FD_CLOEXEC` before `fork`/`exec` of the child so descendants never inherit `change.lock`) and `exec` errors reported over an `O_CLOEXEC` pipe. Deadline enforcement (`kill("KILL", -$$)`) is covered by runtime tests in `process.rs`, not by TLA+ liveness. |
-| `crates/fleet/src/desired/remote/scripts.rs` | `POSIX_MUTATION_LOCK_SH`, `WINDOWS_MUTATION_LOCK_PS1`, `worker_payload`, `service_script` | Acquiring one host-managed worker `mutation.lock` on fd 9 (`/run/lock/runner-fleet-mutation.lock` or `/run/...` on Linux — bootstrapped via `run_as_root` if root-owned — and `/tmp/runner-fleet-mutation.lock` on macOS, created atomically with `0644` and opened read-only across users; `$env:ProgramData\runner-fleet\mutation.lock` on Windows); ignoring `SIGHUP`; clearing `_rf_pending_sig` before deferring `TERM`/`INT` across child launch + PID capture in `_rf_run`; and retrying `wait` without `kill -0` or `SIGKILL` in `_rf_run_elevated` so `mutation.lock` stays held until elevated `sudo` exits. |
+| `crates/fleet/src/desired/remote/scripts.rs` | `POSIX_MUTATION_LOCK_SH`, `WINDOWS_MUTATION_LOCK_PS1`, `worker_payload`, `service_script` | Acquiring one host-managed worker `mutation.lock` on fd 9 (`/run/lock/runner-fleet-mutation.lock` or `/run/...` on Linux — bootstrapped via `run_as_root` if root-owned — and `/tmp/runner-fleet-mutation.lock` on macOS, created atomically with `0644` and opened read-only across users; `$env:ProgramData\runner-fleet\mutation.lock` on Windows); ignoring `SIGHUP`; clearing `_rf_pending_sig` before deferring `TERM`/`INT` across child launch + PID capture in `_rf_run`; and running elevated `sudo` in the foreground with `TERM`/`INT` deferred in `_rf_run_elevated` so `mutation.lock` stays held until `sudo` exits and then releases promptly. |
 | `crates/fleet/scripts/run-as-root.sh`, `worker-install.sh`, `worker-retire.sh` | `run_as_root`, service/config/download boundaries | Running `sudo` through `_rf_run_elevated` and `./svc.sh`, `./config.sh`, `curl`, and `tar` through `_rf_run` (closing fd 9 without leaving detached helpers holding `mutation.lock`, while keeping `SIGHUP`/`TERM`/`INT` lock lifetime protection intact). |
 | `src-tauri/src/commands.rs` | `desired_execute`, `install_app_update` | Entry points acquiring `change.lock` via `Engine::desired_execute` and `Engine::hold_changes_for_update`. |
 | `src-tauri/src/app_update.rs` | `install` | Sharing `change.lock` via `.stdin(lock.share()?)`, setting `process_group(0)`, and awaiting `.status().await`. |
@@ -32,7 +32,7 @@ Check whether your change touches any of these files or symbols:
 Check whether covered code drifted since the synced commit (including uncommitted edits):
 
 ```sh
-git diff --stat 11dcdf4e441dbdb613786c26650c9f17fc27bbba -- \
+git diff --stat e3f7e3490787df2f106e3403199d31875078ae13 -- \
   crates/fleet/src/engine_desired.rs \
   crates/fleet/src/desired/mod.rs \
   crates/fleet/src/desired/process.rs \

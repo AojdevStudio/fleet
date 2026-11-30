@@ -25,8 +25,8 @@
 \*       on Windows; traps HUP so SSH hangup keeps fd 9 held until the foreground mutation
 \*       finishes; `_rf_run` clears `_rf_pending_sig` before enabling deferral across child
 \*       launch + PID capture and stops child groups before releasing fd 9; `_rf_run_elevated`
-\*       forwards TERM once to sudo without `SIGKILL` or `kill -0` and keeps retrying `wait`
-\*       until the elevated command exits)
+\*       runs sudo in the foreground with TERM/INT deferred so Bash waits until sudo exits
+\*       (without SIGKILL, `kill -0`, or `wait` spin) before replaying cancellation)
 \*   - src-tauri/src/commands.rs:
 \*       commands::desired_execute, commands::install_app_update
 \*   - src-tauri/src/app_update.rs:
