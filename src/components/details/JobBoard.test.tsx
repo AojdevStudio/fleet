@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { QueuedJobView } from "../../bindings/QueuedJobView";
+import { allRunners } from "../../lib/nav";
 import { previewFleet } from "../../lib/preview";
 import { JobBoard } from "./JobBoard";
 
@@ -34,5 +35,31 @@ describe("job board", () => {
     const html = board(view);
     expect(html).toContain("Current runner matching isn&#x27;t available.");
     expect(html).not.toContain("all working");
+  });
+
+  it("shows unavailable runner activity instead of idle when runners are unknown", () => {
+    const view = structuredClone(previewFleet());
+    view.queue.complete = true;
+    for (const r of allRunners(view)) r.activity = { kind: "unknown" };
+    const html = board(view);
+    expect(html).toContain("Current runner activity isn&#x27;t available for all runners.");
+    expect(html).not.toContain("No runner is working right now.");
+    expect(html).toContain("unknown");
+  });
+
+  it("preserves confirmed busy rows while showing unknown runner count", () => {
+    const view = structuredClone(previewFleet());
+    let keptBusy = false;
+    for (const r of allRunners(view)) {
+      if (!keptBusy && r.activity.kind === "busy") {
+        keptBusy = true;
+      } else {
+        r.activity = { kind: "unknown" };
+      }
+    }
+    const html = board(view);
+    expect(html).toContain("1 of ");
+    expect(html).toContain("unknown");
+    expect(html).not.toContain("No runner is working right now.");
   });
 });
