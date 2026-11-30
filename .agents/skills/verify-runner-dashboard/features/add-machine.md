@@ -33,8 +33,8 @@ Preconditions:
   `$V browser click '[data-nav="runner:gh:acme-demo:401"]'` and `$V browser press ArrowDown`.
   `$V browser get attr '[aria-current="page"][data-nav]' data-nav` prints `add-machine`, and the
   breadcrumb reads `Fleet` › `Add machine`.
-- **First device open.** The snapshot has `button "home-nas" [expanded=true]` and
-  `button "spare-ubuntu" [expanded=false]`. The text shows `id = "home-nas"` and
+- **First device open.** The snapshot has `button "home-nas" [expanded=true, ref=…]` and
+  `button "spare-ubuntu" [expanded=false, ref=…]`. The text shows `id = "home-nas"` and
   `Add this entry to demo: inventory/fleet.toml.`
 - **Open another device.** Run `$V browser find role button click --name spare-ubuntu`. The
   text shows `id = "spare-ubuntu"`, `ssh = "spare-ubuntu.demo.ts.net"` and
