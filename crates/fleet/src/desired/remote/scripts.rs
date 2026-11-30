@@ -124,40 +124,15 @@ _rf_run() {
   _rf_active_pid=""
   return "$rc"
 }
-# For sudo/elevated commands, never SIGKILL the unprivileged sudo frontend and never rely
-# on `kill -0` (which can fail with EPERM when sudo directly execs as root). Forward TERM
-# once and keep retrying `wait` until Bash actually collects the child's exit status before
-# releasing mutation.lock.
+# For sudo/elevated commands, run in the foreground with TERM/INT deferred so Bash waits
+# until sudo actually exits (avoiding SIGKILLing the sudo frontend, EPERM on `kill -0`,
+# or spinning on cached `wait` exit statuses), then replays any pending cancellation before
+# continuing or releasing mutation.lock.
 _rf_run_elevated() {
   _rf_pending_sig=""
   _rf_defer_sig=1
-  local _rf_term_sent=0
-  set -m
-  ( exec 9<&-; exec "$@" ) &
-  _rf_active_pid=$!
-  set +m
-  if [ -n "$_rf_pending_sig" ]; then
-    _rf_term_sent=1
-    kill -TERM "$_rf_active_pid" 2>/dev/null || true
-  fi
-  local rc=0 _rf_wrc=0
-  while true; do
-    _rf_wrc=0
-    wait "$_rf_active_pid" 2>/dev/null || _rf_wrc=$?
-    if [ "$_rf_wrc" -eq 127 ]; then
-      break
-    fi
-    rc="$_rf_wrc"
-    if [ -n "$_rf_pending_sig" ] && [ "$_rf_wrc" -gt 128 ]; then
-      if [ "$_rf_term_sent" -eq 0 ]; then
-        _rf_term_sent=1
-        kill -TERM "$_rf_active_pid" 2>/dev/null || true
-      fi
-      continue
-    fi
-    break
-  done
-  _rf_active_pid=""
+  local rc=0
+  ( exec 9<&-; exec "$@" ) || rc=$?
   _rf_defer_sig=0
   if [ -n "$_rf_pending_sig" ]; then
     local sig="$_rf_pending_sig"

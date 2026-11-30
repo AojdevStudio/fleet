@@ -1035,6 +1035,83 @@ exit 0
         "elevated sudo must finish cleanly rather than being abandoned or SIGKILLed early"
     );
 
+    // 2b. When an elevated `sudo` child itself dies from SIGTERM (exit 143) while the worker
+    //     also received SIGTERM, `_rf_run_elevated` must return promptly and release mutation.lock
+    //     (never spin on cached `wait` exit status 143).
+    let sudo_killed_started = dir.path().join("sudo-killed.started");
+    let fake_sudo_killed = dir.path().join("bin-killed");
+    std::fs::create_dir_all(&fake_sudo_killed).unwrap();
+    let fake_sudo_k = fake_sudo_killed.join("sudo");
+    std::fs::write(
+        &fake_sudo_k,
+        r#"#!/bin/sh
+if [ "$1" = "-n" ] && [ "$2" = "true" ]; then
+  exit 0
+fi
+printf started > "$SUDO_KILLED_STARTED"
+sleep 0.2
+kill -TERM "$$"
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_sudo_k, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path_killed = format!(
+        "{}:{}",
+        fake_sudo_killed.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let mut sudo_killed_worker = std::process::Command::new("/bin/bash")
+        .arg("-s")
+        .env("HOME", &home_a)
+        .env("PATH", &path_killed)
+        .env("SUDO_KILLED_STARTED", &sudo_killed_started)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    sudo_killed_worker
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(sudo_script.as_bytes())
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !sudo_killed_started.exists() {
+        assert!(Instant::now() < deadline, "killed-mode fake sudo never started");
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    let _ = std::process::Command::new("/bin/kill")
+        .args(["-TERM", &sudo_killed_worker.id().to_string()])
+        .status();
+    let start_wait = Instant::now();
+    let killed_out = sudo_killed_worker.wait_with_output().unwrap();
+    assert!(!killed_out.status.success());
+    assert!(
+        start_wait.elapsed() < Duration::from_secs(3),
+        "worker must exit promptly when elevated sudo dies with exit 143"
+    );
+    let mut retry_after_killed = std::process::Command::new("/bin/bash")
+        .arg("-s")
+        .env("HOME", &home_a)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    retry_after_killed
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(retry_script.as_bytes())
+        .unwrap();
+    let after_killed_out = retry_after_killed.wait_with_output().unwrap();
+    assert!(
+        after_killed_out.status.success(),
+        "mutation.lock must be free after elevated sudo dies with exit 143: stderr={}",
+        String::from_utf8_lossy(&after_killed_out.stderr)
+    );
+
     // 3. Read-only host lock dir (`0555`, like root-owned Linux `/run/lock`) bootstraps
     //    `runner-fleet-mutation.lock` (0644) via `run_as_root`, and different POSIX logins /
     //    `XDG_STATE_HOME` / runner paths all share that one lock read-only.
