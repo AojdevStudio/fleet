@@ -12,7 +12,7 @@ Checks the TLA+ model of Runner Dashboard's `change.lock` and per-folder `.Runne
 
 ## Coverage record
 
-**Synced commit:** `c457fb41022e5ff9fa9c37724fdc575136b9b99e`
+**Synced commit:** `e86613b2b9e85502f732f355f1e85f89238e6a7c`
 
 Check whether your change touches any of these files or symbols:
 
@@ -21,7 +21,7 @@ Check whether your change touches any of these files or symbols:
 | `crates/fleet/src/engine_desired.rs` | `ChangeLock`, `ChangeLock::path`, `ChangeLock::share`, `Engine::desired_execute`, `Engine::hold_changes_for_update`, `Engine::take_change_lock`, `Engine::take_review`, `Engine::spawn_change` | Acquiring `change.lock` (`flock` non-blocking) and cloning a shared handle before `take_review`, holding across `recheck().await` and `spawn_change`'s `run_blocking`, passing the shared lock to boundaries, dropping `lock` before updating `store.operation`, and releasing on error. |
 | `crates/fleet/src/desired/mod.rs` | `real_boundaries_with_lock` | Wiring `LockedSubprocessRunner` into mutating fleet-change boundaries while read-only paths use `SubprocessRunner`. |
 | `crates/fleet/src/desired/process.rs` | `LockedSubprocessRunner::run`, `LOCK_SUPERVISOR_PERL`, `run_subprocess` | Running fleet-change commands under a Perl supervisor in `process_group(0)` with `change.lock` duplicated to an fd >= 3 (`FD_CLOEXEC` cleared across `exec` of Perl, then re-marked `FD_CLOEXEC` before `fork`/`exec` of the child so descendants never inherit `change.lock`) and `exec` errors reported over an `O_CLOEXEC` pipe. Deadline enforcement (`kill("KILL", -$$)`) is covered by runtime tests in `process.rs`, not by TLA+ liveness. |
-| `crates/fleet/src/desired/remote/scripts.rs` | `POSIX_MUTATION_LOCK_SH`, `WINDOWS_MUTATION_LOCK_PS1`, `worker_payload`, `service_script` | Acquiring worker-side `mutation.lock` on fd 9 using canonical `$HOME/.local/state/runner-fleet/mutation.lock` (ignoring `XDG_STATE_HOME`, or shared parent `.runner-fleet-mutation.lock` for absolute paths outside `$HOME`) on POSIX and machine-wide `$env:ProgramData\runner-fleet\mutation.lock` on Windows; ignoring `SIGHUP`; deferring `TERM`/`INT` across child launch + PID capture in `_rf_run`; and forwarding `TERM` without `SIGKILL` in `_rf_run_elevated` so `mutation.lock` stays held until `sudo` reaps the elevated command. |
+| `crates/fleet/src/desired/remote/scripts.rs` | `POSIX_MUTATION_LOCK_SH`, `WINDOWS_MUTATION_LOCK_PS1`, `worker_payload`, `service_script` | Acquiring one machine-wide worker `mutation.lock` on fd 9 (`/tmp/runner-fleet-mutation.lock` on POSIX — created atomically with `0644` and opened read-only across users, independent of `XDG_STATE_HOME`, `HOME`, or runner path — and `$env:ProgramData\runner-fleet\mutation.lock` on Windows); ignoring `SIGHUP`; deferring `TERM`/`INT` across child launch + PID capture in `_rf_run`; and forwarding `TERM` without `SIGKILL` in `_rf_run_elevated` so `mutation.lock` stays held until `sudo` reaps the elevated command. |
 | `crates/fleet/scripts/run-as-root.sh`, `worker-install.sh`, `worker-retire.sh` | `run_as_root`, service/config/download boundaries | Running `sudo` through `_rf_run_elevated` and `./svc.sh`, `./config.sh`, `curl`, and `tar` through `_rf_run` (closing fd 9 without leaving detached helpers holding `mutation.lock`, while keeping `SIGHUP`/`TERM`/`INT` lock lifetime protection intact). |
 | `src-tauri/src/commands.rs` | `desired_execute`, `install_app_update` | Entry points acquiring `change.lock` via `Engine::desired_execute` and `Engine::hold_changes_for_update`. |
 | `src-tauri/src/app_update.rs` | `install` | Sharing `change.lock` via `.stdin(lock.share()?)`, setting `process_group(0)`, and awaiting `.status().await`. |
@@ -32,7 +32,7 @@ Check whether your change touches any of these files or symbols:
 Check whether covered code drifted since the synced commit (including uncommitted edits):
 
 ```sh
-git diff --stat c457fb41022e5ff9fa9c37724fdc575136b9b99e -- \
+git diff --stat e86613b2b9e85502f732f355f1e85f89238e6a7c -- \
   crates/fleet/src/engine_desired.rs \
   crates/fleet/src/desired/mod.rs \
   crates/fleet/src/desired/process.rs \

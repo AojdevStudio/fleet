@@ -17,14 +17,15 @@
 \*       `kill("KILL", -$$)` — verified by runtime tests in process.rs, not TLA+ liveness)
 \*   - crates/fleet/src/desired/remote/scripts.rs &
 \*     crates/fleet/scripts/{run-as-root,worker-install,worker-retire}.sh:
-\*       POSIX_MUTATION_LOCK_SH / WINDOWS_MUTATION_LOCK_PS1 (worker-side mutation.lock
-\*       using canonical $HOME/.local/state/runner-fleet/mutation.lock or shared parent
-\*       .runner-fleet-mutation.lock on POSIX — ignoring XDG_STATE_HOME — and machine-wide
-\*       ProgramData\runner-fleet\mutation.lock on Windows; traps HUP so SSH hangup keeps
-\*       fd 9 held until the foreground mutation finishes; `_rf_run` defers TERM/INT across
-\*       child launch + PID capture and stops child groups before releasing fd 9;
-\*       `_rf_run_elevated` forwards TERM once to sudo without SIGKILLing the frontend and
-\*       keeps fd 9 held until sudo finishes reaping the elevated command)
+\*       POSIX_MUTATION_LOCK_SH / WINDOWS_MUTATION_LOCK_PS1 (one machine-wide worker
+\*       mutation.lock: `/tmp/runner-fleet-mutation.lock` on POSIX — created atomically
+\*       with mode 0644 and opened read-only across users, independent of XDG_STATE_HOME,
+\*       HOME, or runner path — and `$env:ProgramData\runner-fleet\mutation.lock` on
+\*       Windows; traps HUP so SSH hangup keeps fd 9 held until the foreground mutation
+\*       finishes; `_rf_run` defers TERM/INT across child launch + PID capture and stops
+\*       child groups before releasing fd 9; `_rf_run_elevated` forwards TERM once to sudo
+\*       without SIGKILLing the frontend and keeps fd 9 held until sudo finishes reaping
+\*       the elevated command)
 \*   - src-tauri/src/commands.rs:
 \*       commands::desired_execute, commands::install_app_update
 \*   - src-tauri/src/app_update.rs:
