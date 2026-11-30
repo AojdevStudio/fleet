@@ -18,7 +18,7 @@
 set -eu
 
 APP="Runner Dashboard.app"
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+ROOT="$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)"
 # A relative INSTALL_DIR is relative to the checkout, as before. One absolute path serves
 # both the lock and the install.
 DEST_DIR="${INSTALL_DIR:-/Applications}"
@@ -85,7 +85,8 @@ if ! mv "$staged" "$DEST_DIR/$APP"; then
   [ "${RELAUNCH:-0}" = 1 ] && open "$DEST_DIR/$APP"
   exit 1
 fi
-rm -rf "$old"
+# The new copy is in place, so a leftover backup is only a warning.
+rm -rf "$old" || echo "warning: couldn't remove $old. Delete it before the next install." >&2
 
 version=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$DEST_DIR/$APP/Contents/Info.plist")
 echo "Installed Runner Dashboard $version${commit:+ ($commit)} at $DEST_DIR/$APP"
