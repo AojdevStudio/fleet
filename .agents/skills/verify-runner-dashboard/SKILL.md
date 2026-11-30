@@ -40,26 +40,35 @@ Refuse these and say why. Do not work around them.
 $V launch
 ```
 
-It installs JS dependencies when `node_modules` is missing, picks the first free port in
+It installs JS dependencies when `node_modules` is missing, reserves the first free port in
 5600-5699, starts Vite from this checkout with `--strictPort`, opens a private agent-browser
 session (`vrd-<run id>`, viewport 1440x900) and waits until the sidebar
-(`aside[aria-label="Fleet navigation"]`) renders. Ready means that sidebar is on screen, not
-only that the port answers. It prints:
+(`aside[aria-label="Fleet navigation"]`) renders. Ready means the port's only listener is this
+run's Vite and that sidebar is on screen, not only that the port answers. It prints:
 
 ```
 VRD_RUN=20261130-130151-64026-1234
 url:      http://127.0.0.1:5600/
 session:  vrd-20261130-130151-64026-1234
-evidence: /Volumes/AgentStorage/scratch/verify-runner-dashboard/evidence/20261130-130151-64026-1234
+evidence: /tmp/verify-runner-dashboard/evidence/20261130-130151-64026-1234
 ```
 
 Pass that `VRD_RUN` to every later command, because each shell call starts fresh:
 `VRD_RUN=<id> $V doctor`. `launch` always makes a new ID and ignores any `VRD_RUN` already
 set. Runs are independent, so two agents can drive two runs at once.
 
+Two launches never share a port. A launch reserves a port with a link at
+`$VRD_ROOT/ports/<port>` that names its run, so a second launch skips it. When another process
+takes the port first, Vite exits and the launch moves to the next port. A reservation whose run
+folder is gone counts as free. `model/VerifyRuns.tla` models this flow (see Model below).
+
+When a launch fails, it cleans up what it started. When that cleanup also fails, it prints
+`VRD_RUN=<id>` on stderr, so you can run `cleanup` for that id.
+
 Run state lives in `$VRD_ROOT/runs/<id>/` (`run.env`, `vite.log`). `VRD_ROOT` defaults to
-`/Volumes/AgentStorage/scratch/verify-runner-dashboard` when that disk is mounted, else
-`$TMPDIR/verify-runner-dashboard`.
+`$TMPDIR/verify-runner-dashboard` (`/tmp/verify-runner-dashboard` when `TMPDIR` is unset). Set
+`VRD_ROOT` to keep runs and evidence on a scratch disk of your choice, and pass the same value
+to every command of a run.
 
 **A Rust change to the views:** the preview shows the committed fixture, not live derivation.
 Regenerate it first, as AGENTS.md says, and commit it with the change:
@@ -75,8 +84,9 @@ VRD_RUN=<id> $V doctor
 Read-only. Run it first, and again whenever anything looks off. It checks that the Vite process
 is alive and is this run's, that the port belongs to that process, that the URL serves Runner
 Dashboard, that the browser session is on that URL with the sidebar rendered, and that the page
-shows demo data (footer `Demo · fictional machines`). It prints the checkout and revision under
-test, and exits non-zero on any `FAIL` line. Do not drive a run whose doctor fails. Clean it up
+shows demo data (footer `Demo · fictional machines`), and that the checkout's `HEAD` is still the
+revision launch recorded. It prints the checkout and revision under test, and exits non-zero on
+any `FAIL` line. Do not drive a run whose doctor fails. Clean it up
 and launch a new one.
 
 ## Drive
@@ -120,10 +130,15 @@ It writes into `$VRD_ROOT/evidence/<run id>/<feature-id>/`:
 - `<label>.png`: screenshot of the whole window.
 - `<label>.aria.txt`: compact accessibility tree.
 - `<label>.main.txt`: visible text of the detail pane.
-- `<label>.hosts.txt`: every origin the page requested. Anything other than this run's
-  `http://127.0.0.1:<port>` prints a warning and is a failed proof.
+- `<label>.hosts.txt`: every origin the page requested.
 
-It also appends the time, feature, label, URL and revision to `evidence/<run id>/manifest.tsv`.
+Then it appends the time, feature, label, URL and revision to `evidence/<run id>/manifest.tsv`.
+It exits non-zero, with no manifest row, when:
+
+- agent-browser cannot list the page's requests, or lists none.
+- `<label>.hosts.txt` names any origin other than this run's `http://127.0.0.1:<port>`.
+- The checkout's `HEAD` moved since launch. Commit first, then launch, so the manifest names the
+  revision under test. After a new commit, clean up and launch a new run.
 
 Proof standards:
 
@@ -143,13 +158,31 @@ VRD_RUN=<id> $V cleanup
 ```
 
 It closes the run's browser session, stops the Vite process it started and that process's
-children (esbuild), checks that the port is free and the session is gone, and deletes
-`runs/<id>/`. It never stops a process by name and never deletes `evidence/`. Run it after every
+children (esbuild), checks that the port is free and the session is gone, releases the port and
+deletes `runs/<id>/`. It never stops a process by name and never deletes `evidence/`.
+
+It signals the recorded PID only when that PID is still this run's Vite: the same command and
+port, started in this checkout. A reused PID is left alone and reported. Cleanup exits non-zero
+and keeps `runs/<id>/` when a process it stopped still holds the port, or when
+`agent-browser session list` fails or still lists the session. Run it after every
 run, failed ones included. `$V runs` lists run state still on disk, which shows a run someone
 forgot to clean up.
 
 Evidence folders are scratch. Copy what a PR needs (for example with the `pr-media` skill)
 before the scratch disk ages it out.
+
+## Model
+
+`model/VerifyRuns.tla` models concurrent launches picking ports, and their cleanup.
+`VerifyRuns.cfg` must hold: every ready run is the only listener on its port.
+`VerifyRunsPortRace.cfg` must fail: without the reservation and the owner check, two runs report
+ready on one port. Check both with everystate 0.4.3, the version `pr-kit` pins:
+
+```sh
+cd .agents/skills/verify-runner-dashboard/model
+everystate -config VerifyRuns.cfg VerifyRuns.tla           # exit 0
+everystate -config VerifyRunsPortRace.cfg VerifyRuns.tla   # exit 12, NoSharedPort violated
+```
 
 ## Helpers
 

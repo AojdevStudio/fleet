@@ -70,4 +70,6 @@ Preconditions:
   while the accessibility tree shows `POOL RUNNERS 2`.
 - `Studio-Old-2` has key `runner:gh:acme-demo:90`, so a `runner:gh:acme-demo:10` prefix counts
   only `studio-1` and `studio-2`.
-- Selection and collapsed state are lost on reload. Do not use a reload as part of a journey.
+- A reload resets the selection, the filter and open groups, but a collapsed machine stays
+  collapsed. Do not use a reload as part of a journey, and expand `studio` again after the
+  collapse step.

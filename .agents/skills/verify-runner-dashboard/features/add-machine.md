@@ -16,7 +16,8 @@ device is open when the page opens. A user opens another device to read its entr
 
 - Choose `Add machine` at the bottom of the machine list in the sidebar. Its count is the
   number of offered devices.
-- Press `ArrowDown` from the last sidebar row.
+- Press `ArrowDown` from the row above `Add machine`. With both runner groups closed, that is
+  the `win-builder` runner under the `win-builder` machine.
 
 ## Driving it with verify.sh
 
@@ -28,6 +29,10 @@ Preconditions:
 - **Open the page.** Run `$V browser click '[data-nav="add-machine"]'`. The breadcrumb reads
   `Fleet` › `Add machine`, the snapshot has `heading "Add machine"`, and the sidebar row reads
   `Add machine 2`.
+- **Keyboard entry.** Choose the row above `Add machine`, then press `ArrowDown`. Run
+  `$V browser click '[data-nav="runner:gh:acme-demo:401"]'` and `$V browser press ArrowDown`.
+  `$V browser get attr '[aria-current="page"][data-nav]' data-nav` prints `add-machine`, and the
+  breadcrumb reads `Fleet` › `Add machine`.
 - **First device open.** The snapshot has `button "home-nas" [expanded=true]` and
   `button "spare-ubuntu" [expanded=false]`. The text shows `id = "home-nas"` and
   `Add this entry to demo: inventory/fleet.toml.`

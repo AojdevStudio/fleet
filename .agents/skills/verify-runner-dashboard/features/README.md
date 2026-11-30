@@ -14,8 +14,10 @@ the recipe. The harness is `verify.sh` in this skill's `scripts/` folder, called
 - The page shows the committed demo fixture, `src/fixtures/demo-fleet.json`: organization
   `acme-demo`, 6 machines, 11 runners, 6 queued jobs, 2 tailnet devices offered by Add machine.
   When a change edits Rust view code, regenerate the fixture first (see `SKILL.md`).
-- The Fleet overview is selected and the sidebar filter is empty. `$V launch` starts there. To
-  get back, press `Home` with focus outside the filter and clear the filter.
+- The Fleet overview is selected, the sidebar filter is empty, every machine is expanded and
+  both runner groups are closed. `$V launch` starts there. To get back, clear the filter, press
+  `Home` with focus outside the filter, and expand any collapsed machine with
+  `$V browser click '[aria-label="Expand <machine>"]'`, for example `Expand studio`.
 - Never drive an instance this run did not start, and never the user's preview on port 5487.
 
 ## Driving conventions
@@ -26,8 +28,9 @@ the recipe. The harness is `verify.sh` in this skill's `scripts/` folder, called
 - Treat every command as literal. Keep quoted selectors and names unchanged.
 - Read the result after each action: the breadcrumb, the row with `aria-current="page"`, the
   pane's headings, or the pane text.
-- UI state (selection, filter, collapsed machines, open groups) lives in the page only. Reload
-  the page, or launch a new run, to return to the baseline.
+- Selection, filter and open groups live in the page only, so a reload resets them. Collapsed
+  machines are saved in the browser's local storage for this run's origin and stay collapsed
+  after a reload. Expand them by hand, or launch a new run, to return to the baseline.
 - Never choose a control that opens GitHub (`Open on GitHub`, `Open <job> on GitHub`). It opens
   a real github.com page.
 

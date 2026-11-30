@@ -49,8 +49,9 @@ Preconditions:
   `dev-laptop`, `mac-mini-02`, `mac-mini-03`, `studio`, `win-builder`. Choose the `studio` row.
   Run `$V browser find role button click --name "studio darwin-arm64"`. The breadcrumb reads
   `Fleet` › `studio`.
-- **Proof.** Capture the overview. Run `$V capture fleet-overview overview`. The tree and text
-  show the heading, the counts and the three job board columns.
+- **Proof.** Go back to the overview, then capture it. Run
+  `$V browser click '[data-nav="overview"]'` and `$V capture fleet-overview overview`. The tree
+  and text show the heading, the counts and the three job board columns.
 
 ## Gotchas
 
