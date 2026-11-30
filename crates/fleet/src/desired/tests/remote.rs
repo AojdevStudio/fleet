@@ -447,3 +447,246 @@ fn worker_mutation_lock_blocks_retry_while_disconnected_worker_still_runs() {
     assert!(out3.status.success(), "{}", String::from_utf8_lossy(&out3.stderr));
     assert_eq!(String::from_utf8_lossy(&out3.stdout).trim(), "RETRY_OK");
 }
+
+#[cfg(unix)]
+#[test]
+fn worker_mutation_lock_is_not_retained_by_detached_service_helper() {
+    use std::io::Write as _;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Stdio;
+
+    let inventory = example_inventory();
+    let (host, runner) = studio(&inventory);
+    let (commands, remote) = recording_remote();
+    remote
+        .restart(host, runner, RunnerRole::Declared, &Transient::NONE)
+        .unwrap();
+    let restart_script = sent(&commands);
+
+    let worker_home = tempfile::tempdir().unwrap();
+    let runner_dir = worker_home.path().join("gh-runners/acme/runner-01");
+    std::fs::create_dir_all(&runner_dir).unwrap();
+    let helper_pid_file = worker_home.path().join("helper.pid");
+    let svc_sh = runner_dir.join("svc.sh");
+    std::fs::write(
+        &svc_sh,
+        r#"#!/bin/sh
+if [ "$1" = start ]; then
+  sleep 10 </dev/null >/dev/null 2>&1 &
+  printf '%s' "$!" > "$HELPER_PID_FILE"
+fi
+exit 0
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&svc_sh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Run the real generated POSIX service_script whose svc.sh leaves a detached helper behind.
+    let mut worker1 = std::process::Command::new("/bin/bash")
+        .arg("-s")
+        .env("HOME", worker_home.path())
+        .env_remove("XDG_STATE_HOME")
+        .env("HELPER_PID_FILE", &helper_pid_file)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    worker1
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(restart_script.as_bytes())
+        .unwrap();
+    let out1 = worker1.wait_with_output().unwrap();
+    assert!(out1.status.success(), "{}", String::from_utf8_lossy(&out1.stderr));
+    assert!(
+        String::from_utf8_lossy(&out1.stdout).contains("restarted"),
+        "{}",
+        String::from_utf8_lossy(&out1.stdout)
+    );
+
+    let helper_pid = std::fs::read_to_string(&helper_pid_file).unwrap().trim().to_string();
+    let helper_still_alive = std::process::Command::new("/bin/kill")
+        .args(["-0", &helper_pid])
+        .status()
+        .unwrap()
+        .success();
+
+    // Even while the detached service helper is still alive, the next mutation must acquire
+    // mutation.lock immediately instead of failing with exit 75.
+    let retry_script = format!("{}\necho RETRY_OK\n", super::super::remote::POSIX_MUTATION_LOCK_SH);
+    let mut retry = std::process::Command::new("/bin/bash")
+        .arg("-s")
+        .env("HOME", worker_home.path())
+        .env_remove("XDG_STATE_HOME")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    retry.stdin.take().unwrap().write_all(retry_script.as_bytes()).unwrap();
+    let out2 = retry.wait_with_output().unwrap();
+
+    let _ = std::process::Command::new("/bin/kill")
+        .args(["-KILL", &helper_pid])
+        .status();
+
+    assert!(
+        helper_still_alive,
+        "expected detached service helper to still be running"
+    );
+    assert!(
+        out2.status.success(),
+        "detached service helper must not hold mutation.lock after worker exits: exit={:?} stderr={}",
+        out2.status.code(),
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out2.stdout).trim(), "RETRY_OK");
+}
+
+#[cfg(unix)]
+#[test]
+fn locked_runner_timeout_disconnects_transport_while_worker_mutation_lock_blocks_retry() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Instant;
+
+    use super::super::process::{CommandRunner, LockedSubprocessRunner, NonZeroExit};
+
+    let dir = tempfile::tempdir().unwrap();
+    let worker_home = dir.path().join("worker-home");
+    std::fs::create_dir_all(&worker_home).unwrap();
+    let started = dir.path().join("worker.started");
+    let release = dir.path().join("worker.release");
+    let completed = dir.path().join("worker.completed");
+
+    // Fake SSH transport that spawns the worker `bash -s` in a separate session (setsid),
+    // mimicking a remote host whose worker survives after local `ssh` is SIGKILL'd on timeout.
+    let fake_ssh = dir.path().join("fake-ssh");
+    std::fs::write(
+        &fake_ssh,
+        format!(
+            r#"#!/usr/bin/env perl
+use strict;
+use warnings;
+no warnings 'exec';
+use POSIX qw(setsid);
+local $/;
+my $script = <STDIN>;
+pipe(my $r, my $w) or die "pipe: $!\n";
+my $pid = fork();
+die "fork: $!\n" unless defined $pid;
+if ($pid == 0) {{
+    close($w);
+    setsid() > 0 or die "setsid: $!\n";
+    open(STDIN, "<&", $r) or die "dup stdin: $!\n";
+    close($r);
+    $ENV{{HOME}} = q({});
+    delete $ENV{{XDG_STATE_HOME}};
+    exec("/bin/bash", "-s") or die "exec bash: $!\n";
+}}
+close($r);
+print $w $script;
+close($w);
+waitpid($pid, 0);
+my $st = $?;
+exit($st & 127 ? 128 + ($st & 127) : $st >> 8);
+"#,
+            worker_home.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let change_lock_path = dir.path().join("change.lock");
+    let acquire_change_lock = || {
+        let f = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&change_lock_path)
+            .unwrap();
+        f.try_lock().unwrap();
+        Arc::new(f)
+    };
+
+    // 1. First change times out locally while the detached worker keeps mutating until released.
+    let worker1_script = format!(
+        "{}\nprintf started > '{}'\ni=0\nwhile [ ! -f '{}' ] && [ \"$i\" -lt 200 ]; do\n  i=$((i + 1))\n  sleep 0.05\ndone\nprintf completed > '{}'\n",
+        super::super::remote::POSIX_MUTATION_LOCK_SH,
+        started.display(),
+        release.display(),
+        completed.display(),
+    );
+    let lock1 = acquire_change_lock();
+    let runner1 = LockedSubprocessRunner::new(Arc::clone(&lock1));
+    let cmd = [fake_ssh.to_string_lossy().into_owned()];
+    let err1 = runner1
+        .run(
+            &cmd,
+            Some(&worker1_script),
+            Duration::from_millis(750),
+            NonZeroExit::Return,
+        )
+        .expect_err("first transport must time out while worker still runs");
+    assert!(err1.output.contains("timed out"), "{err1}");
+    drop(runner1);
+    drop(lock1);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !started.exists() {
+        assert!(Instant::now() < deadline, "detached worker never started");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // 2. Local change.lock is now free, so retry #2 starts a new LockedSubprocessRunner —
+    //    but the surviving worker's mutation.lock blocks it with exit 75.
+    let retry_script = format!("{}\necho RETRY_OK\n", super::super::remote::POSIX_MUTATION_LOCK_SH);
+    let lock2 = acquire_change_lock();
+    let runner2 = LockedSubprocessRunner::new(Arc::clone(&lock2));
+    let out2 = runner2
+        .run(&cmd, Some(&retry_script), Duration::from_secs(5), NonZeroExit::Return)
+        .unwrap();
+    assert_eq!(out2.returncode, 75, "stderr={}", out2.stderr);
+    assert!(
+        out2.stderr.contains("Another runner change is still running"),
+        "{}",
+        out2.stderr
+    );
+    assert!(
+        !completed.exists(),
+        "surviving worker should still be active when retry #2 was rejected"
+    );
+    drop(runner2);
+    drop(lock2);
+
+    // 3. Release the surviving worker; once it finishes, retry #3 acquires both locks and succeeds.
+    std::fs::write(&release, "go").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !completed.exists() {
+        assert!(Instant::now() < deadline, "surviving worker never finished");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // Give the kernel a moment to close fd 9 after the marker write.
+    let mut succeeded = false;
+    let retry_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < retry_deadline {
+        let lock3 = acquire_change_lock();
+        let runner3 = LockedSubprocessRunner::new(Arc::clone(&lock3));
+        let out3 = runner3
+            .run(&cmd, Some(&retry_script), Duration::from_secs(5), NonZeroExit::Return)
+            .unwrap();
+        drop(runner3);
+        drop(lock3);
+        if out3.returncode == 0 {
+            assert_eq!(out3.stdout.trim(), "RETRY_OK");
+            succeeded = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        succeeded,
+        "retry #3 should succeed once surviving worker releases mutation.lock"
+    );
+}

@@ -27,7 +27,7 @@ if [ -f /etc/NIXOS ] && [ "$(cat .service 2>/dev/null || true)" = "$nixos_unit" 
   : "${RF_NIXOS_SERVICE_HELPER:?}"
   run_as_root systemctl stop "$nixos_unit"
   run_as_root python3 -c "$RF_NIXOS_SERVICE_HELPER" uninstall "$RF_ROOT" "$RF_NAME" "$(id -un)"
-  ./config.sh remove --token "$RF_TOKEN"
+  ( exec 9<&-; exec ./config.sh remove --token "$RF_TOKEN" )
   unset RF_TOKEN
   unset RF_SUDO_PASSWORD
   echo "retired $RF_NAME; preserved exact directory $RF_ROOT"
@@ -36,10 +36,10 @@ elif [ "$RF_SERVICE_MODE" = systemd ]; then
   run_as_root ./svc.sh stop
   run_as_root ./svc.sh uninstall
 else
-  ./svc.sh stop
-  ./svc.sh uninstall
+  ( exec 9<&-; exec ./svc.sh stop )
+  ( exec 9<&-; exec ./svc.sh uninstall )
 fi
-./config.sh remove --token "$RF_TOKEN"
+( exec 9<&-; exec ./config.sh remove --token "$RF_TOKEN" )
 unset RF_TOKEN
 unset RF_SUDO_PASSWORD
 echo "retired $RF_NAME; preserved exact directory $RF_ROOT"

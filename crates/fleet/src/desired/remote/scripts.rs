@@ -146,7 +146,13 @@ Write-Output \"{verb} $($service.Name)\"\n",
         );
     }
     let unit = sh_quote(&format!("runner-fleet-{}.service", runner.name));
-    let privilege = if host.uses_sudo() { "run_as_root " } else { "" };
+    let svc_cmd = |sub: &str| -> String {
+        if host.uses_sudo() {
+            format!("run_as_root ./svc.sh {sub}\n")
+        } else {
+            format!("( exec 9<&-; exec ./svc.sh {sub} )\n")
+        }
+    };
     let (nixos, svc, verb) = match action {
         ServiceAction::Start => (
             format!(
@@ -159,7 +165,7 @@ run_as_root systemctl start {unit}\n",
                 helper = sh_quote(WORKER_NIXOS_SERVICE),
                 name = sh_quote(&runner.name),
             ),
-            format!("{privilege}./svc.sh start\n"),
+            svc_cmd("start"),
             "started",
         ),
         ServiceAction::Restart => (
@@ -168,7 +174,7 @@ run_as_root systemctl start {unit}\n",
 test -f .fleet-service-ready\n\
 run_as_root systemctl restart {unit}\n"
             ),
-            format!("{privilege}./svc.sh stop\n{privilege}./svc.sh start\n"),
+            format!("{}{}", svc_cmd("stop"), svc_cmd("start")),
             "restarted",
         ),
     };

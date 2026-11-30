@@ -383,4 +383,133 @@ esac
         change_lock_res.expect("background build helper must not retain change.lock after installer exits");
         dir_lock_res.expect("background build helper must not retain folder install-lock after installer exits");
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_script_sigterm_terminates_body_before_releasing_locks() {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::fs::PermissionsExt;
+
+        let script_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/install-app.sh");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        let change_lock = home.join("Library/Application Support/dev.runnerdashboard.app/change.lock");
+        std::fs::create_dir_all(change_lock.parent().expect("lock parent")).expect("create lock dir");
+        let dest_dir = dir.path().join("Apps");
+        let fake_bin = dir.path().join("bin");
+        std::fs::create_dir_all(&dest_dir).expect("create dest_dir");
+        std::fs::create_dir_all(&fake_bin).expect("create fake_bin");
+
+        let pnpm_pid_file = dir.path().join("pnpm.pid");
+        let grandchild_pid_file = dir.path().join("grandchild.pid");
+        let survived_marker = dir.path().join("survived");
+
+        // Fake `pnpm` that ignores SIGTERM and spawns a grandchild in its process group,
+        // so `install-app.sh` must kill the whole child process group and wait for it
+        // before exiting and releasing change.lock / .install-lock.
+        let fake_pnpm = fake_bin.join("pnpm");
+        std::fs::write(
+            &fake_pnpm,
+            r#"#!/bin/sh
+trap '' TERM
+printf '%s' "$$" > "$PNPM_PID_FILE"
+sleep 30 </dev/null >/dev/null 2>&1 &
+printf '%s' "$!" > "$GRANDCHILD_PID_FILE"
+echo "BUILD_STARTED"
+sleep 1
+printf 'survived' > "$SURVIVED_MARKER"
+exit 42
+"#,
+        )
+        .expect("write fake pnpm");
+        std::fs::set_permissions(&fake_pnpm, std::fs::Permissions::from_mode(0o755)).expect("chmod fake pnpm");
+        let path_env = format!("{}:{}", fake_bin.display(), std::env::var("PATH").unwrap_or_default());
+
+        let mut child = std::process::Command::new("/bin/sh")
+            .arg(&script_path)
+            .env("HOME", &home)
+            .env("INSTALL_DIR", &dest_dir)
+            .env("PATH", &path_env)
+            .env("PNPM_PID_FILE", &pnpm_pid_file)
+            .env("GRANDCHILD_PID_FILE", &grandchild_pid_file)
+            .env("SURVIVED_MARKER", &survived_marker)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn install-app.sh");
+
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().expect("stdout"))
+            .read_line(&mut line)
+            .expect("read BUILD_STARTED");
+        assert_eq!(line.trim(), "BUILD_STARTED");
+
+        // Send SIGTERM directly to the installer PID (Codex regression: a split supervisor
+        // exited on SIGTERM and released both locks while the install body kept running).
+        let kill_status = std::process::Command::new("/bin/kill")
+            .args(["-TERM", &child.id().to_string()])
+            .status()
+            .expect("send SIGTERM");
+        assert!(kill_status.success());
+
+        let status = child.wait().expect("wait install-app.sh");
+        assert!(!status.success(), "terminated installer must exit non-zero");
+
+        let pnpm_pid = std::fs::read_to_string(&pnpm_pid_file)
+            .expect("pnpm pid")
+            .trim()
+            .to_string();
+        let grandchild_pid = std::fs::read_to_string(&grandchild_pid_file)
+            .expect("grandchild pid")
+            .trim()
+            .to_string();
+
+        // Both fake pnpm and its grandchild must already be dead before install-app.sh exited.
+        let pnpm_alive = std::process::Command::new("/bin/kill")
+            .args(["-0", &pnpm_pid])
+            .stderr(Stdio::null())
+            .status()
+            .expect("probe pnpm")
+            .success();
+        let grandchild_alive = std::process::Command::new("/bin/kill")
+            .args(["-0", &grandchild_pid])
+            .stderr(Stdio::null())
+            .status()
+            .expect("probe grandchild")
+            .success();
+        if pnpm_alive {
+            let _ = std::process::Command::new("/bin/kill")
+                .args(["-KILL", &pnpm_pid])
+                .status();
+        }
+        if grandchild_alive {
+            let _ = std::process::Command::new("/bin/kill")
+                .args(["-KILL", &grandchild_pid])
+                .status();
+        }
+        assert!(
+            !pnpm_alive,
+            "build child must be dead before install-app.sh releases locks"
+        );
+        assert!(
+            !grandchild_alive,
+            "build grandchild must be dead before install-app.sh releases locks"
+        );
+        assert!(
+            !survived_marker.exists(),
+            "installer body must not continue after SIGTERM"
+        );
+
+        // Both locks are cleanly released after the terminated installer exits.
+        let change_probe = std::fs::File::open(&change_lock).expect("open change.lock");
+        let dir_probe =
+            std::fs::File::open(dest_dir.join(".Runner Dashboard.app.install-lock")).expect("open install-lock");
+        change_probe
+            .try_lock()
+            .expect("change.lock must be free after SIGTERM cleanup");
+        dir_probe
+            .try_lock()
+            .expect("folder install-lock must be free after SIGTERM cleanup");
+    }
 }

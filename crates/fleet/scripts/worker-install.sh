@@ -55,7 +55,7 @@ start_service() {
   if [ "$RF_SERVICE_MODE" = systemd ]; then
     run_as_root ./svc.sh start
   else
-    ./svc.sh start
+    ( exec 9<&-; exec ./svc.sh start )
   fi
 }
 
@@ -76,7 +76,7 @@ if [ -f "$RF_ROOT/.runner" ]; then
     if [ "$RF_SERVICE_MODE" = systemd ]; then
       run_as_root ./svc.sh install "$(id -un)"
     else
-      ./svc.sh install
+      ( exec 9<&-; exec ./svc.sh install )
     fi
   fi
   start_service
@@ -95,7 +95,7 @@ cleanup() { rm -f "$archive"; }
 trap cleanup EXIT HUP INT TERM
 
 echo "downloading $RF_ASSET_NAME"
-curl --fail --location --silent --show-error "$RF_ASSET_URL" --output "$archive"
+( exec 9<&-; exec curl --fail --location --silent --show-error "$RF_ASSET_URL" --output "$archive" )
 if [ -n "${RF_CHECKSUM:-}" ]; then
   if command -v shasum >/dev/null 2>&1; then
     actual="$(shasum -a 256 "$archive" | awk '{print $1}')"
@@ -114,7 +114,7 @@ else
   echo "warning: GitHub release metadata did not publish an asset digest" >&2
 fi
 
-tar -xzf "$archive" -C "$RF_ROOT"
+( exec 9<&-; exec tar -xzf "$archive" -C "$RF_ROOT" )
 cd "$RF_ROOT"
 if [ "$RF_SERVICE_MODE" = systemd ]; then
   if [ -f /etc/NIXOS ]; then
@@ -126,12 +126,12 @@ if [ "$RF_SERVICE_MODE" = systemd ]; then
   fi
 fi
 
-./config.sh --unattended \
+( exec 9<&-; exec ./config.sh --unattended \
   --url "$RF_ORG_URL" \
   --token "$RF_TOKEN" \
   --name "$RF_NAME" \
   --runnergroup "$RF_RUNNER_GROUP" \
-  --labels "$RF_LABELS"
+  --labels "$RF_LABELS" )
 unset RF_TOKEN
 
 if [ "$RF_SERVICE_MODE" = systemd ]; then
@@ -141,7 +141,7 @@ if [ "$RF_SERVICE_MODE" = systemd ]; then
     run_as_root ./svc.sh install "$(id -un)"
   fi
 else
-  ./svc.sh install
+  ( exec 9<&-; exec ./svc.sh install )
 fi
 unset RF_SUDO_PASSWORD
 echo "installed $RF_NAME at $RF_ROOT; service is intentionally stopped until trusted-group assignment"
