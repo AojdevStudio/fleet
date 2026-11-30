@@ -31,7 +31,7 @@ highest level that works, and add its row.
 
 | Rule | Enforced by |
 | --- | --- |
-| A decision about what Tailscale, GitHub, a machine or runner-up reports now uses data from a read that worked. A failed or missing read is not an empty answer. | Type: poll results are `Polled<T>` (`crates/fleet/src/model.rs`) with private fields. Use `current()` for current-state decisions, and `last_good()` only to show old data with its age and `error()` or in documented cached-identity guards. |
+| A decision about what Tailscale, GitHub, a machine or runner-up reports now uses data from a read that worked. A failed or missing read is not an empty answer. | Type: poll results are `Polled<T>` (`crates/fleet/src/model.rs`) with private fields. Use `current()` for current-state decisions, and `last_good()` only to show old data with its age and `error()`, for historical comparisons (such as idle-timer continuity in `model.rs`), or in documented cached-identity guards. |
 | `src/fixtures/demo-fleet.json` matches the demo view. Regenerate it with `cargo run -q -p fleet --example demo_json > src/fixtures/demo-fleet.json`. | Test: `crates/fleet/tests/demo_fixture.rs` fails with that command. |
 | Every PR and push to `main` passes fmt, clippy, the Rust tests, `pnpm typecheck` and `pnpm test`. | CI: the `verify` workflow runs `scripts/verify.sh` on PR merge commits and pushes to `main` (Solo's "Tests" runs the same file locally). |
 | Tests never contact a real host, the GitHub org or a machine-wide path. | Docs only (Safety above). |

@@ -27,12 +27,12 @@ describe("job board", () => {
     }
   });
 
-  it("says matching is unknown before the runner list arrives", () => {
+  it("says current matching is unavailable without a current runner list", () => {
     const view = previewFleet();
     const waiting = view.queue.jobs.find((q) => !q.stuck)!;
-    view.queue.jobs = [{ ...waiting, compatibleRunners: [], compatibleOnline: 0, compatibleIdle: 0, runnersKnown: false }];
+    view.queue.jobs = [{ ...waiting, compatibleRunners: ["r1", "r2"], compatibleOnline: 2, compatibleIdle: 1, runnersKnown: false }];
     const html = board(view);
-    expect(html).toContain("Runner matching isn&#x27;t available yet.");
+    expect(html).toContain("Current runner matching isn&#x27;t available.");
     expect(html).not.toContain("all working");
   });
 });

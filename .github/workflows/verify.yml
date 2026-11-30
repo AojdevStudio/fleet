@@ -1,6 +1,6 @@
 name: verify
 
-# Runs scripts/verify.sh, the same command as Solo's "Tests" process, on every PR head and on main.
+# Runs scripts/verify.sh, the same command as Solo's "Tests" process, on PR merge commits and pushes to main.
 # It needs no secret and only reads the repository. It runs on a GitHub-hosted macOS runner, which
 # is free for a public repo and matches the machines that build the app.
 on:

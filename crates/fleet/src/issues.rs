@@ -385,7 +385,7 @@ fn queue_issues(view: &FleetView) -> Vec<FleetIssue> {
                 Queue,
                 format!("{}: no compatible online runner observed", job.job.name),
                 job.stuck.as_ref().map_or_else(
-                    || "GitHub hasn't sent the runner list yet, so no runner is matched.".into(),
+                    || "A current runner list from GitHub isn't available, so matching is unavailable.".into(),
                     |stuck| stuck.detail.clone(),
                 ),
                 rules::queue(job.stuck.as_ref().map(|s| s.reason)),
