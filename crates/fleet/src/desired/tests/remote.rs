@@ -974,16 +974,26 @@ case "$1" in
     exit 1
     ;;
   systemd-tmpfiles)
-    if [ "$2" != "--create" ] || [ ! -f "$3" ] || [ -L "$3" ]; then
+    if [ "$2" != "--create" ] || [ ! -f "$3" ]; then
       echo "systemd-tmpfiles: invalid args $*" >&2
       exit 1
     fi
-    read -r kind target mode _rest < "$3"
-    if [ "$kind" != "f" ] || [ -L "$target" ]; then
-      exit 1
-    fi
     chmod 0755 "$RO_LOCK_DIR"
-    ( umask 0077; touch "$target" && chmod "$mode" "$target" )
+    perl -e '
+      my ($conf) = @ARGV;
+      open my $fh, "<", $conf or die "open $conf: $!\n";
+      my $line = <$fh>;
+      close $fh;
+      $line =~ /^f\s+(.+?)\s+([0-7]{3,4})\s+\S+\s+\S+\s+\S+\s*$/ or die "bad rule: $line\n";
+      my ($target, $mode) = ($1, oct($2));
+      die "symlink refused: $target\n" if -l $target;
+      umask 0077;
+      if (! -e $target) {
+        open my $out, ">>", $target or die "open $target: $!\n";
+        close $out;
+      }
+      chmod($mode, $target) or die "chmod $target: $!\n";
+    ' "$3"
     rc=$?
     chmod 0555 "$RO_LOCK_DIR"
     exit "$rc"
@@ -1153,15 +1163,23 @@ kill -TERM "$$"
     //    (b) With the lock pre-provisioned by boot-time tmpfiles (`0644`), the narrowly scoped
     //        sudo policy documented in docs/FLEET.md (`true` probe + `./svc.sh`, denying `/bin/sh`,
     //        `touch`, `chmod`, and `systemd-tmpfiles`) succeeds on first use and runs the service.
-    let ro_lock_dir = dir.path().join("ro-run-lock");
+    let ro_lock_dir = dir.path().join("ro run lock");
     std::fs::create_dir_all(&ro_lock_dir).unwrap();
     let ro_lock_file = ro_lock_dir.join("runner-fleet-mutation.lock");
-    let tmpfiles_conf = dir.path().join("runner-fleet.conf");
+    // Mirror NixOS's symlinked `/etc/tmpfiles.d/runner-fleet.conf -> /nix/store/...` and
+    // include spaces in both the config path and target directory to verify quoting.
+    let nix_store_dir = dir.path().join("nix store");
+    let etc_tmpfiles_dir = dir.path().join("etc tmpfiles");
+    std::fs::create_dir_all(&nix_store_dir).unwrap();
+    std::fs::create_dir_all(&etc_tmpfiles_dir).unwrap();
+    let tmpfiles_target = nix_store_dir.join("runner-fleet.conf");
     std::fs::write(
-        &tmpfiles_conf,
+        &tmpfiles_target,
         format!("f {} 0644 root root -\n", ro_lock_file.display()),
     )
     .unwrap();
+    let tmpfiles_conf = etc_tmpfiles_dir.join("runner-fleet.conf");
+    std::os::unix::fs::symlink(&tmpfiles_target, &tmpfiles_conf).unwrap();
     std::fs::set_permissions(&ro_lock_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
     let ro_lock_sh_no_conf = test_mutation_lock(&ro_lock_dir);
     let ro_lock_sh = ro_lock_sh_no_conf.replace(
@@ -1448,16 +1466,26 @@ exit 1
     );
 
     // Production POSIX preamble prefers `/run/lock` and `/run`, uses administrator-controlled
-    // `systemd-tmpfiles`, and never invokes a privileged shell, `touch`, or `chmod`.
+    // `systemd-tmpfiles` with a quoted config path (supporting NixOS symlinked `/etc/tmpfiles.d`
+    // entries), and never invokes a privileged shell, `touch`, or `chmod`.
     assert!(super::super::remote::POSIX_MUTATION_LOCK_SH.contains("/run/lock"));
     assert!(super::super::remote::POSIX_MUTATION_LOCK_SH.contains("/run"));
     assert!(
         super::super::remote::POSIX_MUTATION_LOCK_SH
-            .contains("run_as_root systemd-tmpfiles --create /etc/tmpfiles.d/runner-fleet.conf")
+            .contains("run_as_root systemd-tmpfiles --create \"/etc/tmpfiles.d/runner-fleet.conf\"")
     );
     assert!(!super::super::remote::POSIX_MUTATION_LOCK_SH.contains("run_as_root /bin/sh"));
     assert!(!super::super::remote::POSIX_MUTATION_LOCK_SH.contains("run_as_root touch"));
     assert!(!super::super::remote::POSIX_MUTATION_LOCK_SH.contains("run_as_root chmod"));
+
+    // Shipped NixOS prerequisites install the dedicated `/etc/tmpfiles.d/runner-fleet.conf` rule
+    // via `systemd.tmpfiles.settings."runner-fleet"` (not `00-nixos.conf`), so runtime recovery works.
+    let nixos_prereqs = include_str!("../../../scripts/nixos-runner-prerequisites.nix");
+    assert!(
+        nixos_prereqs.contains(r#"systemd.tmpfiles.settings."runner-fleet"."/run/lock/runner-fleet-mutation.lock".f"#)
+    );
+    assert!(nixos_prereqs.contains(r#"mode = "0644";"#));
+    assert!(!nixos_prereqs.contains(r#""f /run/lock/runner-fleet-mutation.lock"#));
 
     // 4. Windows mutation lock uses machine-wide ProgramData / CommonApplicationData,
     //    never per-user LOCALAPPDATA or TEMP.

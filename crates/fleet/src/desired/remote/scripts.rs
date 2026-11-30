@@ -52,8 +52,8 @@ if [ ! -r "$_rf_lock" ]; then
     chmod 0644 "$_rf_tmp" 2>/dev/null || true
     ln "$_rf_tmp" "$_rf_lock" 2>/dev/null || true
     rm -f "$_rf_tmp"
-  elif [ ! -w "$_rf_lock_dir" ] && [ ! -L "$_rf_lock" ] && [ -f /etc/tmpfiles.d/runner-fleet.conf ] && [ ! -L /etc/tmpfiles.d/runner-fleet.conf ] && command -v systemd-tmpfiles >/dev/null 2>&1 && declare -F run_as_root >/dev/null 2>&1; then
-    run_as_root systemd-tmpfiles --create /etc/tmpfiles.d/runner-fleet.conf || true
+  elif [ ! -w "$_rf_lock_dir" ] && [ ! -L "$_rf_lock" ] && [ -f "/etc/tmpfiles.d/runner-fleet.conf" ] && command -v systemd-tmpfiles >/dev/null 2>&1 && declare -F run_as_root >/dev/null 2>&1; then
+    run_as_root systemd-tmpfiles --create "/etc/tmpfiles.d/runner-fleet.conf" || true
   fi
 fi
 if [ -L "$_rf_lock" ] || [ ! -r "$_rf_lock" ]; then
