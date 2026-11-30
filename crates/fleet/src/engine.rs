@@ -192,22 +192,19 @@ impl Engine {
 
     pub async fn poll_tailscale(&self) {
         let result = (self.tailscale_status)().await;
-        let mut obs = self.obs.write_locked();
-        match result {
-            Ok(snap) => {
-                obs.tailscale = Some(Timed::new(Utc::now(), snap));
-                obs.tailscale_error = None;
-            }
-            Err(e) => {
-                tracing::warn!("tailscale status failed: {e}");
-                obs.tailscale_error = Some(Timed::new(Utc::now(), e));
-            }
+        if let Err(e) = &result {
+            tracing::warn!("tailscale status failed: {e}");
         }
+        let now = Utc::now();
+        self.obs
+            .write_locked()
+            .tailscale
+            .record(result.map(|s| Timed::new(now, s)).map_err(|e| Timed::new(now, e)));
     }
 
     /// Whether a Tailscale status has been read since launch.
     pub fn tailnet_available(&self) -> bool {
-        self.obs.read_locked().tailscale.is_some()
+        self.obs.read_locked().tailscale.last_good().is_some()
     }
 
     pub fn set_local_api(&self, on: bool) -> Result<(), EngineError> {

@@ -89,8 +89,10 @@ filtered.
 Each queued job lists `compatibleRunners`: runners with every label the job asks for. A runner
 registered to a repository counts only for that repository's jobs. An organization runner counts
 for any repository. `compatibleOnline` and `compatibleIdle` count the online and idle ones.
-`runnersKnown` is false until GitHub returns the organization's runner list. Until then no
-runner matches, and the job is never stuck, because a missing list says nothing about labels.
+`runnersKnown` is false until GitHub returns a current runner list for the organization (including
+after a failed runner poll). While false, the job is never marked stuck and `compatibleOnline` and
+`compatibleIdle` are 0, because a missing or failed list says nothing about current runner state;
+`compatibleRunners` may still reflect the last good runner list if one was cached earlier.
 
 `stuck` is null while a job waits normally. Otherwise it holds a `reason` and a `detail` sentence:
 
@@ -112,7 +114,7 @@ ask for `self-hosted`, such as `ubuntu-latest`. A job that matches only another 
 runner stays in `jobs` as `otherRepository`.
 
 `/v1/issues?category=queue` still lists each self-hosted job with no matching runner online, as
-before. Its `detail` is the job's `stuck.detail`, or says the runner list hasn't arrived yet. A
+before. Its `detail` is the job's `stuck.detail`, or says a current runner list isn't available. A
 job that matches only another repository's runners is now a queue finding too. The desktop leaves that category out of Needs attention, because the job board already
 shows every stuck job with its reason.
 

@@ -232,15 +232,20 @@ impl Engine {
 
     fn host_identity_conflict(&self, inventory: &Inventory, host_id: &str, ssh: &SshResolution) -> Option<String> {
         let obs = self.obs.read_locked();
-        // Until a tailnet read names this Mac, another entry may be this Mac. A failed read, or one without
-        // the self node, proves nothing.
-        let self_known = obs.tailscale.as_ref().is_some_and(|s| !s.value.self_names.is_empty());
+        // Until a tailnet read names this Mac, another entry may be this Mac. A failed first read,
+        // or one without the self node, proves nothing. Once a read succeeds, intentional use of
+        // last_good() retains the known self node and peers across transient tailnet hiccups so
+        // identity conflict checks stay active.
+        let self_known = obs
+            .tailscale
+            .last_good()
+            .is_some_and(|s| !s.value.self_names.is_empty());
         if !self_known && !ssh.this_mac.is_empty() {
             return Some(TAILNET_PENDING.into());
         }
         let (peers, self_names) = obs
             .tailscale
-            .as_ref()
+            .last_good()
             .map(|snapshot| (snapshot.value.peers.clone(), snapshot.value.self_names.clone()))
             .unwrap_or_default();
         drop(obs);

@@ -98,12 +98,12 @@ pub(crate) fn derive_without_issues(
         queue,
         orgs: org_statuses(config, obs),
         tailnet: TailnetStatusView {
-            local_online: obs.tailscale.as_ref().and_then(|t| t.value.local_online),
-            available: obs.tailscale.is_some(),
-            tailnet_name: obs.tailscale.as_ref().and_then(|t| t.value.tailnet_name.clone()),
-            as_of: obs.tailscale.as_ref().map(|t| t.at),
-            error: obs.tailscale_error.as_ref().map(|e| e.value.clone()),
-            magic_dns: obs.tailscale.as_ref().is_some_and(|t| t.value.magic_dns),
+            local_online: obs.tailscale.last_good().and_then(|t| t.value.local_online),
+            available: obs.tailscale.last_good().is_some(),
+            tailnet_name: obs.tailscale.last_good().and_then(|t| t.value.tailnet_name.clone()),
+            as_of: obs.tailscale.last_good().map(|t| t.at),
+            error: obs.tailscale.error().map(|e| e.value.clone()),
+            magic_dns: obs.tailscale.last_good().is_some_and(|t| t.value.magic_dns),
         },
         plan: plan_status(plan, checked.as_ref()),
         monitoring: crate::monitoring::FleetMonitoring::default(),
@@ -128,7 +128,7 @@ fn observed_plan(plan: &FleetPlanInputs, obs: &Observations, now: DateTime<Utc>)
             else {
                 continue;
             };
-            if let Some(report) = &observation.report
+            if let Some(report) = observation.report.last_good()
                 && plan.host_checked_at.get(&host.id).is_none_or(|at| report.at >= *at)
             {
                 for name in host.runner_names() {
@@ -138,11 +138,11 @@ fn observed_plan(plan: &FleetPlanInputs, obs: &Observations, now: DateTime<Utc>)
                 snapshot.host_errors.remove(&host.id);
                 plan.host_checked_at.insert(host.id.clone(), report.at);
             }
-            if let Some(error) = &observation.last_error
+            if let Some(error) = observation.report.error()
                 && plan.host_checked_at.get(&host.id).is_none_or(|at| error.at >= *at)
             {
                 snapshot.host_errors.insert(host.id.clone(), error.value.clone());
-            } else if observation.report.as_ref().is_some_and(|r| {
+            } else if observation.report.last_good().is_some_and(|r| {
                 now - r.at > SSH_STALE_AFTER && plan.host_checked_at.get(&host.id).is_none_or(|at| r.at >= *at)
             }) {
                 snapshot
@@ -220,8 +220,8 @@ impl GithubIndex {
         for org_cfg in &config.orgs {
             let org = org_cfg.login.to_lowercase();
             let Some(o) = obs.github.get(&org) else { continue };
-            if let Some(runners) = &o.runners {
-                let stale = now - runners.at > GITHUB_STALE_AFTER;
+            if let Some(runners) = o.runners.last_good() {
+                let stale = o.runners.current().is_none() || now - runners.at > GITHUB_STALE_AFTER;
                 for r in &runners.value {
                     let i = idx.runners.len();
                     idx.by_name.insert((org.clone(), r.name.to_lowercase()), i);
@@ -235,7 +235,7 @@ impl GithubIndex {
                     });
                 }
             }
-            if let Some(jobs) = &o.jobs
+            if let Some(jobs) = o.jobs.current()
                 && now - jobs.at <= JOBS_STALE_AFTER
             {
                 for job in jobs.value.jobs.iter().filter(|j| j.status == "in_progress") {
@@ -304,11 +304,8 @@ fn connection(
     let Some(observation) = observation else {
         return MachineConnection::Pending;
     };
-    let report = observation.report.as_ref();
-    let error = observation
-        .last_error
-        .as_ref()
-        .filter(|e| report.is_none_or(|r| e.at >= r.at));
+    let report = observation.report.last_good();
+    let error = observation.report.error();
     match (report, error) {
         (Some(report), None) if now - report.at <= SSH_STALE_AFTER => {
             MachineConnection::Connected { checked_at: report.at }
@@ -437,10 +434,10 @@ fn queue_view(
             continue;
         }
         let org = org_cfg.login.to_lowercase();
-        if obs.github.get(&org).is_some_and(|o| o.jobs_error.is_some()) {
+        if obs.github.get(&org).is_some_and(|o| o.jobs.error().is_some()) {
             view.complete = false;
         }
-        let Some(jobs) = obs.github.get(&org).and_then(|o| o.jobs.as_ref()) else {
+        let Some(jobs) = obs.github.get(&org).and_then(|o| o.jobs.last_good()) else {
             view.complete = false;
             continue;
         };
@@ -456,7 +453,7 @@ fn queue_view(
             view.complete = false;
         }
         view.as_of = Some(view.as_of.map_or(jobs.at, |a: DateTime<Utc>| a.min(jobs.at)));
-        let runners_known = obs.github.get(&org).is_some_and(|o| o.runners.is_some());
+        let runners_known = obs.github.get(&org).is_some_and(|o| o.runners.current().is_some());
 
         for job in jobs.value.jobs.iter().filter(|j| j.status == "queued") {
             let by_label: Vec<&GhEntry> = gh
@@ -585,14 +582,14 @@ fn org_statuses(config: &AppConfig, obs: &Observations) -> Vec<OrgStatusView> {
             OrgStatusView {
                 login: cfg.login.clone(),
                 has_token: o.is_none_or(|o| !o.missing_token),
-                runners_as_of: o.and_then(|o| o.runners.as_ref()).map(|r| r.at),
-                jobs_as_of: o.and_then(|o| o.jobs.as_ref()).map(|j| j.at),
+                runners_as_of: o.and_then(|o| o.runners.last_good()).map(|r| r.at),
+                jobs_as_of: o.and_then(|o| o.jobs.last_good()).map(|j| j.at),
                 repos_scanned: o
-                    .and_then(|o| o.jobs.as_ref())
+                    .and_then(|o| o.jobs.last_good())
                     .map(|j| count_u32(j.value.repos_scanned.len()))
                     .unwrap_or(0),
-                jobs_truncated: o.and_then(|o| o.jobs.as_ref()).is_some_and(|j| j.value.truncated),
-                error: o.and_then(|o| match (&o.error, &o.jobs_error) {
+                jobs_truncated: o.and_then(|o| o.jobs.last_good()).is_some_and(|j| j.value.truncated),
+                error: o.and_then(|o| match (o.runners.error(), o.jobs.error()) {
                     (Some(runners), Some(jobs)) => Some(format!("Runners: {} Jobs: {}", runners.value, jobs.value)),
                     (Some(error), None) | (None, Some(error)) => Some(error.value.clone()),
                     (None, None) => None,

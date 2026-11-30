@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { QueuedJobView } from "../../bindings/QueuedJobView";
+import { allRunners } from "../../lib/nav";
 import { previewFleet } from "../../lib/preview";
 import { JobBoard } from "./JobBoard";
 
@@ -27,12 +28,49 @@ describe("job board", () => {
     }
   });
 
-  it("says matching is unknown before the runner list arrives", () => {
+  it("says current matching is unavailable without a current runner list", () => {
     const view = previewFleet();
     const waiting = view.queue.jobs.find((q) => !q.stuck)!;
-    view.queue.jobs = [{ ...waiting, compatibleRunners: [], compatibleOnline: 0, compatibleIdle: 0, runnersKnown: false }];
+    view.queue.jobs = [{ ...waiting, compatibleRunners: ["r1", "r2"], compatibleOnline: 2, compatibleIdle: 1, runnersKnown: false }];
     const html = board(view);
-    expect(html).toContain("Runner matching isn&#x27;t available yet.");
+    expect(html).toContain("Current runner matching isn&#x27;t available.");
     expect(html).not.toContain("all working");
+  });
+
+  it("shows unavailable runner activity instead of idle when runners are unknown", () => {
+    const view = structuredClone(previewFleet());
+    view.queue.complete = true;
+    for (const r of allRunners(view)) r.activity = { kind: "unknown" };
+    const html = board(view);
+    expect(html).toContain("Current runner activity isn&#x27;t available for all runners.");
+    expect(html).not.toContain("No runner is working right now.");
+    expect(html).toContain("unknown");
+  });
+
+  it("preserves confirmed busy rows from one org while showing exact unknown count for another", () => {
+    const view = structuredClone(previewFleet());
+    let keptBusyName: string | null = null;
+    let unknownCount = 0;
+    for (const r of allRunners(view)) {
+      if (!keptBusyName && r.activity.kind === "busy") {
+        r.org = "org-a";
+        keptBusyName = r.name;
+      } else {
+        r.org = "org-b";
+        r.activity = { kind: "unknown" };
+        unknownCount += 1;
+      }
+    }
+    expect(keptBusyName).not.toBeNull();
+    expect(unknownCount).toBeGreaterThan(0);
+    const html = board(view);
+    const runningStart = html.indexOf('aria-label="Running now"');
+    const upNextStart = html.indexOf('aria-label="Up next"');
+    expect(runningStart).toBeGreaterThan(-1);
+    expect(upNextStart).toBeGreaterThan(runningStart);
+    const runningSection = html.slice(runningStart, upNextStart);
+    expect(runningSection).toContain(keptBusyName!);
+    expect(html).toContain(`1 of ${view.summary.runners} runners working · 0 idle · ${unknownCount} unknown`);
+    expect(html).not.toContain("No runner is working right now.");
   });
 });

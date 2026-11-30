@@ -24,8 +24,12 @@ export function JobBoard({ view }: { view: FleetView }) {
     <section className="@container mt-8" aria-label="Jobs">
       <div className="grid grid-cols-1 gap-3 @min-[860px]:grid-cols-3">
         <Column title="Running now" tone="busy" count={board.running.length}
-          note={`${board.running.length} of ${plural(view.summary.runners, "runner")} working · ${runners.idle} idle`}
-          empty="No runner is working right now.">
+          note={runners.unknown > 0
+            ? `${board.running.length} of ${plural(view.summary.runners, "runner")} working · ${runners.idle} idle · ${runners.unknown} unknown`
+            : `${board.running.length} of ${plural(view.summary.runners, "runner")} working · ${runners.idle} idle`}
+          empty={runners.unknown > 0
+            ? "Current runner activity isn't available for all runners."
+            : "No runner is working right now."}>
           {board.running.map((r) => <RunningRow key={r.key} r={r} view={view} />)}
         </Column>
         <Column title="Up next" tone="ok" count={board.upNext.length} note="Oldest first"
@@ -114,7 +118,7 @@ function RunningRow({ r, view }: { r: RunnerView; view: FleetView }) {
 /** Who can take a waiting job, or why nobody can. */
 function takers(q: QueuedJobView): { tone: Tone; text: string } {
   if (q.stuck) return { tone: "warn", text: q.stuck.detail };
-  if (!q.runnersKnown) return { tone: "muted", text: "Runner matching isn't available yet. GitHub hasn't sent the runner list." };
+  if (!q.runnersKnown) return { tone: "muted", text: "Current runner matching isn't available. Waiting for a current runner list from GitHub." };
   return q.compatibleIdle > 0
     ? { tone: "ok", text: `${plural(q.compatibleIdle, "idle runner")} ${q.compatibleIdle === 1 ? "matches" : "match"}` }
     : { tone: "busy", text: `${plural(q.compatibleOnline, "runner")} ${q.compatibleOnline === 1 ? "matches" : "match"}, all working` };

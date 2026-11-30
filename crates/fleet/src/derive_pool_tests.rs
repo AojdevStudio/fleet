@@ -12,13 +12,14 @@ fn coordinator_read(f: &mut Fixture, read: bool) {
             tart_host: None,
             pools: Vec::new(),
         },
-        report: read.then(|| {
-            Timed::new(
+        report: if read {
+            Polled::read(Timed::new(
                 ago(30),
                 crate::runner_up::parse_read(&crate::runner_up::fixture::output(), None).unwrap(),
-            )
-        }),
-        error: None,
+            ))
+        } else {
+            Polled::default()
+        },
     });
 }
 

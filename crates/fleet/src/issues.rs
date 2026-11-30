@@ -378,19 +378,24 @@ fn queue_issues(view: &FleetView) -> Vec<FleetIssue> {
     view.queue
         .jobs
         .iter()
-        .filter(|q| q.compatible_online == 0)
+        .filter(|q| !q.runners_known || q.compatible_online == 0)
         .map(|job| {
+            let summary = if job.runners_known {
+                format!("{}: no compatible online runner observed", job.job.name)
+            } else {
+                format!("{}: runner matching unavailable", job.job.name)
+            };
             let mut issue = FleetIssue::new(
                 format!("queue:{}:{}", job.org, job.job.id),
                 Queue,
-                format!("{}: no compatible online runner observed", job.job.name),
+                summary,
                 job.stuck.as_ref().map_or_else(
-                    || "GitHub hasn't sent the runner list yet, so no runner is matched.".into(),
+                    || "A current runner list from GitHub isn't available, so matching is unavailable.".into(),
                     |stuck| stuck.detail.clone(),
                 ),
                 rules::queue(job.stuck.as_ref().map(|s| s.reason)),
             );
-            issue.stale = !view.queue.complete;
+            issue.stale = !view.queue.complete || !job.runners_known;
             issue
         })
         .collect()
@@ -483,7 +488,7 @@ fn operation_issues(view: &FleetView) -> Vec<FleetIssue> {
 ///   violations; the kind of SSH failure for a machine that couldn't be checked;
 ///   the error text for everything else.
 /// - Runner: the kind of each warning (not configured, not running).
-/// - Queue: the stuck reason, or that the runner list hasn't arrived.
+/// - Queue: the stuck reason, or that a current runner list is unavailable.
 /// - Github, Tailnet, Storage: the error text. Operation: the error text and the start
 ///   time, so a retry that fails the same way is a new problem.
 pub(crate) mod rules {

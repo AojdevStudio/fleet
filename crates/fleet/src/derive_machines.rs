@@ -81,7 +81,7 @@ pub(super) fn assemble(
     matched: &mut HashSet<String>,
     now: DateTime<Utc>,
 ) -> Machines {
-    let snapshot = obs.tailscale.as_ref().map(|t| &t.value);
+    let snapshot = obs.tailscale.last_good().map(|t| &t.value);
     let self_node = snapshot.and_then(|s| s.self_node_id.as_deref());
     let peers: Vec<TailnetPeer> = snapshot
         .map(|s| {
@@ -113,11 +113,10 @@ pub(super) fn assemble(
     let rows: Vec<_> = slots.iter().map(|s| (s.host, s.peer)).collect();
     // Machine rows keep the last good peer data, but a failed poll lists no device as current.
     // Without MagicDNS an entry has no target that both transports can reach, so none is offered.
-    let magic_dns = snapshot.is_some_and(|s| s.magic_dns);
-    let devices = if obs.tailscale_error.is_some() || !magic_dns {
-        Vec::new()
-    } else {
+    let devices = if obs.tailscale.current().is_some_and(|t| t.value.magic_dns) {
         crate::add_machine::tailnet_devices(&peers, inventory, &plan.ssh_hosts, &rows)
+    } else {
+        Vec::new()
     };
     let mut fleet = Vec::new();
     for slot in &slots {
@@ -186,7 +185,7 @@ fn slots<'a>(
 fn machine_view(slot: &Slot<'_>, ctx: &DeriveCtx<'_>, matched: &mut HashSet<String>) -> MachineView {
     let observation = observation(slot, ctx.obs);
     let observed_connection = connection(slot.peer, observation, ctx.now);
-    let report = observation.and_then(|o| o.report.as_ref());
+    let report = observation.and_then(|o| o.report.last_good());
     let observed = Observed {
         report,
         connected: matches!(observed_connection, MachineConnection::Connected { .. }),

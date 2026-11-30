@@ -153,10 +153,73 @@ impl<T> Timed<T> {
     }
 }
 
+/// Every read of one source: the last value it returned, and the error when the latest read failed.
+///
+/// A failed read keeps the last good value, so "no read yet", "the latest read failed" and
+/// "the latest read worked" are three different states. The fields are private so every reader
+/// picks one: [`Polled::current`] for a decision that needs data the source still reports,
+/// [`Polled::last_good`] for a view that shows old data with its age and the error beside it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Polled<T> {
+    last_good: Option<Timed<T>>,
+    error: Option<Timed<String>>,
+}
+
+impl<T> Default for Polled<T> {
+    fn default() -> Self {
+        Self {
+            last_good: None,
+            error: None,
+        }
+    }
+}
+
+impl<T> Polled<T> {
+    /// A source whose latest read returned `value`.
+    pub fn read(value: Timed<T>) -> Self {
+        Self {
+            last_good: Some(value),
+            error: None,
+        }
+    }
+
+    /// Stores a read: a value clears the error, and an error keeps the last good value.
+    pub fn record(&mut self, result: Result<Timed<T>, Timed<String>>) {
+        match result {
+            Ok(value) => {
+                self.last_good = Some(value);
+                self.error = None;
+            }
+            Err(error) => self.error = Some(error),
+        }
+    }
+
+    /// The value of the latest read. None before the first read finishes and while reads fail.
+    pub fn current(&self) -> Option<&Timed<T>> {
+        self.last_good.as_ref().filter(|_| self.error.is_none())
+    }
+
+    /// The newest value any read returned, even when a later read failed. Show it with its age
+    /// and [`Polled::error`]. Never treat it as what the source reports now.
+    pub fn last_good(&self) -> Option<&Timed<T>> {
+        self.last_good.as_ref()
+    }
+
+    /// Why the latest read failed. None when it worked or no read has finished.
+    pub fn error(&self) -> Option<&Timed<String>> {
+        self.error.as_ref()
+    }
+
+    /// Lets a test edit the stored value in place.
+    #[cfg(test)]
+    pub(crate) fn last_good_mut(&mut self) -> Option<&mut Timed<T>> {
+        self.last_good.as_mut()
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Observations {
-    pub tailscale: Option<Timed<TailnetSnapshot>>,
-    pub tailscale_error: Option<Timed<String>>,
+    pub tailscale: Polled<TailnetSnapshot>,
     /// Keyed by org login (lowercase).
     pub github: BTreeMap<String, OrgObservation>,
     /// Keyed by [`inventory_machine_key`].
@@ -165,12 +228,11 @@ pub struct Observations {
     pub pools: Option<PoolsObservation>,
 }
 
-/// The latest runner-up read, kept beside the newest error.
+/// The runner-up reads for the coordinator the inventory names.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PoolsObservation {
     pub runner_up: crate::desired::model::RunnerUp,
-    pub report: Option<Timed<crate::runner_up::PoolsReport>>,
-    pub error: Option<Timed<String>>,
+    pub report: Polled<crate::runner_up::PoolsReport>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -218,12 +280,10 @@ impl TailnetPeer {
 
 #[derive(Debug, Clone, Default)]
 pub struct OrgObservation {
-    pub runners: Option<Timed<Vec<GhRunner>>>,
-    pub jobs: Option<Timed<JobScan>>,
-    /// Latest runner-poll or runner authentication error.
-    pub error: Option<Timed<String>>,
-    /// Latest job-poll or job authentication error, independent of runner polls.
-    pub jobs_error: Option<Timed<String>>,
+    /// Runner polls. Their error also covers runner authentication.
+    pub runners: Polled<Vec<GhRunner>>,
+    /// Job scans. Their error also covers job authentication, independent of runner polls.
+    pub jobs: Polled<JobScan>,
     pub rate_limit: Option<RateLimit>,
     pub missing_token: bool,
     /// The first runner list in the current unbroken run that showed each runner
@@ -233,13 +293,17 @@ pub struct OrgObservation {
 }
 
 impl OrgObservation {
-    /// Stores a new runner list and carries over when each still-idle runner went idle.
+    /// Stores a runner poll. A new runner list carries over when each still-idle runner went idle.
     /// A gap long enough to make the last list stale, or a change of labels, starts
     /// a new run, since the runner may have taken and finished a job unseen.
-    pub fn set_runners(&mut self, runners: Timed<Vec<GhRunner>>) {
+    pub fn set_runners(&mut self, result: Result<Timed<Vec<GhRunner>>, Timed<String>>) {
+        let runners = match result {
+            Ok(runners) => runners,
+            Err(error) => return self.runners.record(Err(error)),
+        };
         let previous = self
             .runners
-            .as_ref()
+            .last_good()
             .filter(|p| runners.at - p.at <= crate::derive::GITHUB_STALE_AFTER);
         self.idle_since = runners
             .value
@@ -261,13 +325,17 @@ impl OrgObservation {
                 (key, since)
             })
             .collect();
-        self.runners = Some(runners);
+        self.runners.record(Ok(runners));
     }
 
-    /// Stores a new job scan. A runner the scan saw working loses its idle time, so a
+    /// Stores a job scan. A runner a new scan saw working loses its idle time, so a
     /// later scan that can't read that work doesn't take the runner for free.
-    pub fn set_jobs(&mut self, jobs: Timed<JobScan>) {
-        if let Some(runners) = &self.runners {
+    pub fn set_jobs(&mut self, result: Result<Timed<JobScan>, Timed<String>>) {
+        let jobs = match result {
+            Ok(jobs) => jobs,
+            Err(error) => return self.jobs.record(Err(error)),
+        };
+        if let Some(runners) = self.runners.last_good() {
             for r in &runners.value {
                 if jobs
                     .value
@@ -279,7 +347,7 @@ impl OrgObservation {
                 }
             }
         }
-        self.jobs = Some(jobs);
+        self.jobs.record(Ok(jobs));
     }
 
     /// When the runner list first showed this runner idle. None while it is busy or offline,
@@ -354,9 +422,7 @@ pub struct RateLimit {
 pub struct MachineObservation {
     /// Exact collection configuration, so edited hosts never inherit old facts.
     pub target: crate::desired::model::Host,
-    pub report: Option<Timed<MachineReport>>,
-    /// Outcome of the most recent attempt; None when it succeeded.
-    pub last_error: Option<Timed<String>>,
+    pub report: Polled<MachineReport>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, schemars::JsonSchema)]
@@ -614,8 +680,10 @@ pub struct QueuedJobView {
     pub compatible_runners: Vec<String>,
     pub compatible_online: u32,
     pub compatible_idle: u32,
-    /// False until GitHub returns the organization's runner list. Until then no
-    /// runner is matched and the job is never marked stuck.
+    /// False until GitHub returns a current runner list for the organization
+    /// (including after a failed runner poll). While false, the job is never
+    /// marked stuck and `compatibleOnline` and `compatibleIdle` are 0, though
+    /// `compatibleRunners` may still reflect the last cached runner list.
     pub runners_known: bool,
     /// Why the job isn't moving. None while it waits normally for a runner.
     pub stuck: Option<QueueStuck>,
