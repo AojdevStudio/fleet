@@ -6,10 +6,10 @@
 # Env overrides: INSTALL_DIR (default /Applications), SKIP_BUILD=1 to install
 # the last build without rebuilding.
 #
-# The build's Git commit goes in the app's build number (CFBundleVersion), with
-# "-dirty" when the checkout had uncommitted changes. scripts/update-app.sh reads it,
-# and the app reads RUNNER_DASHBOARD_COMMIT to offer updates. RELAUNCH=1 opens the
-# app after installing it.
+# The app is built with its Git commit (RUNNER_DASHBOARD_COMMIT, "-dirty" when tracked
+# files had uncommitted changes) and the repository's HTTPS URL (RUNNER_DASHBOARD_REPO,
+# taken from origin unless set). Its Update button compares that commit with main.
+# RELAUNCH=1 opens the app after installing it.
 #
 # The new copy is staged next to the destination, then swapped in with two
 # renames, so a failed build or copy leaves the installed app untouched.
@@ -24,8 +24,10 @@ BUILT="target/release/bundle/macos/$APP"
 
 if [ "${SKIP_BUILD:-0}" != 1 ]; then
   pnpm install --frozen-lockfile
-  commit=$(git describe --always --dirty --abbrev=12)
-  RUNNER_DASHBOARD_COMMIT=$commit pnpm tauri build --config "{\"bundle\":{\"macOS\":{\"bundleVersion\":\"$commit\"}}}"
+  commit=$(git rev-parse HEAD)
+  git diff --quiet HEAD || commit="$commit-dirty"
+  repo="${RUNNER_DASHBOARD_REPO:-$(git remote get-url origin | sed -E 's#^git@([^:]+):#https://\1/#')}"
+  RUNNER_DASHBOARD_COMMIT=$commit RUNNER_DASHBOARD_REPO=$repo pnpm tauri build
 fi
 [ -d "$BUILT" ] || { echo "error: $BUILT wasn't built" >&2; exit 1; }
 codesign --verify --deep --strict "$BUILT"
@@ -42,7 +44,7 @@ if osascript -e 'application id "dev.runnerdashboard.app" is running' 2>/dev/nul
   i=0
   while osascript -e 'application id "dev.runnerdashboard.app" is running' 2>/dev/null | grep -q true; do
     i=$((i + 1))
-    [ $i -gt 20 ] && { echo "error: Runner Dashboard didn't quit" >&2; exit 1; }
+    [ $i -gt 20 ] && { echo "error: Runner Dashboard didn't quit. If a fleet change is running, wait for it to finish, then install again." >&2; exit 1; }
     sleep 0.5
   done
 fi
@@ -58,10 +60,8 @@ fi
 mv "$staged" "$DEST_DIR/$APP"
 rm -rf "$old"
 
-plist="$DEST_DIR/$APP/Contents/Info.plist"
-version=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$plist")
-build=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$plist")
-echo "Installed Runner Dashboard $version ($build) at $DEST_DIR/$APP"
+version=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$DEST_DIR/$APP/Contents/Info.plist")
+echo "Installed Runner Dashboard $version${commit:+ ($commit)} at $DEST_DIR/$APP"
 if [ "${RELAUNCH:-0}" = 1 ]; then
   open "$DEST_DIR/$APP"
 fi

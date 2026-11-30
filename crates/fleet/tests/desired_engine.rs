@@ -604,6 +604,29 @@ async fn a_second_execute_waits_its_turn_and_keeps_its_review() {
 }
 
 #[tokio::test]
+async fn an_app_update_and_a_change_never_overlap() {
+    let f = fixture(INVENTORY);
+    let review = review_restart(&f).await;
+    let hold = f.engine.hold_changes_for_update().unwrap();
+    let refused = f
+        .engine
+        .desired_execute(&review.id, no_secrets(), None)
+        .await
+        .unwrap_err();
+    assert!(refused.to_string().contains("is updating"), "{refused}");
+    drop(hold);
+
+    let review = review_restart(&f).await;
+    f.engine.desired_execute(&review.id, no_secrets(), None).await.unwrap();
+    let Err(refused) = f.engine.hold_changes_for_update() else {
+        panic!("a running change blocks the update")
+    };
+    assert!(refused.to_string().contains("change is running"), "{refused}");
+    assert_eq!(wait_done(&f.engine).await.status, OperationStatus::Succeeded);
+    f.engine.hold_changes_for_update().unwrap();
+}
+
+#[tokio::test]
 async fn execution_rejects_inventory_identity_changes_without_an_intervening_view() {
     for (old, new) in [
         ("ssh = \"mini\"", "ssh = \"different-machine\""),

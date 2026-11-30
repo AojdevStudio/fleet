@@ -101,6 +101,7 @@ fn refuse_this_mac(ssh: &SshResolution, host: &Host) -> Result<(), EngineError> 
 const TAILNET_PENDING: &str = "The app hasn't read this Mac's tailnet names yet, so this host might be this Mac. Wait a moment and review the change again.";
 
 const CHANGE_RUNNING: &str = "Another change is running; wait for it to finish.";
+const UPDATING: &str = "Runner Dashboard is updating. Changes can run again after it opens on the new version.";
 
 /// Apply, Retire and Decommission are off until the desired-state rewrite.
 /// The app, the local API and this engine all refuse them; Restart still works.
@@ -117,6 +118,22 @@ pub fn change_disabled(request: &ChangeRequest) -> Option<String> {
 /// Why a change kind is turned off, as shown to the user.
 pub fn disabled_message(action: &str) -> String {
     format!("{action} is turned off until the desired-state rewrite. The dashboard only reads runners for now.")
+}
+
+/// Keeps changes from starting while the app updates itself. The update quits the app when it
+/// succeeds, so the hold only ends early, by drop, when the update fails.
+pub struct UpdateHold(Arc<Engine>);
+
+impl std::fmt::Debug for UpdateHold {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("UpdateHold")
+    }
+}
+
+impl Drop for UpdateHold {
+    fn drop(&mut self) {
+        self.0.desired.locked().updating = false;
+    }
 }
 
 /// Releases the change slot `take_review` reserved, however the execute ends.
@@ -453,6 +470,18 @@ impl Engine {
         Ok(())
     }
 
+    /// Reserves the change slot for an app update, unless a change holds it.
+    pub fn hold_changes_for_update(self: &Arc<Self>) -> Result<UpdateHold, EngineError> {
+        let mut store = self.desired.locked();
+        if store.change_running() {
+            return Err(EngineError::Invalid(
+                "A fleet change is running. Update the app after it finishes.".into(),
+            ));
+        }
+        store.updating = true;
+        Ok(UpdateHold(self.clone()))
+    }
+
     /// The review, used up, if it is ready and confirmed and no change is running.
     /// Reserves the change slot until `start_operation`, so a second execute
     /// can't start while this one re-checks the host.
@@ -460,6 +489,9 @@ impl Engine {
         let mut store = self.desired.locked();
         if store.change_running() {
             return Err(EngineError::Invalid(CHANGE_RUNNING.into()));
+        }
+        if store.updating {
+            return Err(EngineError::Invalid(UPDATING.into()));
         }
         let review = store.take_review(review_id).ok_or_else(|| {
             EngineError::NotFound("That review expired or was already used; review the change again.".into())
