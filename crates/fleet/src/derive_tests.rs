@@ -985,6 +985,11 @@ fn separate_github_errors_remain_visible_and_cached_jobs_are_incomplete() {
     );
     assert!(!view.queue.complete);
     assert_eq!(view.queue.jobs.len(), 1, "retain the last good job scan");
+    assert!(
+        !view.queue.jobs[0].runners_known,
+        "a failed runner poll does not prove zero matching runners"
+    );
+    assert_eq!(view.queue.jobs[0].stuck, None);
     f.gh_runners(now(), vec![]);
     assert_eq!(f.view().orgs[0].error.as_deref(), Some("Job polling failed."));
     f.jobs(now(), vec![job(10, None, "queued", MAC, None)]);

@@ -453,7 +453,7 @@ fn queue_view(
             view.complete = false;
         }
         view.as_of = Some(view.as_of.map_or(jobs.at, |a: DateTime<Utc>| a.min(jobs.at)));
-        let runners_known = obs.github.get(&org).is_some_and(|o| o.runners.last_good().is_some());
+        let runners_known = obs.github.get(&org).is_some_and(|o| o.runners.current().is_some());
 
         for job in jobs.value.jobs.iter().filter(|j| j.status == "queued") {
             let by_label: Vec<&GhEntry> = gh
