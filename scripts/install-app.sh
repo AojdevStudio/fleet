@@ -6,6 +6,9 @@
 # Env overrides: INSTALL_DIR (default /Applications), SKIP_BUILD=1 to install
 # the last build without rebuilding.
 #
+# The build's Git commit goes in the app's build number (CFBundleVersion), with
+# "-dirty" when the checkout had uncommitted changes. scripts/update-app.sh reads it.
+#
 # The new copy is staged next to the destination, then swapped in with two
 # renames, so a failed build or copy leaves the installed app untouched.
 # Pasted GitHub tokens and settings live in the Keychain and
@@ -19,7 +22,8 @@ BUILT="target/release/bundle/macos/$APP"
 
 if [ "${SKIP_BUILD:-0}" != 1 ]; then
   pnpm install --frozen-lockfile
-  pnpm tauri build
+  commit=$(git describe --always --dirty --abbrev=12)
+  pnpm tauri build --config "{\"bundle\":{\"macOS\":{\"bundleVersion\":\"$commit\"}}}"
 fi
 [ -d "$BUILT" ] || { echo "error: $BUILT wasn't built" >&2; exit 1; }
 codesign --verify --deep --strict "$BUILT"
@@ -52,6 +56,8 @@ fi
 mv "$staged" "$DEST_DIR/$APP"
 rm -rf "$old"
 
-version=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$DEST_DIR/$APP/Contents/Info.plist")
-echo "Installed Runner Dashboard $version at $DEST_DIR/$APP"
+plist="$DEST_DIR/$APP/Contents/Info.plist"
+version=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$plist")
+build=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$plist")
+echo "Installed Runner Dashboard $version ($build) at $DEST_DIR/$APP"
 echo "Note: it's ad-hoc signed (no Developer ID), so after an update macOS may ask once to let it read the GitHub tokens you pasted into Settings."
