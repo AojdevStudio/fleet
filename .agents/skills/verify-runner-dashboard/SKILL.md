@@ -61,12 +61,15 @@ In environments where each tool call runs in an isolated process lifetime and ba
 exit when the call ends, run launch, doctor, drive, capture and cleanup inside one shell invocation:
 
 ```sh
-V=.agents/skills/verify-runner-dashboard/scripts/verify.sh
-VRD_RUN="$("$V" launch | awk -F= '/^VRD_RUN=/{print $2}')"
-export VRD_RUN
-trap '"$V" cleanup' EXIT
-"$V" doctor
-"$V" capture fleet-overview overview
+(
+  set -e
+  V=.agents/skills/verify-runner-dashboard/scripts/verify.sh
+  VRD_RUN="$("$V" launch | awk -F= '/^VRD_RUN=/{print $2}')"
+  export VRD_RUN
+  trap 'rc=$?; "$V" cleanup || true; exit "$rc"' EXIT
+  "$V" doctor
+  "$V" capture fleet-overview overview
+)
 ```
 
 Two launches never share a port. A launch reserves a port with a link at

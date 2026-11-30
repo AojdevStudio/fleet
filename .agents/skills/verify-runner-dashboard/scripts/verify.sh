@@ -334,7 +334,7 @@ cmd_capture() {
   head="$(head_now)"
   [ "$head" = "$REV" ] ||
     die "HEAD moved from $REV to $head since launch, so this run's proof would name the wrong revision. Clean up this run and launch a new one."
-  dirty_status="$(git -C "$REPO" status --porcelain)"
+  dirty_status="$(git -C "$REPO" status --porcelain --untracked-files=all)"
   if [ -n "$dirty_status" ]; then
     capture_rev="${REV}-dirty"
   else
@@ -363,10 +363,13 @@ cmd_capture() {
     die "the page contacted a host other than 127.0.0.1:$PORT ($(echo "$foreign" | tr '\n' ' '))"
   url="$(ab get url | tr -d '[:space:]')" || die "agent-browser could not read the page URL"
   if [ -n "$dirty_status" ]; then
-    {
-      printf '# status\n%s\n# diff\n' "$dirty_status"
-      git -C "$REPO" diff HEAD --
-    } >"$STAGE/$label.dirty.txt"
+    (
+      umask 077
+      {
+        printf '# status\n%s\n# diff\n' "$dirty_status"
+        git -C "$REPO" diff HEAD --
+      } >"$STAGE/$label.dirty.txt"
+    )
   fi
   mkdir -p "$STAGE/backup"
   for part in png aria.txt main.txt hosts.txt dirty.txt; do
