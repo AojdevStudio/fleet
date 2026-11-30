@@ -278,7 +278,8 @@ SSH must already be enabled and authorized on the machine. On macOS that means t
 **Linux host mutation lock.** Mutating worker operations (`apply`, `retire`, `decommission`,
 `start`, `restart`) acquire a host-wide lock at `/run/lock/runner-fleet-mutation.lock`. On
 distributions where `/run/lock` is root-owned (`0755`) and non-interactive `sudo` is narrowly
-scoped to service commands, provision the lock at boot with `systemd-tmpfiles`:
+scoped (`true` for the `sudo -n true` probe plus the service commands), provision the lock at boot
+with `systemd-tmpfiles`:
 
 ```sh
 printf 'f /run/lock/runner-fleet-mutation.lock 0644 root root -\n' | sudo tee /etc/tmpfiles.d/runner-fleet.conf
@@ -406,7 +407,7 @@ There's no recursive cleanup. Remove old directories by explicit path, separatel
 | "runner group 'NAME' does not exist; create and restrict it in GitHub first" | Create the group named in the inventory and restrict it. The name is case-sensitive. |
 | Host can't be read | Check whether it is awake and reachable over Tailscale and SSH. |
 | macOS runners offline after a reboot | Log in as the LaunchAgent owner. |
-| Linux install fails on sudo | Use the sudo password field in the review, or configure narrowly scoped non-interactive sudo (and `/etc/tmpfiles.d/runner-fleet.conf` when `/run/lock` is root-owned). |
+| Linux install fails on sudo | Use the sudo password field in the review, or configure narrowly scoped non-interactive sudo (allowing `true` for the `sudo -n true` probe plus the service commands, and `/etc/tmpfiles.d/runner-fleet.conf` when `/run/lock` is root-owned). |
 | Windows job can't see a certificate or profile | Check the runner's service identity; use a dedicated build account only when needed. |
 | Logon-task runner offline | **Run checks**: auto-logon must be set and the account's session active. |
 | GUI E2E fails with focus or visibility errors on a Mac | A locked desktop fails every GUI test: check `IOConsoleUsers`' `CGSSessionScreenIsLocked`. |

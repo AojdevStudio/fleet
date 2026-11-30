@@ -970,11 +970,20 @@ case "$1" in
     exit 1
     ;;
   touch)
+    # Mirror a restrictive sudo umask (0077) with no extra chmod inside touch:
+    # production POSIX_MUTATION_LOCK_SH must call `chmod 0644` itself.
     chmod 0755 "$RO_LOCK_DIR"
-    touch "$2"
-    chmod 0644 "$2"
+    ( umask 0077; touch "$2" )
+    rc=$?
     chmod 0555 "$RO_LOCK_DIR"
-    exit 0
+    exit "$rc"
+    ;;
+  chmod)
+    chmod 0755 "$RO_LOCK_DIR"
+    chmod "$2" "$3"
+    rc=$?
+    chmod 0555 "$RO_LOCK_DIR"
+    exit "$rc"
     ;;
   ./svc.sh)
     exit 0
@@ -1197,11 +1206,22 @@ kill -TERM "$$"
     std::fs::write(&shared_release, "go").unwrap();
     let w1_out = w1.wait_with_output().unwrap();
     assert!(w1_out.status.success(), "{}", String::from_utf8_lossy(&w1_out.stderr));
+    let lock_mode = std::fs::metadata(ro_lock_dir.join("runner-fleet-mutation.lock"))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        lock_mode, 0o644,
+        "fallback touch+chmod under umask 0077 must leave host lock world-readable (0644)"
+    );
 
-    // Step 3b: Strictly scoped sudo (ONLY `./svc.sh` allowed; `/bin/sh`, `touch`, and
-    // `systemd-tmpfiles` denied) succeeds when the lock is pre-provisioned in `0555` dir.
+    // Step 3b: Narrowly scoped sudo policy documented in docs/FLEET.md (`sudo -n true` probe +
+    // `./svc.sh`, with `/bin/sh`, `touch`, `chmod`, and `systemd-tmpfiles` all denied) succeeds
+    // and executes the service command when the host lock is pre-provisioned in a `0555` dir.
     let strict_bin = dir.path().join("bin-strict-sudo");
     std::fs::create_dir_all(&strict_bin).unwrap();
+    let strict_svc_ran = dir.path().join("strict-svc.ran");
     let strict_sudo = strict_bin.join("sudo");
     std::fs::write(
         &strict_sudo,
@@ -1213,6 +1233,7 @@ if [ "$1" = "-n" ]; then
   shift
 fi
 if [ "$1" = "./svc.sh" ]; then
+  printf '%s' "$*" > "$STRICT_SVC_RAN"
   exit 0
 fi
 echo "sudo: command '$1' not allowed by policy" >&2
@@ -1227,6 +1248,7 @@ exit 1
         .arg("-s")
         .env("HOME", &home_b)
         .env("PATH", &strict_path)
+        .env("STRICT_SVC_RAN", &strict_svc_ran)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1242,9 +1264,10 @@ exit 1
     std::fs::set_permissions(&ro_lock_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
     assert!(
         strict_out.status.success(),
-        "narrowly scoped sudo policy must succeed with tmpfiles-provisioned host lock: stderr={}",
+        "narrowly scoped sudo policy (`true` probe + `./svc.sh`) must succeed with tmpfiles-provisioned host lock: stderr={}",
         String::from_utf8_lossy(&strict_out.stderr)
     );
+    assert_eq!(std::fs::read_to_string(&strict_svc_ran).unwrap(), "./svc.sh start");
 
     // Production POSIX preamble prefers `/run/lock` and `/run`, never invokes a privileged shell.
     assert!(super::super::remote::POSIX_MUTATION_LOCK_SH.contains("/run/lock"));

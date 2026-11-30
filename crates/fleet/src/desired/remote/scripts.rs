@@ -46,8 +46,8 @@ else
 fi
 "#,
     r#"_rf_lock="$_rf_lock_dir/runner-fleet-mutation.lock"
-if [ ! -e "$_rf_lock" ]; then
-  if [ -w "$_rf_lock_dir" ]; then
+if [ ! -r "$_rf_lock" ]; then
+  if [ ! -e "$_rf_lock" ] && [ -w "$_rf_lock_dir" ]; then
     _rf_tmp="$(mktemp "$_rf_lock_dir/.runner-fleet-mutation.lock.XXXXXX")" || exit 1
     chmod 0644 "$_rf_tmp" 2>/dev/null || true
     ln "$_rf_tmp" "$_rf_lock" 2>/dev/null || true
@@ -57,7 +57,11 @@ if [ ! -e "$_rf_lock" ]; then
       run_as_root systemd-tmpfiles --create /etc/tmpfiles.d/runner-fleet.conf || true
     fi
     if [ ! -e "$_rf_lock" ]; then
-      run_as_root touch "$_rf_lock" || true
+      if run_as_root touch "$_rf_lock"; then
+        run_as_root chmod 0644 "$_rf_lock" || true
+      fi
+    elif [ ! -r "$_rf_lock" ]; then
+      run_as_root chmod 0644 "$_rf_lock" || true
     fi
   fi
 fi
