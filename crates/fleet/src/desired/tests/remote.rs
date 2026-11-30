@@ -954,6 +954,10 @@ fn worker_mutation_lock_closes_launch_boundary_elevated_sudo_and_shared_lock_rac
     std::fs::create_dir_all(&fake_bin).unwrap();
     let sudo_started = dir.path().join("sudo.started");
     let sudo_finished = dir.path().join("sudo.finished");
+    let fake_tmpfiles = fake_bin.join("systemd-tmpfiles");
+    std::fs::write(&fake_tmpfiles, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&fake_tmpfiles, std::fs::Permissions::from_mode(0o755)).unwrap();
+
     let fake_sudo = fake_bin.join("sudo");
     std::fs::write(
         &fake_sudo,
@@ -965,22 +969,21 @@ if [ "$1" = "-n" ]; then
   shift
 fi
 case "$1" in
-  /bin/sh|sh)
-    echo "sudo: privileged shell denied" >&2
+  /bin/sh|sh|touch|chmod)
+    echo "sudo: privileged '$1' denied" >&2
     exit 1
     ;;
-  touch)
-    # Mirror a restrictive sudo umask (0077) with no extra chmod inside touch:
-    # production POSIX_MUTATION_LOCK_SH must call `chmod 0644` itself.
+  systemd-tmpfiles)
+    if [ "$2" != "--create" ] || [ ! -f "$3" ] || [ -L "$3" ]; then
+      echo "systemd-tmpfiles: invalid args $*" >&2
+      exit 1
+    fi
+    read -r kind target mode _rest < "$3"
+    if [ "$kind" != "f" ] || [ -L "$target" ]; then
+      exit 1
+    fi
     chmod 0755 "$RO_LOCK_DIR"
-    ( umask 0077; touch "$2" )
-    rc=$?
-    chmod 0555 "$RO_LOCK_DIR"
-    exit "$rc"
-    ;;
-  chmod)
-    chmod 0755 "$RO_LOCK_DIR"
-    chmod "$2" "$3"
+    ( umask 0077; touch "$target" && chmod "$mode" "$target" )
     rc=$?
     chmod 0555 "$RO_LOCK_DIR"
     exit "$rc"
@@ -1143,16 +1146,65 @@ kill -TERM "$$"
     );
 
     // 3. Read-only host lock dir (`0555`, like root-owned Linux `/run/lock`):
-    //    (a) First use with `/bin/sh` denied in sudo provisions `runner-fleet-mutation.lock`
-    //        via narrow `touch` + `chmod 0644` (no privileged shell), and different POSIX logins /
+    //    (a) First use with `/bin/sh`, `touch`, and `chmod` all denied in sudo provisions
+    //        `runner-fleet-mutation.lock` via administrator-controlled `systemd-tmpfiles --create`
+    //        (applying mode `0644` even under `umask 0077`), and different POSIX logins /
     //        `XDG_STATE_HOME` / runner paths all share that one lock inode read-only.
     //    (b) With the lock pre-provisioned by boot-time tmpfiles (`0644`), the narrowly scoped
     //        sudo policy documented in docs/FLEET.md (`true` probe + `./svc.sh`, denying `/bin/sh`,
     //        `touch`, `chmod`, and `systemd-tmpfiles`) succeeds on first use and runs the service.
     let ro_lock_dir = dir.path().join("ro-run-lock");
     std::fs::create_dir_all(&ro_lock_dir).unwrap();
+    let ro_lock_file = ro_lock_dir.join("runner-fleet-mutation.lock");
+    let tmpfiles_conf = dir.path().join("runner-fleet.conf");
+    std::fs::write(
+        &tmpfiles_conf,
+        format!("f {} 0644 root root -\n", ro_lock_file.display()),
+    )
+    .unwrap();
     std::fs::set_permissions(&ro_lock_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
-    let ro_lock_sh = test_mutation_lock(&ro_lock_dir);
+    let ro_lock_sh_no_conf = test_mutation_lock(&ro_lock_dir);
+    let ro_lock_sh = ro_lock_sh_no_conf.replace(
+        "/etc/tmpfiles.d/runner-fleet.conf",
+        &tmpfiles_conf.display().to_string(),
+    );
+
+    // Without `/etc/tmpfiles.d/runner-fleet.conf`, a missing lock in a non-writable dir fails
+    // closed with tmpfiles provisioning guidance instead of running `sudo touch` or `sudo chmod`.
+    let missing_conf_path = dir.path().join("missing-runner-fleet.conf");
+    let ro_lock_sh_missing_conf = ro_lock_sh_no_conf.replace(
+        "/etc/tmpfiles.d/runner-fleet.conf",
+        &missing_conf_path.display().to_string(),
+    );
+    let missing_conf_script = format!("set -euo pipefail\n{run_as_root_sh}\n{ro_lock_sh_missing_conf}\necho OK\n");
+    let mut missing_conf_proc = std::process::Command::new("/bin/bash")
+        .arg("-s")
+        .env("HOME", &home_a)
+        .env("PATH", &path_env)
+        .env("RO_LOCK_DIR", &ro_lock_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    missing_conf_proc
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(missing_conf_script.as_bytes())
+        .unwrap();
+    let missing_conf_out = missing_conf_proc.wait_with_output().unwrap();
+    assert_eq!(
+        missing_conf_out.status.code(),
+        Some(1),
+        "missing tmpfiles conf in 0555 dir must fail closed (exit 1)"
+    );
+    assert!(
+        String::from_utf8_lossy(&missing_conf_out.stderr).contains("systemd-tmpfiles --create"),
+        "error must include tmpfiles provisioning command: {}",
+        String::from_utf8_lossy(&missing_conf_out.stderr)
+    );
+    assert!(!ro_lock_file.exists(), "must not create lock without tmpfiles conf");
 
     let shared_started = dir.path().join("shared.started");
     let shared_release = dir.path().join("shared.release");
@@ -1269,19 +1321,29 @@ exit 1
     );
     assert_eq!(std::fs::read_to_string(&strict_svc_ran).unwrap(), "./svc.sh start");
 
-    // Step 3c: Unreadable lock repair only runs on a non-symlink in a non-writable directory:
+    // Step 3c: Unreadable lock repair only runs via `systemd-tmpfiles` on a non-symlink in a
+    // non-writable directory:
     // - A pre-created mode `000` regular file or symlink in a writable directory stays mode `000`
-    //   and the worker exits 1 even when `sudo chmod` is allowed (never adopts a planted path or
-    //   follows a symlink as root).
-    // - A pre-created mode `000` regular file in a `0555` directory is repaired in-place to `0644`
-    //   on the same inode and succeeds.
+    //   and the worker exits 1 even when `systemd-tmpfiles` is available (never adopts a planted
+    //   path or follows a symlink as root).
+    // - A pre-created mode `000` regular file in a `0555` directory is repaired in-place via
+    //   `systemd-tmpfiles --create` to `0644` on the same inode and succeeds.
     use std::os::unix::fs::MetadataExt;
     let writable_lock_dir = dir.path().join("writable-lock-dir");
     std::fs::create_dir_all(&writable_lock_dir).unwrap();
     let planted_lock = writable_lock_dir.join("runner-fleet-mutation.lock");
+    let writable_tmpfiles_conf = dir.path().join("writable-runner-fleet.conf");
+    std::fs::write(
+        &writable_tmpfiles_conf,
+        format!("f {} 0644 root root -\n", planted_lock.display()),
+    )
+    .unwrap();
     std::fs::write(&planted_lock, "").unwrap();
     std::fs::set_permissions(&planted_lock, std::fs::Permissions::from_mode(0o000)).unwrap();
-    let writable_lock_sh = test_mutation_lock(&writable_lock_dir);
+    let writable_lock_sh = test_mutation_lock(&writable_lock_dir).replace(
+        "/etc/tmpfiles.d/runner-fleet.conf",
+        &writable_tmpfiles_conf.display().to_string(),
+    );
     let repair_script = format!("set -euo pipefail\n{run_as_root_sh}\n{writable_lock_sh}\necho REPAIRED\n");
     let mut planted_proc = std::process::Command::new("/bin/bash")
         .arg("-s")
@@ -1375,7 +1437,7 @@ exit 1
     let ro_meta_after = std::fs::metadata(&ro_lock_file).unwrap();
     assert!(
         ro_repair_out.status.success(),
-        "mode 000 regular file in 0555 dir must be repaired in-place: stderr={}",
+        "mode 000 regular file in 0555 dir must be repaired in-place via systemd-tmpfiles: stderr={}",
         String::from_utf8_lossy(&ro_repair_out.stderr)
     );
     assert_eq!(ro_meta_after.ino(), ino_before, "repair must preserve the lock inode");
@@ -1385,10 +1447,17 @@ exit 1
         "repair in 0555 dir must set mode 0644"
     );
 
-    // Production POSIX preamble prefers `/run/lock` and `/run`, never invokes a privileged shell.
+    // Production POSIX preamble prefers `/run/lock` and `/run`, uses administrator-controlled
+    // `systemd-tmpfiles`, and never invokes a privileged shell, `touch`, or `chmod`.
     assert!(super::super::remote::POSIX_MUTATION_LOCK_SH.contains("/run/lock"));
     assert!(super::super::remote::POSIX_MUTATION_LOCK_SH.contains("/run"));
+    assert!(
+        super::super::remote::POSIX_MUTATION_LOCK_SH
+            .contains("run_as_root systemd-tmpfiles --create /etc/tmpfiles.d/runner-fleet.conf")
+    );
     assert!(!super::super::remote::POSIX_MUTATION_LOCK_SH.contains("run_as_root /bin/sh"));
+    assert!(!super::super::remote::POSIX_MUTATION_LOCK_SH.contains("run_as_root touch"));
+    assert!(!super::super::remote::POSIX_MUTATION_LOCK_SH.contains("run_as_root chmod"));
 
     // 4. Windows mutation lock uses machine-wide ProgramData / CommonApplicationData,
     //    never per-user LOCALAPPDATA or TEMP.

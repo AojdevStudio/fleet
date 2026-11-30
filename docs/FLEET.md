@@ -277,9 +277,9 @@ SSH must already be enabled and authorized on the machine. On macOS that means t
 
 **Linux host mutation lock.** Mutating worker operations (`apply`, `retire`, `decommission`,
 `start`, `restart`) acquire a host-wide lock at `/run/lock/runner-fleet-mutation.lock`. On
-distributions where `/run/lock` is root-owned (`0755`) and non-interactive `sudo` is narrowly
-scoped (`true` for the `sudo -n true` probe plus the service commands), provision the lock at boot
-with `systemd-tmpfiles`:
+distributions where `/run/lock` is root-owned (`0755`), provision the lock at boot with
+`systemd-tmpfiles` (once created, narrowly scoped non-interactive `sudo` only needs `true` for
+the `sudo -n true` probe plus the service commands):
 
 ```sh
 printf 'f /run/lock/runner-fleet-mutation.lock 0644 root root -\n' | sudo tee /etc/tmpfiles.d/runner-fleet.conf
