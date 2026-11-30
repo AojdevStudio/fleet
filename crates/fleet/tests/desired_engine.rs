@@ -614,6 +614,18 @@ async fn an_app_update_and_a_change_never_overlap() {
         .await
         .unwrap_err();
     assert!(refused.to_string().contains("is updating"), "{refused}");
+    let Err(second) = f.engine.hold_changes_for_update() else {
+        panic!("a second update must not take the hold")
+    };
+    assert!(second.to_string().contains("already installing"), "{second}");
+    drop(second);
+    let review = review_restart(&f).await;
+    let refused = f
+        .engine
+        .desired_execute(&review.id, no_secrets(), None)
+        .await
+        .unwrap_err();
+    assert!(refused.to_string().contains("is updating"), "{refused}");
     drop(hold);
 
     let review = review_restart(&f).await;

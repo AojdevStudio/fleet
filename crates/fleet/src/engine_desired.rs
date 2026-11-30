@@ -478,6 +478,11 @@ impl Engine {
                 "A fleet change is running. Update the app after it finishes.".into(),
             ));
         }
+        if store.updating {
+            return Err(EngineError::Invalid(
+                "An update is already installing. The app closes and opens again when it's ready.".into(),
+            ));
+        }
         store.updating = true;
         Ok(UpdateHold(self.clone()))
     }

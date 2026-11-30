@@ -27,6 +27,9 @@ if [ "${SKIP_BUILD:-0}" != 1 ]; then
   commit=$(git rev-parse HEAD)
   git diff --quiet HEAD || commit="$commit-dirty"
   repo="${RUNNER_DASHBOARD_REPO:-$(git remote get-url origin | sed -E 's#^(ssh://)?git@github\.com[:/]#https://github.com/#')}"
+  case "$repo" in
+    *://*@*) echo "error: the repository URL has credentials in it. Use an SSH remote or Git's credential helper." >&2; exit 1 ;;
+  esac
   RUNNER_DASHBOARD_COMMIT=$commit RUNNER_DASHBOARD_REPO=$repo pnpm tauri build
 fi
 [ -d "$BUILT" ] || { echo "error: $BUILT wasn't built" >&2; exit 1; }
@@ -37,7 +40,14 @@ if [ ! -w "$DEST_DIR" ]; then
   exit 1
 fi
 
-# Quit a running copy so the swap doesn't pull files out from under it.
+staged="$DEST_DIR/.$APP.installing"
+old="$DEST_DIR/.$APP.previous"
+rm -rf "$staged" "$old"
+ditto "$BUILT" "$staged"
+codesign --verify --deep --strict "$staged"
+
+# The new copy is in place beside the old one. Quit the running copy only now, so a
+# failed copy leaves it open, and the swap doesn't pull files out from under it.
 if osascript -e 'application id "dev.runnerdashboard.app" is running' 2>/dev/null | grep -q true; then
   echo "Quitting Runner Dashboard…"
   osascript -e 'tell application id "dev.runnerdashboard.app" to quit' || true
@@ -48,12 +58,6 @@ if osascript -e 'application id "dev.runnerdashboard.app" is running' 2>/dev/nul
     sleep 0.5
   done
 fi
-
-staged="$DEST_DIR/.$APP.installing"
-old="$DEST_DIR/.$APP.previous"
-rm -rf "$staged" "$old"
-ditto "$BUILT" "$staged"
-codesign --verify --deep --strict "$staged"
 if [ -d "$DEST_DIR/$APP" ]; then
   mv "$DEST_DIR/$APP" "$old"
 fi
