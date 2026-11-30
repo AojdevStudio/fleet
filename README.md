@@ -153,6 +153,10 @@ None of them start automatically.
   swapped in with two renames. The app's build number is the Git commit it was built from.
 - **Update app** runs `scripts/update-app.sh`. It pulls `main` and reinstalls only when the
   installed app was built from a different commit. Otherwise it says the app is up to date.
+- The app does the same from its own **Update** button. It checks GitHub's `main` at launch and
+  every hour, and shows the button in the sidebar footer when `main` has a newer commit. A click
+  runs `scripts/update-app.sh` in the checkout the app was built from, then the app closes and
+  opens again on the new build. The log is `~/Library/Logs/dev.runnerdashboard.app/update.log`.
 - **Fleet parity** is the read-only comparison with Runner Fleet; see
   [docs/FLEET.md](docs/FLEET.md#parity-with-runner-fleet).
 - **Tests** runs the verify loop from [AGENTS.md](AGENTS.md).
