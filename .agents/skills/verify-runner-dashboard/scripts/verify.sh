@@ -328,10 +328,12 @@ cmd_browser() {
 cmd_capture() {
   load_state
   [ $# -eq 2 ] || die "usage: capture <feature-id> <label>"
-  local feature="$1" label="$2" out head requests url foreign part manifest dirty_status capture_rev
+  local feature="$1" label="$2" out head requests url foreign part manifest manifest_lock dirty_status capture_rev
   need_name feature "$feature"
   need_name label "$label"
-  [ "$feature" != "manifest.tsv" ] || die "feature id 'manifest.tsv' is reserved for the run manifest"
+  case "$(printf '%s' "$feature" | tr '[:upper:]' '[:lower:]')" in
+    manifest.tsv) die "feature id '$feature' is reserved for the run manifest" ;;
+  esac
   head="$(head_now)"
   [ "$head" = "$REV" ] ||
     die "HEAD moved from $REV to $head since launch, so this run's proof would name the wrong revision. Clean up this run and launch a new one."
@@ -375,6 +377,20 @@ cmd_capture() {
         git -C "$REPO" diff HEAD --
       } >"$STAGE/$label.dirty.txt"
     )
+  fi
+  manifest_lock="$(evidence_dir)/.manifest.lock"
+  if [ -d "$manifest_lock" ] || [ -L "$manifest_lock" ]; then
+    die "manifest lock $manifest_lock must be a regular file, not a directory or symlink"
+  fi
+  (umask 077; : >>"$manifest_lock") || die "could not create manifest lock $manifest_lock"
+  exec 9>>"$manifest_lock"
+  perl -e 'use Fcntl qw(:flock); open(my $fh, ">&=", 9) or exit 2; flock($fh, LOCK_EX) or exit 2;' ||
+    die "could not lock manifest at $manifest_lock"
+  if [ -d "$manifest" ] || [ -L "$manifest" ]; then
+    die "manifest path $manifest must be a regular file, not a directory or symlink"
+  fi
+  if [ -e "$manifest" ] && [ ! -w "$manifest" ]; then
+    die "manifest $manifest is not writable"
   fi
   mkdir -p "$STAGE/backup"
   for part in png aria.txt main.txt hosts.txt dirty.txt; do
@@ -424,6 +440,7 @@ cmd_capture() {
     restore_capture_backup
     die "could not update manifest $manifest"
   fi
+  exec 9>&-
   ls -1 "$out/$label".*
 }
 
