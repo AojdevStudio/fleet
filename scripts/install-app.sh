@@ -26,7 +26,7 @@ if [ "${SKIP_BUILD:-0}" != 1 ]; then
   pnpm install --frozen-lockfile
   commit=$(git rev-parse HEAD)
   git diff --quiet HEAD || commit="$commit-dirty"
-  repo="${RUNNER_DASHBOARD_REPO:-$(git remote get-url origin | sed -E 's#^git@([^:]+):#https://\1/#')}"
+  repo="${RUNNER_DASHBOARD_REPO:-$(git remote get-url origin | sed -E 's#^(ssh://)?git@github\.com[:/]#https://github.com/#')}"
   RUNNER_DASHBOARD_COMMIT=$commit RUNNER_DASHBOARD_REPO=$repo pnpm tauri build
 fi
 [ -d "$BUILT" ] || { echo "error: $BUILT wasn't built" >&2; exit 1; }
