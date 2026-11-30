@@ -21,10 +21,10 @@ use super::model::{CheckStatus, DoctorCheck, Host, LocalRunner, Runner, RunnerRo
 use super::process::{CommandRunner, NonZeroExit};
 use super::py::{py_str, repr, splitlines, truthy};
 use super::windows_logon::ServiceAction;
-#[cfg(test)]
-pub(crate) use scripts::POSIX_MUTATION_LOCK_SH;
 pub use scripts::probe_script;
 use scripts::{INSTALL, RETIRE, WorkerScript, logs_script, service_script, worker_payload};
+#[cfg(test)]
+pub(crate) use scripts::{POSIX_LOCK_DIR_PROBE, POSIX_MUTATION_LOCK_SH};
 pub(crate) use scripts::{posix_doctor, windows_doctor};
 
 /// The OpenSSH client every connection and `ssh -G` lookup uses. GUI apps get

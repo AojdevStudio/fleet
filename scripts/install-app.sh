@@ -266,8 +266,8 @@ _run_step_perl='
 '
 
 run_unlocked() {
-  defer_sig=1
   deferred_sig=""
+  defer_sig=1
   ( exec <"$run_marker" 7<"$run_marker"; _RUNNER_DASHBOARD_INSTALL_RUN="$run_token" exec perl -e "$_run_step_perl" -- "$@" ) &
   active_pgid=$!
   defer_sig=0
@@ -278,6 +278,12 @@ run_unlocked() {
   fi
   rc=0
   wait "$active_pgid" || rc=$?
+  # If the step supervisor itself died abnormally (signal, rc > 128) while this shell
+  # is still alive, stop any surviving foreground child group before returning under
+  # `set -e` and releasing fd 8 & fd 9.
+  if [ "$rc" -gt 128 ]; then
+    stop_active_children
+  fi
   active_pgid=""
   return "$rc"
 }
@@ -288,8 +294,8 @@ run_unlocked_capture() {
   out_var="$1"
   shift
   : >"$cap_file"
-  defer_sig=1
   deferred_sig=""
+  defer_sig=1
   ( exec <"$run_marker" >"$cap_file" 7<"$run_marker"; _RUNNER_DASHBOARD_INSTALL_RUN="$run_token" exec perl -e "$_run_step_perl" -- "$@" ) &
   active_pgid=$!
   defer_sig=0
@@ -300,6 +306,9 @@ run_unlocked_capture() {
   fi
   rc=0
   wait "$active_pgid" || rc=$?
+  if [ "$rc" -gt 128 ]; then
+    stop_active_children
+  fi
   active_pgid=""
   captured=$(cat "$cap_file")
   eval "$out_var=\$captured"

@@ -14,18 +14,58 @@ const WORKER_NIXOS_SERVICE: &str = include_str!("../../../scripts/worker-nixos-s
 /// `run_as_root`, defined ahead of every POSIX script that changes services.
 const RUN_AS_ROOT_SH: &str = include_str!("../../../scripts/run-as-root.sh");
 
+/// Chooses one host-managed lock directory shared across authorized logins on the worker
+/// (`/run/lock` or `/run` on Linux, which `pam_namespace` does not polyinstantiate per login;
+/// `/tmp` on macOS where `/run` does not exist and `/tmp` is machine-wide).
+#[cfg(test)]
+pub(crate) const POSIX_LOCK_DIR_PROBE: &str = r#"_rf_lock_dir=""
+if [ -d /run/lock ]; then
+  _rf_lock_dir="/run/lock"
+elif [ -d /run ]; then
+  _rf_lock_dir="/run"
+else
+  _rf_lock_dir="/tmp"
+fi
+"#;
+
 /// Serializes runner mutations on a POSIX worker even if an earlier SSH session dropped
 /// or timed out locally while the remote command kept running.
-pub(crate) const POSIX_MUTATION_LOCK_SH: &str = r#"# Serialize all runner mutations on this POSIX machine with one common machine-wide lock,
-# independent of XDG_STATE_HOME, HOME, or runner path, across SSH disconnects and logins.
+pub(crate) const POSIX_MUTATION_LOCK_SH: &str = concat!(
+    r#"# Serialize all runner mutations on this POSIX machine with one host-managed lock,
+# independent of XDG_STATE_HOME, HOME, runner path, or per-login /tmp namespaces.
 # Atomic mktemp + chmod 0644 + ln avoids overwriting an active lock inode, and read-only
 # open (`exec 9<`) works across users even under Linux fs.protected_regular.
-_rf_lock="/tmp/runner-fleet-mutation.lock"
+"#,
+    r#"_rf_lock_dir=""
+if [ -d /run/lock ]; then
+  _rf_lock_dir="/run/lock"
+elif [ -d /run ]; then
+  _rf_lock_dir="/run"
+else
+  _rf_lock_dir="/tmp"
+fi
+"#,
+    r#"_rf_lock="$_rf_lock_dir/runner-fleet-mutation.lock"
 if [ ! -e "$_rf_lock" ]; then
-  _rf_tmp="$(mktemp "/tmp/.runner-fleet-mutation.lock.XXXXXX")" || exit 1
-  chmod 0644 "$_rf_tmp" 2>/dev/null || true
-  ln "$_rf_tmp" "$_rf_lock" 2>/dev/null || true
-  rm -f "$_rf_tmp"
+  if [ -w "$_rf_lock_dir" ]; then
+    _rf_tmp="$(mktemp "$_rf_lock_dir/.runner-fleet-mutation.lock.XXXXXX")" || exit 1
+    chmod 0644 "$_rf_tmp" 2>/dev/null || true
+    ln "$_rf_tmp" "$_rf_lock" 2>/dev/null || true
+    rm -f "$_rf_tmp"
+  elif declare -F run_as_root >/dev/null 2>&1; then
+    run_as_root /bin/sh -c '
+      lock="$1"
+      if [ ! -e "$lock" ]; then
+        tmp="$(mktemp "$lock.XXXXXX")" || exit 1
+        chmod 0644 "$tmp" || { rm -f "$tmp"; exit 1; }
+        ln "$tmp" "$lock" 2>/dev/null || true
+        rm -f "$tmp"
+      fi
+    ' _ "$_rf_lock" || exit 1
+  else
+    echo "Cannot create machine-wide worker lock $_rf_lock: $_rf_lock_dir is not writable and sudo is unavailable." >&2
+    exit 1
+  fi
 fi
 exec 9<"$_rf_lock" || exit 1
 if command -v flock >/dev/null 2>&1; then
@@ -67,8 +107,8 @@ trap '' HUP
 trap '_rf_on_signal TERM' TERM
 trap '_rf_on_signal INT' INT
 _rf_run() {
-  _rf_defer_sig=1
   _rf_pending_sig=""
+  _rf_defer_sig=1
   set -m
   ( exec 9<&-; exec "$@" ) &
   _rf_active_pid=$!
@@ -84,12 +124,13 @@ _rf_run() {
   _rf_active_pid=""
   return "$rc"
 }
-# For sudo/elevated commands, never SIGKILL the unprivileged sudo frontend (which cannot
-# relay KILL to a root child). Forward TERM once and keep mutation.lock held until sudo
-# finishes reaping the elevated command.
+# For sudo/elevated commands, never SIGKILL the unprivileged sudo frontend and never rely
+# on `kill -0` (which can fail with EPERM when sudo directly execs as root). Forward TERM
+# once and keep retrying `wait` until Bash actually collects the child's exit status before
+# releasing mutation.lock.
 _rf_run_elevated() {
-  _rf_defer_sig=1
   _rf_pending_sig=""
+  _rf_defer_sig=1
   local _rf_term_sent=0
   set -m
   ( exec 9<&-; exec "$@" ) &
@@ -99,10 +140,15 @@ _rf_run_elevated() {
     _rf_term_sent=1
     kill -TERM "$_rf_active_pid" 2>/dev/null || true
   fi
-  local rc=0
+  local rc=0 _rf_wrc=0
   while true; do
-    wait "$_rf_active_pid" && { rc=0; break; } || rc=$?
-    if [ -n "$_rf_pending_sig" ] && kill -0 "$_rf_active_pid" 2>/dev/null; then
+    _rf_wrc=0
+    wait "$_rf_active_pid" 2>/dev/null || _rf_wrc=$?
+    if [ "$_rf_wrc" -eq 127 ]; then
+      break
+    fi
+    rc="$_rf_wrc"
+    if [ -n "$_rf_pending_sig" ] && [ "$_rf_wrc" -gt 128 ]; then
       if [ "$_rf_term_sent" -eq 0 ]; then
         _rf_term_sent=1
         kill -TERM "$_rf_active_pid" 2>/dev/null || true
@@ -120,7 +166,8 @@ _rf_run_elevated() {
   fi
   return "$rc"
 }
-"#;
+"#
+);
 
 /// Serializes runner mutations on a Windows worker across all authorized SSH logins
 /// using the machine-wide ProgramData directory rather than per-user LOCALAPPDATA.
@@ -174,7 +221,7 @@ pub(super) fn worker_payload(host: &Host, values: &[(&str, String)], script: Wor
     } else {
         let helper = [("RF_NIXOS_SERVICE_HELPER", WORKER_NIXOS_SERVICE.to_string())];
         format!(
-            "{}{}{POSIX_MUTATION_LOCK_SH}{RUN_AS_ROOT_SH}{}",
+            "{}{}{RUN_AS_ROOT_SH}{POSIX_MUTATION_LOCK_SH}{}",
             sh_preamble(values),
             sh_preamble(&helper),
             script.posix
@@ -285,7 +332,7 @@ run_as_root systemctl restart {unit}\n"
         String::new()
     };
     format!(
-        "set -euo pipefail\nroot={root}\n{POSIX_MUTATION_LOCK_SH}{sudo}\n\
+        "set -euo pipefail\nroot={root}\n{sudo}{POSIX_MUTATION_LOCK_SH}\
 test -x \"$root/svc.sh\" || {{ echo \"missing svc.sh at $root\" >&2; exit 1; }}\n\
 cd \"$root\"\n\
 if [ -f /etc/NIXOS ]; then\n\

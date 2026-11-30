@@ -358,14 +358,25 @@ fn installer_accepts_the_macos_lane_layout_and_nothing_wider() {
     }
 }
 
+/// Substitutes the host-wide lock directory probe in `script` with an isolated per-test
+/// temporary directory so parallel checkouts and live fleet workers never contend on the
+/// real `/run/lock` or `/tmp` lock file during tests.
 #[cfg(unix)]
-static WORKER_MUTATION_LOCK_TEST_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+fn with_test_lock_dir(script: &str, lock_dir: &std::path::Path) -> String {
+    assert!(
+        script.contains(super::super::remote::POSIX_LOCK_DIR_PROBE),
+        "expected POSIX_LOCK_DIR_PROBE in worker script"
+    );
+    script.replacen(
+        super::super::remote::POSIX_LOCK_DIR_PROBE,
+        &format!("_rf_lock_dir='{}'\n", lock_dir.display()),
+        1,
+    )
+}
 
 #[cfg(unix)]
-fn lock_worker_mutation_test() -> std::sync::MutexGuard<'static, ()> {
-    WORKER_MUTATION_LOCK_TEST_GUARD
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+fn test_mutation_lock(lock_dir: &std::path::Path) -> String {
+    with_test_lock_dir(super::super::remote::POSIX_MUTATION_LOCK_SH, lock_dir)
 }
 
 #[cfg(unix)]
@@ -375,16 +386,15 @@ fn worker_mutation_lock_blocks_retry_while_disconnected_worker_still_runs() {
     use std::process::Stdio;
     use std::time::Instant;
 
-    let _serial = lock_worker_mutation_test();
     let worker_home = tempfile::tempdir().unwrap();
+    let lock_sh = test_mutation_lock(worker_home.path());
     let started = worker_home.path().join("started");
     let completed = worker_home.path().join("completed");
 
     // Simulate worker #1 continuing its mutation on the remote host after the local SSH
     // connection timed out and released local change.lock.
     let worker1_script = format!(
-        "{}\nprintf started > '{}'\nsleep 0.6\nprintf completed > '{}'\n",
-        super::super::remote::POSIX_MUTATION_LOCK_SH,
+        "{lock_sh}\nprintf started > '{}'\nsleep 0.6\nprintf completed > '{}'\n",
         started.display(),
         completed.display(),
     );
@@ -411,7 +421,7 @@ fn worker_mutation_lock_blocks_retry_while_disconnected_worker_still_runs() {
     }
 
     // Retry #2 connects while worker #1 is still mutating the machine: must fail with exit 75.
-    let retry_script = format!("{}\necho RETRY_OK\n", super::super::remote::POSIX_MUTATION_LOCK_SH);
+    let retry_script = format!("{lock_sh}\necho RETRY_OK\n");
     let mut retry2 = std::process::Command::new("/bin/bash")
         .arg("-s")
         .env("HOME", worker_home.path())
@@ -466,16 +476,16 @@ fn worker_mutation_lock_is_not_retained_by_detached_service_helper() {
     use std::os::unix::fs::PermissionsExt;
     use std::process::Stdio;
 
-    let _serial = lock_worker_mutation_test();
     let inventory = example_inventory();
     let (host, runner) = studio(&inventory);
     let (commands, remote) = recording_remote();
     remote
         .restart(host, runner, RunnerRole::Declared, &Transient::NONE)
         .unwrap();
-    let restart_script = sent(&commands);
 
     let worker_home = tempfile::tempdir().unwrap();
+    let restart_script = with_test_lock_dir(&sent(&commands), worker_home.path());
+    let lock_sh = test_mutation_lock(worker_home.path());
     let runner_dir = worker_home.path().join("gh-runners/acme/runner-01");
     std::fs::create_dir_all(&runner_dir).unwrap();
     let helper_pid_file = worker_home.path().join("helper.pid");
@@ -527,7 +537,7 @@ exit 0
 
     // Even while the detached service helper is still alive, the next mutation must acquire
     // mutation.lock immediately instead of failing with exit 75.
-    let retry_script = format!("{}\necho RETRY_OK\n", super::super::remote::POSIX_MUTATION_LOCK_SH);
+    let retry_script = format!("{lock_sh}\necho RETRY_OK\n");
     let mut retry = std::process::Command::new("/bin/bash")
         .arg("-s")
         .env("HOME", worker_home.path())
@@ -565,8 +575,8 @@ fn locked_runner_timeout_disconnects_transport_while_worker_mutation_lock_blocks
 
     use super::super::process::{CommandRunner, LockedSubprocessRunner, NonZeroExit};
 
-    let _serial = lock_worker_mutation_test();
     let dir = tempfile::tempdir().unwrap();
+    let lock_sh = test_mutation_lock(dir.path());
     let worker_home = dir.path().join("worker-home");
     std::fs::create_dir_all(&worker_home).unwrap();
     let started = dir.path().join("worker.started");
@@ -631,8 +641,7 @@ exit($st & 127 ? 128 + ($st & 127) : $st >> 8);
 
     // 1. First change times out locally while the detached worker keeps mutating until released.
     let worker1_script = format!(
-        "{}\nprintf started > '{}'\ni=0\nwhile [ ! -f '{}' ] && [ \"$i\" -lt 200 ]; do\n  i=$((i + 1))\n  sleep 0.05\ndone\nprintf completed > '{}'\n",
-        super::super::remote::POSIX_MUTATION_LOCK_SH,
+        "{lock_sh}\nprintf started > '{}'\ni=0\nwhile [ ! -f '{}' ] && [ \"$i\" -lt 200 ]; do\n  i=$((i + 1))\n  sleep 0.05\ndone\nprintf completed > '{}'\n",
         started.display(),
         release.display(),
         completed.display(),
@@ -660,7 +669,7 @@ exit($st & 127 ? 128 + ($st & 127) : $st >> 8);
 
     // 2. Local change.lock is now free, so retry #2 starts a new LockedSubprocessRunner —
     //    but the surviving worker's mutation.lock blocks it with exit 75.
-    let retry_script = format!("{}\necho RETRY_OK\n", super::super::remote::POSIX_MUTATION_LOCK_SH);
+    let retry_script = format!("{lock_sh}\necho RETRY_OK\n");
     let lock2 = acquire_change_lock();
     let runner2 = LockedSubprocessRunner::new(Arc::clone(&lock2));
     let out2 = runner2
@@ -718,16 +727,16 @@ fn worker_mutation_lock_survives_sighup_and_stops_service_child_on_sigterm() {
     use std::process::Stdio;
     use std::time::Instant;
 
-    let _serial = lock_worker_mutation_test();
     let inventory = example_inventory();
     let (host, runner) = studio(&inventory);
     let (commands, remote) = recording_remote();
     remote
         .restart(host, runner, RunnerRole::Declared, &Transient::NONE)
         .unwrap();
-    let restart_script = sent(&commands);
 
     let worker_home = tempfile::tempdir().unwrap();
+    let restart_script = with_test_lock_dir(&sent(&commands), worker_home.path());
+    let lock_sh = test_mutation_lock(worker_home.path());
     let runner_dir = worker_home.path().join("gh-runners/acme/runner-01");
     std::fs::create_dir_all(&runner_dir).unwrap();
     let started = worker_home.path().join("svc.started");
@@ -786,7 +795,7 @@ exit 0
     assert!(hup.success());
     std::thread::sleep(Duration::from_millis(100));
 
-    let retry_script = format!("{}\necho RETRY_OK\n", super::super::remote::POSIX_MUTATION_LOCK_SH);
+    let retry_script = format!("{lock_sh}\necho RETRY_OK\n");
     let run_retry = || {
         let mut cmd = std::process::Command::new("/bin/bash")
             .arg("-s")
@@ -887,9 +896,11 @@ fn worker_mutation_lock_closes_launch_boundary_elevated_sudo_and_shared_lock_rac
     use std::process::Stdio;
     use std::time::Instant;
 
-    let _serial = lock_worker_mutation_test();
     let run_as_root_sh = include_str!("../../../scripts/run-as-root.sh");
     let dir = tempfile::tempdir().unwrap();
+    let lock_dir = dir.path().join("lock-dir");
+    std::fs::create_dir_all(&lock_dir).unwrap();
+    let lock_sh = test_mutation_lock(&lock_dir);
     let home_a = dir.path().join("home-a");
     let home_b = dir.path().join("home-b");
     let shared_parent = dir.path().join("shared-runners");
@@ -898,41 +909,41 @@ fn worker_mutation_lock_closes_launch_boundary_elevated_sudo_and_shared_lock_rac
     std::fs::create_dir_all(&home_b).unwrap();
     std::fs::create_dir_all(&shared_runner).unwrap();
 
-    // 1. TERM arriving at the Bash command boundary between launching the helper and
-    //    assigning `_rf_active_pid=$!` must still stop the helper before releasing mutation.lock.
-    let race_done = dir.path().join("race.done");
-    let race_script = format!(
-        "set -euo pipefail\nset -T\n{}\n_rf_fired=0\ntrap 'if [ \"$_rf_fired\" -eq 0 ] && [ \"$BASH_COMMAND\" = \"_rf_active_pid=\\$!\" ]; then _rf_fired=1; kill -TERM $$; fi' DEBUG\n_rf_run /bin/sh -c 'sleep 0.5; printf leaked > \"$RACE_DONE\"'\n",
-        super::super::remote::POSIX_MUTATION_LOCK_SH
-    );
-    let mut race_proc = std::process::Command::new("/bin/bash")
-        .arg("-s")
-        .env("HOME", &home_a)
-        .env("RACE_DONE", &race_done)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    race_proc
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(race_script.as_bytes())
-        .unwrap();
-    let race_out = race_proc.wait_with_output().unwrap();
-    assert!(
-        !race_out.status.success(),
-        "TERM at launch boundary must terminate worker"
-    );
-    std::thread::sleep(Duration::from_millis(600));
-    assert!(
-        !race_done.exists(),
-        "helper launched just before TERM must be stopped before worker releases mutation.lock"
-    );
+    // 1. TERM arriving at BOTH boundaries (`_rf_defer_sig=1` reset boundary AND
+    //    `_rf_active_pid=$!` PID-capture boundary) must preserve cancellation and prevent
+    //    the helper from completing after the worker releases mutation.lock.
+    for boundary in ["_rf_defer_sig=1", "_rf_active_pid=\\$!"] {
+        let race_done = dir.path().join(format!("race-{}.done", boundary.len()));
+        let race_script = format!(
+            "set -euo pipefail\nset -T\n{lock_sh}\n_rf_fired=0\ntrap 'if [ \"$_rf_fired\" -eq 0 ] && [ \"$BASH_COMMAND\" = \"{boundary}\" ]; then _rf_fired=1; kill -TERM $$; fi' DEBUG\n_rf_run /bin/sh -c 'sleep 0.5; printf leaked > \"$RACE_DONE\"'\n"
+        );
+        let mut race_proc = std::process::Command::new("/bin/bash")
+            .arg("-s")
+            .env("HOME", &home_a)
+            .env("RACE_DONE", &race_done)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        race_proc
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(race_script.as_bytes())
+            .unwrap();
+        let race_out = race_proc.wait_with_output().unwrap();
+        assert!(!race_out.status.success(), "TERM at {boundary} must terminate worker");
+        std::thread::sleep(Duration::from_millis(600));
+        assert!(
+            !race_done.exists(),
+            "helper at {boundary} must not finish after worker releases mutation.lock"
+        );
+    }
 
-    // 2. Elevated `run_as_root` (`sudo`) taking longer than 200ms to shut down after TERM
-    //    must keep `mutation.lock` held until `sudo` exits (never SIGKILL the sudo frontend).
+    // 2. Elevated `run_as_root` (`sudo`) taking longer than 200ms (and even ignoring TERM,
+    //    simulating EPERM on `kill -0` / `kill -TERM` when sudo directly execs as root)
+    //    must keep `mutation.lock` held until the elevated command exits.
     let fake_bin = dir.path().join("bin");
     std::fs::create_dir_all(&fake_bin).unwrap();
     let sudo_started = dir.path().join("sudo.started");
@@ -944,27 +955,35 @@ fn worker_mutation_lock_closes_launch_boundary_elevated_sudo_and_shared_lock_rac
 if [ "$1" = "-n" ] && [ "$2" = "true" ]; then
   exit 0
 fi
-trap 'sleep 0.5; printf done > "$SUDO_FINISHED"; exit 0' TERM
+if [ "$1" = "-n" ]; then
+  shift
+fi
+if [ "$1" = "/bin/sh" ]; then
+  chmod 0755 "$RO_LOCK_DIR"
+  "$@"
+  rc=$?
+  chmod 0555 "$RO_LOCK_DIR"
+  exit "$rc"
+fi
+trap '' TERM
 printf started > "$SUDO_STARTED"
-sleep 5 &
-wait $!
+sleep 0.5
+printf done > "$SUDO_FINISHED"
+exit 0
 "#,
     )
     .unwrap();
     std::fs::set_permissions(&fake_sudo, std::fs::Permissions::from_mode(0o755)).unwrap();
     let path_env = format!("{}:{}", fake_bin.display(), std::env::var("PATH").unwrap_or_default());
 
-    let sudo_script = format!(
-        "set -euo pipefail\n{}\n{}\nrun_as_root fake-op\n",
-        super::super::remote::POSIX_MUTATION_LOCK_SH,
-        run_as_root_sh
-    );
+    let sudo_script = format!("set -euo pipefail\n{run_as_root_sh}\n{lock_sh}\nrun_as_root fake-op\n");
     let mut sudo_worker = std::process::Command::new("/bin/bash")
         .arg("-s")
         .env("HOME", &home_a)
         .env("PATH", &path_env)
         .env("SUDO_STARTED", &sudo_started)
         .env("SUDO_FINISHED", &sudo_finished)
+        .env("RO_LOCK_DIR", &lock_dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -984,9 +1003,9 @@ wait $!
     let _ = std::process::Command::new("/bin/kill")
         .args(["-TERM", &sudo_worker.id().to_string()])
         .status();
-    // Wait 300ms (past the 200ms non-elevated grace period) while fake sudo is still shutting down.
+    // Wait 300ms (past the 200ms non-elevated grace period) while elevated sudo ignores TERM.
     std::thread::sleep(Duration::from_millis(300));
-    let retry_script = format!("{}\necho RETRY_OK\n", super::super::remote::POSIX_MUTATION_LOCK_SH);
+    let retry_script = format!("{lock_sh}\necho RETRY_OK\n");
     let mut retry_during_sudo = std::process::Command::new("/bin/bash")
         .arg("-s")
         .env("HOME", &home_a)
@@ -1006,30 +1025,37 @@ wait $!
     assert_eq!(
         retry_during_out.status.code(),
         Some(75),
-        "retry must stay blocked while elevated sudo shuts down (and across different XDG_STATE_HOME): stderr={}",
+        "retry must stay blocked while elevated sudo runs (and across different XDG_STATE_HOME): stderr={}",
         String::from_utf8_lossy(&retry_during_out.stderr)
     );
     let sudo_out = sudo_worker.wait_with_output().unwrap();
     assert!(!sudo_out.status.success());
     assert!(
         sudo_finished.exists(),
-        "elevated sudo must finish shutting down cleanly rather than being SIGKILLed early"
+        "elevated sudo must finish cleanly rather than being abandoned or SIGKILLed early"
     );
 
-    // 3. Different POSIX logins (HOME_A vs HOME_B), different XDG_STATE_HOME, and different
-    //    runner paths (absolute outside $HOME vs under $HOME) all share one machine-wide lock.
+    // 3. Read-only host lock dir (`0555`, like root-owned Linux `/run/lock`) bootstraps
+    //    `runner-fleet-mutation.lock` (0644) via `run_as_root`, and different POSIX logins /
+    //    `XDG_STATE_HOME` / runner paths all share that one lock read-only.
+    let ro_lock_dir = dir.path().join("ro-run-lock");
+    std::fs::create_dir_all(&ro_lock_dir).unwrap();
+    std::fs::set_permissions(&ro_lock_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let ro_lock_sh = test_mutation_lock(&ro_lock_dir);
+
     let shared_started = dir.path().join("shared.started");
     let shared_release = dir.path().join("shared.release");
     let shared_w1 = format!(
-        "set -euo pipefail\nRF_ROOT='{}'\n{}\nprintf started > '{}'\ni=0\nwhile [ ! -f '{}' ] && [ \"$i\" -lt 200 ]; do i=$((i + 1)); sleep 0.05; done\n",
+        "set -euo pipefail\nRF_ROOT='{}'\n{run_as_root_sh}\n{ro_lock_sh}\nprintf started > '{}'\ni=0\nwhile [ ! -f '{}' ] && [ \"$i\" -lt 200 ]; do i=$((i + 1)); sleep 0.05; done\n",
         shared_runner.display(),
-        super::super::remote::POSIX_MUTATION_LOCK_SH,
         shared_started.display(),
         shared_release.display(),
     );
     let mut w1 = std::process::Command::new("/bin/bash")
         .arg("-s")
         .env("HOME", &home_a)
+        .env("PATH", &path_env)
+        .env("RO_LOCK_DIR", &ro_lock_dir)
         .env("XDG_STATE_HOME", dir.path().join("xdg-a"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1047,10 +1073,7 @@ wait $!
         shared_runner.display().to_string(),
         home_b.join("gh-runners/acme/runner-02").display().to_string(),
     ] {
-        let shared_w2 = format!(
-            "set -euo pipefail\nRF_ROOT='{target}'\n{}\necho SHARED_OK\n",
-            super::super::remote::POSIX_MUTATION_LOCK_SH
-        );
+        let shared_w2 = format!("set -euo pipefail\nRF_ROOT='{target}'\n{ro_lock_sh}\necho SHARED_OK\n");
         let mut w2 = std::process::Command::new("/bin/bash")
             .arg("-s")
             .env("HOME", &home_b)
@@ -1065,12 +1088,18 @@ wait $!
         assert_eq!(
             w2_out.status.code(),
             Some(75),
-            "second POSIX session targeting {target} must share the machine-wide lock (exit 75): stderr={}",
+            "second POSIX session targeting {target} must share the host lock (exit 75): stderr={}",
             String::from_utf8_lossy(&w2_out.stderr)
         );
     }
     std::fs::write(&shared_release, "go").unwrap();
-    assert!(w1.wait_with_output().unwrap().status.success());
+    let w1_out = w1.wait_with_output().unwrap();
+    std::fs::set_permissions(&ro_lock_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(w1_out.status.success(), "{}", String::from_utf8_lossy(&w1_out.stderr));
+
+    // Production POSIX preamble prefers host-managed `/run/lock` and `/run` over `/tmp`.
+    assert!(super::super::remote::POSIX_MUTATION_LOCK_SH.contains("/run/lock"));
+    assert!(super::super::remote::POSIX_MUTATION_LOCK_SH.contains("/run"));
 
     // 4. Windows mutation lock uses machine-wide ProgramData / CommonApplicationData,
     //    never per-user LOCALAPPDATA or TEMP.

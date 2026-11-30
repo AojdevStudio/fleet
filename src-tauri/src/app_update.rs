@@ -631,6 +631,8 @@ case "${FAKE_DITTO_MODE:-copy}" in
     exit 42
     ;;
   hold-for-sigkill)
+    printf '%s' "$$" > "$DITTO_PID_FILE"
+    printf '%s' "$PPID" > "$DITTO_SUP_PID_FILE"
     printf 'started' > "$DITTO_STARTED"
     i=0
     while [ ! -f "$DITTO_RELEASE" ] && [ "$i" -lt 200 ]; do
@@ -788,6 +790,8 @@ exit "$rc"
         //    until `ditto` itself finishes, blocking concurrent retries into the same folder.
         let ditto_started = dir.path().join("ditto.started");
         let ditto_release = dir.path().join("ditto.release");
+        let ditto_pid_file = dir.path().join("ditto.pid");
+        let ditto_sup_pid_file = dir.path().join("ditto-sup.pid");
         let mut doomed = std::process::Command::new("/bin/sh")
             .arg(&repo_script)
             .env("HOME", &home)
@@ -796,6 +800,8 @@ exit "$rc"
             .env("FAKE_DITTO_MODE", "hold-for-sigkill")
             .env("DITTO_STARTED", &ditto_started)
             .env("DITTO_RELEASE", &ditto_release)
+            .env("DITTO_PID_FILE", &ditto_pid_file)
+            .env("DITTO_SUP_PID_FILE", &ditto_sup_pid_file)
             .env("PATH", &path_env)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -851,5 +857,65 @@ exit "$rc"
             locks_freed,
             "both locks must release once ditto exits after shell SIGKILL"
         );
+
+        // 5. SIGKILL to ONLY the step supervisor (`_run_step_perl`) while the installer shell
+        //    is still alive must clean up the surviving `ditto` process group BEFORE the shell
+        //    exits under `set -e` and releases both locks.
+        std::fs::remove_file(&ditto_started).expect("rm ditto.started");
+        std::fs::remove_file(&ditto_release).expect("rm ditto.release");
+        std::fs::remove_file(&ditto_pid_file).expect("rm ditto.pid");
+        std::fs::remove_file(&ditto_sup_pid_file).expect("rm ditto-sup.pid");
+        let mut sup_loss = std::process::Command::new("/bin/sh")
+            .arg(&repo_script)
+            .env("HOME", &home)
+            .env("INSTALL_DIR", &dest_dir)
+            .env("SKIP_BUILD", "1")
+            .env("FAKE_DITTO_MODE", "hold-for-sigkill")
+            .env("DITTO_STARTED", &ditto_started)
+            .env("DITTO_RELEASE", &ditto_release)
+            .env("DITTO_PID_FILE", &ditto_pid_file)
+            .env("DITTO_SUP_PID_FILE", &ditto_sup_pid_file)
+            .env("PATH", &path_env)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn install-app.sh for supervisor loss test");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !ditto_started.exists() {
+            assert!(std::time::Instant::now() < deadline, "second ditto never started");
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        let sup_pid = std::fs::read_to_string(&ditto_sup_pid_file)
+            .expect("sup pid")
+            .trim()
+            .to_string();
+        let d_pid = std::fs::read_to_string(&ditto_pid_file)
+            .expect("ditto pid")
+            .trim()
+            .to_string();
+        let _ = std::process::Command::new("/bin/kill")
+            .args(["-KILL", &sup_pid])
+            .status();
+        let sup_loss_status = sup_loss.wait().expect("wait installer after supervisor SIGKILL");
+        assert!(!sup_loss_status.success());
+
+        let ditto_still_alive = std::process::Command::new("/bin/kill")
+            .args(["-0", &d_pid])
+            .stderr(Stdio::null())
+            .status()
+            .expect("probe ditto")
+            .success();
+        if ditto_still_alive {
+            let _ = std::process::Command::new("/bin/kill").args(["-KILL", &d_pid]).status();
+        }
+        assert!(
+            !ditto_still_alive,
+            "installer shell must stop surviving ditto before releasing locks after supervisor death"
+        );
+        std::fs::File::open(&change_lock)
+            .expect("open change.lock")
+            .try_lock()
+            .expect("change.lock must be free after supervisor-loss cleanup");
     }
 }
