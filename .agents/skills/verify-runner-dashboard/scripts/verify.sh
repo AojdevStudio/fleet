@@ -50,6 +50,8 @@ ensure_root() {
   mkdir -m 0700 -- "$VRD_ROOT" 2>/dev/null || true
   [ -d "$VRD_ROOT" ] && [ ! -L "$VRD_ROOT" ] && [ -O "$VRD_ROOT" ] ||
     die "$VRD_ROOT must be a directory owned by $(id -un), not a symlink. Refusing to use it."
+  perl -e 'my $m = (stat($ARGV[0]))[2]; exit(defined($m) && (($m & 0022) == 0) ? 0 : 1)' "$VRD_ROOT" ||
+    die "$VRD_ROOT is group- or world-writable. Run chmod 0700 or choose a private VRD_ROOT."
   VRD_ROOT="$(CDPATH='' cd -- "$VRD_ROOT" && pwd -P)"
 }
 
@@ -134,6 +136,13 @@ descendants() {
   done
 }
 
+proc_alive() {
+  kill -0 "$1" 2>/dev/null || return 1
+  local st
+  st="$(ps -o stat= -p "$1" 2>/dev/null | tr -d '[:space:]')" || return 1
+  case "$st" in '' | Z*) return 1 ;; *) return 0 ;; esac
+}
+
 # Stops a process and its descendants. Prints the PIDs it signaled. Fails when one survives SIGKILL.
 stop_tree() {
   local pids p left=""
@@ -141,14 +150,14 @@ stop_tree() {
   for p in $pids; do kill "$p" 2>/dev/null || true; done
   for _ in $(seq 1 20); do
     left=""
-    for p in $pids; do if kill -0 "$p" 2>/dev/null; then left="$left $p"; fi; done
+    for p in $pids; do if proc_alive "$p"; then left="$left $p"; fi; done
     [ -z "$left" ] && break
     sleep 0.25
   done
   for p in $left; do kill -9 "$p" 2>/dev/null || true; done
   for _ in $(seq 1 8); do
     left=""
-    for p in $pids; do if kill -0 "$p" 2>/dev/null; then left="$left $p"; fi; done
+    for p in $pids; do if proc_alive "$p"; then left="$left $p"; fi; done
     [ -z "$left" ] && break
     sleep 0.25
   done
@@ -161,10 +170,11 @@ stop_tree() {
 # run's Vite command but its working folder could not be read.
 vite_owned() {
   local command cwd
+  proc_alive "$PID" || return 1
   command="$(ps -o command= -p "$PID" 2>/dev/null)" || return 1
   [[ "$command" == *"node_modules/vite/bin/vite.js --host 127.0.0.1 --port $PORT --strictPort" ]] || return 1
   if ! cwd="$(lsof -a -p "$PID" -d cwd -Fn 2>/dev/null)"; then
-    kill -0 "$PID" 2>/dev/null || return 1
+    proc_alive "$PID" || return 1
     return 2
   fi
   cwd="$(printf '%s\n' "$cwd" | sed -n 's/^n//p')"
@@ -318,12 +328,18 @@ cmd_browser() {
 cmd_capture() {
   load_state
   [ $# -eq 2 ] || die "usage: capture <feature-id> <label>"
-  local feature="$1" label="$2" out head requests url foreign part manifest
+  local feature="$1" label="$2" out head requests url foreign part manifest dirty_status capture_rev
   need_name feature "$feature"
   need_name label "$label"
   head="$(head_now)"
   [ "$head" = "$REV" ] ||
     die "HEAD moved from $REV to $head since launch, so this run's proof would name the wrong revision. Clean up this run and launch a new one."
+  dirty_status="$(git -C "$REPO" status --porcelain)"
+  if [ -n "$dirty_status" ]; then
+    capture_rev="${REV}-dirty"
+  else
+    capture_rev="$REV"
+  fi
   out="$(evidence_dir)/$feature"
   manifest="$(evidence_dir)/manifest.tsv"
   mkdir -p "$out"
@@ -346,15 +362,21 @@ cmd_capture() {
   [ -z "$foreign" ] ||
     die "the page contacted a host other than 127.0.0.1:$PORT ($(echo "$foreign" | tr '\n' ' '))"
   url="$(ab get url | tr -d '[:space:]')" || die "agent-browser could not read the page URL"
+  if [ -n "$dirty_status" ]; then
+    {
+      printf '# status\n%s\n# diff\n' "$dirty_status"
+      git -C "$REPO" diff HEAD --
+    } >"$STAGE/$label.dirty.txt"
+  fi
   mkdir -p "$STAGE/backup"
-  for part in png aria.txt main.txt hosts.txt; do
+  for part in png aria.txt main.txt hosts.txt dirty.txt; do
     if [ -e "$out/$label.$part" ]; then
       cp -p "$out/$label.$part" "$STAGE/backup/$label.$part" || die "could not back up $label.$part"
     fi
   done
   restore_capture_backup() {
     local b failed=0
-    for b in png aria.txt main.txt hosts.txt; do
+    for b in png aria.txt main.txt hosts.txt dirty.txt; do
       if [ -e "$STAGE/backup/$label.$b" ]; then
         mv -f "$STAGE/backup/$label.$b" "$out/$label.$b" 2>/dev/null || failed=1
       else
@@ -372,7 +394,18 @@ cmd_capture() {
       die "could not move $label.$part into $out"
     fi
   done
-  if ! printf '%s\t%s\t%s\t%s\t%s\n' "$(date -u +%FT%TZ)" "$feature" "$label" "$url" "$REV" >>"$manifest"; then
+  if [ -e "$STAGE/$label.dirty.txt" ]; then
+    if ! mv -f "$STAGE/$label.dirty.txt" "$out/$label.dirty.txt"; then
+      restore_capture_backup
+      die "could not move $label.dirty.txt into $out"
+    fi
+  elif [ -e "$out/$label.dirty.txt" ]; then
+    if ! rm -f "$out/$label.dirty.txt"; then
+      restore_capture_backup
+      die "could not remove stale $label.dirty.txt from $out"
+    fi
+  fi
+  if ! printf '%s\t%s\t%s\t%s\t%s\n' "$(date -u +%FT%TZ)" "$feature" "$label" "$url" "$capture_rev" >>"$manifest"; then
     restore_capture_backup
     die "could not append manifest $manifest"
   fi
@@ -384,7 +417,7 @@ cmd_cleanup() {
   local pids="" holders sessions p owned=0
   ab close >/dev/null 2>&1 || true
 
-  if kill -0 "$PID" 2>/dev/null; then
+  if proc_alive "$PID"; then
     vite_owned || owned=$?
     case "$owned" in
       0) pids="$(stop_tree "$PID")" || die "processes $pids did not stop. Run state kept at $(run_dir)" ;;

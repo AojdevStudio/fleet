@@ -57,6 +57,18 @@ Pass that `VRD_RUN` to every later command, because each shell call starts fresh
 `VRD_RUN=<id> $V doctor`. `launch` always makes a new ID and ignores any `VRD_RUN` already
 set. Runs are independent, so two agents can drive two runs at once.
 
+In environments where each tool call runs in an isolated process lifetime and background processes
+exit when the call ends, run launch, doctor, drive, capture and cleanup inside one shell invocation:
+
+```sh
+V=.agents/skills/verify-runner-dashboard/scripts/verify.sh
+VRD_RUN="$("$V" launch | awk -F= '/^VRD_RUN=/{print $2}')"
+export VRD_RUN
+trap '"$V" cleanup' EXIT
+"$V" doctor
+"$V" capture fleet-overview overview
+```
+
 Two launches never share a port. A launch reserves a port with a link at
 `$VRD_ROOT/ports/<port>` that names its run, so a second launch skips it. When another process
 takes the port first, Vite exits and the launch moves to the next port. A reservation whose run
@@ -72,8 +84,8 @@ written after Vite starts, launch stops that Vite and frees its port itself, bec
 Run state lives in `$VRD_ROOT/runs/<id>/` (`run.env`, `vite.log`). `run.env` holds plain
 `KEY=VALUE` lines that the script parses as data and never runs. `VRD_ROOT` defaults to
 `$TMPDIR/verify-runner-dashboard-<uid>` (`/tmp/verify-runner-dashboard-<uid>` when `TMPDIR` is
-unset), made with mode 0700. Every command refuses a `VRD_ROOT` that is a symlink or that
-another user owns. Set `VRD_ROOT` to keep runs and evidence on a scratch disk of your choice,
+unset), made with mode 0700. Every command refuses a `VRD_ROOT` that is a symlink, group- or
+world-writable, or owned by another user. Set `VRD_ROOT` to keep runs and evidence on a scratch disk of your choice,
 and pass the same value to every command of a run.
 
 **A Rust change to the views:** the preview shows the committed fixture, not live derivation.
@@ -137,6 +149,9 @@ It writes into `$VRD_ROOT/evidence/<run id>/<feature-id>/`:
 - `<label>.aria.txt`: compact accessibility tree.
 - `<label>.main.txt`: visible text of the detail pane.
 - `<label>.hosts.txt`: every origin the page requested.
+- `<label>.dirty.txt` (only when the checkout has uncommitted changes): `git status --short` and
+  `git diff HEAD --`, paired with `<sha>-dirty` in `manifest.tsv` so uncommitted UI edits are
+  never attributed to a clean commit SHA. Commit first for clean PR proof.
 
 Then it appends the time, feature, label, URL and revision to `evidence/<run id>/manifest.tsv`.
 Feature ids and labels use only letters, digits, `.`, `_` and `-`. The four files are written
