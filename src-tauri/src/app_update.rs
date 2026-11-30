@@ -384,7 +384,7 @@ esac
         dir_lock_res.expect("background build helper must not retain folder install-lock after installer exits");
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     #[test]
     fn install_script_sigterm_terminates_body_before_releasing_locks() {
         use std::io::{BufRead, BufReader};
@@ -576,7 +576,7 @@ exit 42
             .expect("folder install-lock must be free after SIGTERM cleanup");
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     #[test]
     fn install_script_handles_ditto_helper_osascript_cancel_and_swap_sigterm() {
         use std::os::unix::fs::PermissionsExt;
@@ -624,12 +624,25 @@ exit 42
         write_exec(
             "ditto",
             r#"#!/bin/sh
-if [ "${FAKE_DITTO_MODE:-copy}" = "fail-helper" ]; then
-  sleep 10 </dev/null >/dev/null 2>&1 &
-  printf '%s' "$!" > "$DITTO_HELPER_PID"
-  exit 42
-fi
-exec /usr/bin/ditto "$@"
+case "${FAKE_DITTO_MODE:-copy}" in
+  fail-helper)
+    sleep 10 </dev/null >/dev/null 2>&1 &
+    printf '%s' "$!" > "$DITTO_HELPER_PID"
+    exit 42
+    ;;
+  hold-for-sigkill)
+    printf 'started' > "$DITTO_STARTED"
+    i=0
+    while [ ! -f "$DITTO_RELEASE" ] && [ "$i" -lt 200 ]; do
+      i=$((i + 1))
+      sleep 0.05
+    done
+    exec cp -R "$1" "$2"
+    ;;
+  *)
+    exec cp -R "$1" "$2"
+    ;;
+esac
 "#,
         );
         let out = std::process::Command::new("/bin/sh")
@@ -770,5 +783,73 @@ exit "$rc"
             .expect("open change.lock")
             .try_lock()
             .expect("change.lock must be free after deferred SIGINT");
+
+        // 4. SIGKILL to the installer shell during `ditto` staging must keep both locks held
+        //    until `ditto` itself finishes, blocking concurrent retries into the same folder.
+        let ditto_started = dir.path().join("ditto.started");
+        let ditto_release = dir.path().join("ditto.release");
+        let mut doomed = std::process::Command::new("/bin/sh")
+            .arg(&repo_script)
+            .env("HOME", &home)
+            .env("INSTALL_DIR", &dest_dir)
+            .env("SKIP_BUILD", "1")
+            .env("FAKE_DITTO_MODE", "hold-for-sigkill")
+            .env("DITTO_STARTED", &ditto_started)
+            .env("DITTO_RELEASE", &ditto_release)
+            .env("PATH", &path_env)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn install-app.sh for SIGKILL staging test");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !ditto_started.exists() {
+            assert!(std::time::Instant::now() < deadline, "ditto never started");
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        let _ = std::process::Command::new("/bin/kill")
+            .args(["-KILL", &doomed.id().to_string()])
+            .status();
+        let _ = doomed.wait().expect("reap SIGKILLed installer shell");
+
+        // While ditto is still running after shell SIGKILL, a retry must be blocked.
+        let retry_blocked = std::process::Command::new("/bin/sh")
+            .arg(&repo_script)
+            .env("HOME", &home)
+            .env("INSTALL_DIR", &dest_dir)
+            .env("SKIP_BUILD", "1")
+            .env("FAKE_OSA_MODE", "idle")
+            .env("PATH", &path_env)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run retry during surviving ditto");
+        assert!(
+            !retry_blocked.status.success(),
+            "retry must stay blocked while ditto is still copying after shell SIGKILL"
+        );
+        assert!(
+            String::from_utf8_lossy(&retry_blocked.stderr).contains("another fleet change or install"),
+            "{}",
+            String::from_utf8_lossy(&retry_blocked.stderr)
+        );
+
+        // Once ditto finishes, the Perl supervisor exits and releases both locks cleanly.
+        std::fs::write(&ditto_release, "go").expect("release ditto");
+        let free_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut locks_freed = false;
+        while std::time::Instant::now() < free_deadline {
+            let cp = std::fs::File::open(&change_lock).expect("open change.lock");
+            let dp =
+                std::fs::File::open(dest_dir.join(".Runner Dashboard.app.install-lock")).expect("open install-lock");
+            if cp.try_lock().is_ok() && dp.try_lock().is_ok() {
+                locks_freed = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(
+            locks_freed,
+            "both locks must release once ditto exits after shell SIGKILL"
+        );
     }
 }

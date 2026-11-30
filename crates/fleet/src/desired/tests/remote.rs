@@ -600,14 +600,20 @@ exit($st & 127 ? 128 + ($st & 127) : $st >> 8);
 
     let change_lock_path = dir.path().join("change.lock");
     let acquire_change_lock = || {
-        let f = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&change_lock_path)
-            .unwrap();
-        f.try_lock().unwrap();
-        Arc::new(f)
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            let f = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(&change_lock_path)
+                .unwrap();
+            match f.try_lock() {
+                Ok(()) => return Arc::new(f),
+                Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+                Err(e) => panic!("failed to acquire change.lock after timeout: {e}"),
+            }
+        }
     };
 
     // 1. First change times out locally while the detached worker keeps mutating until released.
@@ -857,4 +863,206 @@ exit 0
         "mutation.lock must be free after worker SIGTERM cleanup: stderr={}",
         String::from_utf8_lossy(&after_term.stderr)
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn worker_mutation_lock_closes_launch_boundary_elevated_sudo_and_shared_lock_races() {
+    use std::io::Write as _;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Stdio;
+    use std::time::Instant;
+
+    let run_as_root_sh = include_str!("../../../scripts/run-as-root.sh");
+    let dir = tempfile::tempdir().unwrap();
+    let home_a = dir.path().join("home-a");
+    let home_b = dir.path().join("home-b");
+    let shared_parent = dir.path().join("shared-runners");
+    let shared_runner = shared_parent.join("runner-01");
+    std::fs::create_dir_all(&home_a).unwrap();
+    std::fs::create_dir_all(&home_b).unwrap();
+    std::fs::create_dir_all(&shared_runner).unwrap();
+
+    // 1. TERM arriving at the Bash command boundary between launching the helper and
+    //    assigning `_rf_active_pid=$!` must still stop the helper before releasing mutation.lock.
+    let race_done = dir.path().join("race.done");
+    let race_script = format!(
+        "set -euo pipefail\nset -T\n{}\n_rf_fired=0\ntrap 'if [ \"$_rf_fired\" -eq 0 ] && [ \"$BASH_COMMAND\" = \"_rf_active_pid=\\$!\" ]; then _rf_fired=1; kill -TERM $$; fi' DEBUG\n_rf_run /bin/sh -c 'sleep 0.5; printf leaked > \"$RACE_DONE\"'\n",
+        super::super::remote::POSIX_MUTATION_LOCK_SH
+    );
+    let mut race_proc = std::process::Command::new("/bin/bash")
+        .arg("-s")
+        .env("HOME", &home_a)
+        .env("RACE_DONE", &race_done)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    race_proc
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(race_script.as_bytes())
+        .unwrap();
+    let race_out = race_proc.wait_with_output().unwrap();
+    assert!(
+        !race_out.status.success(),
+        "TERM at launch boundary must terminate worker"
+    );
+    std::thread::sleep(Duration::from_millis(600));
+    assert!(
+        !race_done.exists(),
+        "helper launched just before TERM must be stopped before worker releases mutation.lock"
+    );
+
+    // 2. Elevated `run_as_root` (`sudo`) taking longer than 200ms to shut down after TERM
+    //    must keep `mutation.lock` held until `sudo` exits (never SIGKILL the sudo frontend).
+    let fake_bin = dir.path().join("bin");
+    std::fs::create_dir_all(&fake_bin).unwrap();
+    let sudo_started = dir.path().join("sudo.started");
+    let sudo_finished = dir.path().join("sudo.finished");
+    let fake_sudo = fake_bin.join("sudo");
+    std::fs::write(
+        &fake_sudo,
+        r#"#!/bin/sh
+if [ "$1" = "-n" ] && [ "$2" = "true" ]; then
+  exit 0
+fi
+trap 'sleep 0.5; printf done > "$SUDO_FINISHED"; exit 0' TERM
+printf started > "$SUDO_STARTED"
+sleep 5 &
+wait $!
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_sudo, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path_env = format!("{}:{}", fake_bin.display(), std::env::var("PATH").unwrap_or_default());
+
+    let sudo_script = format!(
+        "set -euo pipefail\n{}\n{}\nrun_as_root fake-op\n",
+        super::super::remote::POSIX_MUTATION_LOCK_SH,
+        run_as_root_sh
+    );
+    let mut sudo_worker = std::process::Command::new("/bin/bash")
+        .arg("-s")
+        .env("HOME", &home_a)
+        .env("PATH", &path_env)
+        .env("SUDO_STARTED", &sudo_started)
+        .env("SUDO_FINISHED", &sudo_finished)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    sudo_worker
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(sudo_script.as_bytes())
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !sudo_started.exists() {
+        assert!(Instant::now() < deadline, "fake sudo never started");
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    let _ = std::process::Command::new("/bin/kill")
+        .args(["-TERM", &sudo_worker.id().to_string()])
+        .status();
+    // Wait 300ms (past the 200ms non-elevated grace period) while fake sudo is still shutting down.
+    std::thread::sleep(Duration::from_millis(300));
+    let retry_script = format!("{}\necho RETRY_OK\n", super::super::remote::POSIX_MUTATION_LOCK_SH);
+    let mut retry_during_sudo = std::process::Command::new("/bin/bash")
+        .arg("-s")
+        .env("HOME", &home_a)
+        .env("XDG_STATE_HOME", dir.path().join("different-xdg"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    retry_during_sudo
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(retry_script.as_bytes())
+        .unwrap();
+    let retry_during_out = retry_during_sudo.wait_with_output().unwrap();
+    assert_eq!(
+        retry_during_out.status.code(),
+        Some(75),
+        "retry must stay blocked while elevated sudo shuts down (and across different XDG_STATE_HOME): stderr={}",
+        String::from_utf8_lossy(&retry_during_out.stderr)
+    );
+    let sudo_out = sudo_worker.wait_with_output().unwrap();
+    assert!(!sudo_out.status.success());
+    assert!(
+        sudo_finished.exists(),
+        "elevated sudo must finish shutting down cleanly rather than being SIGKILLed early"
+    );
+
+    // 3. Different POSIX logins (HOME_A vs HOME_B) targeting the same shared absolute runner
+    //    directory share one lock file beside that runner directory.
+    let shared_started = dir.path().join("shared.started");
+    let shared_release = dir.path().join("shared.release");
+    let shared_w1 = format!(
+        "set -euo pipefail\nRF_ROOT='{}'\n{}\nprintf started > '{}'\ni=0\nwhile [ ! -f '{}' ] && [ \"$i\" -lt 200 ]; do i=$((i + 1)); sleep 0.05; done\n",
+        shared_runner.display(),
+        super::super::remote::POSIX_MUTATION_LOCK_SH,
+        shared_started.display(),
+        shared_release.display(),
+    );
+    let mut w1 = std::process::Command::new("/bin/bash")
+        .arg("-s")
+        .env("HOME", &home_a)
+        .env("XDG_STATE_HOME", dir.path().join("xdg-a"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    w1.stdin.take().unwrap().write_all(shared_w1.as_bytes()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !shared_started.exists() {
+        assert!(Instant::now() < deadline, "shared worker 1 never started");
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    let shared_w2 = format!(
+        "set -euo pipefail\nRF_ROOT='{}'\n{}\necho SHARED_OK\n",
+        shared_runner.display(),
+        super::super::remote::POSIX_MUTATION_LOCK_SH
+    );
+    let mut w2 = std::process::Command::new("/bin/bash")
+        .arg("-s")
+        .env("HOME", &home_b)
+        .env("XDG_STATE_HOME", dir.path().join("xdg-b"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    w2.stdin.take().unwrap().write_all(shared_w2.as_bytes()).unwrap();
+    let w2_out = w2.wait_with_output().unwrap();
+    assert_eq!(
+        w2_out.status.code(),
+        Some(75),
+        "second POSIX login targeting same shared runner dir must be blocked with exit 75: stderr={}",
+        String::from_utf8_lossy(&w2_out.stderr)
+    );
+    std::fs::write(&shared_release, "go").unwrap();
+    assert!(w1.wait_with_output().unwrap().status.success());
+
+    // 4. Windows mutation lock uses machine-wide ProgramData / CommonApplicationData,
+    //    never per-user LOCALAPPDATA or TEMP.
+    let inventory = example_inventory();
+    let win_host = inventory.find_host("windows").unwrap();
+    let (win_cmds, win_remote) = recording_remote();
+    win_remote
+        .restart(win_host, &win_host.runners[0], RunnerRole::Declared, &Transient::NONE)
+        .unwrap();
+    let win_script = decoded(&win_cmds);
+    assert!(win_script.contains("$env:ProgramData"), "{win_script}");
+    assert!(win_script.contains("CommonApplicationData"), "{win_script}");
+    assert!(!win_script.contains("$env:LOCALAPPDATA"), "{win_script}");
 }

@@ -17,10 +17,37 @@ const RUN_AS_ROOT_SH: &str = include_str!("../../../scripts/run-as-root.sh");
 /// Serializes runner mutations on a POSIX worker even if an earlier SSH session dropped
 /// or timed out locally while the remote command kept running.
 pub(crate) const POSIX_MUTATION_LOCK_SH: &str = r#"# Serialize runner mutations on this worker even after an SSH disconnect or local timeout.
-_rf_lock_dir="${XDG_STATE_HOME:-$HOME/.local/state}/runner-fleet"
-mkdir -p "$_rf_lock_dir" || exit 1
-_rf_lock="$_rf_lock_dir/mutation.lock"
-[ -e "$_rf_lock" ] || : >"$_rf_lock" || exit 1
+# Never derive the lock path from XDG_STATE_HOME so sessions with different state dirs share
+# one lock. For an absolute runner path outside $HOME (shared across SSH logins), anchor the
+# lock beside that runner directory; otherwise use canonical $HOME/.local/state/runner-fleet.
+_rf_target="${RF_ROOT:-${root:-}}"
+_rf_lock=""
+case "$_rf_target" in
+  "$HOME"/*|"")
+    _rf_lock_dir="$HOME/.local/state/runner-fleet"
+    mkdir -p "$_rf_lock_dir" || exit 1
+    _rf_lock="$_rf_lock_dir/mutation.lock"
+    ;;
+  /*)
+    _rf_parent="$(dirname "$_rf_target")"
+    if [ -d "$_rf_parent" ] && { [ -e "$_rf_parent/.runner-fleet-mutation.lock" ] || [ -w "$_rf_parent" ]; }; then
+      _rf_lock="$_rf_parent/.runner-fleet-mutation.lock"
+    else
+      _rf_lock_dir="$HOME/.local/state/runner-fleet"
+      mkdir -p "$_rf_lock_dir" || exit 1
+      _rf_lock="$_rf_lock_dir/mutation.lock"
+    fi
+    ;;
+  *)
+    _rf_lock_dir="$HOME/.local/state/runner-fleet"
+    mkdir -p "$_rf_lock_dir" || exit 1
+    _rf_lock="$_rf_lock_dir/mutation.lock"
+    ;;
+esac
+if [ ! -e "$_rf_lock" ]; then
+  : >"$_rf_lock" || exit 1
+  chmod a+r "$_rf_lock" 2>/dev/null || true
+fi
 exec 9<"$_rf_lock" || exit 1
 if command -v flock >/dev/null 2>&1; then
   flock -n 9 || { echo "Another runner change is still running on this machine. Wait for it to finish and try again." >&2; exit 75; }
@@ -33,11 +60,18 @@ else
   exit 1
 fi
 # Keep mutation.lock held across an SSH hangup (SIGHUP) until the foreground mutation
-# finishes, and stop the foreground child group before releasing the lock on TERM/INT.
+# finishes, defer TERM/INT across child launch + PID capture, and stop the foreground
+# child group (or wait out elevated sudo commands) before releasing fd 9.
 _rf_active_pid=""
 _rf_cleanup_file=""
+_rf_defer_sig=0
+_rf_pending_sig=""
 _rf_on_signal() {
   local sig="$1"
+  if [ "$_rf_defer_sig" -eq 1 ]; then
+    _rf_pending_sig="$sig"
+    return 0
+  fi
   trap '' TERM INT
   if [ -n "$_rf_active_pid" ]; then
     kill -TERM -- "-$_rf_active_pid" 2>/dev/null || kill -TERM "$_rf_active_pid" 2>/dev/null || true
@@ -54,24 +88,75 @@ trap '' HUP
 trap '_rf_on_signal TERM' TERM
 trap '_rf_on_signal INT' INT
 _rf_run() {
+  _rf_defer_sig=1
+  _rf_pending_sig=""
   set -m
   ( exec 9<&-; exec "$@" ) &
   _rf_active_pid=$!
   set +m
+  _rf_defer_sig=0
+  if [ -n "$_rf_pending_sig" ]; then
+    local sig="$_rf_pending_sig"
+    _rf_pending_sig=""
+    _rf_on_signal "$sig"
+  fi
   local rc=0
   wait "$_rf_active_pid" || rc=$?
   _rf_active_pid=""
   return "$rc"
 }
+# For sudo/elevated commands, never SIGKILL the unprivileged sudo frontend (which cannot
+# relay KILL to a root child). Forward TERM once and keep mutation.lock held until sudo
+# finishes reaping the elevated command.
+_rf_run_elevated() {
+  _rf_defer_sig=1
+  _rf_pending_sig=""
+  local _rf_term_sent=0
+  set -m
+  ( exec 9<&-; exec "$@" ) &
+  _rf_active_pid=$!
+  set +m
+  if [ -n "$_rf_pending_sig" ]; then
+    _rf_term_sent=1
+    kill -TERM "$_rf_active_pid" 2>/dev/null || true
+  fi
+  local rc=0
+  while true; do
+    wait "$_rf_active_pid" && { rc=0; break; } || rc=$?
+    if [ -n "$_rf_pending_sig" ] && kill -0 "$_rf_active_pid" 2>/dev/null; then
+      if [ "$_rf_term_sent" -eq 0 ]; then
+        _rf_term_sent=1
+        kill -TERM "$_rf_active_pid" 2>/dev/null || true
+      fi
+      continue
+    fi
+    break
+  done
+  _rf_active_pid=""
+  _rf_defer_sig=0
+  if [ -n "$_rf_pending_sig" ]; then
+    local sig="$_rf_pending_sig"
+    _rf_pending_sig=""
+    _rf_on_signal "$sig"
+  fi
+  return "$rc"
+}
 "#;
 
-/// Serializes runner mutations on a Windows worker even if an earlier SSH session dropped.
-const WINDOWS_MUTATION_LOCK_PS1: &str = r#"$_rfLockBase = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { $env:TEMP }
+/// Serializes runner mutations on a Windows worker across all authorized SSH logins
+/// using the machine-wide ProgramData directory rather than per-user LOCALAPPDATA.
+const WINDOWS_MUTATION_LOCK_PS1: &str = r#"$_rfLockBase = if ($env:ProgramData) { $env:ProgramData } else { [System.Environment]::GetFolderPath('CommonApplicationData') }
 $_rfLockDir = Join-Path $_rfLockBase 'runner-fleet'
-New-Item -ItemType Directory -Force -Path $_rfLockDir | Out-Null
+if (-not (Test-Path -LiteralPath $_rfLockDir)) {
+  New-Item -ItemType Directory -Force -Path $_rfLockDir | Out-Null
+}
 $_rfLockPath = Join-Path $_rfLockDir 'mutation.lock'
 try {
-  $_rfLock = [System.IO.File]::Open($_rfLockPath, [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+  try {
+    $_rfLock = [System.IO.File]::Open($_rfLockPath, [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+  } catch [System.UnauthorizedAccessException] {
+    $_rfLock = [System.IO.File]::Open($_rfLockPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::None)
+  }
 } catch [System.IO.IOException] {
   throw 'Another runner change is still running on this machine. Wait for it to finish and try again.'
 }
@@ -218,7 +303,7 @@ run_as_root systemctl restart {unit}\n"
         String::new()
     };
     format!(
-        "set -euo pipefail\n{POSIX_MUTATION_LOCK_SH}root={root}\n{sudo}\n\
+        "set -euo pipefail\nroot={root}\n{POSIX_MUTATION_LOCK_SH}{sudo}\n\
 test -x \"$root/svc.sh\" || {{ echo \"missing svc.sh at $root\" >&2; exit 1; }}\n\
 cd \"$root\"\n\
 if [ -f /etc/NIXOS ]; then\n\

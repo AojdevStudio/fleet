@@ -105,6 +105,7 @@ fi
 
 active_pgid=""
 in_swap=0
+defer_sig=0
 deferred_sig=""
 run_marker=$(mktemp "${TMPDIR:-/tmp}/runner-dashboard-install.marker.XXXXXX")
 cap_file=$(mktemp "${TMPDIR:-/tmp}/runner-dashboard-install.out.XXXXXX")
@@ -173,8 +174,6 @@ stop_active_children() {
     if ($pgid ne "" || %tracked) {
       my $grace_end = time() + 0.2;
       while (time() < $grace_end) {
-        my $extra = $discover->();
-        $tracked{$_} = 1 for keys %$extra;
         my $any_alive = grep { ($pgid eq "" || $_ != $pgid) && kill(0, $_) } keys %tracked;
         last if !$any_alive && $pgid eq "";
         sleep(0.02);
@@ -192,14 +191,16 @@ stop_active_children() {
     # parent shell reaps right after this helper returns) has exited.
     my $wait_end = time() + 2.0;
     while (time() < $wait_end) {
-      my $more = $discover->();
-      for my $p (keys %$more) {
-        next if $pgid ne "" && $p == $pgid;
-        $tracked{$p} = 1;
-        kill("KILL", $p);
-      }
       my @still_alive = grep { ($pgid eq "" || $_ != $pgid) && kill(0, $_) } keys %tracked;
-      last unless @still_alive;
+      if (!@still_alive) {
+        my $more = $discover->();
+        my @new_alive = grep { ($pgid eq "" || $_ != $pgid) && kill(0, $_) } keys %$more;
+        last unless @new_alive;
+        for my $p (@new_alive) {
+          $tracked{$p} = 1;
+          kill("KILL", $p);
+        }
+      }
       sleep(0.02);
     }
   ' "$$" "$active_pgid" "$run_marker" "$run_token" 2>/dev/null || true
@@ -213,7 +214,7 @@ stop_active_children() {
 
 cleanup_on_signal() {
   sig="$1"
-  if [ "$in_swap" -eq 1 ]; then
+  if [ "$in_swap" -eq 1 ] || [ "$defer_sig" -eq 1 ]; then
     deferred_sig="$sig"
     return 0
   fi
@@ -227,13 +228,53 @@ trap 'cleanup_on_signal TERM' TERM
 trap 'cleanup_on_signal INT' INT
 trap 'cleanup_on_signal HUP' HUP
 
-# Run a command in its own process group with both lock descriptors closed, stdin
-# and fd 7 open on the empty per-run marker file (EOF like /dev/null, but survives
-# close_fds=True on fd 0), and a per-run env token so cancellation stops descendants
-# even across setsid() + close_fds=True.
+# Run a foreground command inside a Perl supervisor that keeps fd 8 (change.lock)
+# and fd 9 (.install-lock) open with FD_CLOEXEC set before fork/exec:
+# - If this shell is killed with SIGKILL mid-step (e.g. during ditto), the supervisor
+#   still holds both locks until the foreground command exits.
+# - Neither the command nor any detached background helper inherits fd 8 or fd 9, so
+#   locks are released immediately once the foreground command exits.
+# - Stdin and fd 7 open the empty per-run marker file (EOF like /dev/null, survives
+#   close_fds=True on fd 0) and _RUNNER_DASHBOARD_INSTALL_RUN tags the env so trapped
+#   signals stop descendants even across setsid() + close_fds=True.
+_run_step_perl='
+  use strict;
+  use warnings;
+  no warnings "exec";
+  use Errno;
+  use Fcntl qw(F_SETFD FD_CLOEXEC);
+  setpgrp(0, 0);
+  open(my $f8, "<&=", 8) or die "fd 8: $!\n";
+  fcntl($f8, F_SETFD, FD_CLOEXEC) or die "cloexec 8: $!\n";
+  open(my $f9, "<&=", 9) or die "fd 9: $!\n";
+  fcntl($f9, F_SETFD, FD_CLOEXEC) or die "cloexec 9: $!\n";
+  my $pid;
+  $SIG{TERM} = $SIG{INT} = $SIG{HUP} = sub { kill("TERM", $pid) if $pid; };
+  $pid = fork();
+  die "fork: $!\n" unless defined $pid;
+  if ($pid == 0) {
+    $SIG{TERM} = $SIG{INT} = $SIG{HUP} = "DEFAULT";
+    exec(@ARGV) or die "exec $ARGV[0]: $!\n";
+  }
+  while (1) {
+    my $r = waitpid($pid, 0);
+    last if $r >= 0 || !$!{EINTR};
+  }
+  my $st = $?;
+  exit($st & 127 ? 128 + ($st & 127) : $st >> 8);
+'
+
 run_unlocked() {
-  ( exec <"$run_marker" 7<"$run_marker" 8<&- 9<&-; _RUNNER_DASHBOARD_INSTALL_RUN="$run_token" exec perl -e 'use strict; use warnings; no warnings "exec"; setpgrp(0, 0); exec @ARGV or die "exec $ARGV[0]: $!\n"' -- "$@" ) &
+  defer_sig=1
+  deferred_sig=""
+  ( exec <"$run_marker" 7<"$run_marker"; _RUNNER_DASHBOARD_INSTALL_RUN="$run_token" exec perl -e "$_run_step_perl" -- "$@" ) &
   active_pgid=$!
+  defer_sig=0
+  if [ -n "$deferred_sig" ]; then
+    sig="$deferred_sig"
+    deferred_sig=""
+    cleanup_on_signal "$sig"
+  fi
   rc=0
   wait "$active_pgid" || rc=$?
   active_pgid=""
@@ -246,8 +287,16 @@ run_unlocked_capture() {
   out_var="$1"
   shift
   : >"$cap_file"
-  ( exec <"$run_marker" >"$cap_file" 7<"$run_marker" 8<&- 9<&-; _RUNNER_DASHBOARD_INSTALL_RUN="$run_token" exec perl -e 'use strict; use warnings; no warnings "exec"; setpgrp(0, 0); exec @ARGV or die "exec $ARGV[0]: $!\n"' -- "$@" ) &
+  defer_sig=1
+  deferred_sig=""
+  ( exec <"$run_marker" >"$cap_file" 7<"$run_marker"; _RUNNER_DASHBOARD_INSTALL_RUN="$run_token" exec perl -e "$_run_step_perl" -- "$@" ) &
   active_pgid=$!
+  defer_sig=0
+  if [ -n "$deferred_sig" ]; then
+    sig="$deferred_sig"
+    deferred_sig=""
+    cleanup_on_signal "$sig"
+  fi
   rc=0
   wait "$active_pgid" || rc=$?
   active_pgid=""
