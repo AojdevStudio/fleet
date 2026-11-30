@@ -12,7 +12,7 @@ Checks the TLA+ model of Runner Dashboard's `change.lock` and per-folder `.Runne
 
 ## Coverage record
 
-**Synced commit:** `f6e93843109d492a35e1a52c4372d8c142d08b9d`
+**Synced commit:** `f371300074411015179e41d51d5db9eea75f41d0`
 
 Check whether your change touches any of these files or symbols:
 
@@ -21,19 +21,21 @@ Check whether your change touches any of these files or symbols:
 | `crates/fleet/src/engine_desired.rs` | `ChangeLock`, `ChangeLock::path`, `ChangeLock::share`, `Engine::desired_execute`, `Engine::hold_changes_for_update`, `Engine::take_change_lock`, `Engine::take_review`, `Engine::spawn_change` | Acquiring `change.lock` (`flock` non-blocking) and cloning a shared handle before `take_review`, holding across `recheck().await` and `spawn_change`'s `run_blocking`, passing the shared lock to boundaries, dropping `lock` before updating `store.operation`, and releasing on error. |
 | `crates/fleet/src/desired/mod.rs` | `real_boundaries_with_lock` | Wiring `LockedSubprocessRunner` into mutating fleet-change boundaries while read-only paths use `SubprocessRunner`. |
 | `crates/fleet/src/desired/process.rs` | `LockedSubprocessRunner::run`, `LOCK_SUPERVISOR_PERL`, `run_subprocess` | Running fleet-change commands under a Perl supervisor in `process_group(0)` with `change.lock` duplicated to an fd >= 3 (`FD_CLOEXEC` cleared across `exec` of Perl, then re-marked `FD_CLOEXEC` before `fork`/`exec` of the child so descendants never inherit `change.lock`) and `exec` errors reported over an `O_CLOEXEC` pipe. Deadline enforcement (`kill("KILL", -$$)`) is covered by runtime tests in `process.rs`, not by TLA+ liveness. |
+| `crates/fleet/src/desired/remote/scripts.rs` | `POSIX_MUTATION_LOCK_SH`, `WINDOWS_MUTATION_LOCK_PS1`, `worker_payload`, `service_script` | Acquiring a worker-side `mutation.lock` before every remote runner mutation (`install`, `retire`, `decommission`, `start`, `restart`) so a retry fails immediately (exit 75) while a disconnected worker mutation still runs after local SSH timeout/disconnect. |
 | `src-tauri/src/commands.rs` | `desired_execute`, `install_app_update` | Entry points acquiring `change.lock` via `Engine::desired_execute` and `Engine::hold_changes_for_update`. |
-| `src-tauri/src/app_update.rs` | `install` | Sharing `change.lock` via `.stdin(lock.share()?)`, passing `CHANGE_LOCK`, setting `process_group(0)`, and awaiting `.status().await`. |
+| `src-tauri/src/app_update.rs` | `install` | Sharing `change.lock` via `.stdin(lock.share()?)`, setting `process_group(0)`, and awaiting `.status().await`. |
 | `src-tauri/src/app_update.sh` | Entire script | Fetching `main` into `$SOURCE`, then `exec sh scripts/install-app.sh` (keeping stdin fd 0 = `change.lock`). |
-| `src-tauri/src/lib.rs` | `run` (Tauri `Builder`) | App quit behavior (`tao 0.37` cannot veto macOS quit; safety relies on child processes inheriting `change.lock`). |
-| `scripts/install-app.sh` | `change.lock` check/acquisition (lines 37-71), per-folder `.install-lock` (lines 73-83), `osascript` quit (lines 107-116), swap & `RELAUNCH` (lines 117-130) | Verifying inherited `change.lock` on fd 0 (`stat` + `flock`) or acquiring `change.lock` on fd 8 via Perl `flock` when run from Terminal, then acquiring per-`$DEST_DIR` `.Runner Dashboard.app.install-lock` on fd 9, quitting running copies, swapping, relaunching, and releasing all fds on exit. |
+| `src-tauri/src/lib.rs` | `run` (Tauri `Builder`) | App quit behavior (`tao 0.37` cannot veto macOS quit; safety relies on child processes inheriting `change.lock` and workers holding `mutation.lock`). |
+| `scripts/install-app.sh` | Perl lock holder (lines 37-98), `osascript` quit, swap & `RELAUNCH` | Always resolving the account's canonical `change.lock` under `$HOME` (ignoring ambient `CHANGE_LOCK`), verifying inherited fd 0 or locking canonical `change.lock`, locking per-`$DEST_DIR` `.Runner Dashboard.app.install-lock`, marking both `FD_CLOEXEC` before `fork`/`exec` so build helpers (`pnpm`, `cargo`) never inherit lock descriptors, then running build/stage/quit/swap/relaunch. |
 
 Check whether covered code drifted since the synced commit (including uncommitted edits):
 
 ```sh
-git diff --stat f6e93843109d492a35e1a52c4372d8c142d08b9d -- \
+git diff --stat f371300074411015179e41d51d5db9eea75f41d0 -- \
   crates/fleet/src/engine_desired.rs \
   crates/fleet/src/desired/mod.rs \
   crates/fleet/src/desired/process.rs \
+  crates/fleet/src/desired/remote/scripts.rs \
   src-tauri/src/commands.rs \
   src-tauri/src/app_update.rs \
   src-tauri/src/app_update.sh \
@@ -69,12 +71,12 @@ Always read every result with the pstack `/statechart` skill against:
 
 ## Baseline (all 9 checks pass)
 
-The model explores **2,128 distinct states** and **all 9 checks pass**:
+The model explores **5,488 distinct states** and **all 9 checks pass**:
 
-- `NoOverlappingFleetChanges` — `LockedSubprocessRunner`'s Perl supervisor holds `change.lock` (marked `FD_CLOEXEC` before `fork`/`exec` of the child) until `ssh` exits, even if the app quits and restarts mid-change.
-- `NoOverlappingAppUpdates` — both in-app updates (fd 0) and Terminal installs (fd 8) hold `change.lock` before installing, even when targeting different `INSTALL_DIR`s.
-- `NoChangeAndUpdateOverlap` — fleet changes, in-app updates, and Terminal installs all serialize on `change.lock`.
-- `NoOverlappingSameDirAppUpdates` — per-folder `.Runner Dashboard.app.install-lock` (fd 9) serializes installs into the same folder within the model (and in `scripts/install-app.sh` also across macOS user accounts).
+- `NoOverlappingFleetChanges` — `LockedSubprocessRunner`'s Perl supervisor holds `change.lock` across app quits, and every remote mutation acquires worker-side `mutation.lock` so a retry fails while a disconnected worker mutation still runs.
+- `NoOverlappingAppUpdates` — both in-app updates and Terminal installs hold canonical `change.lock` (marked `FD_CLOEXEC` in the Perl lock holder) before installing, even when targeting different `INSTALL_DIR`s.
+- `NoChangeAndUpdateOverlap` — local fleet-change commands, in-app updates, and Terminal installs all serialize on canonical `change.lock`.
+- `NoOverlappingSameDirAppUpdates` — per-folder `.Runner Dashboard.app.install-lock` serializes installs into the same folder within the model (and in `scripts/install-app.sh` also across macOS user accounts).
 - `NoOverlappingInAppUpdates` — `change.lock` + `lock.share()` on stdin prevents two in-app updates from overlapping across app copies, quits, restarts, and retries.
 - `NoStuckLocks`, `ChangeLockConsistent`, `TypeOK`, and `NoDeadlock` (safety only; detached deadline enforcement is covered by runtime tests in `crates/fleet/src/desired/process.rs`).
 

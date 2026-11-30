@@ -1,7 +1,7 @@
 ---- MODULE ChangeLocks ----
 \* Formal model of fleet-change and app-update serialization for one macOS user account
-\* on one machine (all copies of Runner Dashboard and direct Terminal installs share that
-\* account's `change.lock`, while per-DEST_DIR `.install-lock` also coordinates across accounts).
+\* on one machine, including worker-side mutation locking when a local SSH supervisor
+\* disconnects or times out while the remote worker mutation keeps running.
 \*
 \* Covered code:
 \*   - crates/fleet/src/engine_desired.rs:
@@ -15,24 +15,28 @@
 \*       background descendant can retain it past supervisor exit; reports exec failures
 \*       over an O_CLOEXEC pipe; enforces the command deadline internally via
 \*       `kill("KILL", -$$)` — verified by runtime tests in process.rs, not TLA+ liveness)
+\*   - crates/fleet/src/desired/remote/scripts.rs:
+\*       POSIX_MUTATION_LOCK_SH / WINDOWS_MUTATION_LOCK_PS1 (worker-side mutation.lock
+\*       acquired before install/retire/decommission/start/restart so a retry fails while
+\*       a disconnected worker mutation is still active)
 \*   - src-tauri/src/commands.rs:
 \*       commands::desired_execute, commands::install_app_update
 \*   - src-tauri/src/app_update.rs:
-\*       app_update::install (lock.share() on stdin, CHANGE_LOCK env, process_group(0))
+\*       app_update::install (lock.share() on stdin, process_group(0))
 \*   - src-tauri/src/app_update.sh:
 \*       git fetch/checkout/clean -> exec sh scripts/install-app.sh (keeps stdin fd 0)
 \*   - src-tauri/src/lib.rs:
 \*       Tauri app lifecycle (macOS quit cannot be vetoed by tao 0.37)
 \*   - scripts/install-app.sh:
-\*       verifies inherited change.lock on fd 0 or acquires change.lock on fd 8 via perl flock,
-\*       then acquires per-DEST_DIR .$APP.install-lock on fd 9, builds/stages, runs osascript
-\*       quit, swaps bundle, relaunches via open, and exits releasing all fds.
+\*       Perl lock holder verifies inherited canonical change.lock on fd 0 or locks canonical
+\*       change.lock, then locks per-DEST_DIR .$APP.install-lock, marks both FD_CLOEXEC before
+\*       fork/exec so build helpers never inherit them, runs build/stage/quit/swap/relaunch.
 
 EXTENDS Naturals, FiniteSets
 
 CONSTANTS
     Apps,           \* e.g. {"app1", "app2"} — app copies / restarted instances on this machine
-    SshSlots,       \* e.g. {"s1", "s2"} — LockedSubprocessRunner `/bin/sh`+ssh child slots
+    SshSlots,       \* e.g. {"s1", "s2"} — local LockedSubprocessRunner Perl+ssh + remote worker slots
     UpdSlots,       \* e.g. {"u1", "u2"} — in-app update child processes (app_update.sh -> install-app.sh)
     TermSlots,      \* e.g. {"t1", "t2"} — direct Terminal runs of scripts/install-app.sh
     InstallDirs,    \* e.g. {"d1", "d2"} — target INSTALL_DIR folders on this machine
@@ -48,8 +52,9 @@ ASSUME
 VARIABLES
     appState,           \* [Apps -> {"stopped", "idle", "rechecking", "change_running",
                         \*           "change_finishing", "update_pre_spawn", "update_waiting"}]
-    sshState,           \* [SshSlots -> {"none", "running"}]
+    sshState,           \* [SshSlots -> {"none", "running"}] — local Perl supervisor + ssh transport
     sshParent,          \* [SshSlots -> Apps \cup {"detached"}]
+    workerState,        \* [SshSlots -> {"none", "running"}] — remote worker mutation holding mutation.lock
     updState,           \* [UpdSlots -> {"none", "fetching", "installing", "relaunching"}]
     updDir,             \* [UpdSlots -> InstallDirs]
     updParent,          \* [UpdSlots -> Apps \cup {"detached"}]
@@ -57,13 +62,14 @@ VARIABLES
     termDir,            \* [TermSlots -> InstallDirs]
     changeLockHolders,  \* SUBSET (({"app"} \X Apps) \cup ({"ssh"} \X SshSlots)
                         \*         \cup ({"upd"} \X UpdSlots) \cup ({"term"} \X TermSlots))
-                        \*   Models flock(2) open-file-description refcount on change.lock.
-                        \*   Locked iff non-empty; released only when last holder closes/exits.
-    installLockHolders  \* [InstallDirs -> SUBSET (({"upd"} \X UpdSlots) \cup ({"term"} \X TermSlots))]
-                        \*   Models per-DEST_DIR .$APP.install-lock held via perl flock on fd 9.
+                        \*   Models flock(2) open-file-description refcount on canonical change.lock.
+    installLockHolders, \* [InstallDirs -> SUBSET (({"upd"} \X UpdSlots) \cup ({"term"} \X TermSlots))]
+                        \*   Models per-DEST_DIR .$APP.install-lock.
+    workerLockHolders   \* SUBSET ({"worker"} \X SshSlots)
+                        \*   Models worker-side mutation.lock held by the remote worker process.
 
-vars == <<appState, sshState, sshParent, updState, updDir, updParent,
-          termState, termDir, changeLockHolders, installLockHolders>>
+vars == <<appState, sshState, sshParent, workerState, updState, updDir, updParent,
+          termState, termDir, changeLockHolders, installLockHolders, workerLockHolders>>
 
 \* ---------------------------------------------------------------------------
 \* Helpers
@@ -71,9 +77,14 @@ vars == <<appState, sshState, sshParent, updState, updDir, updParent,
 
 ChangeLockFree == changeLockHolders = {}
 InstallLockFree(d) == installLockHolders[d] = {}
+WorkerLockFree == workerLockHolders = {}
 
-\* Active remote fleet-change mutations currently executing on worker machines (via ssh).
-ActiveFleetChanges ==
+\* Active remote fleet-change mutations currently executing on the worker machine.
+ActiveWorkerMutations ==
+    Cardinality({s \in SshSlots : workerState[s] = "running"})
+
+\* Active local SSH supervisors currently running a fleet change from this machine.
+ActiveLocalChanges ==
     Cardinality({s \in SshSlots : sshState[s] = "running"})
 
 \* Active app installs (scripts/install-app.sh after acquiring both change.lock and its
@@ -100,6 +111,7 @@ Init ==
     /\ appState = [a \in Apps |-> IF a = CHOOSE x \in Apps : TRUE THEN "idle" ELSE "stopped"]
     /\ sshState = [s \in SshSlots |-> "none"]
     /\ sshParent = [s \in SshSlots |-> "detached"]
+    /\ workerState = [s \in SshSlots |-> "none"]
     /\ updState = [u \in UpdSlots |-> "none"]
     /\ updDir = [u \in UpdSlots |-> CHOOSE d \in InstallDirs : TRUE]
     /\ updParent = [u \in UpdSlots |-> "detached"]
@@ -107,6 +119,7 @@ Init ==
     /\ termDir = [t \in TermSlots |-> CHOOSE d \in InstallDirs : TRUE]
     /\ changeLockHolders = {}
     /\ installLockHolders = [d \in InstallDirs |-> {}]
+    /\ workerLockHolders = {}
 
 \* ---------------------------------------------------------------------------
 \* App Lifecycle (Launch / Restart / Quit)
@@ -116,14 +129,14 @@ Init ==
 AppStart(a) ==
     /\ appState[a] = "stopped"
     /\ appState' = [appState EXCEPT ![a] = "idle"]
-    /\ UNCHANGED <<sshState, sshParent, updState, updDir, updParent,
-                   termState, termDir, changeLockHolders, installLockHolders>>
+    /\ UNCHANGED <<sshState, sshParent, workerState, updState, updDir, updParent,
+                   termState, termDir, changeLockHolders, installLockHolders, workerLockHolders>>
 
 \* An app quits (user Cmd+Q, crash, or osascript quit from scripts/install-app.sh).
 \* - OS closes the app's fd to change.lock, removing <<"app", a>> from changeLockHolders.
-\* - If a fleet change was running ("change_running"), LockedSubprocessRunner's `/bin/sh`
+\* - If a fleet change was running ("change_running"), LockedSubprocessRunner's Perl
 \*   supervisor holds its own inherited fd >= 3 (<<"ssh", s>>) in changeLockHolders and keeps
-\*   running detached until ssh finishes.
+\*   running detached until ssh finishes or its monotonic deadline fires.
 \* - If an in-app update child was spawned ("update_waiting"), that child holds its own
 \*   inherited fd 0 (<<"upd", u>>) in changeLockHolders and keeps running detached.
 AppQuit(a) ==
@@ -132,95 +145,141 @@ AppQuit(a) ==
     /\ changeLockHolders' = changeLockHolders \ {<<"app", a>>}
     /\ sshParent' = [s \in SshSlots |-> IF sshParent[s] = a THEN "detached" ELSE sshParent[s]]
     /\ updParent' = [u \in UpdSlots |-> IF updParent[u] = a THEN "detached" ELSE updParent[u]]
-    /\ UNCHANGED <<sshState, updState, updDir, termState, termDir, installLockHolders>>
+    /\ UNCHANGED <<sshState, workerState, updState, updDir, termState, termDir,
+                   installLockHolders, workerLockHolders>>
 
-\* A detached LockedSubprocessRunner Perl supervisor finishes (either ssh exits normally or
-\* the supervisor's own monotonic deadline kills the process group) and releases <<"ssh", s>>.
-DetachedSshFinishes(s) ==
+\* A detached LockedSubprocessRunner Perl supervisor finishes cleanly along with its worker:
+\* both local change.lock and remote worker mutation.lock are released.
+DetachedSshAndWorkerFinish(s) ==
     /\ sshState[s] = "running"
     /\ sshParent[s] = "detached"
+    /\ workerState[s] = "running"
     /\ sshState' = [sshState EXCEPT ![s] = "none"]
+    /\ workerState' = [workerState EXCEPT ![s] = "none"]
     /\ changeLockHolders' = changeLockHolders \ {<<"ssh", s>>}
+    /\ workerLockHolders' = workerLockHolders \ {<<"worker", s>>}
     /\ UNCHANGED <<appState, sshParent, updState, updDir, updParent,
                    termState, termDir, installLockHolders>>
 
+\* Local SSH supervisor times out or disconnects (whether app is alive or detached),
+\* releasing local change.lock WHILE the remote worker mutation survives on the worker host
+\* and keeps holding worker-side mutation.lock (Pullfrog transport-loss scenario).
+LocalSshDisconnectsWorkerSurvives(s) ==
+    /\ sshState[s] = "running"
+    /\ workerState[s] = "running"
+    /\ sshState' = [sshState EXCEPT ![s] = "none"]
+    /\ sshParent' = [sshParent EXCEPT ![s] = "detached"]
+    /\ IF sshParent[s] /= "detached" /\ appState[sshParent[s]] = "change_running"
+       THEN /\ appState' = [appState EXCEPT ![sshParent[s]] = "change_finishing"]
+            /\ changeLockHolders' = changeLockHolders \ {<<"ssh", s>>, <<"app", sshParent[s]>>}
+       ELSE /\ UNCHANGED appState
+            /\ changeLockHolders' = changeLockHolders \ {<<"ssh", s>>}
+    /\ UNCHANGED <<workerState, updState, updDir, updParent,
+                   termState, termDir, installLockHolders, workerLockHolders>>
+
+\* A surviving remote worker mutation finishes after local SSH disconnected,
+\* releasing worker-side mutation.lock.
+SurvivingWorkerFinishes(s) ==
+    /\ sshState[s] = "none"
+    /\ workerState[s] = "running"
+    /\ workerState' = [workerState EXCEPT ![s] = "none"]
+    /\ workerLockHolders' = workerLockHolders \ {<<"worker", s>>}
+    /\ UNCHANGED <<appState, sshState, sshParent, updState, updDir, updParent,
+                   termState, termDir, changeLockHolders, installLockHolders>>
+
 \* ---------------------------------------------------------------------------
-\* Fleet Changes (crates/fleet/src/engine_desired.rs + desired/process.rs)
+\* Fleet Changes (crates/fleet/src/engine_desired.rs + process.rs + remote/scripts.rs)
 \* ---------------------------------------------------------------------------
 
-\* desired_execute (engine_desired.rs:457-465):
-\* take_change_lock() succeeds -> lock.share() -> take_review() -> enters recheck(&review).await.
+\* desired_execute: take_change_lock() succeeds -> lock.share() -> take_review() -> recheck.
 FleetChangeBegin(a) ==
     /\ appState[a] = "idle"
     /\ ChangeLockFree
     /\ appState' = [appState EXCEPT ![a] = "rechecking"]
     /\ changeLockHolders' = changeLockHolders \cup {<<"app", a>>}
-    /\ UNCHANGED <<sshState, sshParent, updState, updDir, updParent,
-                   termState, termDir, installLockHolders>>
+    /\ UNCHANGED <<sshState, sshParent, workerState, updState, updDir, updParent,
+                   termState, termDir, installLockHolders, workerLockHolders>>
 
-\* desired_execute: recheck fails or is cancelled ->
-\* Starting guard drops, lock drops (releases change.lock), user can retry.
+\* desired_execute: recheck fails or is cancelled -> lock drops cleanly.
 FleetChangeRecheckFail(a) ==
     /\ appState[a] = "rechecking"
     /\ appState' = [appState EXCEPT ![a] = "idle"]
     /\ changeLockHolders' = changeLockHolders \ {<<"app", a>>}
-    /\ UNCHANGED <<sshState, sshParent, updState, updDir, updParent,
-                   termState, termDir, installLockHolders>>
+    /\ UNCHANGED <<sshState, sshParent, workerState, updState, updDir, updParent,
+                   termState, termDir, installLockHolders, workerLockHolders>>
 
-\* desired_execute -> spawn_change -> LockedSubprocessRunner::run:
-\* recheck passed -> start_operation(Running) -> spawns `/bin/sh` supervisor running ssh
-\* with an inherited fd >= 3 sharing change.lock.
+\* desired_execute -> spawn_change -> LockedSubprocessRunner::run -> remote mutation.lock:
+\* When worker mutation.lock is free, local Perl supervisor holds change.lock and remote
+\* worker acquires mutation.lock to mutate the host.
 FleetChangeStartRemote(a, s) ==
     /\ appState[a] = "rechecking"
     /\ sshState[s] = "none"
+    /\ workerState[s] = "none"
+    /\ WorkerLockFree
     /\ appState' = [appState EXCEPT ![a] = "change_running"]
     /\ sshState' = [sshState EXCEPT ![s] = "running"]
     /\ sshParent' = [sshParent EXCEPT ![s] = a]
+    /\ workerState' = [workerState EXCEPT ![s] = "running"]
     /\ changeLockHolders' = changeLockHolders \cup {<<"ssh", s>>}
+    /\ workerLockHolders' = workerLockHolders \cup {<<"worker", s>>}
     /\ UNCHANGED <<updState, updDir, updParent, termState, termDir, installLockHolders>>
 
-\* spawn_change: ssh + `/bin/sh` supervisor finish -> run_blocking returns -> drop(lock)
-\* releases both <<"ssh", s>> and <<"app", a>> BEFORE store.operation status updates.
+\* desired_execute -> spawn_change -> remote worker mutation.lock BUSY (previous disconnected
+\* worker is still mutating): remote script exits 75 immediately without mutating, local
+\* supervisor exits, drop(lock) releases change.lock, and app records failure.
+FleetChangeBlockedByWorkerLock(a) ==
+    /\ appState[a] = "rechecking"
+    /\ ~WorkerLockFree
+    /\ appState' = [appState EXCEPT ![a] = "change_finishing"]
+    /\ changeLockHolders' = changeLockHolders \ {<<"app", a>>}
+    /\ UNCHANGED <<sshState, sshParent, workerState, updState, updDir, updParent,
+                   termState, termDir, installLockHolders, workerLockHolders>>
+
+\* spawn_change normal completion: remote worker and local Perl supervisor both finish ->
+\* drop(lock) releases change.lock and remote worker releases mutation.lock.
 FleetChangeRemoteDoneDropLock(a, s) ==
     /\ appState[a] = "change_running"
     /\ sshState[s] = "running"
     /\ sshParent[s] = a
+    /\ workerState[s] = "running"
     /\ appState' = [appState EXCEPT ![a] = "change_finishing"]
     /\ sshState' = [sshState EXCEPT ![s] = "none"]
     /\ sshParent' = [sshParent EXCEPT ![s] = "detached"]
+    /\ workerState' = [workerState EXCEPT ![s] = "none"]
     /\ changeLockHolders' = changeLockHolders \ {<<"app", a>>, <<"ssh", s>>}
+    /\ workerLockHolders' = workerLockHolders \ {<<"worker", s>>}
     /\ UNCHANGED <<updState, updDir, updParent, termState, termDir, installLockHolders>>
 
 \* spawn_change: updates store.operation from Running to Succeeded/Failed -> app returns to idle.
 FleetChangeRecordDone(a) ==
     /\ appState[a] = "change_finishing"
     /\ appState' = [appState EXCEPT ![a] = "idle"]
-    /\ UNCHANGED <<sshState, sshParent, updState, updDir, updParent,
-                   termState, termDir, changeLockHolders, installLockHolders>>
+    /\ UNCHANGED <<sshState, sshParent, workerState, updState, updDir, updParent,
+                   termState, termDir, changeLockHolders, installLockHolders, workerLockHolders>>
 
 \* ---------------------------------------------------------------------------
 \* In-App Update (commands.rs:251, app_update.rs:135, app_update.sh, install-app.sh)
 \* ---------------------------------------------------------------------------
 
-\* install_app_update (commands.rs:255): hold_changes_for_update() acquires change.lock.
+\* install_app_update: hold_changes_for_update() acquires canonical change.lock.
 AppUpdateBegin(a) ==
     /\ appState[a] = "idle"
     /\ ChangeLockFree
     /\ appState' = [appState EXCEPT ![a] = "update_pre_spawn"]
     /\ changeLockHolders' = changeLockHolders \cup {<<"app", a>>}
-    /\ UNCHANGED <<sshState, sshParent, updState, updDir, updParent,
-                   termState, termDir, installLockHolders>>
+    /\ UNCHANGED <<sshState, sshParent, workerState, updState, updDir, updParent,
+                   termState, termDir, installLockHolders, workerLockHolders>>
 
 \* app_update::install fails before spawning /bin/sh: lock drops cleanly, UI allows retry.
 AppUpdateFailBeforeSpawn(a) ==
     /\ appState[a] = "update_pre_spawn"
     /\ appState' = [appState EXCEPT ![a] = "idle"]
     /\ changeLockHolders' = changeLockHolders \ {<<"app", a>>}
-    /\ UNCHANGED <<sshState, sshParent, updState, updDir, updParent,
-                   termState, termDir, installLockHolders>>
+    /\ UNCHANGED <<sshState, sshParent, workerState, updState, updDir, updParent,
+                   termState, termDir, installLockHolders, workerLockHolders>>
 
-\* app_update::install: spawns /bin/sh -c UPDATE_SCRIPT with .stdin(lock.share()?),
-\* CHANGE_LOCK env, and .process_group(0). Child u shares change.lock with app a.
+\* app_update::install: spawns /bin/sh -c UPDATE_SCRIPT with .stdin(lock.share()?) and
+\* .process_group(0). Child u shares canonical change.lock with app a.
 AppUpdateSpawnScript(a, u) ==
     /\ appState[a] = "update_pre_spawn"
     /\ updState[u] = "none"
@@ -229,7 +288,8 @@ AppUpdateSpawnScript(a, u) ==
     /\ updDir' = [updDir EXCEPT ![u] = AppDir[a]]
     /\ updParent' = [updParent EXCEPT ![u] = a]
     /\ changeLockHolders' = changeLockHolders \cup {<<"upd", u>>}
-    /\ UNCHANGED <<sshState, sshParent, termState, termDir, installLockHolders>>
+    /\ UNCHANGED <<sshState, sshParent, workerState, termState, termDir,
+                   installLockHolders, workerLockHolders>>
 
 \* app_update.sh fails during git fetch/checkout/clean (or install-app.sh hits busy install-lock):
 \* child exits, releases its change.lock fd. If parent app is still waiting, parent returns & drops lock.
@@ -242,18 +302,19 @@ AppUpdateFetchOrLockFail(u) ==
             /\ changeLockHolders' = changeLockHolders \ {<<"upd", u>>, <<"app", updParent[u]>>}
        ELSE /\ UNCHANGED appState
             /\ changeLockHolders' = changeLockHolders \ {<<"upd", u>>}
-    /\ UNCHANGED <<sshState, sshParent, updDir, termState, termDir, installLockHolders>>
+    /\ UNCHANGED <<sshState, sshParent, workerState, updDir, termState, termDir,
+                   installLockHolders, workerLockHolders>>
 
 \* app_update.sh -> exec sh scripts/install-app.sh:
-\* verifies inherited change.lock on fd 0 via stat+flock, then acquires per-DEST_DIR
-\* .$APP.install-lock on fd 9 while keeping fd 0 (change.lock).
+\* Perl lock holder verifies inherited canonical change.lock on fd 0 via stat+flock, dups it
+\* to a CLOEXEC fd, locks per-DEST_DIR .$APP.install-lock (CLOEXEC), and forks the build body.
 AppUpdateAcquireInstallLock(u) ==
     /\ updState[u] = "fetching"
     /\ InstallLockFree(updDir[u])
     /\ updState' = [updState EXCEPT ![u] = "installing"]
     /\ installLockHolders' = [installLockHolders EXCEPT ![updDir[u]] = @ \cup {<<"upd", u>>}]
-    /\ UNCHANGED <<appState, sshState, sshParent, updDir, updParent,
-                   termState, termDir, changeLockHolders>>
+    /\ UNCHANGED <<appState, sshState, sshParent, workerState, updDir, updParent,
+                   termState, termDir, changeLockHolders, workerLockHolders>>
 
 \* scripts/install-app.sh (running under in-app update u):
 \* osascript quits a running app copy before swapping the bundle.
@@ -264,21 +325,22 @@ AppUpdateQuitsApp(u, a) ==
     /\ changeLockHolders' = changeLockHolders \ {<<"app", a>>}
     /\ sshParent' = [s \in SshSlots |-> IF sshParent[s] = a THEN "detached" ELSE sshParent[s]]
     /\ updParent' = [x \in UpdSlots |-> IF updParent[x] = a THEN "detached" ELSE updParent[x]]
-    /\ UNCHANGED <<sshState, updState, updDir, termState, termDir, installLockHolders>>
+    /\ UNCHANGED <<sshState, workerState, updState, updDir, termState, termDir,
+                   installLockHolders, workerLockHolders>>
 
 \* scripts/install-app.sh: swap finished, RELAUNCH=1 opens the installed app
-\* BEFORE install-app.sh exits (u still holds change.lock fd 0 and install-lock fd 9).
+\* BEFORE Perl lock holder exits (u still holds CLOEXEC change.lock and install-lock).
 AppUpdateRelaunch(u, a) ==
     /\ updState[u] = "installing"
     /\ appState[a] = "stopped"
     /\ AppDir[a] = updDir[u]
     /\ updState' = [updState EXCEPT ![u] = "relaunching"]
     /\ appState' = [appState EXCEPT ![a] = "idle"]
-    /\ UNCHANGED <<sshState, sshParent, updDir, updParent,
-                   termState, termDir, changeLockHolders, installLockHolders>>
+    /\ UNCHANGED <<sshState, sshParent, workerState, updDir, updParent,
+                   termState, termDir, changeLockHolders, installLockHolders, workerLockHolders>>
 
-\* scripts/install-app.sh exits (build failure, swap failure, or after relaunch):
-\* closes fd 9 (install-lock) and fd 0 (change.lock). If parent was still waiting, parent returns.
+\* scripts/install-app.sh Perl lock holder exits (build failure even with surviving build
+\* helper, swap failure, or after relaunch): closes both CLOEXEC locks cleanly.
 AppUpdateInstallerExit(u) ==
     /\ updState[u] \in {"installing", "relaunching"}
     /\ updState' = [updState EXCEPT ![u] = "none"]
@@ -289,41 +351,41 @@ AppUpdateInstallerExit(u) ==
             /\ changeLockHolders' = changeLockHolders \ {<<"upd", u>>, <<"app", updParent[u]>>}
        ELSE /\ UNCHANGED appState
             /\ changeLockHolders' = changeLockHolders \ {<<"upd", u>>}
-    /\ UNCHANGED <<sshState, sshParent, updDir, termState, termDir>>
+    /\ UNCHANGED <<sshState, sshParent, workerState, updDir, termState, termDir, workerLockHolders>>
 
 \* ---------------------------------------------------------------------------
 \* Direct Terminal Install (sh scripts/install-app.sh)
 \* ---------------------------------------------------------------------------
 
 \* scripts/install-app.sh invoked from Terminal into folder d:
-\* Step 1: acquires change.lock on fd 8 via perl flock (blocks overlap with fleet changes,
-\* in-app updates, and other Terminal installs in any folder).
+\* Step 1: Perl acquires canonical change.lock (CLOEXEC).
 TerminalInstallAcquireChangeLock(t, d) ==
     /\ termState[t] = "idle"
     /\ ChangeLockFree
     /\ termState' = [termState EXCEPT ![t] = "locking_dir"]
     /\ termDir' = [termDir EXCEPT ![t] = d]
     /\ changeLockHolders' = changeLockHolders \cup {<<"term", t>>}
-    /\ UNCHANGED <<appState, sshState, sshParent, updState, updDir, updParent, installLockHolders>>
+    /\ UNCHANGED <<appState, sshState, sshParent, workerState, updState, updDir, updParent,
+                   installLockHolders, workerLockHolders>>
 
-\* scripts/install-app.sh Step 2a: folder install-lock is busy (or script killed before fd 9):
-\* exits immediately, releasing fd 8 (change.lock).
+\* scripts/install-app.sh Step 2a: folder install-lock is busy (or script killed before fd lock):
+\* exits immediately, releasing canonical change.lock.
 TerminalInstallDirLockFail(t) ==
     /\ termState[t] = "locking_dir"
     /\ termState' = [termState EXCEPT ![t] = "idle"]
     /\ changeLockHolders' = changeLockHolders \ {<<"term", t>>}
-    /\ UNCHANGED <<appState, sshState, sshParent, updState, updDir, updParent,
-                   termDir, installLockHolders>>
+    /\ UNCHANGED <<appState, sshState, sshParent, workerState, updState, updDir, updParent,
+                   termDir, installLockHolders, workerLockHolders>>
 
-\* scripts/install-app.sh Step 2b: acquires per-DEST_DIR .$APP.install-lock on fd 9
-\* while holding fd 8 (change.lock), then builds, stages, quits app, swaps.
+\* scripts/install-app.sh Step 2b: Perl acquires per-DEST_DIR .$APP.install-lock (CLOEXEC)
+\* while holding canonical change.lock (CLOEXEC), then forks build/stage/quit/swap body.
 TerminalInstallAcquireDirLock(t) ==
     /\ termState[t] = "locking_dir"
     /\ InstallLockFree(termDir[t])
     /\ termState' = [termState EXCEPT ![t] = "installing"]
     /\ installLockHolders' = [installLockHolders EXCEPT ![termDir[t]] = @ \cup {<<"term", t>>}]
-    /\ UNCHANGED <<appState, sshState, sshParent, updState, updDir, updParent,
-                   termDir, changeLockHolders>>
+    /\ UNCHANGED <<appState, sshState, sshParent, workerState, updState, updDir, updParent,
+                   termDir, changeLockHolders, workerLockHolders>>
 
 \* scripts/install-app.sh invoked from Terminal:
 \* sends osascript quit to running Runner Dashboard app before swapping bundle.
@@ -334,16 +396,18 @@ TerminalInstallQuitsApp(t, a) ==
     /\ changeLockHolders' = changeLockHolders \ {<<"app", a>>}
     /\ sshParent' = [s \in SshSlots |-> IF sshParent[s] = a THEN "detached" ELSE sshParent[s]]
     /\ updParent' = [u \in UpdSlots |-> IF updParent[u] = a THEN "detached" ELSE updParent[u]]
-    /\ UNCHANGED <<sshState, updState, updDir, termState, termDir, installLockHolders>>
+    /\ UNCHANGED <<sshState, workerState, updState, updDir, termState, termDir,
+                   installLockHolders, workerLockHolders>>
 
-\* Terminal scripts/install-app.sh exits (success, failure, or killed):
-\* closes fd 9 (install-lock) and fd 8 (change.lock).
+\* Terminal scripts/install-app.sh Perl lock holder exits (even if a build helper survives):
+\* closes both CLOEXEC locks cleanly.
 TerminalInstallExit(t) ==
     /\ termState[t] = "installing"
     /\ termState' = [termState EXCEPT ![t] = "idle"]
     /\ changeLockHolders' = changeLockHolders \ {<<"term", t>>}
     /\ installLockHolders' = [installLockHolders EXCEPT ![termDir[t]] = @ \ {<<"term", t>>}]
-    /\ UNCHANGED <<appState, sshState, sshParent, updState, updDir, updParent, termDir>>
+    /\ UNCHANGED <<appState, sshState, sshParent, workerState, updState, updDir, updParent,
+                   termDir, workerLockHolders>>
 
 \* ---------------------------------------------------------------------------
 \* Next-State Relation (named disjunctions for TLC / /statechart traces)
@@ -352,10 +416,13 @@ TerminalInstallExit(t) ==
 Next ==
     \/ \E a \in Apps : AppStart(a)
     \/ \E a \in Apps : AppQuit(a)
-    \/ \E s \in SshSlots : DetachedSshFinishes(s)
+    \/ \E s \in SshSlots : DetachedSshAndWorkerFinish(s)
+    \/ \E s \in SshSlots : LocalSshDisconnectsWorkerSurvives(s)
+    \/ \E s \in SshSlots : SurvivingWorkerFinishes(s)
     \/ \E a \in Apps : FleetChangeBegin(a)
     \/ \E a \in Apps : FleetChangeRecheckFail(a)
     \/ \E a \in Apps, s \in SshSlots : FleetChangeStartRemote(a, s)
+    \/ \E a \in Apps : FleetChangeBlockedByWorkerLock(a)
     \/ \E a \in Apps, s \in SshSlots : FleetChangeRemoteDoneDropLock(a, s)
     \/ \E a \in Apps : FleetChangeRecordDone(a)
     \/ \E a \in Apps : AppUpdateBegin(a)
@@ -383,6 +450,7 @@ TypeOK ==
                               "change_finishing", "update_pre_spawn", "update_waiting"}]
     /\ sshState \in [SshSlots -> {"none", "running"}]
     /\ sshParent \in [SshSlots -> Apps \cup {"detached"}]
+    /\ workerState \in [SshSlots -> {"none", "running"}]
     /\ updState \in [UpdSlots -> {"none", "fetching", "installing", "relaunching"}]
     /\ updDir \in [UpdSlots -> InstallDirs]
     /\ updParent \in [UpdSlots -> Apps \cup {"detached"}]
@@ -392,12 +460,14 @@ TypeOK ==
                                     \cup ({"upd"} \X UpdSlots) \cup ({"term"} \X TermSlots))
     /\ \A d \in InstallDirs :
          installLockHolders[d] \subseteq (({"upd"} \X UpdSlots) \cup ({"term"} \X TermSlots))
+    /\ workerLockHolders \subseteq ({"worker"} \X SshSlots)
 
-\* Property 1: No two fleet changes run on remote machines at the same time from this machine.
+\* Property 1: No two fleet changes mutate the worker machine at the same time — even when
+\* a local SSH supervisor times out/disconnects while the first worker mutation keeps running.
 NoOverlappingFleetChanges ==
-    ActiveFleetChanges <= 1
+    ActiveWorkerMutations <= 1
 
-\* Property 2: No two app updates install at the same time on this machine.
+\* Property 2: No two app updates install at the same time for this user account.
 NoOverlappingAppUpdates ==
     ActiveAppUpdates <= 1
 
@@ -406,15 +476,15 @@ NoOverlappingSameDirAppUpdates ==
     \A d \in InstallDirs : ActiveAppUpdatesInDir(d) <= 1
 
 \* Property 2c (in-app update handoff): No two in-app updates overlap across app copies,
-\* quits, restarts, or retries (what change.lock + lock.share() on stdin guards).
+\* quits, restarts, or retries.
 NoOverlappingInAppUpdates ==
     ActiveInAppUpdates <= 1
 
-\* Property 3: No fleet change overlaps with an app update on this machine.
+\* Property 3: No active local fleet-change command overlaps with an app update on this machine.
 NoChangeAndUpdateOverlap ==
-    ~(ActiveFleetChanges >= 1 /\ ActiveAppUpdates >= 1)
+    ~(ActiveLocalChanges >= 1 /\ ActiveAppUpdates >= 1)
 
-\* Property 4: Neither lock stays held when all processes that could hold it are gone/idle.
+\* Property 4: No lock stays held when all processes that could hold it are gone/idle.
 NoStuckLocks ==
     /\ ((\A a \in Apps : appState[a] \in {"stopped", "idle", "change_finishing"})
         /\ (\A s \in SshSlots : sshState[s] = "none")
@@ -425,6 +495,8 @@ NoStuckLocks ==
        ((\A u \in UpdSlots : updState[u] \notin {"installing", "relaunching"} \/ updDir[u] /= d)
         /\ (\A t \in TermSlots : termState[t] /= "installing" \/ termDir[t] /= d))
        => installLockHolders[d] = {}
+    /\ (\A s \in SshSlots : workerState[s] = "none")
+       => workerLockHolders = {}
 
 \* Property 5: No two distinct app acquisitions of change.lock can coexist.
 ChangeLockConsistent ==

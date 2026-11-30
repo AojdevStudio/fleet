@@ -1,6 +1,14 @@
 export const title = "Runner Dashboard fleet changes and app updates";
 
-function activeFleetChanges(v) {
+function activeWorkerMutations(v) {
+  let n = 0;
+  for (const s of Object.values(v.workerState)) {
+    if (s === "running") n += 1;
+  }
+  return n;
+}
+
+function activeLocalChanges(v) {
   let n = 0;
   for (const s of Object.values(v.sshState)) {
     if (s === "running") n += 1;
@@ -51,11 +59,16 @@ export const state = (v) => {
   parts.push(apps.length ? apps.join(", ") : "All copies quit");
 
   let detachedSsh = 0;
+  let survivingWorkers = 0;
   for (const [s, st] of Object.entries(v.sshState)) {
     if (st === "running" && v.sshParent[s] === "detached") detachedSsh += 1;
+    if (st === "none" && v.workerState[s] === "running") survivingWorkers += 1;
   }
   if (detachedSsh > 0) {
     parts.push(`${detachedSsh} detached SSH supervisor${detachedSsh > 1 ? "s" : ""}`);
+  }
+  if (survivingWorkers > 0) {
+    parts.push(`${survivingWorkers} surviving remote worker${survivingWorkers > 1 ? "s" : ""}`);
   }
 
   for (const [u, s] of Object.entries(v.updState)) {
@@ -80,6 +93,7 @@ export const state = (v) => {
     .filter(([, h]) => h.length > 0)
     .map(([d]) => (d === "d1" ? "Folder A" : "Folder B"));
   if (instDirs.length > 0) locks.push(`install-lock: ${instDirs.join("+")}`);
+  if (v.workerLockHolders.length > 0) locks.push("worker mutation.lock held");
   parts.push(locks.length ? locks.join(", ") : "no locks held");
 
   return parts.join(" · ");
@@ -89,11 +103,14 @@ export const step = (action, from, to) => {
   switch (action) {
     case "AppStart": return "another copy opens or restarts";
     case "AppQuit": return "app quits";
-    case "DetachedSshFinishes": return "detached SSH supervisor finishes and releases change.lock";
+    case "DetachedSshAndWorkerFinish": return "detached SSH supervisor and worker finish";
+    case "LocalSshDisconnectsWorkerSurvives": return "local SSH disconnects while remote worker keeps running";
+    case "SurvivingWorkerFinishes": return "surviving remote worker finishes and releases mutation.lock";
     case "FleetChangeBegin": return "app acquires change.lock and rechecks fleet change";
     case "FleetChangeRecheckFail": return "recheck fails and releases change.lock";
-    case "FleetChangeStartRemote": return "app spawns SSH supervisor sharing change.lock";
-    case "FleetChangeRemoteDoneDropLock": return "remote SSH finishes and releases change.lock";
+    case "FleetChangeStartRemote": return "app spawns SSH supervisor and worker acquires mutation.lock";
+    case "FleetChangeBlockedByWorkerLock": return "retry blocked by worker mutation.lock and releases change.lock";
+    case "FleetChangeRemoteDoneDropLock": return "remote worker and SSH finish and release locks";
     case "FleetChangeRecordDone": return "app records change finished";
     case "AppUpdateBegin": return "app acquires change.lock for update";
     case "AppUpdateFailBeforeSpawn": return "update fails before spawning script";
@@ -103,7 +120,7 @@ export const step = (action, from, to) => {
     case "AppUpdateQuitsApp": return "in-app installer quits running app";
     case "AppUpdateRelaunch": return "in-app installer relaunches app";
     case "AppUpdateInstallerExit": return "in-app installer exits and releases both locks";
-    case "TerminalInstallAcquireChangeLock": return "Terminal installer acquires change.lock";
+    case "TerminalInstallAcquireChangeLock": return "Terminal installer acquires canonical change.lock";
     case "TerminalInstallDirLockFail": return "Terminal installer hits busy folder lock and releases change.lock";
     case "TerminalInstallAcquireDirLock": return "Terminal installer acquires folder install-lock";
     case "TerminalInstallQuitsApp": return "Terminal installer quits running app";
@@ -113,11 +130,12 @@ export const step = (action, from, to) => {
 };
 
 export const group = (v) => {
-  const fc = activeFleetChanges(v);
+  const wm = activeWorkerMutations(v);
+  const lc = activeLocalChanges(v);
   const au = activeAppUpdates(v);
   const iu = activeInAppUpdates(v);
-  if (fc > 1 || au > 1 || iu > 1 || (fc >= 1 && au >= 1)) return "overlap";
-  if (fc === 1) return "fleetChange";
+  if (wm > 1 || au > 1 || iu > 1 || (lc >= 1 && au >= 1)) return "overlap";
+  if (wm === 1 || lc === 1) return "fleetChange";
   if (au === 1 || iu === 1) return "appUpdate";
   return "idle";
 };
