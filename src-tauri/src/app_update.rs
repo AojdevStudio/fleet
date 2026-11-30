@@ -72,10 +72,12 @@ pub async fn check() -> AppUpdate {
         return AppUpdate::Development;
     };
     let current = build.commit.to_string();
-    match latest_main(build.repo).await {
+    let update = match latest_main(build.repo).await {
         Ok(latest) => compare(current, latest),
         Err(error) => AppUpdate::CheckFailed { current, error },
-    }
+    };
+    tracing::info!(?update, "checked for an app update");
+    update
 }
 
 fn compare(current: String, latest: String) -> AppUpdate {
