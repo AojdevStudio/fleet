@@ -221,7 +221,7 @@ impl GithubIndex {
             let org = org_cfg.login.to_lowercase();
             let Some(o) = obs.github.get(&org) else { continue };
             if let Some(runners) = o.runners.last_good() {
-                let stale = now - runners.at > GITHUB_STALE_AFTER;
+                let stale = o.runners.current().is_none() || now - runners.at > GITHUB_STALE_AFTER;
                 for r in &runners.value {
                     let i = idx.runners.len();
                     idx.by_name.insert((org.clone(), r.name.to_lowercase()), i);
@@ -235,7 +235,7 @@ impl GithubIndex {
                     });
                 }
             }
-            if let Some(jobs) = o.jobs.last_good()
+            if let Some(jobs) = o.jobs.current()
                 && now - jobs.at <= JOBS_STALE_AFTER
             {
                 for job in jobs.value.jobs.iter().filter(|j| j.status == "in_progress") {

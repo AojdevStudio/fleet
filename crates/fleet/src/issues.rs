@@ -378,19 +378,24 @@ fn queue_issues(view: &FleetView) -> Vec<FleetIssue> {
     view.queue
         .jobs
         .iter()
-        .filter(|q| q.compatible_online == 0)
+        .filter(|q| !q.runners_known || q.compatible_online == 0)
         .map(|job| {
+            let summary = if job.runners_known {
+                format!("{}: no compatible online runner observed", job.job.name)
+            } else {
+                format!("{}: runner matching unavailable", job.job.name)
+            };
             let mut issue = FleetIssue::new(
                 format!("queue:{}:{}", job.org, job.job.id),
                 Queue,
-                format!("{}: no compatible online runner observed", job.job.name),
+                summary,
                 job.stuck.as_ref().map_or_else(
                     || "A current runner list from GitHub isn't available, so matching is unavailable.".into(),
                     |stuck| stuck.detail.clone(),
                 ),
                 rules::queue(job.stuck.as_ref().map(|s| s.reason)),
             );
-            issue.stale = !view.queue.complete;
+            issue.stale = !view.queue.complete || !job.runners_known;
             issue
         })
         .collect()

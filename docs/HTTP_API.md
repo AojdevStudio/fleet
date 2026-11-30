@@ -90,9 +90,9 @@ Each queued job lists `compatibleRunners`: runners with every label the job asks
 registered to a repository counts only for that repository's jobs. An organization runner counts
 for any repository. `compatibleOnline` and `compatibleIdle` count the online and idle ones.
 `runnersKnown` is false until GitHub returns a current runner list for the organization (including
-after a failed runner poll). While false, the job is never marked stuck, because a missing or failed
-list says nothing about labels; `compatibleRunners`, `compatibleOnline` and `compatibleIdle` may
-still reflect the last good runner list if one was cached earlier.
+after a failed runner poll). While false, the job is never marked stuck and `compatibleOnline` and
+`compatibleIdle` are 0, because a missing or failed list says nothing about current runner state;
+`compatibleRunners` may still reflect the last good runner list if one was cached earlier.
 
 `stuck` is null while a job waits normally. Otherwise it holds a `reason` and a `detail` sentence:
 

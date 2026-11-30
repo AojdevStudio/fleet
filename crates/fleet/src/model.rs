@@ -682,8 +682,8 @@ pub struct QueuedJobView {
     pub compatible_idle: u32,
     /// False until GitHub returns a current runner list for the organization
     /// (including after a failed runner poll). While false, the job is never
-    /// marked stuck, though `compatible_runners`, `compatible_online` and
-    /// `compatible_idle` may still reflect the last cached runner list.
+    /// marked stuck and `compatibleOnline` and `compatibleIdle` are 0, though
+    /// `compatibleRunners` may still reflect the last cached runner list.
     pub runners_known: bool,
     /// Why the job isn't moving. None while it waits normally for a runner.
     pub stuck: Option<QueueStuck>,

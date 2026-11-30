@@ -1020,6 +1020,97 @@ fn identity_conflicts_do_not_reuse_previously_checked_local_facts() {
     assert!(studio.desired.as_ref().unwrap().plan.iter().all(|item| item.blocked));
 }
 
+#[test]
+fn failed_runner_refresh_before_age_cutoff_marks_activity_and_connectivity_unknown() {
+    let (config, mut obs, plan) = demo();
+    obs.github
+        .get_mut("acme-demo")
+        .unwrap()
+        .set_runners(Err(Timed::new(now(), "Runner refresh failed.".into())));
+    let view = derive(&config, &obs, &plan, now(), DataSource::Live);
+
+    let runners: Vec<&RunnerView> = view.machines.iter().flat_map(|m| &m.runners).collect();
+    assert!(
+        runners.iter().any(|r| r.github.is_some()),
+        "keep cached runner identity"
+    );
+    assert!(
+        runners.iter().filter_map(|r| r.github.as_ref()).all(|g| g.stale),
+        "cached runner facts are marked stale on a failed refresh"
+    );
+    assert!(runners.iter().all(|r| r.activity == RunnerActivity::Unknown));
+    assert!(runners.iter().all(|r| r.connected == Tri::Unknown));
+    assert_eq!(view.summary.runners_online, 0);
+    assert_eq!(view.summary.runners_busy, 0);
+}
+
+#[test]
+fn failed_job_refresh_before_age_cutoff_clears_current_job_attribution() {
+    let (config, mut obs, plan) = demo();
+    let before = derive(&config, &obs, &plan, now(), DataSource::Live);
+    assert!(
+        before
+            .machines
+            .iter()
+            .flat_map(|m| &m.runners)
+            .any(|r| r.current_job.is_some()),
+        "demo baseline has at least one attributed in-progress job"
+    );
+
+    obs.github
+        .get_mut("acme-demo")
+        .unwrap()
+        .set_jobs(Err(Timed::new(now(), "Job scan failed.".into())));
+    let after = derive(&config, &obs, &plan, now(), DataSource::Live);
+
+    assert!(
+        after
+            .machines
+            .iter()
+            .flat_map(|m| &m.runners)
+            .all(|r| r.current_job.is_none()),
+        "cached jobs do not stay attributed as currentJob after a failed scan"
+    );
+    assert!(
+        after.summary.runners_online > 0,
+        "a failed job scan does not invalidate a current runner list"
+    );
+}
+
+#[test]
+fn successful_job_scan_with_failed_runner_refresh_marks_queue_issues_unavailable_and_stale() {
+    let (config, mut obs, plan) = demo();
+    obs.github
+        .get_mut("acme-demo")
+        .unwrap()
+        .set_runners(Err(Timed::new(now(), "Runner refresh failed.".into())));
+    let view = derive(&config, &obs, &plan, now(), DataSource::Live);
+
+    assert!(view.queue.complete, "job scan itself succeeded");
+    assert!(view.queue.jobs.iter().all(|q| !q.runners_known));
+    assert!(
+        view.queue
+            .jobs
+            .iter()
+            .all(|q| q.compatible_online == 0 && q.compatible_idle == 0)
+    );
+
+    let queue_issues: Vec<&crate::issues::FleetIssue> = view
+        .issues
+        .iter()
+        .filter(|i| i.category == crate::issues::FleetIssueCategory::Queue)
+        .collect();
+    assert_eq!(queue_issues.len(), view.queue.jobs.len());
+    for issue in queue_issues {
+        assert!(issue.stale, "unavailable runner matching must be marked stale");
+        assert!(
+            issue.title.ends_with(": runner matching unavailable"),
+            "unexpected queue issue title: {}",
+            issue.title
+        );
+    }
+}
+
 #[path = "derive_pool_tests.rs"]
 mod pools;
 
