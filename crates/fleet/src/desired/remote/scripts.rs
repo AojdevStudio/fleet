@@ -14,6 +14,151 @@ const WORKER_NIXOS_SERVICE: &str = include_str!("../../../scripts/worker-nixos-s
 /// `run_as_root`, defined ahead of every POSIX script that changes services.
 const RUN_AS_ROOT_SH: &str = include_str!("../../../scripts/run-as-root.sh");
 
+/// Chooses one host-managed lock directory shared across authorized logins on the worker
+/// (`/run/lock` or `/run` on Linux, which `pam_namespace` does not polyinstantiate per login;
+/// `/tmp` on macOS where `/run` does not exist and `/tmp` is machine-wide).
+#[cfg(test)]
+pub(crate) const POSIX_LOCK_DIR_PROBE: &str = r#"_rf_lock_dir=""
+if [ -d /run/lock ]; then
+  _rf_lock_dir="/run/lock"
+elif [ -d /run ]; then
+  _rf_lock_dir="/run"
+else
+  _rf_lock_dir="/tmp"
+fi
+"#;
+
+/// Serializes runner mutations on a POSIX worker even if an earlier SSH session dropped
+/// or timed out locally while the remote command kept running.
+pub(crate) const POSIX_MUTATION_LOCK_SH: &str = concat!(
+    r#"# Serialize all runner mutations on this POSIX machine with one host-managed lock,
+# independent of XDG_STATE_HOME, HOME, runner path, or per-login /tmp namespaces.
+# Atomic mktemp + chmod 0644 + ln avoids overwriting an active lock inode, and read-only
+# open (`exec 9<`) works across users even under Linux fs.protected_regular.
+"#,
+    r#"_rf_lock_dir=""
+if [ -d /run/lock ]; then
+  _rf_lock_dir="/run/lock"
+elif [ -d /run ]; then
+  _rf_lock_dir="/run"
+else
+  _rf_lock_dir="/tmp"
+fi
+"#,
+    r#"_rf_lock="$_rf_lock_dir/runner-fleet-mutation.lock"
+if [ ! -r "$_rf_lock" ]; then
+  if [ ! -e "$_rf_lock" ] && [ ! -L "$_rf_lock" ] && [ -w "$_rf_lock_dir" ]; then
+    _rf_tmp="$(mktemp "$_rf_lock_dir/.runner-fleet-mutation.lock.XXXXXX")" || exit 1
+    chmod 0644 "$_rf_tmp" 2>/dev/null || true
+    ln "$_rf_tmp" "$_rf_lock" 2>/dev/null || true
+    rm -f "$_rf_tmp"
+  elif [ ! -w "$_rf_lock_dir" ] && [ ! -L "$_rf_lock" ] && [ -f "/etc/tmpfiles.d/runner-fleet.conf" ] && command -v systemd-tmpfiles >/dev/null 2>&1 && declare -F run_as_root >/dev/null 2>&1; then
+    run_as_root systemd-tmpfiles --create "/etc/tmpfiles.d/runner-fleet.conf" || true
+  fi
+fi
+if [ -L "$_rf_lock" ] || [ ! -r "$_rf_lock" ]; then
+  echo "Cannot access machine-wide worker lock $_rf_lock. Provision it at boot with /etc/tmpfiles.d/runner-fleet.conf ('f $_rf_lock 0644 root root -') and run systemd-tmpfiles --create /etc/tmpfiles.d/runner-fleet.conf." >&2
+  exit 1
+fi
+exec 9<"$_rf_lock" || exit 1
+if command -v flock >/dev/null 2>&1; then
+  flock -n 9 || { echo "Another runner change is still running on this machine. Wait for it to finish and try again." >&2; exit 75; }
+elif command -v perl >/dev/null 2>&1; then
+  perl -e 'use Fcntl qw(:flock); open(my $fh, "<&=", 9) or die "fd 9: $!\n"; flock($fh, LOCK_EX | LOCK_NB) or exit 75' || { echo "Another runner change is still running on this machine. Wait for it to finish and try again." >&2; exit 75; }
+elif command -v python3 >/dev/null 2>&1; then
+  python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)' 2>/dev/null || { echo "Another runner change is still running on this machine. Wait for it to finish and try again." >&2; exit 75; }
+else
+  echo "Cannot serialize runner changes on this machine: flock, perl, and python3 are all missing." >&2
+  exit 1
+fi
+# Keep mutation.lock held across an SSH hangup (SIGHUP) until the foreground mutation
+# finishes, defer TERM/INT across child launch + PID capture, and stop the foreground
+# child group (or wait out elevated sudo commands) before releasing fd 9.
+_rf_active_pid=""
+_rf_cleanup_file=""
+_rf_defer_sig=0
+_rf_pending_sig=""
+_rf_on_signal() {
+  local sig="$1"
+  if [ "$_rf_defer_sig" -eq 1 ]; then
+    _rf_pending_sig="$sig"
+    return 0
+  fi
+  trap '' TERM INT
+  if [ -n "$_rf_active_pid" ]; then
+    kill -TERM -- "-$_rf_active_pid" 2>/dev/null || kill -TERM "$_rf_active_pid" 2>/dev/null || true
+    sleep 0.2
+    kill -KILL -- "-$_rf_active_pid" 2>/dev/null || kill -KILL "$_rf_active_pid" 2>/dev/null || true
+    wait "$_rf_active_pid" 2>/dev/null || true
+    _rf_active_pid=""
+  fi
+  [ -n "$_rf_cleanup_file" ] && rm -f "$_rf_cleanup_file"
+  trap - "$sig"
+  kill "-$sig" "$$"
+}
+trap '' HUP
+trap '_rf_on_signal TERM' TERM
+trap '_rf_on_signal INT' INT
+_rf_run() {
+  _rf_pending_sig=""
+  _rf_defer_sig=1
+  set -m
+  ( exec 9<&-; exec "$@" ) &
+  _rf_active_pid=$!
+  set +m
+  _rf_defer_sig=0
+  if [ -n "$_rf_pending_sig" ]; then
+    local sig="$_rf_pending_sig"
+    _rf_pending_sig=""
+    _rf_on_signal "$sig"
+  fi
+  local rc=0
+  wait "$_rf_active_pid" || rc=$?
+  _rf_active_pid=""
+  return "$rc"
+}
+# For sudo/elevated commands, run in the foreground with TERM/INT deferred so Bash waits
+# until sudo actually exits (avoiding SIGKILLing the sudo frontend, EPERM on `kill -0`,
+# or spinning on cached `wait` exit statuses), then replays any pending cancellation before
+# continuing or releasing mutation.lock.
+_rf_run_elevated() {
+  _rf_pending_sig=""
+  _rf_defer_sig=1
+  local rc=0
+  ( exec 9<&-; exec "$@" ) || rc=$?
+  _rf_defer_sig=0
+  if [ -n "$_rf_pending_sig" ]; then
+    local sig="$_rf_pending_sig"
+    _rf_pending_sig=""
+    _rf_on_signal "$sig"
+  fi
+  return "$rc"
+}
+"#
+);
+
+/// Serializes runner mutations on a Windows worker across all authorized SSH logins
+/// using the machine-wide ProgramData directory rather than per-user LOCALAPPDATA.
+const WINDOWS_MUTATION_LOCK_PS1: &str = r#"$_rfLockBase = if ($env:ProgramData) { $env:ProgramData } else { [System.Environment]::GetFolderPath('CommonApplicationData') }
+$_rfLockDir = Join-Path $_rfLockBase 'runner-fleet'
+if (-not (Test-Path -LiteralPath $_rfLockDir)) {
+  New-Item -ItemType Directory -Force -Path $_rfLockDir | Out-Null
+}
+$_rfLockPath = Join-Path $_rfLockDir 'mutation.lock'
+try {
+  $_rfLock = [System.IO.File]::Open($_rfLockPath, [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+} catch [System.UnauthorizedAccessException] {
+  if (-not (Test-Path -LiteralPath $_rfLockPath)) { throw }
+  try {
+    $_rfLock = [System.IO.File]::Open($_rfLockPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::None)
+  } catch [System.IO.IOException] {
+    throw 'Another runner change is still running on this machine. Wait for it to finish and try again.'
+  }
+} catch [System.IO.IOException] {
+  throw 'Another runner change is still running on this machine. Wait for it to finish and try again.'
+}
+"#;
+
 /// A guarded worker script, in each host shell.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct WorkerScript {
@@ -32,14 +177,23 @@ pub(super) const RETIRE: WorkerScript = WorkerScript {
     powershell: WORKER_RETIRE_PS1,
 };
 
-/// `script` for the host's shell, preceded by its RF_* values. POSIX hosts
-/// also get `run_as_root` and the NixOS service helper.
+/// `script` for the host's shell, preceded by its RF_* values and worker mutation lock.
+/// POSIX hosts also get `run_as_root` and the NixOS service helper.
 pub(super) fn worker_payload(host: &Host, values: &[(&str, String)], script: WorkerScript) -> String {
     if host.is_windows() {
-        powershell_preamble(values) + script.powershell
+        format!(
+            "{}{WINDOWS_MUTATION_LOCK_PS1}{}",
+            powershell_preamble(values),
+            script.powershell
+        )
     } else {
         let helper = [("RF_NIXOS_SERVICE_HELPER", WORKER_NIXOS_SERVICE.to_string())];
-        sh_preamble(values) + &sh_preamble(&helper) + RUN_AS_ROOT_SH + script.posix
+        format!(
+            "{}{}{RUN_AS_ROOT_SH}{POSIX_MUTATION_LOCK_SH}{}",
+            sh_preamble(values),
+            sh_preamble(&helper),
+            script.posix
+        )
     }
 }
 
@@ -86,7 +240,10 @@ pub(super) fn service_script(
 ) -> String {
     let (name, path) = role_target(host, runner, role);
     if host.is_windows_logon() && role == RunnerRole::Declared {
-        return windows_logon::task_script(&path, &runner.name, action);
+        return format!(
+            "{WINDOWS_MUTATION_LOCK_PS1}{}",
+            windows_logon::task_script(&path, &runner.name, action)
+        );
     }
     if host.is_windows() {
         let (cmdlet, verb) = match action {
@@ -94,7 +251,7 @@ pub(super) fn service_script(
             ServiceAction::Restart => ("Restart-Service", "restarted"),
         };
         return format!(
-            "$ErrorActionPreference = 'Stop'\n$path = {}\n{WIN_FIND_SERVICE}\
+            "$ErrorActionPreference = 'Stop'\n{WINDOWS_MUTATION_LOCK_PS1}$path = {}\n{WIN_FIND_SERVICE}\
 if (-not $service) {{ throw \"No Actions runner service found for exact path $path\" }}\n\
 {cmdlet} -Name $service.Name\n\
 Write-Output \"{verb} $($service.Name)\"\n",
@@ -102,7 +259,13 @@ Write-Output \"{verb} $($service.Name)\"\n",
         );
     }
     let unit = sh_quote(&format!("runner-fleet-{}.service", runner.name));
-    let privilege = if host.uses_sudo() { "run_as_root " } else { "" };
+    let svc_cmd = |sub: &str| -> String {
+        if host.uses_sudo() {
+            format!("run_as_root ./svc.sh {sub}\n")
+        } else {
+            format!("_rf_run ./svc.sh {sub}\n")
+        }
+    };
     let (nixos, svc, verb) = match action {
         ServiceAction::Start => (
             format!(
@@ -115,7 +278,7 @@ run_as_root systemctl start {unit}\n",
                 helper = sh_quote(WORKER_NIXOS_SERVICE),
                 name = sh_quote(&runner.name),
             ),
-            format!("{privilege}./svc.sh start\n"),
+            svc_cmd("start"),
             "started",
         ),
         ServiceAction::Restart => (
@@ -124,7 +287,7 @@ run_as_root systemctl start {unit}\n",
 test -f .fleet-service-ready\n\
 run_as_root systemctl restart {unit}\n"
             ),
-            format!("{privilege}./svc.sh stop\n{privilege}./svc.sh start\n"),
+            format!("{}{}", svc_cmd("stop"), svc_cmd("start")),
             "restarted",
         ),
     };
@@ -137,7 +300,7 @@ run_as_root systemctl restart {unit}\n"
         String::new()
     };
     format!(
-        "set -euo pipefail\nroot={root}\n{sudo}\n\
+        "set -euo pipefail\nroot={root}\n{sudo}{POSIX_MUTATION_LOCK_SH}\
 test -x \"$root/svc.sh\" || {{ echo \"missing svc.sh at $root\" >&2; exit 1; }}\n\
 cd \"$root\"\n\
 if [ -f /etc/NIXOS ]; then\n\
