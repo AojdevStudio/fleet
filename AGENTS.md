@@ -3,9 +3,9 @@
 Rust work follows `.agents/skills/rust-practices` (also linked from `.claude/skills`). Repo
 specifics that take precedence:
 
-- **Verify loop** (the Solo "Tests" command runs all of it):
-  `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`,
-  `cargo test --workspace`, `pnpm typecheck`, `pnpm test`. `cargo-nextest` isn't installed.
+- **Verify loop:** `sh scripts/verify.sh` runs fmt, clippy, `cargo test --workspace`,
+  `pnpm typecheck` and `pnpm test`. Solo's "Tests" process and the `verify` CI workflow run that
+  same file, so add a check there, never to only one of them. `cargo-nextest` isn't installed.
 - **Toolchain:** rustc 1.93, edition 2024, `rustfmt.toml` width 120. Don't change the global
   toolchain.
 - **Lints** live in `[workspace.lints]` in the root `Cargo.toml`. Integration tests and examples

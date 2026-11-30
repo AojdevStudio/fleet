@@ -1,0 +1,11 @@
+#!/bin/sh
+# The verify loop. Solo's "Tests" process and the verify workflow in CI both run this file,
+# so a change that passes here passes there. Add a check here, never to only one of them.
+set -eu
+cd "$(dirname "$0")/.."
+
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+pnpm typecheck
+pnpm test
