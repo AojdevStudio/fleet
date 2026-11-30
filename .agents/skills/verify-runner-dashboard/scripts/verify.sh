@@ -333,7 +333,8 @@ cmd_capture() {
   # Files are written to a staging folder and replace earlier proof under this label only after
   # every check passes, with rollback on publish failure so accepted evidence is never half-replaced.
   STAGE="$(mktemp -d "$out/.stage-XXXXXX")"
-  trap 'rm -rf "$STAGE"' EXIT
+  KEEP_STAGE=0
+  trap '[ "${KEEP_STAGE:-0}" = 1 ] || rm -rf "$STAGE"' EXIT
   ab screenshot "$STAGE/$label.png" >/dev/null
   ab snapshot -c >"$STAGE/$label.aria.txt"
   ab get text main >"$STAGE/$label.main.txt"
@@ -352,14 +353,18 @@ cmd_capture() {
     fi
   done
   restore_capture_backup() {
-    local b
+    local b failed=0
     for b in png aria.txt main.txt hosts.txt; do
       if [ -e "$STAGE/backup/$label.$b" ]; then
-        mv -f "$STAGE/backup/$label.$b" "$out/$label.$b" 2>/dev/null || true
+        mv -f "$STAGE/backup/$label.$b" "$out/$label.$b" 2>/dev/null || failed=1
       else
-        rm -f "$out/$label.$b" 2>/dev/null || true
+        rm -f "$out/$label.$b" 2>/dev/null || failed=1
       fi
     done
+    if [ "$failed" -ne 0 ]; then
+      KEEP_STAGE=1
+      echo "verify: rollback failed; preserved prior backup at $STAGE/backup" >&2
+    fi
   }
   for part in png aria.txt main.txt hosts.txt; do
     if ! mv -f "$STAGE/$label.$part" "$out/$label.$part"; then
@@ -410,7 +415,11 @@ cmd_cleanup() {
     [ "$(basename -- "$entry")" = "run.env" ] && continue
     rm -rf -- "$entry" 2>/dev/null || true
   done
-  if [ "$(find "$rdir" -mindepth 1 -maxdepth 1 ! -name 'run.env' | wc -l | tr -d ' ')" != "0" ]; then
+  local remaining=""
+  if ! remaining="$(find "$rdir" -mindepth 1 -maxdepth 1 ! -name 'run.env')"; then
+    die "stopped processes ${pids:-none} and released port $PORT, but could not scan $rdir. Run state kept at $rdir/run.env; run cleanup again after fixing permissions."
+  fi
+  if [ -n "$remaining" ]; then
     die "stopped processes ${pids:-none} and released port $PORT, but could not delete files inside $rdir. Run state kept at $rdir/run.env; run cleanup again after fixing permissions."
   fi
   rm -f -- "$rdir/run.env" 2>/dev/null || true
