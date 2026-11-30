@@ -1,0 +1,46 @@
+# Queued jobs
+
+Queued jobs lists every self-hosted job waiting for a runner, oldest first. A stuck job says
+why it waits in one sentence: only another repository's runners match, an idle match let it
+wait over 30 minutes, no runner has its labels, or every match is offline.
+
+## Sub-features
+
+- `queue-open` opens the page and shows the queued-job count in the sidebar.
+- `queue-list` lists each job with its name, workflow, repository and requested labels.
+- `queue-stuck-reasons` shows one sentence for each stuck reason.
+- `queue-waiting` shows a waiting job that is not stuck.
+
+## How to get to it (user POV)
+
+- Choose `Queued jobs` at the top of the sidebar. Its count is the number of queued jobs.
+- Press `ArrowDown` once from the Fleet overview.
+
+## Driving it with verify.sh
+
+Preconditions:
+
+- Baseline from the map README, with doctor passing.
+- The fixture has 6 queued jobs: `Dependabot`, `migrate-check`, `train-small`,
+  `package (windows)`, `integration` and `ui-tests`.
+
+- **Sidebar entry.** Run `$V browser click '[data-nav="queue"]'`. The breadcrumb reads
+  `Fleet` › `Queued jobs`, the snapshot has `heading "Queued jobs"`, and the sidebar row reads
+  `Queued jobs 6`.
+- **Keyboard entry.** Run `$V browser click '[data-nav="overview"]'` and
+  `$V browser press ArrowDown`. The breadcrumb reads `Fleet` › `Queued jobs`.
+- **Stuck reasons.** Run `$V browser get text main`. It contains each sentence:
+  - `Dependabot`: `Only runners registered to other repositories have its labels.`
+  - `migrate-check`: `An idle runner matches it, but it has waited over 30 min.`
+  - `train-small`: `No runner has the labels self-hosted, gpu, a100.`
+  - `package (windows)`: `Every runner that matches it is offline or has no recent status.`
+- **Waiting, not stuck.** The same text lists `integration` and `ui-tests` without a `Stuck`
+  badge.
+- **Proof.** Run `$V capture queued-jobs queue`. The text file holds all four reason sentences.
+
+## Gotchas
+
+- Waiting times grow from page load. Assert the job names and reason sentences, not times.
+- Each job links to GitHub. Never choose a job name that is a link, or an `Open … on GitHub`
+  button.
+- The overview's `Stuck` column shows the same four jobs. A pass there does not prove this page.
