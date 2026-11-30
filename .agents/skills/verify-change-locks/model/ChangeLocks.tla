@@ -17,15 +17,16 @@
 \*       `kill("KILL", -$$)` — verified by runtime tests in process.rs, not TLA+ liveness)
 \*   - crates/fleet/src/desired/remote/scripts.rs &
 \*     crates/fleet/scripts/{run-as-root,worker-install,worker-retire}.sh:
-\*       POSIX_MUTATION_LOCK_SH / WINDOWS_MUTATION_LOCK_PS1 (one machine-wide worker
-\*       mutation.lock: `/tmp/runner-fleet-mutation.lock` on POSIX — created atomically
-\*       with mode 0644 and opened read-only across users, independent of XDG_STATE_HOME,
-\*       HOME, or runner path — and `$env:ProgramData\runner-fleet\mutation.lock` on
-\*       Windows; traps HUP so SSH hangup keeps fd 9 held until the foreground mutation
-\*       finishes; `_rf_run` defers TERM/INT across child launch + PID capture and stops
-\*       child groups before releasing fd 9; `_rf_run_elevated` forwards TERM once to sudo
-\*       without SIGKILLing the frontend and keeps fd 9 held until sudo finishes reaping
-\*       the elevated command)
+\*       POSIX_MUTATION_LOCK_SH / WINDOWS_MUTATION_LOCK_PS1 (one host-managed worker
+\*       mutation.lock: `/run/lock/runner-fleet-mutation.lock` or `/run/...` on Linux —
+\*       not polyinstantiated by pam_namespace, bootstrapped via `run_as_root` if `/run/lock`
+\*       is root-owned — and `/tmp/runner-fleet-mutation.lock` on macOS, created atomically
+\*       with mode 0644 and opened read-only across users; `$env:ProgramData\runner-fleet\mutation.lock`
+\*       on Windows; traps HUP so SSH hangup keeps fd 9 held until the foreground mutation
+\*       finishes; `_rf_run` clears `_rf_pending_sig` before enabling deferral across child
+\*       launch + PID capture and stops child groups before releasing fd 9; `_rf_run_elevated`
+\*       forwards TERM once to sudo without `SIGKILL` or `kill -0` and keeps retrying `wait`
+\*       until the elevated command exits)
 \*   - src-tauri/src/commands.rs:
 \*       commands::desired_execute, commands::install_app_update
 \*   - src-tauri/src/app_update.rs:
@@ -38,13 +39,14 @@
 \*       Single /bin/sh process holds canonical change.lock on fd 8 (reusing verified stdin
 \*       fd 0 or locking canonical path) and per-DEST_DIR .$APP.install-lock on fd 9 directly
 \*       for the entire install body; `run_unlocked` / `run_unlocked_capture` wrap foreground
-\*       steps in a Perl supervisor that keeps fd 8 & fd 9 open with FD_CLOEXEC set before
-\*       fork/exec (so SIGKILL to `/bin/sh` mid-staging still holds locks until the foreground
-\*       command exits, while detached helpers never inherit either lock), defers TERM/INT/HUP
-\*       across launch + PID capture, and stops descendants across process-tree BFS, marker
-\*       stdin/fd 7 (`lsof`), and env token (`ps eww`); defers signals across the two swap
-\*       renames while `run_swap_cmd` ignores INT/TERM/HUP and preserves `.previous` when the
-\*       destination bundle is missing.
+\*       steps in `_run_step_perl` keeping fd 8 & fd 9 open with FD_CLOEXEC set before
+\*       fork/exec (so SIGKILL to `/bin/sh` mid-staging keeps locks until the foreground
+\*       command exits, while detached helpers never inherit either lock), clear `deferred_sig`
+\*       before enabling `defer_sig=1`, clean up the foreground process group if the supervisor
+\*       exits abnormally (`rc > 128`) before releasing locks, and stop descendants across
+\*       process-tree BFS, marker stdin/fd 7 (`lsof`), and env token (`ps eww`); defers signals
+\*       across the two swap renames while `run_swap_cmd` ignores INT/TERM/HUP and preserves
+\*       `.previous` when the destination bundle is missing.
 
 EXTENDS Naturals, FiniteSets
 
