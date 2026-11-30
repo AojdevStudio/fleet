@@ -365,7 +365,7 @@ static WORKER_MUTATION_LOCK_TEST_GUARD: std::sync::Mutex<()> = std::sync::Mutex:
 fn lock_worker_mutation_test() -> std::sync::MutexGuard<'static, ()> {
     WORKER_MUTATION_LOCK_TEST_GUARD
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 #[cfg(unix)]
