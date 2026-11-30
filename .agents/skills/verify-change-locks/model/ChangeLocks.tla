@@ -19,9 +19,10 @@
 \*     crates/fleet/scripts/{run-as-root,worker-install,worker-retire}.sh:
 \*       POSIX_MUTATION_LOCK_SH / WINDOWS_MUTATION_LOCK_PS1 (worker-side mutation.lock
 \*       acquired on fd 9 before install/retire/decommission/start/restart so a retry fails
-\*       while a disconnected worker mutation is still active; fd 9 is closed via
-\*       `( exec 9<&-; exec ... )` at external/service/config helper boundaries so detached
-\*       helpers never retain mutation.lock after the worker exits)
+\*       while a disconnected worker mutation is still active; traps HUP so SSH hangup keeps
+\*       fd 9 held until the foreground mutation finishes; `_rf_run` runs every external
+\*       service/config/sudo/download helper in its own process group with fd 9 closed and
+\*       stops that child group before releasing fd 9 on TERM/INT)
 \*   - src-tauri/src/commands.rs:
 \*       commands::desired_execute, commands::install_app_update
 \*   - src-tauri/src/app_update.rs:
@@ -33,9 +34,12 @@
 \*   - scripts/install-app.sh:
 \*       Single /bin/sh process holds canonical change.lock on fd 8 (reusing verified stdin
 \*       fd 0 or locking canonical path) and per-DEST_DIR .$APP.install-lock on fd 9 directly
-\*       for the entire install body; closes fd 8 & fd 9 in run_unlocked (pnpm, git, osascript,
-\*       open) so background helpers never inherit locks; traps TERM/INT/HUP to kill and reap
-\*       any active run_unlocked child group before releasing locks.
+\*       for the entire install body; closes fd 8 & fd 9 in every external command
+\*       (`run_unlocked`, `run_unlocked_capture`, swap `mv`, and relaunch `open`); tags
+\*       build/staging/query children with fd 7 on a per-run marker so TERM/INT/HUP stops
+\*       active child groups and any new-session (`setsid`) descendants via `lsof` before
+\*       releasing locks; defers signals across the two swap renames and preserves `.previous`
+\*       when the destination bundle is missing.
 
 EXTENDS Naturals, FiniteSets
 
