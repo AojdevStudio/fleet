@@ -14,6 +14,38 @@ const WORKER_NIXOS_SERVICE: &str = include_str!("../../../scripts/worker-nixos-s
 /// `run_as_root`, defined ahead of every POSIX script that changes services.
 const RUN_AS_ROOT_SH: &str = include_str!("../../../scripts/run-as-root.sh");
 
+/// Serializes runner mutations on a POSIX worker even if an earlier SSH session dropped
+/// or timed out locally while the remote command kept running.
+pub(crate) const POSIX_MUTATION_LOCK_SH: &str = r#"# Serialize runner mutations on this worker even after an SSH disconnect or local timeout.
+_rf_lock_dir="${XDG_STATE_HOME:-$HOME/.local/state}/runner-fleet"
+mkdir -p "$_rf_lock_dir" || exit 1
+_rf_lock="$_rf_lock_dir/mutation.lock"
+[ -e "$_rf_lock" ] || : >"$_rf_lock" || exit 1
+exec 9<"$_rf_lock" || exit 1
+if command -v flock >/dev/null 2>&1; then
+  flock -n 9 || { echo "Another runner change is still running on this machine. Wait for it to finish and try again." >&2; exit 75; }
+elif command -v perl >/dev/null 2>&1; then
+  perl -e 'use Fcntl qw(:flock); open(my $fh, "<&=", 9) or die "fd 9: $!\n"; flock($fh, LOCK_EX | LOCK_NB) or exit 75' || { echo "Another runner change is still running on this machine. Wait for it to finish and try again." >&2; exit 75; }
+elif command -v python3 >/dev/null 2>&1; then
+  python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)' 2>/dev/null || { echo "Another runner change is still running on this machine. Wait for it to finish and try again." >&2; exit 75; }
+else
+  echo "Cannot serialize runner changes on this machine: flock, perl, and python3 are all missing." >&2
+  exit 1
+fi
+"#;
+
+/// Serializes runner mutations on a Windows worker even if an earlier SSH session dropped.
+const WINDOWS_MUTATION_LOCK_PS1: &str = r#"$_rfLockBase = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { $env:TEMP }
+$_rfLockDir = Join-Path $_rfLockBase 'runner-fleet'
+New-Item -ItemType Directory -Force -Path $_rfLockDir | Out-Null
+$_rfLockPath = Join-Path $_rfLockDir 'mutation.lock'
+try {
+  $_rfLock = [System.IO.File]::Open($_rfLockPath, [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+} catch [System.IO.IOException] {
+  throw 'Another runner change is still running on this machine. Wait for it to finish and try again.'
+}
+"#;
+
 /// A guarded worker script, in each host shell.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct WorkerScript {
@@ -32,14 +64,23 @@ pub(super) const RETIRE: WorkerScript = WorkerScript {
     powershell: WORKER_RETIRE_PS1,
 };
 
-/// `script` for the host's shell, preceded by its RF_* values. POSIX hosts
-/// also get `run_as_root` and the NixOS service helper.
+/// `script` for the host's shell, preceded by its RF_* values and worker mutation lock.
+/// POSIX hosts also get `run_as_root` and the NixOS service helper.
 pub(super) fn worker_payload(host: &Host, values: &[(&str, String)], script: WorkerScript) -> String {
     if host.is_windows() {
-        powershell_preamble(values) + script.powershell
+        format!(
+            "{}{WINDOWS_MUTATION_LOCK_PS1}{}",
+            powershell_preamble(values),
+            script.powershell
+        )
     } else {
         let helper = [("RF_NIXOS_SERVICE_HELPER", WORKER_NIXOS_SERVICE.to_string())];
-        sh_preamble(values) + &sh_preamble(&helper) + RUN_AS_ROOT_SH + script.posix
+        format!(
+            "{}{}{POSIX_MUTATION_LOCK_SH}{RUN_AS_ROOT_SH}{}",
+            sh_preamble(values),
+            sh_preamble(&helper),
+            script.posix
+        )
     }
 }
 
@@ -86,7 +127,10 @@ pub(super) fn service_script(
 ) -> String {
     let (name, path) = role_target(host, runner, role);
     if host.is_windows_logon() && role == RunnerRole::Declared {
-        return windows_logon::task_script(&path, &runner.name, action);
+        return format!(
+            "{WINDOWS_MUTATION_LOCK_PS1}{}",
+            windows_logon::task_script(&path, &runner.name, action)
+        );
     }
     if host.is_windows() {
         let (cmdlet, verb) = match action {
@@ -94,7 +138,7 @@ pub(super) fn service_script(
             ServiceAction::Restart => ("Restart-Service", "restarted"),
         };
         return format!(
-            "$ErrorActionPreference = 'Stop'\n$path = {}\n{WIN_FIND_SERVICE}\
+            "$ErrorActionPreference = 'Stop'\n{WINDOWS_MUTATION_LOCK_PS1}$path = {}\n{WIN_FIND_SERVICE}\
 if (-not $service) {{ throw \"No Actions runner service found for exact path $path\" }}\n\
 {cmdlet} -Name $service.Name\n\
 Write-Output \"{verb} $($service.Name)\"\n",
@@ -137,7 +181,7 @@ run_as_root systemctl restart {unit}\n"
         String::new()
     };
     format!(
-        "set -euo pipefail\nroot={root}\n{sudo}\n\
+        "set -euo pipefail\n{POSIX_MUTATION_LOCK_SH}root={root}\n{sudo}\n\
 test -x \"$root/svc.sh\" || {{ echo \"missing svc.sh at $root\" >&2; exit 1; }}\n\
 cd \"$root\"\n\
 if [ -f /etc/NIXOS ]; then\n\

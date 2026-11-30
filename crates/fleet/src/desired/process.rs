@@ -595,7 +595,7 @@ mod tests {
         ];
 
         // Move the ONLY Rust File handle to change.lock into run_subprocess, which drops it
-        // immediately after spawn(). Only the `/bin/sh` supervisor holds the OS lock now.
+        // immediately after spawn(). Only the Perl supervisor holds the OS lock now.
         let handle = tokio::spawn(async move {
             run_subprocess(&command, None, Duration::from_secs(10), NonZeroExit::Error, Some(file)).await
         });
@@ -656,9 +656,18 @@ mod tests {
             .write(true)
             .open(&lock_path)
             .unwrap();
-        probe
-            .try_lock()
-            .expect("change.lock must be free after timeout cleanup and runner drop");
+        // Wait briefly for the kernel to finish tearing down SIGKILL'd process-group members.
+        let lock_deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            if probe.try_lock().is_ok() {
+                break;
+            }
+            assert!(
+                Instant::now() < lock_deadline,
+                "change.lock must be free after timeout cleanup and runner drop"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
         std::thread::sleep(Duration::from_millis(500));
         assert!(!marker.exists(), "descendant survived locked timeout cleanup");
     }

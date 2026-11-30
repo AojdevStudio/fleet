@@ -147,7 +147,6 @@ pub async fn install(lock: ChangeLock, cache_dir: PathBuf, log_dir: PathBuf) -> 
         .env("REPO", build.repo)
         .env("RUNNER_DASHBOARD_REPO", build.repo)
         .env("INSTALL_DIR", &install_dir)
-        .env("CHANGE_LOCK", lock.path())
         .env("RELAUNCH", "1")
         // The lock as stdin, so the update and its children share it. Nothing reads it.
         .stdin(
@@ -204,20 +203,48 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn install_script_serializes_with_change_lock_across_terminal_and_in_app_runs() {
-        let script = include_str!("../../scripts/install-app.sh");
-        let (preamble, _) = script
-            .split_once("# Only a plain github.com repository")
-            .expect("install-app.sh should contain lock preamble before github_url");
-        let probe_script = format!("{preamble}\necho LOCKS_ACQUIRED\n");
-        let hold_script = format!("{preamble}\necho LOCKS_ACQUIRED; sleep 1.0\n");
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::fs::PermissionsExt;
 
-        let script_arg0 = Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/install-app.sh");
+        let script_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/install-app.sh");
         let dir = tempfile::tempdir().expect("tempdir");
-        let change_lock = dir.path().join("change.lock");
+        let home = dir.path().join("home");
+        let change_lock = home.join("Library/Application Support/dev.runnerdashboard.app/change.lock");
+        std::fs::create_dir_all(change_lock.parent().expect("lock parent")).expect("create lock dir");
         let dir_a = dir.path().join("AppsA");
         let dir_b = dir.path().join("AppsB");
+        let fake_bin = dir.path().join("bin");
         std::fs::create_dir_all(&dir_a).expect("create dir_a");
         std::fs::create_dir_all(&dir_b).expect("create dir_b");
+        std::fs::create_dir_all(&fake_bin).expect("create bin");
+
+        // Fake `pnpm` that prints LOCKS_ACQUIRED and exits 42 (or sleeps / spawns a bg helper
+        // depending on FAKE_PNPM_MODE) so we exercise the real `scripts/install-app.sh` end-to-end
+        // without running a real build.
+        let fake_pnpm = fake_bin.join("pnpm");
+        std::fs::write(
+            &fake_pnpm,
+            r#"#!/bin/sh
+echo "LOCKS_ACQUIRED"
+case "${FAKE_PNPM_MODE:-fail}" in
+  hold)
+    sleep 1.0
+    exit 42
+    ;;
+  spawn-helper)
+    sleep 10 </dev/null >/dev/null 2>&1 &
+    printf '%s' "$!" > "$HELPER_PID_FILE"
+    exit 42
+    ;;
+  *)
+    exit 42
+    ;;
+esac
+"#,
+        )
+        .expect("write fake pnpm");
+        std::fs::set_permissions(&fake_pnpm, std::fs::Permissions::from_mode(0o755)).expect("chmod fake pnpm");
+        let path_env = format!("{}:{}", fake_bin.display(), std::env::var("PATH").unwrap_or_default());
 
         let held = std::fs::OpenOptions::new()
             .create(true)
@@ -227,56 +254,64 @@ mod tests {
             .expect("open change.lock");
         held.try_lock().expect("lock change.lock");
 
-        // 1. Terminal install is refused while a fleet change holds change.lock.
+        // 1. Terminal install is refused while canonical change.lock is held, even if an
+        // ambient CHANGE_LOCK env var points somewhere else.
+        let bogus_lock = dir.path().join("other.lock");
         let out = std::process::Command::new("/bin/sh")
-            .arg("-c")
-            .arg(&probe_script)
-            .arg(&script_arg0)
+            .arg(&script_path)
+            .env("HOME", &home)
             .env("INSTALL_DIR", &dir_a)
-            .env("CHANGE_LOCK", &change_lock)
+            .env("CHANGE_LOCK", &bogus_lock)
+            .env("PATH", &path_env)
             .stdin(Stdio::null())
             .output()
             .expect("run install-app.sh");
         assert!(
             !out.status.success(),
-            "Terminal install must fail while change.lock is held"
+            "Terminal install must fail while canonical change.lock is held"
         );
         assert!(
             String::from_utf8_lossy(&out.stderr).contains("another fleet change or install"),
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
+        assert!(
+            !String::from_utf8_lossy(&out.stdout).contains("LOCKS_ACQUIRED"),
+            "must fail before reaching build step"
+        );
 
         // 2. Spoofed `< change.lock` from Terminal is also refused while another process holds it.
         let spoof = std::fs::File::open(&change_lock).expect("open spoof");
         let out = std::process::Command::new("/bin/sh")
-            .arg("-c")
-            .arg(&probe_script)
-            .arg(&script_arg0)
+            .arg(&script_path)
+            .env("HOME", &home)
             .env("INSTALL_DIR", &dir_a)
-            .env("CHANGE_LOCK", &change_lock)
+            .env("PATH", &path_env)
             .stdin(spoof)
             .output()
             .expect("run spoofed install-app.sh");
+        assert!(!out.status.success());
         assert!(
-            !out.status.success(),
-            "spoofed stdin must fail while change.lock is held"
+            String::from_utf8_lossy(&out.stderr).contains("another fleet change or install"),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
         );
 
-        // 3. In-app updater passing the held change.lock handle on stdin succeeds.
+        // 3. In-app updater passing the held canonical change.lock on stdin passes both locks
+        // and reaches the build step.
         let inherited = held.try_clone().expect("clone lock");
         let out = std::process::Command::new("/bin/sh")
-            .arg("-c")
-            .arg(&probe_script)
-            .arg(&script_arg0)
+            .arg(&script_path)
+            .env("HOME", &home)
             .env("INSTALL_DIR", &dir_a)
-            .env("CHANGE_LOCK", &change_lock)
+            .env("PATH", &path_env)
             .stdin(inherited)
             .output()
             .expect("run in-app install-app.sh");
-        assert!(
-            out.status.success(),
-            "in-app updater must reuse inherited change.lock: {}",
+        assert_eq!(
+            out.status.code(),
+            Some(42),
+            "expected fake pnpm exit 42 after locks passed: {}",
             String::from_utf8_lossy(&out.stderr)
         );
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "LOCKS_ACQUIRED");
@@ -285,42 +320,67 @@ mod tests {
 
         // 4. Two Terminal installs targeting DIFFERENT folders still serialize on change.lock.
         let mut first = std::process::Command::new("/bin/sh")
-            .arg("-c")
-            .arg(&hold_script)
-            .arg(&script_arg0)
+            .arg(&script_path)
+            .env("HOME", &home)
             .env("INSTALL_DIR", &dir_a)
-            .env("CHANGE_LOCK", &change_lock)
+            .env("PATH", &path_env)
+            .env("FAKE_PNPM_MODE", "hold")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .expect("spawn first terminal install");
-        // Wait until first prints LOCKS_ACQUIRED (without stealing the lock by polling try_lock).
-        use std::io::{BufRead, BufReader};
         let mut line = String::new();
         BufReader::new(first.stdout.take().expect("stdout"))
             .read_line(&mut line)
             .expect("read LOCKS_ACQUIRED");
         assert_eq!(line.trim(), "LOCKS_ACQUIRED");
+
         let second = std::process::Command::new("/bin/sh")
-            .arg("-c")
-            .arg(&probe_script)
-            .arg(&script_arg0)
+            .arg(&script_path)
+            .env("HOME", &home)
             .env("INSTALL_DIR", &dir_b)
-            .env("CHANGE_LOCK", &change_lock)
+            .env("PATH", &path_env)
             .stdin(Stdio::null())
             .output()
             .expect("run second terminal install");
-        assert!(
-            !second.status.success(),
-            "second terminal install in a different folder must fail while first holds change.lock"
-        );
+        assert!(!second.status.success());
         assert!(
             String::from_utf8_lossy(&second.stderr).contains("another fleet change or install"),
             "{}",
             String::from_utf8_lossy(&second.stderr)
         );
-        let status = first.wait().expect("wait first");
-        assert!(status.success());
+        assert_eq!(first.wait().expect("wait first").code(), Some(42));
+
+        // 5. A failed build whose pnpm spawned a surviving background helper must NOT keep
+        // either change.lock or the folder install-lock held after install-app.sh exits.
+        let helper_pid_file = dir.path().join("helper.pid");
+        let failed = std::process::Command::new("/bin/sh")
+            .arg(&script_path)
+            .env("HOME", &home)
+            .env("INSTALL_DIR", &dir_a)
+            .env("PATH", &path_env)
+            .env("FAKE_PNPM_MODE", "spawn-helper")
+            .env("HELPER_PID_FILE", &helper_pid_file)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run failing install-app.sh with background helper");
+        assert_eq!(failed.status.code(), Some(42));
+
+        let helper_pid = std::fs::read_to_string(&helper_pid_file)
+            .expect("helper pid")
+            .trim()
+            .to_string();
+        let change_probe = std::fs::File::open(&change_lock).expect("open change.lock");
+        let dir_probe =
+            std::fs::File::open(dir_a.join(".Runner Dashboard.app.install-lock")).expect("open install-lock");
+        let change_lock_res = change_probe.try_lock();
+        let dir_lock_res = dir_probe.try_lock();
+        // Clean up the surviving background helper before asserting.
+        let _ = std::process::Command::new("/bin/kill")
+            .args(["-KILL", &helper_pid])
+            .status();
+        change_lock_res.expect("background build helper must not retain change.lock after installer exits");
+        dir_lock_res.expect("background build helper must not retain folder install-lock after installer exits");
     }
 }

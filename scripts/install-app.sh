@@ -34,54 +34,72 @@ if [ ! -w "$DEST_DIR" ]; then
   exit 1
 fi
 
-# One fleet change or app update at a time for this macOS user account, whether started from
-# Terminal or from the app. The in-app updater passes its held change.lock on stdin (fd 0);
-# verify that stdin really is change.lock and holds the lock before reusing it, otherwise lock
-# fd 8 here. Cross-account installs into the same folder are serialized by fd 9 below.
-change_lock="${CHANGE_LOCK:-$HOME/Library/Application Support/dev.runnerdashboard.app/change.lock}"
-case "$change_lock" in
-  /*) ;;
-  *) change_lock="$ROOT/$change_lock" ;;
-esac
+# Always use the account's canonical change.lock so an ambient environment variable cannot
+# redirect standalone Terminal installs onto a different lock file.
+change_lock="$HOME/Library/Application Support/dev.runnerdashboard.app/change.lock"
 mkdir -p "$(dirname "$change_lock")"
 [ -e "$change_lock" ] || : >"$change_lock"
-if perl -e '
-  use Fcntl qw(:flock);
-  my ($p) = @ARGV;
-  my @s0 = stat(STDIN);
-  my @sf = stat($p);
-  exit 2 unless @s0 && @sf && $s0[0] == $sf[0] && $s0[1] == $sf[1];
-  flock(STDIN, LOCK_EX | LOCK_NB) or exit 75;
-' "$change_lock"; then
-  :
-else
-  rc=$?
-  if [ "$rc" -eq 75 ]; then
-    echo "error: another fleet change or install of Runner Dashboard is running. Try again after it finishes." >&2
-    exit 1
-  fi
-  if [ "$rc" -ne 2 ]; then
-    exit "$rc"
-  fi
-  exec 8<"$change_lock"
-  if ! perl -e 'use Fcntl qw(:flock); open(my $fh, "<&=", 8) or die "fd 8: $!\n"; flock($fh, LOCK_EX | LOCK_NB) or exit 75'; then
-    echo "error: another fleet change or install of Runner Dashboard is running. Try again after it finishes." >&2
-    exit 1
-  fi
-fi
 
-# One install at a time into a folder (including across user accounts), so two installs
-# never stage or swap the same bundle. Perl locks this shell's fd 9, so the lock lasts
-# until this shell exits and needs no other process to stay alive. (macOS 13 and 14's
-# lockf can't lock a descriptor.) Read-only, so a lock file another account made still works.
 lock="$DEST_DIR/.$APP.install-lock"
 [ -e "$lock" ] || : >"$lock"
-exec 9<"$lock"
-if ! perl -e 'use Fcntl qw(:flock); open(my $fh, "<&=", 9) or die "fd 9: $!\n"; flock($fh, LOCK_EX | LOCK_NB) or exit 75'; then
-  echo "error: another install of Runner Dashboard into $DEST_DIR is running. Try again after it finishes." >&2
-  exit 1
-fi
 
+# Hold both the account-wide change.lock and the per-folder install-lock in a Perl parent
+# with FD_CLOEXEC set before fork/exec, so neither pnpm/cargo build helpers nor relaunched
+# processes can inherit either lock descriptor and strand it after the installer exits.
+# (macOS 13 and 14's lockf can't lock a descriptor; read-only open works across accounts.)
+export APP ROOT DEST_DIR BUILT
+exec perl -e '
+  use strict;
+  use warnings;
+  no warnings "exec";
+  use Fcntl qw(:flock F_SETFD FD_CLOEXEC);
+
+  my ($change_lock, $dir_lock, $dest_dir, $script_name) = @ARGV;
+  open(my $bf, "<&=", 7) or die "body fd 7: $!\n";
+  local $/;
+  my $body = <$bf>;
+  close($bf);
+
+  # 1. Verify inherited change.lock on stdin (from app_update.rs) or lock the canonical file.
+  my $clf;
+  my @s0 = stat(STDIN);
+  my @sf = stat($change_lock);
+  if (@s0 && @sf && $s0[0] == $sf[0] && $s0[1] == $sf[1]) {
+      flock(STDIN, LOCK_EX | LOCK_NB) or do {
+          print STDERR "error: another fleet change or install of Runner Dashboard is running. Try again after it finishes.\n";
+          exit 1;
+      };
+      open(my $dup, "<&", \*STDIN) or die "dup change.lock: $!\n";
+      fcntl($dup, F_SETFD, FD_CLOEXEC) or die "cloexec change.lock: $!\n";
+      $clf = $dup;
+      open(STDIN, "<", "/dev/null") or die "/dev/null: $!\n";
+  } else {
+      open($clf, "<", $change_lock) or die "$change_lock: $!\n";
+      fcntl($clf, F_SETFD, FD_CLOEXEC) or die "cloexec change.lock: $!\n";
+      flock($clf, LOCK_EX | LOCK_NB) or do {
+          print STDERR "error: another fleet change or install of Runner Dashboard is running. Try again after it finishes.\n";
+          exit 1;
+      };
+  }
+
+  # 2. Acquire the per-DEST_DIR install-lock (also serializes across macOS user accounts).
+  open(my $dlf, "<", $dir_lock) or die "$dir_lock: $!\n";
+  fcntl($dlf, F_SETFD, FD_CLOEXEC) or die "cloexec install-lock: $!\n";
+  flock($dlf, LOCK_EX | LOCK_NB) or do {
+      print STDERR "error: another install of Runner Dashboard into $dest_dir is running. Try again after it finishes.\n";
+      exit 1;
+  };
+
+  my $pid = fork();
+  die "fork: $!\n" unless defined $pid;
+  if ($pid == 0) {
+      exec("/bin/sh", "-eu", "-c", $body, $script_name);
+      die "exec /bin/sh: $!\n";
+  }
+  waitpid($pid, 0);
+  my $status = $?;
+  exit($status & 127 ? 128 + ($status & 127) : $status >> 8);
+' "$change_lock" "$lock" "$DEST_DIR" "$0" 7<<'__INSTALL_BODY__'
 # Only a plain github.com repository, as its public HTTPS URL. Anything else (another host,
 # a port, credentials, an SSH alias) gets no URL rather than a wrong or secret one.
 github_url() {
@@ -141,3 +159,4 @@ if [ "${RELAUNCH:-0}" = 1 ]; then
   open "$DEST_DIR/$APP"
 fi
 echo "Note: it's ad-hoc signed (no Developer ID), so after an update macOS may ask once to let it read the GitHub tokens you pasted into Settings."
+__INSTALL_BODY__

@@ -357,3 +357,93 @@ fn installer_accepts_the_macos_lane_layout_and_nothing_wider() {
         assert_eq!(install_root_guard(home, root, os), 2, "{root} on {os}");
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn worker_mutation_lock_blocks_retry_while_disconnected_worker_still_runs() {
+    use std::io::Write as _;
+    use std::process::Stdio;
+    use std::time::Instant;
+
+    let worker_home = tempfile::tempdir().unwrap();
+    let started = worker_home.path().join("started");
+    let completed = worker_home.path().join("completed");
+
+    // Simulate worker #1 continuing its mutation on the remote host after the local SSH
+    // connection timed out and released local change.lock.
+    let worker1_script = format!(
+        "{}\nprintf started > '{}'\nsleep 0.6\nprintf completed > '{}'\n",
+        super::super::remote::POSIX_MUTATION_LOCK_SH,
+        started.display(),
+        completed.display(),
+    );
+    let mut worker1 = std::process::Command::new("/bin/bash")
+        .arg("-s")
+        .env("HOME", worker_home.path())
+        .env_remove("XDG_STATE_HOME")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    worker1
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(worker1_script.as_bytes())
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !started.exists() {
+        assert!(Instant::now() < deadline, "worker 1 never acquired mutation.lock");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // Retry #2 connects while worker #1 is still mutating the machine: must fail with exit 75.
+    let retry_script = format!("{}\necho RETRY_OK\n", super::super::remote::POSIX_MUTATION_LOCK_SH);
+    let mut retry2 = std::process::Command::new("/bin/bash")
+        .arg("-s")
+        .env("HOME", worker_home.path())
+        .env_remove("XDG_STATE_HOME")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    retry2.stdin.take().unwrap().write_all(retry_script.as_bytes()).unwrap();
+    let out2 = retry2.wait_with_output().unwrap();
+    assert_eq!(
+        out2.status.code(),
+        Some(75),
+        "{}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out2.stderr).contains("Another runner change is still running"),
+        "{}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    assert!(
+        !completed.exists(),
+        "worker 1 should still be running when retry 2 was blocked"
+    );
+
+    // Once worker #1 finishes, retry #3 acquires mutation.lock cleanly.
+    let out1 = worker1.wait_with_output().unwrap();
+    assert!(out1.status.success(), "{}", String::from_utf8_lossy(&out1.stderr));
+    assert!(completed.exists());
+
+    let mut retry3 = std::process::Command::new("/bin/bash")
+        .arg("-s")
+        .env("HOME", worker_home.path())
+        .env_remove("XDG_STATE_HOME")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    retry3.stdin.take().unwrap().write_all(retry_script.as_bytes()).unwrap();
+    let out3 = retry3.wait_with_output().unwrap();
+    assert!(out3.status.success(), "{}", String::from_utf8_lossy(&out3.stderr));
+    assert_eq!(String::from_utf8_lossy(&out3.stdout).trim(), "RETRY_OK");
+}
