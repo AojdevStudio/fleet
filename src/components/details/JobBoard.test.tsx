@@ -47,19 +47,25 @@ describe("job board", () => {
     expect(html).toContain("unknown");
   });
 
-  it("preserves confirmed busy rows while showing unknown runner count", () => {
+  it("preserves confirmed busy rows from one org while showing exact unknown count for another", () => {
     const view = structuredClone(previewFleet());
-    let keptBusy = false;
+    let keptBusyName: string | null = null;
+    let unknownCount = 0;
     for (const r of allRunners(view)) {
-      if (!keptBusy && r.activity.kind === "busy") {
-        keptBusy = true;
+      if (!keptBusyName && r.activity.kind === "busy") {
+        r.org = "org-a";
+        keptBusyName = r.name;
       } else {
+        r.org = "org-b";
         r.activity = { kind: "unknown" };
+        unknownCount += 1;
       }
     }
+    expect(keptBusyName).not.toBeNull();
+    expect(unknownCount).toBeGreaterThan(0);
     const html = board(view);
-    expect(html).toContain("1 of ");
-    expect(html).toContain("unknown");
+    expect(html).toContain(keptBusyName!);
+    expect(html).toContain(`1 of ${view.summary.runners} runners working · 0 idle · ${unknownCount} unknown`);
     expect(html).not.toContain("No runner is working right now.");
   });
 });
