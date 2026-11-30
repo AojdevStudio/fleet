@@ -35,10 +35,13 @@ if [ ! -w "$DEST_DIR" ]; then
 fi
 
 # One install at a time into a folder, from Terminal or from the app's Update button, so two
-# installs never stage or swap the same bundle. This shell holds the lock on fd 9 until it
-# exits, so no other process has to stay alive for the lock to hold.
-exec 9>"$DEST_DIR/.$APP.install-lock"
-if ! lockf -s -t 0 9; then
+# installs never stage or swap the same bundle. Perl locks this shell's fd 9, so the lock
+# lasts until this shell exits and needs no other process to stay alive. (macOS 13 and 14's
+# lockf can't lock a descriptor.) Read-only, so a lock file another account made still works.
+lock="$DEST_DIR/.$APP.install-lock"
+[ -e "$lock" ] || : >"$lock"
+exec 9<"$lock"
+if ! perl -e 'use Fcntl qw(:flock); open(my $fh, "<&=", 9) or die "fd 9: $!\n"; flock($fh, LOCK_EX | LOCK_NB) or exit 75'; then
   echo "error: another install of Runner Dashboard into $DEST_DIR is running. Try again after it finishes." >&2
   exit 1
 fi
@@ -54,10 +57,12 @@ if [ "${SKIP_BUILD:-0}" != 1 ]; then
   commit=$(git rev-parse HEAD)
   git diff --quiet HEAD || commit="$commit-dirty"
   repo="$(github_url "${RUNNER_DASHBOARD_REPO:-$(git remote get-url origin 2>/dev/null || true)}")"
+  # The build reads it from the environment, so a rejected value must not stay there.
+  unset RUNNER_DASHBOARD_REPO
   if [ -n "$repo" ]; then
     RUNNER_DASHBOARD_COMMIT=$commit RUNNER_DASHBOARD_REPO=$repo pnpm tauri build
   else
-    echo "warning: origin isn't a plain github.com repository, so this build has no Update button." >&2
+    echo "warning: the repository URL isn't a plain github.com repository, so this build has no Update button." >&2
     RUNNER_DASHBOARD_COMMIT=$commit pnpm tauri build
   fi
 fi
