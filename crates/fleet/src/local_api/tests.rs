@@ -194,7 +194,13 @@ async fn views_carry_no_secrets() {
 #[tokio::test]
 async fn lookup_prefers_exact_identity_and_reports_ambiguity() {
     let dir = tempfile::tempdir().unwrap();
-    let mut peers = crate::demo::dataset(chrono::Utc::now()).1.tailscale.unwrap().value;
+    let mut peers = crate::demo::dataset(chrono::Utc::now())
+        .1
+        .tailscale
+        .current()
+        .unwrap()
+        .value
+        .clone();
     peers.peers.truncate(2);
     for (peer, name) in peers.peers.iter_mut().zip(["alpha", "beta"]) {
         peer.node_id = name.into();

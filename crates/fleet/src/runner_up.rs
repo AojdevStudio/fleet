@@ -426,12 +426,12 @@ pub fn place_for_runner<'a>(name: &str, places: &'a [PlaceView]) -> Option<&'a P
 /// The pools view from the latest observations, when the inventory names a coordinator.
 pub fn view(obs: &Observations) -> Option<PoolsView> {
     let pools = obs.pools.as_ref()?;
-    let report = pools.report.as_ref();
+    let report = pools.report.last_good();
     Some(pools_view(
         &pools.runner_up,
         report.map(|r| &r.value).unwrap_or(&PoolsReport::default()),
         report.map(|r| r.at),
-        pools.error.as_ref().map(|e| e.value.clone()),
+        pools.report.error().map(|e| e.value.clone()),
     ))
 }
 

@@ -234,13 +234,16 @@ impl Engine {
         let obs = self.obs.read_locked();
         // Until a tailnet read names this Mac, another entry may be this Mac. A failed read, or one without
         // the self node, proves nothing.
-        let self_known = obs.tailscale.as_ref().is_some_and(|s| !s.value.self_names.is_empty());
+        let self_known = obs
+            .tailscale
+            .last_good()
+            .is_some_and(|s| !s.value.self_names.is_empty());
         if !self_known && !ssh.this_mac.is_empty() {
             return Some(TAILNET_PENDING.into());
         }
         let (peers, self_names) = obs
             .tailscale
-            .as_ref()
+            .last_good()
             .map(|snapshot| (snapshot.value.peers.clone(), snapshot.value.self_names.clone()))
             .unwrap_or_default();
         drop(obs);

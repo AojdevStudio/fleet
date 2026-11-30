@@ -7,7 +7,7 @@ use futures::{StreamExt, stream};
 
 use super::{Engine, EngineError};
 use crate::machine::MachineSource;
-use crate::model::{MachineObservation, MachinePreferences, Timed, inventory_machine_key};
+use crate::model::{MachineObservation, MachinePreferences, Polled, Timed, inventory_machine_key};
 use crate::sync::RwLockExt;
 
 impl Engine {
@@ -123,23 +123,17 @@ impl Engine {
                 let mut observations = self.obs.write_locked();
                 let entry = observations.machines.entry(id).or_insert_with(|| MachineObservation {
                     target: target.clone(),
-                    report: None,
-                    last_error: None,
+                    report: Polled::default(),
                 });
                 if entry.target != target {
                     *entry = MachineObservation {
                         target,
-                        report: None,
-                        last_error: None,
+                        report: Polled::default(),
                     };
                 }
-                match result {
-                    Ok(report) => {
-                        entry.report = Some(Timed::new(now, report));
-                        entry.last_error = None;
-                    }
-                    Err(error) => entry.last_error = Some(Timed::new(now, error)),
-                }
+                entry
+                    .report
+                    .record(result.map(|r| Timed::new(now, r)).map_err(|e| Timed::new(now, e)));
             }
             self.view_changed();
         }

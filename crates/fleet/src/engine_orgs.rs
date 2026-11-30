@@ -183,13 +183,7 @@ impl Engine {
             // A 403 here means the credential can't list runners. Fetching the token
             // again picks up a fix such as `gh auth refresh --scopes admin:org`.
             |e| matches!(e, GithubError::Unauthorized | GithubError::Forbidden(_)),
-            |org, result| match result {
-                Ok(runners) => {
-                    org.set_runners(runners);
-                    org.error = None;
-                }
-                Err(e) => org.error = Some(e),
-            },
+            OrgObservation::set_runners,
         )
         .await;
     }
@@ -203,13 +197,7 @@ impl Engine {
             // Repositories the token can't read only mark the scan incomplete, so a 403
             // says nothing about the credential. Keeping the client keeps its ETag cache.
             |e| matches!(e, GithubError::Unauthorized),
-            |org, result| match result {
-                Ok(jobs) => {
-                    org.set_jobs(jobs);
-                    org.jobs_error = None;
-                }
-                Err(e) => org.jobs_error = Some(e),
-            },
+            OrgObservation::set_jobs,
         )
         .await;
     }
@@ -271,9 +259,8 @@ impl Engine {
         self.update_config(|c| c.orgs.push(org))?;
         let mut obs = self.obs.write_locked();
         let entry = obs.github.entry(key).or_default();
-        entry.set_runners(Timed::new(Utc::now(), runners));
+        entry.set_runners(Ok(Timed::new(Utc::now(), runners)));
         entry.missing_token = false;
-        entry.error = None;
         Ok(())
     }
 
@@ -502,7 +489,7 @@ mod tests {
         assert_eq!(engine.config().orgs[0].kind, AccountKind::User);
         let runners = engine.obs.read_locked().github["solo"]
             .runners
-            .as_ref()
+            .current()
             .map(|r| r.value.len());
         assert_eq!(runners, Some(2));
         assert_only_listed_repos_read(&seen);

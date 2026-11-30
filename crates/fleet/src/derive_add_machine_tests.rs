@@ -22,7 +22,7 @@ fn fixture(hosts: &[String], peers: impl IntoIterator<Item = TailnetPeer>) -> Fi
         &Default::default(),
     )
     .unwrap()));
-    f.obs.tailscale.as_mut().unwrap().value.peers.extend(peers);
+    f.obs.tailscale.last_good_mut().unwrap().value.peers.extend(peers);
     f
 }
 
@@ -176,7 +176,7 @@ fn a_host_at_this_macs_name_still_hides_the_devices_it_names() {
             peer("nSpare", "spare", "linux", true),
         ],
     );
-    f.obs.tailscale.as_mut().unwrap().value.self_names = ["my-mac.ts.net".to_string()].into();
+    f.obs.tailscale.last_good_mut().unwrap().value.self_names = ["my-mac.ts.net".to_string()].into();
     let view = f.view();
     let row = view.machines.iter().find(|m| m.display_name == "studio").unwrap();
     assert!(row.tailnet.is_none(), "{:?}", row.tailnet);
@@ -197,7 +197,7 @@ fn add_machine_offers_entries_only_with_magic_dns_on() {
                               "TailscaleIPs": ["100.64.0.4"], "sshHostKeys": ["ssh-ed25519 fake"]}}
               }}}}"#
         );
-        f.obs.tailscale.as_mut().unwrap().value = crate::tailscale::parse_status(&status).unwrap();
+        f.obs.tailscale.last_good_mut().unwrap().value = crate::tailscale::parse_status(&status).unwrap();
         let view = f.view();
         view.tailnet_devices
             .iter()

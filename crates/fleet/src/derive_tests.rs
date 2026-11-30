@@ -35,7 +35,7 @@ impl Fixture {
             obs: Observations::default(),
             plan: crate::fleet_plan::FleetPlanInputs::default(),
         };
-        f.obs.tailscale = Some(Timed::new(
+        f.obs.tailscale = Polled::read(Timed::new(
             ago(5),
             TailnetSnapshot {
                 self_node_id: Some("nSelf".into()),
@@ -54,20 +54,24 @@ impl Fixture {
             .github
             .entry("acme".into())
             .or_default()
-            .set_runners(Timed::new(at, runners));
+            .set_runners(Ok(Timed::new(at, runners)));
         self
     }
 
     fn jobs(&mut self, at: DateTime<Utc>, jobs: Vec<GhJob>) -> &mut Self {
-        self.obs.github.entry("acme".into()).or_default().set_jobs(Timed::new(
-            at,
-            JobScan {
-                started_at: at,
-                repos_scanned: vec!["web".into()],
-                truncated: false,
-                jobs,
-            },
-        ));
+        self.obs
+            .github
+            .entry("acme".into())
+            .or_default()
+            .set_jobs(Ok(Timed::new(
+                at,
+                JobScan {
+                    started_at: at,
+                    repos_scanned: vec!["web".into()],
+                    truncated: false,
+                    jobs,
+                },
+            )));
         self
     }
 
@@ -287,7 +291,7 @@ fn a_job_is_stuck_after_waiting_past_the_limit_only_while_a_matching_runner_is_i
         .get_mut("acme")
         .unwrap()
         .jobs
-        .as_mut()
+        .last_good_mut()
         .unwrap()
         .value
         .started_at = ago(140);
@@ -541,7 +545,7 @@ runners = [
 fn with_inventory(f: &mut Fixture) {
     let inventory = crate::desired::inventory::parse_inventory(JOIN_INVENTORY, &Default::default()).unwrap();
     f.plan.inventory = Some(Ok(inventory));
-    f.obs.tailscale.as_mut().unwrap().value.peers.push(TailnetPeer {
+    f.obs.tailscale.last_good_mut().unwrap().value.peers.push(TailnetPeer {
         dns_name: Some("mini.example.ts.net".into()),
         ..peer("nMini", "Mac Mini", "macOS", true)
     });
@@ -645,7 +649,11 @@ fn failed_ssh_keeps_health_and_local_facts_with_their_original_age() {
     let before = derive(&config, &obs, &plan, now(), DataSource::Demo);
     let studio = before.machines.iter().find(|m| m.display_name == "studio").unwrap();
     let old_health = studio.health.clone().unwrap();
-    obs.machines.get_mut("inv:studio").unwrap().last_error = Some(Timed::new(now(), "SSH timed out.".into()));
+    obs.machines
+        .get_mut("inv:studio")
+        .unwrap()
+        .report
+        .record(Err(Timed::new(now(), "SSH timed out.".into())));
     let after = derive(&config, &obs, &plan, now(), DataSource::Demo);
     let studio = after.machines.iter().find(|m| m.display_name == "studio").unwrap();
     assert_eq!(
@@ -673,7 +681,13 @@ fn failed_ssh_keeps_health_and_local_facts_with_their_original_age() {
 #[test]
 fn a_service_running_does_not_establish_busy_or_idle_when_github_is_stale() {
     let (config, mut obs, mut plan) = demo();
-    obs.github.get_mut("acme-demo").unwrap().runners.as_mut().unwrap().at = ago(600);
+    obs.github
+        .get_mut("acme-demo")
+        .unwrap()
+        .runners
+        .last_good_mut()
+        .unwrap()
+        .at = ago(600);
     plan.checked_at = Some(ago(600));
     let view = derive(&config, &obs, &plan, now(), DataSource::Demo);
     let studio = view.machines.iter().find(|m| m.display_name == "studio").unwrap();
@@ -689,7 +703,7 @@ fn job_details_are_linked_by_github_and_long_jobs_are_not_called_stuck() {
         .get_mut("acme-demo")
         .unwrap()
         .jobs
-        .as_mut()
+        .last_good_mut()
         .unwrap()
         .value
         .jobs[0]
@@ -709,7 +723,7 @@ fn job_details_are_linked_by_github_and_long_jobs_are_not_called_stuck() {
         }
     );
     assert!(runner.warnings.iter().all(|w| !w.contains("stuck")));
-    obs.github.get_mut("acme-demo").unwrap().jobs = None;
+    obs.github.get_mut("acme-demo").unwrap().jobs = Polled::default();
     let view = derive(&config, &obs, &plan, now(), DataSource::Demo);
     let runner = view
         .machines
@@ -799,7 +813,7 @@ fn discovery_and_demo_cover_current_stale_offline_and_failed_ssh() {
 fn a_newer_explicit_check_supersedes_old_poll_runner_facts_and_errors() {
     let (config, mut obs, mut plan) = demo();
     let observation = obs.machines.get_mut("inv:studio").unwrap();
-    observation.last_error = Some(Timed::new(ago(5), "old failure".into()));
+    observation.report.record(Err(Timed::new(ago(5), "old failure".into())));
     plan.host_checked_at.insert("studio".into(), now());
     let runner = plan.snapshot.as_mut().unwrap().local.get_mut("studio-1").unwrap();
     runner.version = Some("2.999.0".into());
@@ -872,7 +886,7 @@ runners = [{ name = "second-01", directory = "runner-01" }]
     // Both host declarations are individually valid inventory entries.
     let inventory = crate::desired::inventory::parse_inventory(&inventory_text, &Default::default()).unwrap();
     f.plan.inventory = Some(Ok(inventory));
-    f.obs.tailscale.as_mut().unwrap().value.peers.push(TailnetPeer {
+    f.obs.tailscale.last_good_mut().unwrap().value.peers.push(TailnetPeer {
         dns_name: Some("mini.example.ts.net".into()),
         ..peer("nMini", "Mac Mini", "macOS", true)
     });
@@ -951,7 +965,7 @@ runners = [{ name = "second-01", directory = "runner-01" }]
     f.plan.inventory.as_mut().unwrap().as_mut().unwrap().hosts.reverse();
     assert_eq!(f.view().machines, view.machines);
     // Conflicts remain actionable errors even when tailnet discovery is unavailable.
-    f.obs.tailscale = None;
+    f.obs.tailscale = Polled::default();
     let without_peers = f.view();
     assert_eq!(without_peers.machines, view.machines);
 }
@@ -962,8 +976,8 @@ fn separate_github_errors_remain_visible_and_cached_jobs_are_incomplete() {
     f.gh_runners(ago(10), vec![])
         .jobs(ago(10), vec![job(10, None, "queued", MAC, None)]);
     let org = f.obs.github.get_mut("acme").unwrap();
-    org.error = Some(Timed::new(now(), "Runner polling failed.".into()));
-    org.jobs_error = Some(Timed::new(now(), "Job polling failed.".into()));
+    org.set_runners(Err(Timed::new(now(), "Runner polling failed.".into())));
+    org.set_jobs(Err(Timed::new(now(), "Job polling failed.".into())));
     let view = f.view();
     assert_eq!(
         view.orgs[0].error.as_deref(),
@@ -971,9 +985,9 @@ fn separate_github_errors_remain_visible_and_cached_jobs_are_incomplete() {
     );
     assert!(!view.queue.complete);
     assert_eq!(view.queue.jobs.len(), 1, "retain the last good job scan");
-    f.obs.github.get_mut("acme").unwrap().error = None;
+    f.gh_runners(now(), vec![]);
     assert_eq!(f.view().orgs[0].error.as_deref(), Some("Job polling failed."));
-    f.obs.github.get_mut("acme").unwrap().jobs_error = None;
+    f.jobs(now(), vec![job(10, None, "queued", MAC, None)]);
     assert!(f.view().queue.complete);
 }
 

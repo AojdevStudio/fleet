@@ -189,7 +189,7 @@ pub fn dataset(now: DateTime<Utc>) -> (AppConfig, Observations) {
     ];
 
     let mut obs = Observations {
-        tailscale: Some(Timed::new(
+        tailscale: Polled::read(Timed::new(
             ago(4),
             TailnetSnapshot {
                 self_node_id: Some("nLaptop".into()),
@@ -208,15 +208,16 @@ pub fn dataset(now: DateTime<Utc>) -> (AppConfig, Observations) {
                 tart_host: None,
                 pools: Vec::new(),
             },
-            report: crate::runner_up::parse_read(&crate::runner_up::fixture::output(), None)
-                .ok()
-                .map(|report| Timed::new(ago(30), report)),
-            error: None,
+            report: Polled::read(Timed::new(
+                ago(30),
+                crate::runner_up::parse_read(&crate::runner_up::fixture::output(), None)
+                    .expect("the runner-up fixture parses"),
+            )),
         }),
         ..Default::default()
     };
     let mut acme = OrgObservation::default();
-    acme.jobs = Some(Timed::new(
+    acme.set_jobs(Ok(Timed::new(
         ago(21),
         JobScan {
             started_at: ago(23),
@@ -230,15 +231,15 @@ pub fn dataset(now: DateTime<Utc>) -> (AppConfig, Observations) {
             truncated: false,
             jobs,
         },
-    ));
+    )));
     acme.rate_limit = Some(RateLimit {
         limit: 5000,
         remaining: 4712,
         resets_at: Some(now + Duration::minutes(38)),
     });
     // An earlier runner poll saw the same list, so its idle runners were idle before the job scan.
-    acme.set_runners(Timed::new(ago(29), gh_runners.clone()));
-    acme.set_runners(Timed::new(ago(9), gh_runners));
+    acme.set_runners(Ok(Timed::new(ago(29), gh_runners.clone())));
+    acme.set_runners(Ok(Timed::new(ago(9), gh_runners)));
     obs.github.insert(ORG.into(), acme);
 
     let inventory = crate::demo_desired::inventory();
@@ -283,12 +284,15 @@ pub fn dataset(now: DateTime<Utc>) -> (AppConfig, Observations) {
                 runners.insert(old.name.clone(), local.clone());
             }
         }
+        let mut read = Polled::read(Timed::new(ago(age), report(os, cpu, memory, disk, runners)));
+        if let Some(message) = error {
+            read.record(Err(Timed::new(ago(5), message.into())));
+        }
         obs.machines.insert(
             inventory_machine_key(id),
             MachineObservation {
                 target: host.clone(),
-                report: Some(Timed::new(ago(age), report(os, cpu, memory, disk, runners))),
-                last_error: error.map(|message| Timed::new(ago(5), message.into())),
+                report: read,
             },
         );
     }
@@ -296,11 +300,14 @@ pub fn dataset(now: DateTime<Utc>) -> (AppConfig, Observations) {
         inventory_machine_key("mac-mini-03"),
         MachineObservation {
             target: inventory.find_host("mac-mini-03").expect("demo host").clone(),
-            report: None,
-            last_error: Some(Timed::new(
-                ago(5),
-                "SSH permission denied. Check the host's SSH login and tailnet access.".into(),
-            )),
+            report: {
+                let mut read = Polled::default();
+                read.record(Err(Timed::new(
+                    ago(5),
+                    "SSH permission denied. Check the host's SSH login and tailnet access.".into(),
+                )));
+                read
+            },
         },
     );
     (config, obs)

@@ -7,7 +7,7 @@ use chrono::Utc;
 
 use super::Engine;
 use crate::desired::model::{Host, Inventory};
-use crate::model::{PoolsObservation, Timed};
+use crate::model::{Polled, PoolsObservation, Timed};
 use crate::runner_up::{self, PoolSource};
 use crate::sync::RwLockExt;
 
@@ -53,23 +53,17 @@ impl Engine {
             let mut obs = self.obs.write_locked();
             let entry = obs.pools.get_or_insert_with(|| PoolsObservation {
                 runner_up: read.clone(),
-                report: None,
-                error: None,
+                report: Polled::default(),
             });
             if entry.runner_up != read {
                 *entry = PoolsObservation {
                     runner_up: read,
-                    report: None,
-                    error: None,
+                    report: Polled::default(),
                 };
             }
-            match result {
-                Ok(report) => {
-                    entry.report = Some(Timed::new(now, report));
-                    entry.error = None;
-                }
-                Err(e) => entry.error = Some(Timed::new(now, e)),
-            }
+            entry
+                .report
+                .record(result.map(|r| Timed::new(now, r)).map_err(|e| Timed::new(now, e)));
         }
         self.view_changed();
     }
