@@ -17,53 +17,111 @@ set -euo pipefail
 SKILL_DIR="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 REPO="$(git -C "$SKILL_DIR" rev-parse --show-toplevel)"
 tmp_root="${TMPDIR:-/tmp}"
-VRD_ROOT="${VRD_ROOT:-${tmp_root%/}/verify-runner-dashboard}"
+VRD_ROOT="${VRD_ROOT:-${tmp_root%/}/verify-runner-dashboard-$(id -u)}"
 PORT_FIRST=5600
 PORT_LAST=5699
 
 die() { echo "verify: $*" >&2; exit 1; }
-need_run() { [ -n "${VRD_RUN:-}" ] || die "set VRD_RUN to the id that launch printed"; }
 run_dir() { echo "$VRD_ROOT/runs/$VRD_RUN"; }
 evidence_dir() { echo "$VRD_ROOT/evidence/$VRD_RUN"; }
 port_lock() { echo "$VRD_ROOT/ports/$1"; }
 
+need_run() {
+  case "${VRD_RUN:-}" in
+    '') die "set VRD_RUN to the id that launch printed" ;;
+    *[!0-9-]*) die "VRD_RUN=$VRD_RUN is not a run id that launch prints" ;;
+  esac
+}
+
+# Feature ids and labels become file names in the evidence folder.
+need_name() {
+  case "$2" in
+    '' | .* | *[!A-Za-z0-9._-]*) die "$1 '$2' must use only letters, digits, '.', '_' and '-', and not start with '.'" ;;
+  esac
+}
+
+# Everything this script reads or writes lives under VRD_ROOT, so it must be a real directory
+# that only the current user controls. A new one is made private (0700).
+ensure_root() {
+  mkdir -p -- "$(dirname -- "$VRD_ROOT")"
+  mkdir -m 0700 -- "$VRD_ROOT" 2>/dev/null || true
+  [ -d "$VRD_ROOT" ] && [ ! -L "$VRD_ROOT" ] && [ -O "$VRD_ROOT" ] ||
+    die "$VRD_ROOT must be a directory owned by $(id -un), not a symlink. Refusing to use it."
+  VRD_ROOT="$(CDPATH='' cd -- "$VRD_ROOT" && pwd -P)"
+}
+
+# run.env holds KEY=VALUE lines. It is parsed as data, never run as shell code.
 load_state() {
   need_run
-  local state
+  local state line key value run=""
   state="$(run_dir)/run.env"
   [ -f "$state" ] || die "no state for run $VRD_RUN at $state (already cleaned up?)"
-  # shellcheck source=/dev/null
-  . "$state"
+  PORT="" PID="" URL="" SESSION="" REPO="" REV=""
+  while IFS= read -r line || [ -n "$line" ]; do
+    key="${line%%=*}"
+    value="${line#*=}"
+    case "$key" in
+      VRD_RUN) run="$value" ;;
+      PORT) PORT="$value" ;;
+      PID) PID="$value" ;;
+      URL) URL="$value" ;;
+      SESSION) SESSION="$value" ;;
+      REPO) REPO="$value" ;;
+      REV) REV="$value" ;;
+      *) die "$state has a line this script never writes: $line" ;;
+    esac
+  done <"$state"
+  [ "$run" = "$VRD_RUN" ] || die "$state names run '$run', not $VRD_RUN"
+  case "$PORT" in '' | *[!0-9]*) die "$state has PORT '$PORT', not a port number" ;; esac
+  case "$PID" in '' | *[!0-9]*) die "$state has PID '$PID', not a process id" ;; esac
+  [ "$URL" = "http://127.0.0.1:$PORT/" ] || die "$state has URL '$URL', not http://127.0.0.1:$PORT/"
+  [ "$SESSION" = "vrd-$VRD_RUN" ] || die "$state has SESSION '$SESSION', not vrd-$VRD_RUN"
 }
 
 write_state() {
-  local name
+  local name tmp
+  tmp="$(run_dir)/run.env.tmp"
   for name in VRD_RUN PORT PID URL SESSION REPO REV; do
-    printf '%s=%q\n' "$name" "${!name}"
-  done >"$(run_dir)/run.env.tmp"
-  mv "$(run_dir)/run.env.tmp" "$(run_dir)/run.env"
+    case "${!name}" in *$'\n'*) echo "verify: $name has a line break, so run.env cannot hold it" >&2; return 1 ;; esac
+  done
+  { for name in VRD_RUN PORT PID URL SESSION REPO REV; do printf '%s=%s\n' "$name" "${!name}"; done; } >"$tmp" ||
+    return 1
+  mv "$tmp" "$(run_dir)/run.env"
 }
 
 port_listener() { lsof -nP -t -iTCP:"$1" -sTCP:LISTEN 2>/dev/null || true; }
 
-# A port is reserved by a symlink named for it that points at the owning run's id. ln fails when
-# the link exists, so two launches never reserve one port. A link whose run folder is gone is stale.
-reserve_port() {
-  local lock owner
-  lock="$(port_lock "$1")"
+# A port is reserved by a symlink named for it that points at the owning run's id. A link whose
+# run folder is gone is stale and may be reclaimed. Every reserve and release holds an exclusive
+# lock on ports/.alloc.lock from its first read of the link to its last write, so two launches
+# never interleave a stale check with a reclaim. The lock dies with the process that holds it.
+# Exit status: 0 done, 1 the port belongs to another run, anything else an error.
+port_op() {
   mkdir -p "$VRD_ROOT/ports"
-  ln -sn "$VRD_RUN" "$lock" 2>/dev/null && return 0
-  owner="$(readlink "$lock" 2>/dev/null)" || return 1
-  [ ! -d "$VRD_ROOT/runs/$owner" ] || return 1
-  [ "$(readlink "$lock" 2>/dev/null)" = "$owner" ] && rm -f "$lock"
-  ln -sn "$VRD_RUN" "$lock" 2>/dev/null
+  perl -MFcntl=:flock -e '
+    my ($op, $root, $port, $run) = @ARGV;
+    sub fail { print STDERR "verify: @_\n"; exit 2 }
+    open(my $lock, ">>", "$root/ports/.alloc.lock") or fail "cannot open the port lock: $!";
+    flock($lock, LOCK_EX) or fail "cannot take the port lock: $!";
+    my $link = "$root/ports/$port";
+    my $owner = readlink($link);
+    if ($op eq "release") {
+      exit 0 unless defined $owner && $owner eq $run;
+      unlink($link) or fail "cannot release port $port: $!";
+      exit 0;
+    }
+    if (defined $owner) {
+      exit 1 if -d "$root/runs/$owner";
+      unlink($link) or fail "cannot reclaim the stale reservation of port $port: $!";
+    } elsif (-e $link) {
+      fail "$link is not a port reservation";
+    }
+    symlink($run, $link) or fail "cannot reserve port $port: $!";
+  ' "$1" "$VRD_ROOT" "$2" "$VRD_RUN"
 }
 
-release_port() {
-  local lock
-  lock="$(port_lock "$1")"
-  if [ "$(readlink "$lock" 2>/dev/null)" = "$VRD_RUN" ]; then rm -f "$lock"; fi
-}
+reserve_port() { port_op reserve "$1"; }
+release_port() { port_op release "$1"; }
 
 descendants() {
   local child
@@ -95,13 +153,19 @@ stop_tree() {
   [ -z "$left" ]
 }
 
-# PID is this run's Vite: the command launch ran, on this run's port, started in this checkout.
+# Is PID this run's Vite: the command launch ran, on this run's port, started in this checkout?
+# Returns 0 yes, 1 no (gone, or a different command or folder), 2 unknown: the process runs this
+# run's Vite command but its working folder could not be read.
 vite_owned() {
   local command cwd
-  [ -n "${PID:-}" ] || return 1
   command="$(ps -o command= -p "$PID" 2>/dev/null)" || return 1
   [[ "$command" == *"node_modules/vite/bin/vite.js --host 127.0.0.1 --port $PORT --strictPort" ]] || return 1
-  cwd="$(lsof -a -p "$PID" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p')"
+  if ! cwd="$(lsof -a -p "$PID" -d cwd -Fn 2>/dev/null)"; then
+    kill -0 "$PID" 2>/dev/null || return 1
+    return 2
+  fi
+  cwd="$(printf '%s\n' "$cwd" | sed -n 's/^n//p')"
+  [ -n "$cwd" ] || return 2
   [ "$cwd" = "$REPO" ]
 }
 
@@ -117,6 +181,18 @@ abort_launch() {
     echo "VRD_RUN=$VRD_RUN" >&2
   fi
   die "$1"
+}
+
+# The run state could not be written, so cleanup could never find this Vite. Stop it and free
+# its port here instead.
+abandon_launch() {
+  local pids
+  pids="$(stop_tree "$PID")" || die "$1. Processes $pids did not stop, and no run state records them"
+  release_port "$PORT" || die "$1. Vite $PID stopped, but port $PORT stays reserved at $(port_lock "$PORT")"
+  if ! rm -rf "$(run_dir)" || ! rmdir "$(evidence_dir)"; then
+    echo "verify: could not remove $(run_dir) and $(evidence_dir)" >&2
+  fi
+  die "$1. Vite $PID stopped and port $PORT released"
 }
 
 # Waits for this run's Vite on PORT. Returns 0 when ready, 1 when another process holds the port,
@@ -156,20 +232,27 @@ cmd_launch() {
 
   for candidate in $(seq "$PORT_FIRST" "$PORT_LAST"); do
     [ -z "$(port_listener "$candidate")" ] || continue
-    reserve_port "$candidate" || continue
+    status=0
+    reserve_port "$candidate" || status=$?
+    [ "$status" -ne 1 ] || continue
+    if [ "$status" -ne 0 ]; then
+      rm -rf "$dir"
+      rmdir "$(evidence_dir)"
+      die "could not reserve port $candidate"
+    fi
     PORT="$candidate"
     URL="http://127.0.0.1:$PORT/"
     (cd "$REPO" && exec nohup node node_modules/vite/bin/vite.js --host 127.0.0.1 --port "$PORT" --strictPort \
       >"$dir/vite.log" 2>&1 </dev/null) &
     PID=$!
-    write_state
+    write_state || abandon_launch "could not write the run state in $dir"
     status=0
     await_vite || status=$?
     case "$status" in
       0) break ;;
       1)
         stop_tree "$PID" >/dev/null || abort_launch "Vite $PID on taken port $PORT did not stop"
-        release_port "$PORT"
+        release_port "$PORT" || abort_launch "could not release taken port $PORT"
         PORT="" PID="" URL=""
         ;;
       2)
@@ -232,49 +315,56 @@ cmd_browser() {
 cmd_capture() {
   load_state
   [ $# -eq 2 ] || die "usage: capture <feature-id> <label>"
-  local out label="$2" head requests url foreign
+  local feature="$1" label="$2" out head requests url foreign part
+  need_name feature "$feature"
+  need_name label "$label"
   head="$(head_now)"
   [ "$head" = "$REV" ] ||
     die "HEAD moved from $REV to $head since launch, so this run's proof would name the wrong revision. Clean up this run and launch a new one."
-  out="$(evidence_dir)/$1"
+  out="$(evidence_dir)/$feature"
   mkdir -p "$out"
-  ab screenshot "$out/$label.png" >/dev/null
-  ab snapshot -c >"$out/$label.aria.txt"
-  ab get text main >"$out/$label.main.txt"
+  # Files are written to a staging folder and replace earlier proof under this label only after
+  # every check passes, so a failed retry never overwrites accepted evidence.
+  STAGE="$(mktemp -d "$out/.stage-XXXXXX")"
+  trap 'rm -rf "$STAGE"' EXIT
+  ab screenshot "$STAGE/$label.png" >/dev/null
+  ab snapshot -c >"$STAGE/$label.aria.txt"
+  ab get text main >"$STAGE/$label.main.txt"
   requests="$(ab network requests)" ||
     die "agent-browser could not list the page's network requests, so the origins are unproven"
-  printf '%s\n' "$requests" | { grep -Eo 'https?://[^/ ]+' || true; } | sort | uniq -c >"$out/$label.hosts.txt"
-  [ -s "$out/$label.hosts.txt" ] ||
-    die "agent-browser listed no requests, so the origins are unproven. See $out/$label.hosts.txt"
-  foreign="$(awk '{ print $2 }' "$out/$label.hosts.txt" | grep -vxF "http://127.0.0.1:$PORT" || true)"
+  printf '%s\n' "$requests" | { grep -Eo 'https?://[^/ ]+' || true; } | sort | uniq -c >"$STAGE/$label.hosts.txt"
+  [ -s "$STAGE/$label.hosts.txt" ] || die "agent-browser listed no requests, so the origins are unproven"
+  foreign="$(awk '{ print $2 }' "$STAGE/$label.hosts.txt" | grep -vxF "http://127.0.0.1:$PORT" || true)"
   [ -z "$foreign" ] ||
-    die "the page contacted a host other than 127.0.0.1:$PORT ($(echo "$foreign" | tr '\n' ' ')), see $out/$label.hosts.txt"
+    die "the page contacted a host other than 127.0.0.1:$PORT ($(echo "$foreign" | tr '\n' ' '))"
   url="$(ab get url | tr -d '[:space:]')" || die "agent-browser could not read the page URL"
-  printf '%s\t%s\t%s\t%s\t%s\n' "$(date -u +%FT%TZ)" "$1" "$label" "$url" "$REV" >>"$(evidence_dir)/manifest.tsv"
+  for part in png aria.txt main.txt hosts.txt; do
+    mv -f "$STAGE/$label.$part" "$out/$label.$part" || die "could not move $label.$part into $out"
+  done
+  printf '%s\t%s\t%s\t%s\t%s\n' "$(date -u +%FT%TZ)" "$feature" "$label" "$url" "$REV" >>"$(evidence_dir)/manifest.tsv"
   ls -1 "$out/$label".*
 }
 
 cmd_cleanup() {
   load_state
-  local pids="" holders sessions p
+  local pids="" holders sessions p owned=0
   ab close >/dev/null 2>&1 || true
 
-  if [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null; then
-    if vite_owned; then
-      pids="$(stop_tree "$PID")" || die "processes $pids did not stop. Run state kept at $(run_dir)"
-    else
-      echo "verify: process $PID is not this run's Vite (the PID was reused), so cleanup left it alone" >&2
-    fi
+  if kill -0 "$PID" 2>/dev/null; then
+    vite_owned || owned=$?
+    case "$owned" in
+      0) pids="$(stop_tree "$PID")" || die "processes $pids did not stop. Run state kept at $(run_dir)" ;;
+      1) echo "verify: process $PID is not this run's Vite (the PID was reused), so cleanup left it alone" >&2 ;;
+      *) die "process $PID runs this run's Vite command on port $PORT, but its working folder could not be read, so cleanup cannot tell whether it is this run's. It is still running. Run state kept at $(run_dir)" ;;
+    esac
   fi
 
-  if [ -n "$PORT" ]; then
-    holders="$(port_listener "$PORT" | tr '\n' ' ')"
-    if [ -n "$holders" ]; then
-      for p in $holders; do
-        case " $pids " in *" $p "*) die "port $PORT is still held by process $p after cleanup. Run state kept at $(run_dir)" ;; esac
-      done
-      echo "verify: port $PORT is held by process $holders, which this run did not start. Left alone." >&2
-    fi
+  holders="$(port_listener "$PORT" | tr '\n' ' ')"
+  if [ -n "$holders" ]; then
+    for p in $holders; do
+      case " $pids " in *" $p "*) die "port $PORT is still held by process $p after cleanup. Run state kept at $(run_dir)" ;; esac
+    done
+    echo "verify: port $PORT is held by process $holders, which this run did not start. Left alone." >&2
   fi
 
   sessions="$(agent-browser session list 2>&1)" ||
@@ -283,22 +373,33 @@ cmd_cleanup() {
     die "browser session $SESSION is still open. Run state kept at $(run_dir)"
   fi
 
-  if [ -n "$PORT" ]; then release_port "$PORT"; fi
-  rm -rf "$(run_dir)"
-  echo "stopped run $VRD_RUN (processes: ${pids:-none}), port ${PORT:-none} released"
+  release_port "$PORT" || die "could not release port $PORT. Run state kept at $(run_dir)"
+  rm -rf "$(run_dir)" || true
+  [ ! -e "$(run_dir)" ] ||
+    die "stopped processes ${pids:-none} and released port $PORT, but could not delete $(run_dir). Run cleanup again, or delete it by hand."
+  echo "stopped run $VRD_RUN (processes: ${pids:-none}), port $PORT released"
   echo "evidence kept: $(evidence_dir)"
 }
 
 cmd_runs() {
-  local state
+  local state fail=0
   for state in "$VRD_ROOT"/runs/*/run.env; do
     [ -f "$state" ] || { echo "no runs on disk under $VRD_ROOT/runs"; return 0; }
-    # shellcheck source=/dev/null
-    ( . "$state"; printf '%s  port %s  pid %s  %s\n' "$VRD_RUN" "$PORT" "$PID" \
-        "$(vite_owned && echo running || echo stopped)" )
+    (
+      VRD_RUN="$(basename -- "$(dirname -- "$state")")"
+      load_state
+      owned=0
+      vite_owned || owned=$?
+      case "$owned" in 0) owned=running ;; 1) owned=stopped ;; *) owned="unknown (working folder unreadable)" ;; esac
+      printf '%s  port %s  pid %s  %s\n' "$VRD_RUN" "$PORT" "$PID" "$owned"
+    ) || fail=1
   done
+  return "$fail"
 }
 
+case "${1:-}" in
+  launch | doctor | browser | capture | cleanup | runs) ensure_root ;;
+esac
 case "${1:-}" in
   launch) shift; cmd_launch "$@" ;;
   doctor) shift; cmd_doctor "$@" ;;

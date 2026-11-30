@@ -15,9 +15,16 @@ the recipe. The harness is `verify.sh` in this skill's `scripts/` folder, called
   `acme-demo`, 6 machines, 11 runners, 6 queued jobs, 2 tailnet devices offered by Add machine.
   When a change edits Rust view code, regenerate the fixture first (see `SKILL.md`).
 - The Fleet overview is selected, the sidebar filter is empty, every machine is expanded and
-  both runner groups are closed. `$V launch` starts there. To get back, clear the filter, press
-  `Home` with focus outside the filter, and expand any collapsed machine with
-  `$V browser click '[aria-label="Expand <machine>"]'`, for example `Expand studio`.
+  both runner groups are closed. `$V launch` starts there. To get back:
+  1. Clear the filter, then press `Home` with focus outside the filter.
+  2. Expand any collapsed machine with `$V browser click '[aria-label="Expand <machine>"]'`, for
+     example `Expand studio`.
+  3. Close the open runner groups. Run
+     `$V browser get count '[aria-label="Machines and runners"] button[aria-expanded="true"]:not([aria-label])'`.
+     While it prints more than `0`, run
+     `$V browser click '[aria-label="Machines and runners"] button[aria-expanded="true"]:not([aria-label])'`,
+     which closes the first open group. With both groups closed, the row above `Add machine` is
+     the `win-builder` runner.
 - Never drive an instance this run did not start, and never the user's preview on port 5487.
 
 ## Driving conventions

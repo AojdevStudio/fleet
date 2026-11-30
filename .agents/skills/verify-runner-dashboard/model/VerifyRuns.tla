@@ -1,7 +1,11 @@
 ---- MODULE VerifyRuns ----
 \* Concurrent `verify.sh launch` runs choosing a port, and their cleanup.
 \* Covered code: .agents/skills/verify-runner-dashboard/scripts/verify.sh
-\*   reserve_port (ln -s ports/<port> -> <run id>), await_vite, cmd_launch, cmd_cleanup.
+\*   port_op (ports/<port> -> <run id>), await_vite, cmd_launch, cmd_cleanup.
+\*
+\* Pick is one step because port_op holds an exclusive flock on ports/.alloc.lock from its read
+\* of the link, through the stale check and reclaim, to the new link. Two launches therefore
+\* never interleave inside a reservation, so neither can unlink the other's live claim.
 \*
 \* Guarded = TRUE is the script: a run reserves the port atomically before it starts Vite,
 \* calls itself ready only when the port's one listener is its own Vite, and moves to the next
@@ -31,7 +35,10 @@ Init ==
     /\ reserved = [p \in Ports |-> None]
     /\ foreignBound = FALSE
 
-Free(p) == listener[p] = None /\ (Guarded => reserved[p] = None)
+\* A reservation whose run folder is gone (phase "done") is stale, and port_op reclaims it.
+Free(p) ==
+    /\ listener[p] = None
+    /\ Guarded => IF reserved[p] = None THEN TRUE ELSE phase[reserved[p]] = "done"
 
 Release(r) == [p \in Ports |-> IF reserved[p] = r THEN None ELSE reserved[p]]
 
@@ -92,6 +99,16 @@ Cleanup(r) ==
     /\ phase' = [phase EXCEPT ![r] = "done"]
     /\ UNCHANGED <<port, foreignBound>>
 
+\* Someone deletes runs/<id> of a ready or failed run without running cleanup. Its port link
+\* stays behind and is now stale. Its Vite keeps running, or was stopped by hand.
+Abandon(r) ==
+    /\ phase[r] \in {"ready", "failed"}
+    /\ phase' = [phase EXCEPT ![r] = "done"]
+    /\ \/ UNCHANGED listener
+       \/ /\ listener[port[r]] = r
+          /\ listener' = [listener EXCEPT ![port[r]] = None]
+    /\ UNCHANGED <<port, reserved, foreignBound>>
+
 \* A process this skill did not start takes a port that nothing listens on.
 ForeignBind ==
     /\ ~foreignBound
@@ -106,7 +123,7 @@ Finished ==
     /\ UNCHANGED vars
 
 Next ==
-    \/ \E r \in Runs : Pick(r) \/ GiveUp(r) \/ Bind(r) \/ Collide(r) \/ Ready(r) \/ Cleanup(r)
+    \/ \E r \in Runs : Pick(r) \/ GiveUp(r) \/ Bind(r) \/ Collide(r) \/ Ready(r) \/ Cleanup(r) \/ Abandon(r)
     \/ ForeignBind
     \/ Finished
 

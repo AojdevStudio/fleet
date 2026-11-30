@@ -50,7 +50,7 @@ run's Vite and that sidebar is on screen, not only that the port answers. It pri
 VRD_RUN=20261130-130151-64026-1234
 url:      http://127.0.0.1:5600/
 session:  vrd-20261130-130151-64026-1234
-evidence: /tmp/verify-runner-dashboard/evidence/20261130-130151-64026-1234
+evidence: $TMPDIR/verify-runner-dashboard-501/evidence/20261130-130151-64026-1234
 ```
 
 Pass that `VRD_RUN` to every later command, because each shell call starts fresh:
@@ -60,15 +60,21 @@ set. Runs are independent, so two agents can drive two runs at once.
 Two launches never share a port. A launch reserves a port with a link at
 `$VRD_ROOT/ports/<port>` that names its run, so a second launch skips it. When another process
 takes the port first, Vite exits and the launch moves to the next port. A reservation whose run
-folder is gone counts as free. `model/VerifyRuns.tla` models this flow (see Model below).
+folder is gone counts as free, and a launch reclaims it. Every reservation step holds an
+exclusive lock on `$VRD_ROOT/ports/.alloc.lock`, so two launches never reclaim the same stale
+link or delete each other's live one. `model/VerifyRuns.tla` models this flow (see Model below).
 
 When a launch fails, it cleans up what it started. When that cleanup also fails, it prints
-`VRD_RUN=<id>` on stderr, so you can run `cleanup` for that id.
+`VRD_RUN=<id>` on stderr, so you can run `cleanup` for that id. When the run state cannot be
+written after Vite starts, launch stops that Vite and frees its port itself, because no
+`cleanup` could find it.
 
-Run state lives in `$VRD_ROOT/runs/<id>/` (`run.env`, `vite.log`). `VRD_ROOT` defaults to
-`$TMPDIR/verify-runner-dashboard` (`/tmp/verify-runner-dashboard` when `TMPDIR` is unset). Set
-`VRD_ROOT` to keep runs and evidence on a scratch disk of your choice, and pass the same value
-to every command of a run.
+Run state lives in `$VRD_ROOT/runs/<id>/` (`run.env`, `vite.log`). `run.env` holds plain
+`KEY=VALUE` lines that the script parses as data and never runs. `VRD_ROOT` defaults to
+`$TMPDIR/verify-runner-dashboard-<uid>` (`/tmp/verify-runner-dashboard-<uid>` when `TMPDIR` is
+unset), made with mode 0700. Every command refuses a `VRD_ROOT` that is a symlink or that
+another user owns. Set `VRD_ROOT` to keep runs and evidence on a scratch disk of your choice,
+and pass the same value to every command of a run.
 
 **A Rust change to the views:** the preview shows the committed fixture, not live derivation.
 Regenerate it first, as AGENTS.md says, and commit it with the change:
@@ -133,7 +139,10 @@ It writes into `$VRD_ROOT/evidence/<run id>/<feature-id>/`:
 - `<label>.hosts.txt`: every origin the page requested.
 
 Then it appends the time, feature, label, URL and revision to `evidence/<run id>/manifest.tsv`.
-It exits non-zero, with no manifest row, when:
+Feature ids and labels use only letters, digits, `.`, `_` and `-`. The four files are written
+to a staging folder first and replace earlier files under the same label only when every check
+passes. It exits non-zero, with no manifest row and any earlier proof for that label untouched,
+when:
 
 - agent-browser cannot list the page's requests, or lists none.
 - `<label>.hosts.txt` names any origin other than this run's `http://127.0.0.1:<port>`.
@@ -163,8 +172,15 @@ deletes `runs/<id>/`. It never stops a process by name and never deletes `eviden
 
 It signals the recorded PID only when that PID is still this run's Vite: the same command and
 port, started in this checkout. A reused PID is left alone and reported. Cleanup exits non-zero
-and keeps `runs/<id>/` when a process it stopped still holds the port, or when
-`agent-browser session list` fails or still lists the session. Run it after every
+and keeps `runs/<id>/` when:
+
+- The process runs this run's Vite command but its working folder cannot be read, so cleanup
+  cannot tell whether it is this run's. That Vite keeps running. Run cleanup again.
+- A process it stopped still holds the port.
+- `agent-browser session list` fails or still lists the session.
+- `runs/<id>/` cannot be deleted. It never prints `stopped run` in that case.
+
+Run it after every
 run, failed ones included. `$V runs` lists run state still on disk, which shows a run someone
 forgot to clean up.
 
@@ -174,6 +190,7 @@ before the scratch disk ages it out.
 ## Model
 
 `model/VerifyRuns.tla` models concurrent launches picking ports, and their cleanup.
+It includes reclaiming a stale reservation, which is one atomic step because of the port lock.
 `VerifyRuns.cfg` must hold: every ready run is the only listener on its port.
 `VerifyRunsPortRace.cfg` must fail: without the reservation and the owner check, two runs report
 ready on one port. Check both with everystate 0.4.3, the version `pr-kit` pins:
@@ -195,7 +212,7 @@ everystate -config VerifyRunsPortRace.cfg VerifyRuns.tla   # exit 12, NoSharedPo
 | `VRD_RUN=<id> $V cleanup` | Stop the run, keep the evidence |
 | `$V runs` | List runs with state on disk and whether their Vite still runs |
 
-Needs `agent-browser` (with its Chrome, `agent-browser install`), Node, pnpm, `curl`, `lsof`
-and `git`. `launch` stops with an install hint when agent-browser is missing.
+Needs `agent-browser` (with its Chrome, `agent-browser install`), Node, pnpm, `curl`, `lsof`,
+`perl` and `git`. `launch` stops with an install hint when agent-browser is missing.
 
 Keep the feature map honest as the UI changes: `/maintain-verification-skill`.
