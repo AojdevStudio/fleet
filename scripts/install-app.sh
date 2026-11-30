@@ -108,40 +108,107 @@ in_swap=0
 deferred_sig=""
 run_marker=$(mktemp "${TMPDIR:-/tmp}/runner-dashboard-install.marker.XXXXXX")
 cap_file=$(mktemp "${TMPDIR:-/tmp}/runner-dashboard-install.out.XXXXXX")
+run_token="$$-$(perl -MTime::HiRes=time -e 'printf "%d", time()*1000000')"
 trap 'rm -f "$run_marker" "$cap_file"' EXIT
 
-marker_pids() {
-  /usr/sbin/lsof -t "$run_marker" 2>/dev/null | while IFS= read -r p; do
-    [ -n "$p" ] && [ "$p" != "$$" ] && printf '%s\n' "$p"
-  done || true
-}
-
 stop_active_children() {
-  if [ -n "$active_pgid" ]; then
-    /bin/kill -TERM "-$active_pgid" 2>/dev/null || /bin/kill -TERM "$active_pgid" 2>/dev/null || true
-  fi
-  for p in $(marker_pids); do
-    /bin/kill -TERM "$p" 2>/dev/null || true
-  done
-  if [ -n "$active_pgid" ] || [ -n "$(marker_pids)" ]; then
-    sleep 0.2
-  fi
+  perl -e '
+    use strict;
+    use warnings;
+    use Time::HiRes qw(sleep time);
+
+    my ($shell_pid, $pgid, $marker, $token) = @ARGV;
+    my $self = $$;
+
+    my $discover = sub {
+      my %found;
+      my (%children, %pgids);
+      if (open(my $ps, "-|", "/bin/ps", "-x", "-o", "pid=,ppid=,pgid=")) {
+        while (my $line = <$ps>) {
+          if ($line =~ /^\s*(\d+)\s+(\d+)\s+(\d+)/) {
+            my ($p, $pp, $pg) = ($1, $2, $3);
+            push @{ $children{$pp} }, $p;
+            $pgids{$p} = $pg;
+          }
+        }
+        close($ps);
+      }
+      if ($pgid ne "") {
+        my @queue = ($pgid);
+        for my $p (keys %pgids) {
+          push @queue, $p if $pgids{$p} == $pgid;
+        }
+        my %seen;
+        while (my $cur = shift @queue) {
+          next if $seen{$cur}++;
+          $found{$cur} = 1;
+          push @queue, @{ $children{$cur} } if $children{$cur};
+        }
+      }
+      if ($marker ne "" && -e $marker && open(my $lf, "-|", "/usr/sbin/lsof", "-t", $marker)) {
+        while (my $line = <$lf>) {
+          $found{$1} = 1 if $line =~ /^\s*(\d+)/;
+        }
+        close($lf);
+      }
+      if ($token ne "" && open(my $pe, "-|", "/bin/ps", "eww", "-x")) {
+        while (my $line = <$pe>) {
+          if ($line =~ /^\s*(\d+)\s+.*\b_RUNNER_DASHBOARD_INSTALL_RUN=\Q$token\E(?:\s|$)/) {
+            $found{$1} = 1;
+          }
+        }
+        close($pe);
+      }
+      delete $found{$shell_pid};
+      delete $found{$self};
+      return \%found;
+    };
+
+    my %tracked = %{ $discover->() };
+    kill("TERM", -$pgid) if $pgid ne "";
+    for my $p (keys %tracked) {
+      kill("TERM", $p);
+    }
+
+    if ($pgid ne "" || %tracked) {
+      my $grace_end = time() + 0.2;
+      while (time() < $grace_end) {
+        my $extra = $discover->();
+        $tracked{$_} = 1 for keys %$extra;
+        my $any_alive = grep { ($pgid eq "" || $_ != $pgid) && kill(0, $_) } keys %tracked;
+        last if !$any_alive && $pgid eq "";
+        sleep(0.02);
+      }
+    }
+
+    my $extra = $discover->();
+    $tracked{$_} = 1 for keys %$extra;
+    kill("KILL", -$pgid) if $pgid ne "";
+    for my $p (keys %tracked) {
+      kill("KILL", $p);
+    }
+
+    # Wait until every discovered descendant (other than the direct child, which the
+    # parent shell reaps right after this helper returns) has exited.
+    my $wait_end = time() + 2.0;
+    while (time() < $wait_end) {
+      my $more = $discover->();
+      for my $p (keys %$more) {
+        next if $pgid ne "" && $p == $pgid;
+        $tracked{$p} = 1;
+        kill("KILL", $p);
+      }
+      my @still_alive = grep { ($pgid eq "" || $_ != $pgid) && kill(0, $_) } keys %tracked;
+      last unless @still_alive;
+      sleep(0.02);
+    }
+  ' "$$" "$active_pgid" "$run_marker" "$run_token" 2>/dev/null || true
+
   if [ -n "$active_pgid" ]; then
     /bin/kill -KILL "-$active_pgid" 2>/dev/null || /bin/kill -KILL "$active_pgid" 2>/dev/null || true
     wait "$active_pgid" 2>/dev/null || true
     active_pgid=""
   fi
-  # Re-scan after SIGKILL to catch any descendant that escaped the process group (e.g. setsid).
-  i=0
-  while [ "$i" -lt 20 ]; do
-    pids=$(marker_pids)
-    [ -z "$pids" ] && break
-    for p in $pids; do
-      /bin/kill -KILL "$p" 2>/dev/null || true
-    done
-    sleep 0.05
-    i=$((i + 1))
-  done
 }
 
 cleanup_on_signal() {
@@ -161,10 +228,11 @@ trap 'cleanup_on_signal INT' INT
 trap 'cleanup_on_signal HUP' HUP
 
 # Run a command in its own process group with both lock descriptors closed, stdin
-# redirected to /dev/null, and fd 7 open on the per-run marker file so cancellation
-# can find and stop descendants even if they start a new session.
+# and fd 7 open on the empty per-run marker file (EOF like /dev/null, but survives
+# close_fds=True on fd 0), and a per-run env token so cancellation stops descendants
+# even across setsid() + close_fds=True.
 run_unlocked() {
-  ( exec </dev/null 7<"$run_marker" 8<&- 9<&-; exec perl -e 'use strict; use warnings; no warnings "exec"; setpgrp(0, 0); exec @ARGV or die "exec $ARGV[0]: $!\n"' -- "$@" ) &
+  ( exec <"$run_marker" 7<"$run_marker" 8<&- 9<&-; _RUNNER_DASHBOARD_INSTALL_RUN="$run_token" exec perl -e 'use strict; use warnings; no warnings "exec"; setpgrp(0, 0); exec @ARGV or die "exec $ARGV[0]: $!\n"' -- "$@" ) &
   active_pgid=$!
   rc=0
   wait "$active_pgid" || rc=$?
@@ -178,7 +246,7 @@ run_unlocked_capture() {
   out_var="$1"
   shift
   : >"$cap_file"
-  ( exec </dev/null >"$cap_file" 7<"$run_marker" 8<&- 9<&-; exec perl -e 'use strict; use warnings; no warnings "exec"; setpgrp(0, 0); exec @ARGV or die "exec $ARGV[0]: $!\n"' -- "$@" ) &
+  ( exec <"$run_marker" >"$cap_file" 7<"$run_marker" 8<&- 9<&-; _RUNNER_DASHBOARD_INSTALL_RUN="$run_token" exec perl -e 'use strict; use warnings; no warnings "exec"; setpgrp(0, 0); exec @ARGV or die "exec $ARGV[0]: $!\n"' -- "$@" ) &
   active_pgid=$!
   rc=0
   wait "$active_pgid" || rc=$?
@@ -186,6 +254,12 @@ run_unlocked_capture() {
   captured=$(cat "$cap_file")
   eval "$out_var=\$captured"
   return "$rc"
+}
+
+# Run a swap/rollback command with lock fds closed and INT/TERM/HUP ignored so a
+# process-group Ctrl-C cannot kill mv mid-swap while the parent shell defers it.
+run_swap_cmd() {
+  ( trap '' INT TERM HUP; exec </dev/null 8<&- 9<&-; exec "$@" )
 }
 
 # Only a plain github.com repository, as its public HTTPS URL. Anything else (another host,
@@ -250,13 +324,15 @@ fi
 
 # Defer cancellation across the two renames so the installed bundle is never left
 # missing between moving the old copy aside and moving the staged copy into place.
+# Swap/rollback commands also ignore INT/TERM/HUP so a process-group Ctrl-C cannot
+# abort mv between the two renames.
 in_swap=1
 if [ -d "$DEST_DIR/$APP" ]; then
-  ( exec </dev/null 8<&- 9<&-; exec mv "$DEST_DIR/$APP" "$old" )
+  run_swap_cmd mv "$DEST_DIR/$APP" "$old"
 fi
-if ! ( exec </dev/null 8<&- 9<&-; exec mv "$staged" "$DEST_DIR/$APP" ); then
+if ! run_swap_cmd mv "$staged" "$DEST_DIR/$APP"; then
   echo "error: couldn't move the new copy into place. Putting the old one back." >&2
-  [ -d "$old" ] && ( exec </dev/null 8<&- 9<&-; exec mv "$old" "$DEST_DIR/$APP" )
+  [ -d "$old" ] && run_swap_cmd mv "$old" "$DEST_DIR/$APP"
   in_swap=0
   if [ -n "$deferred_sig" ]; then
     rm -f "$run_marker" "$cap_file"
@@ -266,9 +342,9 @@ if ! ( exec </dev/null 8<&- 9<&-; exec mv "$staged" "$DEST_DIR/$APP" ); then
   [ "${RELAUNCH:-0}" = 1 ] && ( exec </dev/null 8<&- 9<&-; exec open "$DEST_DIR/$APP" )
   exit 1
 fi
-in_swap=0
 # The new copy is in place, so a leftover backup is only a warning.
-run_unlocked rm -rf "$old" || echo "warning: couldn't remove $old. Delete it before the next install." >&2
+run_swap_cmd rm -rf "$old" || echo "warning: couldn't remove $old. Delete it before the next install." >&2
+in_swap=0
 if [ -n "$deferred_sig" ]; then
   rm -f "$run_marker" "$cap_file"
   trap - "$deferred_sig"

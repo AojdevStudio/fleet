@@ -403,11 +403,15 @@ esac
         let pnpm_pid_file = dir.path().join("pnpm.pid");
         let grandchild_pid_file = dir.path().join("grandchild.pid");
         let setsid_pid_file = dir.path().join("setsid.pid");
+        let setsid_devnull_pid_file = dir.path().join("setsid-devnull.pid");
         let survived_marker = dir.path().join("survived");
 
-        // Fake `pnpm` that ignores SIGTERM and spawns both a same-group grandchild and a
-        // new-session (`setsid`) helper, so `install-app.sh` must stop both before exiting
-        // and releasing change.lock / .install-lock.
+        // Fake `pnpm` that ignores SIGTERM and spawns:
+        // 1. a same-group grandchild,
+        // 2. a double-forked new-session helper with fds 3..64 closed (mimicking Python
+        //    `subprocess.Popen(start_new_session=True, close_fds=True)`), and
+        // 3. a child in a new session with fds 3..64 closed AND stdin redirected to /dev/null
+        //    (verifying the process-tree walk catches even DEVNULL + close_fds + setsid).
         let fake_pnpm = fake_bin.join("pnpm");
         std::fs::write(
             &fake_pnpm,
@@ -420,7 +424,22 @@ perl -MPOSIX -e '
   my $pid = fork();
   exit 0 if $pid;
   POSIX::setsid() > 0 or die $!;
+  for my $fd (3..64) { POSIX::close($fd); }
   open(my $f, ">", $ENV{SETSID_PID_FILE}) or die $!;
+  print $f $$;
+  close($f);
+  open(STDOUT, ">", "/dev/null");
+  open(STDERR, ">", "/dev/null");
+  sleep 1;
+  open(my $m, ">", $ENV{SURVIVED_MARKER});
+  print $m "setsid-closefds-wrote";
+  close($m);
+  sleep 20;
+'
+perl -MPOSIX -e '
+  POSIX::setsid() > 0 or die $!;
+  for my $fd (3..64) { POSIX::close($fd); }
+  open(my $f, ">", $ENV{SETSID_DEVNULL_PID_FILE}) or die $!;
   print $f $$;
   close($f);
   open(STDIN, "<", "/dev/null");
@@ -428,10 +447,10 @@ perl -MPOSIX -e '
   open(STDERR, ">", "/dev/null");
   sleep 1;
   open(my $m, ">", $ENV{SURVIVED_MARKER});
-  print $m "setsid-wrote";
+  print $m "setsid-devnull-wrote";
   close($m);
   sleep 20;
-'
+' &
 echo "BUILD_STARTED"
 sleep 1
 printf 'survived' > "$SURVIVED_MARKER"
@@ -450,6 +469,7 @@ exit 42
             .env("PNPM_PID_FILE", &pnpm_pid_file)
             .env("GRANDCHILD_PID_FILE", &grandchild_pid_file)
             .env("SETSID_PID_FILE", &setsid_pid_file)
+            .env("SETSID_DEVNULL_PID_FILE", &setsid_devnull_pid_file)
             .env("SURVIVED_MARKER", &survived_marker)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -463,18 +483,17 @@ exit 42
             .expect("read BUILD_STARTED");
         assert_eq!(line.trim(), "BUILD_STARTED");
 
-        // Wait briefly for the setsid helper to write its PID before sending SIGTERM.
+        // Wait briefly for both setsid helpers to write their PIDs before sending SIGTERM.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-        while !setsid_pid_file.exists() {
+        while !setsid_pid_file.exists() || !setsid_devnull_pid_file.exists() {
             assert!(
                 std::time::Instant::now() < deadline,
-                "setsid helper never wrote its PID"
+                "setsid helpers never wrote their PIDs"
             );
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
 
-        // Send SIGTERM directly to the installer PID (Codex regressions: a split supervisor
-        // exited on SIGTERM while the body ran, and a setsid helper survived PGID kill).
+        // Send SIGTERM directly to the installer PID.
         let kill_status = std::process::Command::new("/bin/kill")
             .args(["-TERM", &child.id().to_string()])
             .status()
@@ -496,8 +515,12 @@ exit 42
             .expect("setsid pid")
             .trim()
             .to_string();
+        let setsid_devnull_pid = std::fs::read_to_string(&setsid_devnull_pid_file)
+            .expect("setsid devnull pid")
+            .trim()
+            .to_string();
 
-        // Fake pnpm, its same-group grandchild, and its setsid helper must all be dead.
+        // Fake pnpm, its same-group grandchild, and both setsid helpers must all be dead.
         let probe_alive = |pid: &str| {
             std::process::Command::new("/bin/kill")
                 .args(["-0", pid])
@@ -509,10 +532,12 @@ exit 42
         let pnpm_alive = probe_alive(&pnpm_pid);
         let grandchild_alive = probe_alive(&grandchild_pid);
         let setsid_alive = probe_alive(&setsid_pid);
+        let setsid_devnull_alive = probe_alive(&setsid_devnull_pid);
         for (alive, pid) in [
             (pnpm_alive, &pnpm_pid),
             (grandchild_alive, &grandchild_pid),
             (setsid_alive, &setsid_pid),
+            (setsid_devnull_alive, &setsid_devnull_pid),
         ] {
             if alive {
                 let _ = std::process::Command::new("/bin/kill").args(["-KILL", pid]).status();
@@ -528,7 +553,11 @@ exit 42
         );
         assert!(
             !setsid_alive,
-            "new-session build helper must be dead before install-app.sh releases locks"
+            "double-forked setsid+close_fds build helper must be dead before install-app.sh releases locks"
+        );
+        assert!(
+            !setsid_devnull_alive,
+            "setsid+devnull+close_fds build helper must be dead before install-app.sh releases locks"
         );
         assert!(
             !survived_marker.exists(),
@@ -692,8 +721,8 @@ echo "false"
         }
         assert!(!osa_alive, "osascript child must be dead after SIGTERM");
 
-        // 3. SIGTERM arriving between the two swap renames finishes the swap so the installed
-        //    bundle is never left missing at DEST_DIR/Runner Dashboard.app.
+        // 3. Process-group SIGINT (Terminal Ctrl-C) arriving right after the first swap rename
+        //    must NOT kill `mv` or leave the installed bundle missing at DEST_DIR/Runner Dashboard.app.
         let installed = dest_dir.join("Runner Dashboard.app");
         std::fs::create_dir_all(&installed).expect("create existing app");
         let mv_count = dir.path().join("mv.count");
@@ -704,17 +733,16 @@ echo "false"
 rc=$?
 if [ "$rc" -eq 0 ] && [ ! -f "$MV_COUNT" ]; then
   printf '1' > "$MV_COUNT"
-  # Send SIGTERM to the installer shell right after the first rename moved app -> .previous.
-  /bin/kill -TERM "$INSTALLER_PID" 2>/dev/null || true
+  # Send SIGINT to the entire installer process group (Terminal Ctrl-C) right after app -> .previous.
+  /bin/kill -INT "-$INSTALLER_PGID" 2>/dev/null || true
 fi
 exit "$rc"
 "#,
         );
-        let swap_out = std::process::Command::new("/bin/sh")
+        let swap_out = std::process::Command::new("perl")
             .args([
-                "-c",
-                "export INSTALLER_PID=$$; exec /bin/sh \"$1\"",
-                "swap-test",
+                "-e",
+                "setpgrp(0, 0); $ENV{INSTALLER_PGID} = $$; exec '/bin/sh', $ARGV[0] or die $!",
                 &repo_script.to_string_lossy(),
             ])
             .env("HOME", &home)
@@ -725,14 +753,14 @@ exit "$rc"
             .env("PATH", &path_env)
             .stdin(Stdio::null())
             .output()
-            .expect("run swap SIGTERM test");
+            .expect("run swap process-group SIGINT test");
         assert!(
             !swap_out.status.success(),
-            "deferred SIGTERM should terminate installer after swap"
+            "deferred process-group SIGINT should terminate installer after swap"
         );
         assert!(
             installed.join("Contents/Info.plist").exists(),
-            "installed bundle must be present after deferred SIGTERM during swap"
+            "installed bundle must be present after Ctrl-C (process-group SIGINT) during swap"
         );
         assert!(
             !backup.exists(),
@@ -741,6 +769,6 @@ exit "$rc"
         std::fs::File::open(&change_lock)
             .expect("open change.lock")
             .try_lock()
-            .expect("change.lock must be free after deferred SIGTERM");
+            .expect("change.lock must be free after deferred SIGINT");
     }
 }
