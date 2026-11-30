@@ -15,10 +15,13 @@
 \*       background descendant can retain it past supervisor exit; reports exec failures
 \*       over an O_CLOEXEC pipe; enforces the command deadline internally via
 \*       `kill("KILL", -$$)` — verified by runtime tests in process.rs, not TLA+ liveness)
-\*   - crates/fleet/src/desired/remote/scripts.rs:
+\*   - crates/fleet/src/desired/remote/scripts.rs &
+\*     crates/fleet/scripts/{run-as-root,worker-install,worker-retire}.sh:
 \*       POSIX_MUTATION_LOCK_SH / WINDOWS_MUTATION_LOCK_PS1 (worker-side mutation.lock
-\*       acquired before install/retire/decommission/start/restart so a retry fails while
-\*       a disconnected worker mutation is still active)
+\*       acquired on fd 9 before install/retire/decommission/start/restart so a retry fails
+\*       while a disconnected worker mutation is still active; fd 9 is closed via
+\*       `( exec 9<&-; exec ... )` at external/service/config helper boundaries so detached
+\*       helpers never retain mutation.lock after the worker exits)
 \*   - src-tauri/src/commands.rs:
 \*       commands::desired_execute, commands::install_app_update
 \*   - src-tauri/src/app_update.rs:
@@ -28,9 +31,11 @@
 \*   - src-tauri/src/lib.rs:
 \*       Tauri app lifecycle (macOS quit cannot be vetoed by tao 0.37)
 \*   - scripts/install-app.sh:
-\*       Perl lock holder verifies inherited canonical change.lock on fd 0 or locks canonical
-\*       change.lock, then locks per-DEST_DIR .$APP.install-lock, marks both FD_CLOEXEC before
-\*       fork/exec so build helpers never inherit them, runs build/stage/quit/swap/relaunch.
+\*       Single /bin/sh process holds canonical change.lock on fd 8 (reusing verified stdin
+\*       fd 0 or locking canonical path) and per-DEST_DIR .$APP.install-lock on fd 9 directly
+\*       for the entire install body; closes fd 8 & fd 9 in run_unlocked (pnpm, git, osascript,
+\*       open) so background helpers never inherit locks; traps TERM/INT/HUP to kill and reap
+\*       any active run_unlocked child group before releasing locks.
 
 EXTENDS Naturals, FiniteSets
 
@@ -306,8 +311,9 @@ AppUpdateFetchOrLockFail(u) ==
                    installLockHolders, workerLockHolders>>
 
 \* app_update.sh -> exec sh scripts/install-app.sh:
-\* Perl lock holder verifies inherited canonical change.lock on fd 0 via stat+flock, dups it
-\* to a CLOEXEC fd, locks per-DEST_DIR .$APP.install-lock (CLOEXEC), and forks the build body.
+\* Shell verifies inherited canonical change.lock on fd 0 via stat+flock, dups it to fd 8
+\* (stdin -> /dev/null), locks per-DEST_DIR .$APP.install-lock on fd 9, and runs the install
+\* body in the same shell process (closing fd 8 & 9 in run_unlocked children).
 AppUpdateAcquireInstallLock(u) ==
     /\ updState[u] = "fetching"
     /\ InstallLockFree(updDir[u])
@@ -328,8 +334,8 @@ AppUpdateQuitsApp(u, a) ==
     /\ UNCHANGED <<sshState, workerState, updState, updDir, termState, termDir,
                    installLockHolders, workerLockHolders>>
 
-\* scripts/install-app.sh: swap finished, RELAUNCH=1 opens the installed app
-\* BEFORE Perl lock holder exits (u still holds CLOEXEC change.lock and install-lock).
+\* scripts/install-app.sh: swap finished, RELAUNCH=1 opens the installed app via run_unlocked
+\* BEFORE the installer shell exits (u still holds fd 8 change.lock and fd 9 install-lock).
 AppUpdateRelaunch(u, a) ==
     /\ updState[u] = "installing"
     /\ appState[a] = "stopped"
@@ -339,8 +345,8 @@ AppUpdateRelaunch(u, a) ==
     /\ UNCHANGED <<sshState, sshParent, workerState, updDir, updParent,
                    termState, termDir, changeLockHolders, installLockHolders, workerLockHolders>>
 
-\* scripts/install-app.sh Perl lock holder exits (build failure even with surviving build
-\* helper, swap failure, or after relaunch): closes both CLOEXEC locks cleanly.
+\* scripts/install-app.sh exits (build failure even with surviving build helper, SIGTERM after
+\* reaping active child group, swap failure, or after relaunch): closes fd 8 & fd 9 cleanly.
 AppUpdateInstallerExit(u) ==
     /\ updState[u] \in {"installing", "relaunching"}
     /\ updState' = [updState EXCEPT ![u] = "none"]
@@ -358,7 +364,7 @@ AppUpdateInstallerExit(u) ==
 \* ---------------------------------------------------------------------------
 
 \* scripts/install-app.sh invoked from Terminal into folder d:
-\* Step 1: Perl acquires canonical change.lock (CLOEXEC).
+\* Step 1: Shell acquires canonical change.lock on fd 8.
 TerminalInstallAcquireChangeLock(t, d) ==
     /\ termState[t] = "idle"
     /\ ChangeLockFree
@@ -368,7 +374,7 @@ TerminalInstallAcquireChangeLock(t, d) ==
     /\ UNCHANGED <<appState, sshState, sshParent, workerState, updState, updDir, updParent,
                    installLockHolders, workerLockHolders>>
 
-\* scripts/install-app.sh Step 2a: folder install-lock is busy (or script killed before fd lock):
+\* scripts/install-app.sh Step 2a: folder install-lock is busy (or script killed before fd 9 lock):
 \* exits immediately, releasing canonical change.lock.
 TerminalInstallDirLockFail(t) ==
     /\ termState[t] = "locking_dir"
@@ -377,8 +383,8 @@ TerminalInstallDirLockFail(t) ==
     /\ UNCHANGED <<appState, sshState, sshParent, workerState, updState, updDir, updParent,
                    termDir, installLockHolders, workerLockHolders>>
 
-\* scripts/install-app.sh Step 2b: Perl acquires per-DEST_DIR .$APP.install-lock (CLOEXEC)
-\* while holding canonical change.lock (CLOEXEC), then forks build/stage/quit/swap body.
+\* scripts/install-app.sh Step 2b: Shell acquires per-DEST_DIR .$APP.install-lock on fd 9
+\* while holding canonical change.lock on fd 8, and runs the install body in the same shell.
 TerminalInstallAcquireDirLock(t) ==
     /\ termState[t] = "locking_dir"
     /\ InstallLockFree(termDir[t])
@@ -399,8 +405,8 @@ TerminalInstallQuitsApp(t, a) ==
     /\ UNCHANGED <<sshState, workerState, updState, updDir, termState, termDir,
                    installLockHolders, workerLockHolders>>
 
-\* Terminal scripts/install-app.sh Perl lock holder exits (even if a build helper survives):
-\* closes both CLOEXEC locks cleanly.
+\* Terminal scripts/install-app.sh exits (even if a build helper survives, or after SIGTERM
+\* reaps the active child group): closes fd 8 & fd 9 cleanly.
 TerminalInstallExit(t) ==
     /\ termState[t] = "installing"
     /\ termState' = [termState EXCEPT ![t] = "idle"]
