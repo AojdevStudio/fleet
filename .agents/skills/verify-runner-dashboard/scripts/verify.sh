@@ -331,7 +331,7 @@ cmd_capture() {
   local feature="$1" label="$2" out head requests url foreign part manifest manifest_lock dirty_status capture_rev
   need_name feature "$feature"
   need_name label "$label"
-  case "$(printf '%s' "$feature" | tr '[:upper:]' '[:lower:]')" in
+  case "$(printf '%s' "$feature" | LC_ALL=C tr '[:upper:]' '[:lower:]')" in
     manifest.tsv) die "feature id '$feature' is reserved for the run manifest" ;;
   esac
   head="$(head_now)"
