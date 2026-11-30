@@ -10,6 +10,9 @@ processes:
   Install app to /Applications:
     command: sh scripts/install-app.sh
     auto_start: false
+  Update app:
+    command: sh scripts/update-app.sh
+    auto_start: false
   Fleet parity (read-only):
     command: scripts/fleet-parity.sh
     auto_start: false

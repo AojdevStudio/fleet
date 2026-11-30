@@ -150,7 +150,9 @@ None of them start automatically.
   preview**.
 - **Install app to /Applications** runs `scripts/install-app.sh`. It builds the app and quits a
   running copy. The new copy is staged beside `/Applications/Runner Dashboard.app`, then
-  swapped in with two renames.
+  swapped in with two renames. The app's build number is the Git commit it was built from.
+- **Update app** runs `scripts/update-app.sh`. It pulls `main` and reinstalls only when the
+  installed app was built from a different commit. Otherwise it says the app is up to date.
 - **Fleet parity** is the read-only comparison with Runner Fleet; see
   [docs/FLEET.md](docs/FLEET.md#parity-with-runner-fleet).
 - **Tests** runs the verify loop from [AGENTS.md](AGENTS.md).
