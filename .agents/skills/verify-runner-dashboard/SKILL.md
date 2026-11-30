@@ -64,9 +64,18 @@ exit when the call ends, run launch, doctor, drive, capture and cleanup inside o
 (
   set -e
   V=.agents/skills/verify-runner-dashboard/scripts/verify.sh
-  VRD_RUN="$("$V" launch | awk -F= '/^VRD_RUN=/{print $2}')"
+  out="$("$V" launch)"
+  VRD_RUN="$(printf '%s\n' "$out" | awk -F= '/^VRD_RUN=/{print $2}')"
+  [ -n "$VRD_RUN" ] || exit 1
   export VRD_RUN
-  trap 'rc=$?; "$V" cleanup || true; exit "$rc"' EXIT
+  cleanup_on_exit() {
+    rc=$?
+    set +e
+    "$V" cleanup
+    cleanup_rc=$?
+    if [ "$rc" -ne 0 ]; then exit "$rc"; else exit "$cleanup_rc"; fi
+  }
+  trap cleanup_on_exit EXIT
   "$V" doctor
   "$V" capture fleet-overview overview
 )
@@ -156,7 +165,8 @@ It writes into `$VRD_ROOT/evidence/<run id>/<feature-id>/`:
   `git diff HEAD --`, paired with `<sha>-dirty` in `manifest.tsv` so uncommitted UI edits are
   never attributed to a clean commit SHA. Commit first for clean PR proof.
 
-Then it appends the time, feature, label, URL and revision to `evidence/<run id>/manifest.tsv`.
+Then it writes the current row (time, feature, label, URL and revision) to `evidence/<run id>/manifest.tsv`,
+replacing any earlier row for that same feature and label so each manifest row matches the files on disk.
 Feature ids and labels use only letters, digits, `.`, `_` and `-`. The four files are written
 to a staging folder first and replace earlier files under the same label only when every check
 passes. It exits non-zero, with no manifest row and any earlier proof for that label untouched,

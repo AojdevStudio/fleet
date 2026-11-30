@@ -346,6 +346,7 @@ cmd_capture() {
   if [ -e "$manifest" ] && [ ! -w "$manifest" ]; then
     die "manifest $manifest is not writable"
   fi
+  [ -w "$(evidence_dir)" ] || die "evidence directory $(evidence_dir) is not writable"
   # Files are written to a staging folder and replace earlier proof under this label only after
   # every check passes, with rollback on publish failure so accepted evidence is never half-replaced.
   STAGE="$(mktemp -d "$out/.stage-XXXXXX")"
@@ -391,6 +392,13 @@ cmd_capture() {
       echo "verify: rollback failed; preserved prior backup at $STAGE/backup" >&2
     fi
   }
+  local manifest_tmp="$STAGE/manifest.new"
+  if [ -f "$manifest" ]; then
+    awk -F'\t' -v f="$feature" -v l="$label" '!($2 == f && $3 == l)' "$manifest" >"$manifest_tmp"
+  else
+    : >"$manifest_tmp"
+  fi
+  printf '%s\t%s\t%s\t%s\t%s\n' "$(date -u +%FT%TZ)" "$feature" "$label" "$url" "$capture_rev" >>"$manifest_tmp"
   for part in png aria.txt main.txt hosts.txt; do
     if ! mv -f "$STAGE/$label.$part" "$out/$label.$part"; then
       restore_capture_backup
@@ -408,9 +416,9 @@ cmd_capture() {
       die "could not remove stale $label.dirty.txt from $out"
     fi
   fi
-  if ! printf '%s\t%s\t%s\t%s\t%s\n' "$(date -u +%FT%TZ)" "$feature" "$label" "$url" "$capture_rev" >>"$manifest"; then
+  if ! mv -f "$manifest_tmp" "$manifest"; then
     restore_capture_backup
-    die "could not append manifest $manifest"
+    die "could not update manifest $manifest"
   fi
   ls -1 "$out/$label".*
 }
