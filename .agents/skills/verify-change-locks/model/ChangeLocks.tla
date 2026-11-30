@@ -19,8 +19,8 @@
 \*     crates/fleet/scripts/{run-as-root,worker-install,worker-retire}.sh:
 \*       POSIX_MUTATION_LOCK_SH / WINDOWS_MUTATION_LOCK_PS1 (one host-managed worker
 \*       mutation.lock: `/run/lock/runner-fleet-mutation.lock` or `/run/...` on Linux —
-\*       not polyinstantiated by pam_namespace, provisioned via boot-time tmpfiles or
-\*       narrow `run_as_root systemd-tmpfiles`/`touch`+`chmod 0644` only in non-writable dirs on non-symlinks (never a privileged shell) — and `/tmp/runner-fleet-mutation.lock` on macOS, created atomically
+\*       not polyinstantiated by pam_namespace, provisioned via administrator-controlled
+\*       `/etc/tmpfiles.d/runner-fleet.conf` and `run_as_root systemd-tmpfiles --create` (never `/bin/sh`, `touch`, or `chmod`) — and `/tmp/runner-fleet-mutation.lock` on macOS, created atomically
 \*       with mode 0644 and opened read-only across users; `$env:ProgramData\runner-fleet\mutation.lock`
 \*       on Windows; traps HUP so SSH hangup keeps fd 9 held until the foreground mutation
 \*       finishes; `_rf_run` clears `_rf_pending_sig` before enabling deferral across child
