@@ -35,11 +35,12 @@
 \*       Single /bin/sh process holds canonical change.lock on fd 8 (reusing verified stdin
 \*       fd 0 or locking canonical path) and per-DEST_DIR .$APP.install-lock on fd 9 directly
 \*       for the entire install body; closes fd 8 & fd 9 in every external command
-\*       (`run_unlocked`, `run_unlocked_capture`, swap `mv`, and relaunch `open`); tags
-\*       build/staging/query children with fd 7 on a per-run marker so TERM/INT/HUP stops
-\*       active child groups and any new-session (`setsid`) descendants via `lsof` before
-\*       releasing locks; defers signals across the two swap renames and preserves `.previous`
-\*       when the destination bundle is missing.
+\*       (`run_unlocked`, `run_unlocked_capture`, `run_swap_cmd`, and relaunch `open`); tags
+\*       build/staging/query children via process-tree BFS, empty-file stdin + fd 7 marker
+\*       (`lsof`), and a per-run env token (`ps eww`) so TERM/INT/HUP stops descendants even
+\*       across `setsid()` + `close_fds=True` before releasing locks; defers signals across
+\*       the two swap renames while `run_swap_cmd` ignores INT/TERM/HUP (protecting against
+\*       process-group Ctrl-C), and preserves `.previous` when the destination bundle is missing.
 
 EXTENDS Naturals, FiniteSets
 

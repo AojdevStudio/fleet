@@ -12,7 +12,7 @@ Checks the TLA+ model of Runner Dashboard's `change.lock` and per-folder `.Runne
 
 ## Coverage record
 
-**Synced commit:** `f0351a3cef151a57f65cff2ab3d0d7a13adab229`
+**Synced commit:** `b518f7fd9365c14b17dbf7fddf8fbfdad3d616cb`
 
 Check whether your change touches any of these files or symbols:
 
@@ -27,12 +27,12 @@ Check whether your change touches any of these files or symbols:
 | `src-tauri/src/app_update.rs` | `install` | Sharing `change.lock` via `.stdin(lock.share()?)`, setting `process_group(0)`, and awaiting `.status().await`. |
 | `src-tauri/src/app_update.sh` | Entire script | Fetching `main` into `$SOURCE`, then `exec sh scripts/install-app.sh` (keeping stdin fd 0 = `change.lock`). |
 | `src-tauri/src/lib.rs` | `run` (Tauri `Builder`) | App quit behavior (`tao 0.37` cannot veto macOS quit; safety relies on child processes inheriting `change.lock` and workers holding `mutation.lock`). |
-| `scripts/install-app.sh` | Shell lock acquisition (fd 8 / fd 9), `stop_active_children`, `cleanup_on_signal`, `run_unlocked`, `run_unlocked_capture`, swap section, `RELAUNCH` | Always resolving the account's canonical `change.lock` under `$HOME` (ignoring ambient `CHANGE_LOCK`), holding canonical `change.lock` on fd 8 and per-`$DEST_DIR` `.Runner Dashboard.app.install-lock` on fd 9 directly in `/bin/sh`; closing fd 8 & fd 9 in every external command (`run_unlocked`, `run_unlocked_capture`, swap `mv`, relaunch `open`); tagging children with fd 7 on a per-run marker so `TERM`/`INT`/`HUP` stops active child groups and any `setsid` descendants via `lsof` before releasing locks; deferring signals across the two swap renames and preserving `.previous` when the destination bundle is missing. |
+| `scripts/install-app.sh` | Shell lock acquisition (fd 8 / fd 9), `stop_active_children`, `cleanup_on_signal`, `run_unlocked`, `run_unlocked_capture`, `run_swap_cmd`, `RELAUNCH` | Always resolving the account's canonical `change.lock` under `$HOME` (ignoring ambient `CHANGE_LOCK`), holding canonical `change.lock` on fd 8 and per-`$DEST_DIR` `.Runner Dashboard.app.install-lock` on fd 9 directly in `/bin/sh`; closing fd 8 & fd 9 in every external command (`run_unlocked`, `run_unlocked_capture`, `run_swap_cmd`, relaunch `open`); stopping descendants on `TERM`/`INT`/`HUP` via process-tree BFS, empty-file stdin + fd 7 marker (`lsof`), and a per-run env token (`ps eww`) before releasing locks (even across `setsid()` + `close_fds=True`); deferring signals across the two swap renames while `run_swap_cmd` ignores `INT`/`TERM`/`HUP` (safe against process-group Ctrl-C), and preserving `.previous` when the destination bundle is missing. |
 
 Check whether covered code drifted since the synced commit (including uncommitted edits):
 
 ```sh
-git diff --stat f0351a3cef151a57f65cff2ab3d0d7a13adab229 -- \
+git diff --stat b518f7fd9365c14b17dbf7fddf8fbfdad3d616cb -- \
   crates/fleet/src/engine_desired.rs \
   crates/fleet/src/desired/mod.rs \
   crates/fleet/src/desired/process.rs \
