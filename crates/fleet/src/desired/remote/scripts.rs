@@ -32,6 +32,37 @@ else
   echo "Cannot serialize runner changes on this machine: flock, perl, and python3 are all missing." >&2
   exit 1
 fi
+# Keep mutation.lock held across an SSH hangup (SIGHUP) until the foreground mutation
+# finishes, and stop the foreground child group before releasing the lock on TERM/INT.
+_rf_active_pid=""
+_rf_cleanup_file=""
+_rf_on_signal() {
+  local sig="$1"
+  trap '' TERM INT
+  if [ -n "$_rf_active_pid" ]; then
+    kill -TERM -- "-$_rf_active_pid" 2>/dev/null || kill -TERM "$_rf_active_pid" 2>/dev/null || true
+    sleep 0.2
+    kill -KILL -- "-$_rf_active_pid" 2>/dev/null || kill -KILL "$_rf_active_pid" 2>/dev/null || true
+    wait "$_rf_active_pid" 2>/dev/null || true
+    _rf_active_pid=""
+  fi
+  [ -n "$_rf_cleanup_file" ] && rm -f "$_rf_cleanup_file"
+  trap - "$sig"
+  kill "-$sig" "$$"
+}
+trap '' HUP
+trap '_rf_on_signal TERM' TERM
+trap '_rf_on_signal INT' INT
+_rf_run() {
+  set -m
+  ( exec 9<&-; exec "$@" ) &
+  _rf_active_pid=$!
+  set +m
+  local rc=0
+  wait "$_rf_active_pid" || rc=$?
+  _rf_active_pid=""
+  return "$rc"
+}
 "#;
 
 /// Serializes runner mutations on a Windows worker even if an earlier SSH session dropped.
@@ -150,7 +181,7 @@ Write-Output \"{verb} $($service.Name)\"\n",
         if host.uses_sudo() {
             format!("run_as_root ./svc.sh {sub}\n")
         } else {
-            format!("( exec 9<&-; exec ./svc.sh {sub} )\n")
+            format!("_rf_run ./svc.sh {sub}\n")
         }
     };
     let (nixos, svc, verb) = match action {

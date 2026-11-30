@@ -402,11 +402,12 @@ esac
 
         let pnpm_pid_file = dir.path().join("pnpm.pid");
         let grandchild_pid_file = dir.path().join("grandchild.pid");
+        let setsid_pid_file = dir.path().join("setsid.pid");
         let survived_marker = dir.path().join("survived");
 
-        // Fake `pnpm` that ignores SIGTERM and spawns a grandchild in its process group,
-        // so `install-app.sh` must kill the whole child process group and wait for it
-        // before exiting and releasing change.lock / .install-lock.
+        // Fake `pnpm` that ignores SIGTERM and spawns both a same-group grandchild and a
+        // new-session (`setsid`) helper, so `install-app.sh` must stop both before exiting
+        // and releasing change.lock / .install-lock.
         let fake_pnpm = fake_bin.join("pnpm");
         std::fs::write(
             &fake_pnpm,
@@ -415,6 +416,22 @@ trap '' TERM
 printf '%s' "$$" > "$PNPM_PID_FILE"
 sleep 30 </dev/null >/dev/null 2>&1 &
 printf '%s' "$!" > "$GRANDCHILD_PID_FILE"
+perl -MPOSIX -e '
+  my $pid = fork();
+  exit 0 if $pid;
+  POSIX::setsid() > 0 or die $!;
+  open(my $f, ">", $ENV{SETSID_PID_FILE}) or die $!;
+  print $f $$;
+  close($f);
+  open(STDIN, "<", "/dev/null");
+  open(STDOUT, ">", "/dev/null");
+  open(STDERR, ">", "/dev/null");
+  sleep 1;
+  open(my $m, ">", $ENV{SURVIVED_MARKER});
+  print $m "setsid-wrote";
+  close($m);
+  sleep 20;
+'
 echo "BUILD_STARTED"
 sleep 1
 printf 'survived' > "$SURVIVED_MARKER"
@@ -432,6 +449,7 @@ exit 42
             .env("PATH", &path_env)
             .env("PNPM_PID_FILE", &pnpm_pid_file)
             .env("GRANDCHILD_PID_FILE", &grandchild_pid_file)
+            .env("SETSID_PID_FILE", &setsid_pid_file)
             .env("SURVIVED_MARKER", &survived_marker)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -445,8 +463,18 @@ exit 42
             .expect("read BUILD_STARTED");
         assert_eq!(line.trim(), "BUILD_STARTED");
 
-        // Send SIGTERM directly to the installer PID (Codex regression: a split supervisor
-        // exited on SIGTERM and released both locks while the install body kept running).
+        // Wait briefly for the setsid helper to write its PID before sending SIGTERM.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !setsid_pid_file.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "setsid helper never wrote its PID"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        // Send SIGTERM directly to the installer PID (Codex regressions: a split supervisor
+        // exited on SIGTERM while the body ran, and a setsid helper survived PGID kill).
         let kill_status = std::process::Command::new("/bin/kill")
             .args(["-TERM", &child.id().to_string()])
             .status()
@@ -464,29 +492,31 @@ exit 42
             .expect("grandchild pid")
             .trim()
             .to_string();
+        let setsid_pid = std::fs::read_to_string(&setsid_pid_file)
+            .expect("setsid pid")
+            .trim()
+            .to_string();
 
-        // Both fake pnpm and its grandchild must already be dead before install-app.sh exited.
-        let pnpm_alive = std::process::Command::new("/bin/kill")
-            .args(["-0", &pnpm_pid])
-            .stderr(Stdio::null())
-            .status()
-            .expect("probe pnpm")
-            .success();
-        let grandchild_alive = std::process::Command::new("/bin/kill")
-            .args(["-0", &grandchild_pid])
-            .stderr(Stdio::null())
-            .status()
-            .expect("probe grandchild")
-            .success();
-        if pnpm_alive {
-            let _ = std::process::Command::new("/bin/kill")
-                .args(["-KILL", &pnpm_pid])
-                .status();
-        }
-        if grandchild_alive {
-            let _ = std::process::Command::new("/bin/kill")
-                .args(["-KILL", &grandchild_pid])
-                .status();
+        // Fake pnpm, its same-group grandchild, and its setsid helper must all be dead.
+        let probe_alive = |pid: &str| {
+            std::process::Command::new("/bin/kill")
+                .args(["-0", pid])
+                .stderr(Stdio::null())
+                .status()
+                .expect("probe pid")
+                .success()
+        };
+        let pnpm_alive = probe_alive(&pnpm_pid);
+        let grandchild_alive = probe_alive(&grandchild_pid);
+        let setsid_alive = probe_alive(&setsid_pid);
+        for (alive, pid) in [
+            (pnpm_alive, &pnpm_pid),
+            (grandchild_alive, &grandchild_pid),
+            (setsid_alive, &setsid_pid),
+        ] {
+            if alive {
+                let _ = std::process::Command::new("/bin/kill").args(["-KILL", pid]).status();
+            }
         }
         assert!(
             !pnpm_alive,
@@ -497,8 +527,12 @@ exit 42
             "build grandchild must be dead before install-app.sh releases locks"
         );
         assert!(
+            !setsid_alive,
+            "new-session build helper must be dead before install-app.sh releases locks"
+        );
+        assert!(
             !survived_marker.exists(),
-            "installer body must not continue after SIGTERM"
+            "installer body or build helper must not write after SIGTERM"
         );
 
         // Both locks are cleanly released after the terminated installer exits.
@@ -511,5 +545,202 @@ exit 42
         dir_probe
             .try_lock()
             .expect("folder install-lock must be free after SIGTERM cleanup");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_script_handles_ditto_helper_osascript_cancel_and_swap_sigterm() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let script_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/install-app.sh");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        let change_lock = home.join("Library/Application Support/dev.runnerdashboard.app/change.lock");
+        std::fs::create_dir_all(change_lock.parent().expect("lock parent")).expect("create lock dir");
+        let dest_dir = dir.path().join("Apps");
+        let fake_bin = dir.path().join("bin");
+        let fake_repo = dir.path().join("repo");
+        let fake_scripts = fake_repo.join("scripts");
+        let fake_built = fake_repo.join("target/release/bundle/macos/Runner Dashboard.app/Contents");
+        std::fs::create_dir_all(&dest_dir).expect("create dest_dir");
+        std::fs::create_dir_all(&fake_bin).expect("create fake_bin");
+        std::fs::create_dir_all(&fake_scripts).expect("create fake_scripts");
+        std::fs::create_dir_all(&fake_built).expect("create fake_built");
+        std::fs::write(
+            fake_built.join("Info.plist"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>CFBundleShortVersionString</key><string>0.0.1</string></dict></plist>
+"#,
+        )
+        .expect("write Info.plist");
+        let repo_script = fake_scripts.join("install-app.sh");
+        std::fs::copy(&script_path, &repo_script).expect("copy install-app.sh");
+
+        let write_exec = |name: &str, body: &str| {
+            let p = fake_bin.join(name);
+            std::fs::write(&p, body).expect("write fake bin");
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).expect("chmod fake bin");
+            p
+        };
+
+        write_exec("codesign", "#!/bin/sh\nexit 0\n");
+        let path_env = format!("{}:{}", fake_bin.display(), std::env::var("PATH").unwrap_or_default());
+
+        // 1. Failing `ditto` that spawns a detached helper must NOT retain either lock, AND
+        //    an existing `.previous` backup must be preserved when the destination app is missing.
+        let backup = dest_dir.join(".Runner Dashboard.app.previous");
+        std::fs::create_dir_all(&backup).expect("create backup");
+        let ditto_helper_pid = dir.path().join("ditto-helper.pid");
+        write_exec(
+            "ditto",
+            r#"#!/bin/sh
+if [ "${FAKE_DITTO_MODE:-copy}" = "fail-helper" ]; then
+  sleep 10 </dev/null >/dev/null 2>&1 &
+  printf '%s' "$!" > "$DITTO_HELPER_PID"
+  exit 42
+fi
+exec /usr/bin/ditto "$@"
+"#,
+        );
+        let out = std::process::Command::new("/bin/sh")
+            .arg(&repo_script)
+            .env("HOME", &home)
+            .env("INSTALL_DIR", &dest_dir)
+            .env("SKIP_BUILD", "1")
+            .env("FAKE_DITTO_MODE", "fail-helper")
+            .env("DITTO_HELPER_PID", &ditto_helper_pid)
+            .env("PATH", &path_env)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run install-app.sh with failing ditto");
+        assert_eq!(out.status.code(), Some(42));
+        assert!(
+            backup.exists(),
+            ".previous backup must be preserved when destination app is missing"
+        );
+        let hpid = std::fs::read_to_string(&ditto_helper_pid)
+            .expect("ditto helper pid")
+            .trim()
+            .to_string();
+        let change_probe = std::fs::File::open(&change_lock).expect("open change.lock");
+        let dir_probe =
+            std::fs::File::open(dest_dir.join(".Runner Dashboard.app.install-lock")).expect("open install-lock");
+        let c_res = change_probe.try_lock();
+        let d_res = dir_probe.try_lock();
+        let _ = std::process::Command::new("/bin/kill").args(["-KILL", &hpid]).status();
+        c_res.expect("ditto helper must not retain change.lock");
+        d_res.expect("ditto helper must not retain install-lock");
+        drop(change_probe);
+        drop(dir_probe);
+
+        // 2. SIGTERM during `osascript` status query cancels promptly and frees both locks.
+        let osa_started = dir.path().join("osa.started");
+        let osa_pid_file = dir.path().join("osa.pid");
+        write_exec(
+            "osascript",
+            r#"#!/bin/sh
+if [ "${FAKE_OSA_MODE:-idle}" = "hang" ]; then
+  printf '%s' "$$" > "$OSA_PID_FILE"
+  printf 'started' > "$OSA_STARTED"
+  sleep 20
+fi
+echo "false"
+"#,
+        );
+        let mut child = std::process::Command::new("/bin/sh")
+            .arg(&repo_script)
+            .env("HOME", &home)
+            .env("INSTALL_DIR", &dest_dir)
+            .env("SKIP_BUILD", "1")
+            .env("FAKE_OSA_MODE", "hang")
+            .env("OSA_STARTED", &osa_started)
+            .env("OSA_PID_FILE", &osa_pid_file)
+            .env("PATH", &path_env)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn install-app.sh for osascript cancel");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !osa_started.exists() {
+            assert!(std::time::Instant::now() < deadline, "osascript never started");
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        let start_cancel = std::time::Instant::now();
+        let _ = std::process::Command::new("/bin/kill")
+            .args(["-TERM", &child.id().to_string()])
+            .status();
+        let status = child.wait().expect("wait cancelled installer");
+        assert!(!status.success());
+        assert!(
+            start_cancel.elapsed() < std::time::Duration::from_secs(3),
+            "SIGTERM during osascript query should cancel immediately"
+        );
+        let opid = std::fs::read_to_string(&osa_pid_file)
+            .expect("osa pid")
+            .trim()
+            .to_string();
+        let osa_alive = std::process::Command::new("/bin/kill")
+            .args(["-0", &opid])
+            .stderr(Stdio::null())
+            .status()
+            .expect("probe osa")
+            .success();
+        if osa_alive {
+            let _ = std::process::Command::new("/bin/kill").args(["-KILL", &opid]).status();
+        }
+        assert!(!osa_alive, "osascript child must be dead after SIGTERM");
+
+        // 3. SIGTERM arriving between the two swap renames finishes the swap so the installed
+        //    bundle is never left missing at DEST_DIR/Runner Dashboard.app.
+        let installed = dest_dir.join("Runner Dashboard.app");
+        std::fs::create_dir_all(&installed).expect("create existing app");
+        let mv_count = dir.path().join("mv.count");
+        write_exec(
+            "mv",
+            r#"#!/bin/sh
+/bin/mv "$@"
+rc=$?
+if [ "$rc" -eq 0 ] && [ ! -f "$MV_COUNT" ]; then
+  printf '1' > "$MV_COUNT"
+  # Send SIGTERM to the installer shell right after the first rename moved app -> .previous.
+  /bin/kill -TERM "$INSTALLER_PID" 2>/dev/null || true
+fi
+exit "$rc"
+"#,
+        );
+        let swap_out = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "export INSTALLER_PID=$$; exec /bin/sh \"$1\"",
+                "swap-test",
+                &repo_script.to_string_lossy(),
+            ])
+            .env("HOME", &home)
+            .env("INSTALL_DIR", &dest_dir)
+            .env("SKIP_BUILD", "1")
+            .env("FAKE_OSA_MODE", "idle")
+            .env("MV_COUNT", &mv_count)
+            .env("PATH", &path_env)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run swap SIGTERM test");
+        assert!(
+            !swap_out.status.success(),
+            "deferred SIGTERM should terminate installer after swap"
+        );
+        assert!(
+            installed.join("Contents/Info.plist").exists(),
+            "installed bundle must be present after deferred SIGTERM during swap"
+        );
+        assert!(
+            !backup.exists(),
+            ".previous backup should be cleaned up once the new bundle is in place"
+        );
+        std::fs::File::open(&change_lock)
+            .expect("open change.lock")
+            .try_lock()
+            .expect("change.lock must be free after deferred SIGTERM");
     }
 }

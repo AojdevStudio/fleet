@@ -690,3 +690,171 @@ exit($st & 127 ? 128 + ($st & 127) : $st >> 8);
         "retry #3 should succeed once surviving worker releases mutation.lock"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn worker_mutation_lock_survives_sighup_and_stops_service_child_on_sigterm() {
+    use std::io::Write as _;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Stdio;
+    use std::time::Instant;
+
+    let inventory = example_inventory();
+    let (host, runner) = studio(&inventory);
+    let (commands, remote) = recording_remote();
+    remote
+        .restart(host, runner, RunnerRole::Declared, &Transient::NONE)
+        .unwrap();
+    let restart_script = sent(&commands);
+
+    let worker_home = tempfile::tempdir().unwrap();
+    let runner_dir = worker_home.path().join("gh-runners/acme/runner-01");
+    std::fs::create_dir_all(&runner_dir).unwrap();
+    let started = worker_home.path().join("svc.started");
+    let release = worker_home.path().join("svc.release");
+    let svc_pid_file = worker_home.path().join("svc.pid");
+    let svc_sh = runner_dir.join("svc.sh");
+    std::fs::write(
+        &svc_sh,
+        r#"#!/bin/sh
+if [ "$1" = start ]; then
+  printf '%s' "$$" > "$SVC_PID_FILE"
+  printf 'started' > "$SVC_STARTED"
+  i=0
+  while [ ! -f "$SVC_RELEASE" ] && [ "$i" -lt 200 ]; do
+    i=$((i + 1))
+    sleep 0.05
+  done
+fi
+exit 0
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&svc_sh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 1. SIGHUP to the worker shell (e.g. sshd hangup on disconnect) must NOT release
+    //    mutation.lock while the foreground ./svc.sh command is still running.
+    let mut worker1 = std::process::Command::new("/bin/bash")
+        .arg("-s")
+        .env("HOME", worker_home.path())
+        .env_remove("XDG_STATE_HOME")
+        .env("SVC_STARTED", &started)
+        .env("SVC_RELEASE", &release)
+        .env("SVC_PID_FILE", &svc_pid_file)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    worker1
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(restart_script.as_bytes())
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !started.exists() {
+        assert!(Instant::now() < deadline, "svc.sh never started");
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    let hup = std::process::Command::new("/bin/kill")
+        .args(["-HUP", &worker1.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(hup.success());
+    std::thread::sleep(Duration::from_millis(100));
+
+    let retry_script = format!("{}\necho RETRY_OK\n", super::super::remote::POSIX_MUTATION_LOCK_SH);
+    let run_retry = || {
+        let mut cmd = std::process::Command::new("/bin/bash")
+            .arg("-s")
+            .env("HOME", worker_home.path())
+            .env_remove("XDG_STATE_HOME")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        cmd.stdin.take().unwrap().write_all(retry_script.as_bytes()).unwrap();
+        cmd.wait_with_output().unwrap()
+    };
+
+    let blocked = run_retry();
+    assert_eq!(
+        blocked.status.code(),
+        Some(75),
+        "SIGHUP must not release mutation.lock while svc.sh is still running: stderr={}",
+        String::from_utf8_lossy(&blocked.stderr)
+    );
+
+    std::fs::write(&release, "go").unwrap();
+    let out1 = worker1.wait_with_output().unwrap();
+    assert!(out1.status.success(), "{}", String::from_utf8_lossy(&out1.stderr));
+    let after_hup = run_retry();
+    assert!(after_hup.status.success());
+
+    // 2. SIGTERM to the worker shell must stop the foreground ./svc.sh child BEFORE releasing
+    //    mutation.lock.
+    std::fs::remove_file(&started).unwrap();
+    std::fs::remove_file(&release).unwrap();
+    std::fs::remove_file(&svc_pid_file).unwrap();
+
+    let mut worker2 = std::process::Command::new("/bin/bash")
+        .arg("-s")
+        .env("HOME", worker_home.path())
+        .env_remove("XDG_STATE_HOME")
+        .env("SVC_STARTED", &started)
+        .env("SVC_RELEASE", &release)
+        .env("SVC_PID_FILE", &svc_pid_file)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    worker2
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(restart_script.as_bytes())
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !started.exists() {
+        assert!(Instant::now() < deadline, "second svc.sh never started");
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    let term = std::process::Command::new("/bin/kill")
+        .args(["-TERM", &worker2.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(term.success());
+    let out2 = worker2.wait_with_output().unwrap();
+    assert!(!out2.status.success());
+
+    let svc_pid = std::fs::read_to_string(&svc_pid_file).unwrap().trim().to_string();
+    let svc_alive = std::process::Command::new("/bin/kill")
+        .args(["-0", &svc_pid])
+        .stderr(Stdio::null())
+        .status()
+        .unwrap()
+        .success();
+    if svc_alive {
+        let _ = std::process::Command::new("/bin/kill")
+            .args(["-KILL", &svc_pid])
+            .status();
+    }
+    assert!(
+        !svc_alive,
+        "foreground svc.sh must be stopped before worker releases mutation.lock on SIGTERM"
+    );
+
+    let after_term = run_retry();
+    assert!(
+        after_term.status.success(),
+        "mutation.lock must be free after worker SIGTERM cleanup: stderr={}",
+        String::from_utf8_lossy(&after_term.stderr)
+    );
+}
