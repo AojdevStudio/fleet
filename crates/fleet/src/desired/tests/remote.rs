@@ -909,13 +909,18 @@ fn worker_mutation_lock_closes_launch_boundary_elevated_sudo_and_shared_lock_rac
     std::fs::create_dir_all(&home_b).unwrap();
     std::fs::create_dir_all(&shared_runner).unwrap();
 
-    // 1. TERM arriving at BOTH boundaries (`_rf_defer_sig=1` reset boundary AND
-    //    `_rf_active_pid=$!` PID-capture boundary) must preserve cancellation and prevent
-    //    the helper from completing after the worker releases mutation.lock.
-    for boundary in ["_rf_defer_sig=1", "_rf_active_pid=\\$!"] {
-        let race_done = dir.path().join(format!("race-{}.done", boundary.len()));
+    // 1. TERM arriving at BOTH boundaries:
+    //    (a) the first command executed while `_rf_defer_sig` is already 1 (which under the old
+    //        ordering was `_rf_pending_sig=""`, erasing cancellation before launch), and
+    //    (b) `_rf_active_pid=$!` right after launching the helper,
+    //    must preserve cancellation and prevent the helper from completing after mutation.lock drops.
+    for (name, trigger) in [
+        ("after-defer-on", "[ \"$_rf_defer_sig\" -eq 1 ]"),
+        ("at-pid-capture", "[ \"$BASH_COMMAND\" = \"_rf_active_pid=\\$!\" ]"),
+    ] {
+        let race_done = dir.path().join(format!("race-{name}.done"));
         let race_script = format!(
-            "set -euo pipefail\nset -T\n{lock_sh}\n_rf_fired=0\ntrap 'if [ \"$_rf_fired\" -eq 0 ] && [ \"$BASH_COMMAND\" = \"{boundary}\" ]; then _rf_fired=1; kill -TERM $$; fi' DEBUG\n_rf_run /bin/sh -c 'sleep 0.5; printf leaked > \"$RACE_DONE\"'\n"
+            "set -euo pipefail\nset -T\n{lock_sh}\n_rf_fired=0\ntrap 'if [ \"$_rf_fired\" -eq 0 ] && {trigger}; then _rf_fired=1; kill -TERM $$; fi' DEBUG\n_rf_run /bin/sh -c 'sleep 0.5; printf leaked > \"$RACE_DONE\"'\n"
         );
         let mut race_proc = std::process::Command::new("/bin/bash")
             .arg("-s")
@@ -933,17 +938,18 @@ fn worker_mutation_lock_closes_launch_boundary_elevated_sudo_and_shared_lock_rac
             .write_all(race_script.as_bytes())
             .unwrap();
         let race_out = race_proc.wait_with_output().unwrap();
-        assert!(!race_out.status.success(), "TERM at {boundary} must terminate worker");
+        assert!(!race_out.status.success(), "TERM at {name} must terminate worker");
         std::thread::sleep(Duration::from_millis(600));
         assert!(
             !race_done.exists(),
-            "helper at {boundary} must not finish after worker releases mutation.lock"
+            "helper at {name} must not finish after worker releases mutation.lock"
         );
     }
 
     // 2. Elevated `run_as_root` (`sudo`) taking longer than 200ms (and even ignoring TERM,
     //    simulating EPERM on `kill -0` / `kill -TERM` when sudo directly execs as root)
     //    must keep `mutation.lock` held until the elevated command exits.
+    //    This fake `sudo` also explicitly DENIES `/bin/sh` / `sh` to mirror narrowly scoped sudo.
     let fake_bin = dir.path().join("bin");
     std::fs::create_dir_all(&fake_bin).unwrap();
     let sudo_started = dir.path().join("sudo.started");
@@ -958,13 +964,22 @@ fi
 if [ "$1" = "-n" ]; then
   shift
 fi
-if [ "$1" = "/bin/sh" ]; then
-  chmod 0755 "$RO_LOCK_DIR"
-  "$@"
-  rc=$?
-  chmod 0555 "$RO_LOCK_DIR"
-  exit "$rc"
-fi
+case "$1" in
+  /bin/sh|sh)
+    echo "sudo: privileged shell denied" >&2
+    exit 1
+    ;;
+  touch)
+    chmod 0755 "$RO_LOCK_DIR"
+    touch "$2"
+    chmod 0644 "$2"
+    chmod 0555 "$RO_LOCK_DIR"
+    exit 0
+    ;;
+  ./svc.sh)
+    exit 0
+    ;;
+esac
 trap '' TERM
 printf started > "$SUDO_STARTED"
 sleep 0.5
@@ -1084,13 +1099,19 @@ kill -TERM "$$"
     let _ = std::process::Command::new("/bin/kill")
         .args(["-TERM", &sudo_killed_worker.id().to_string()])
         .status();
-    let start_wait = Instant::now();
-    let killed_out = sudo_killed_worker.wait_with_output().unwrap();
-    assert!(!killed_out.status.success());
-    assert!(
-        start_wait.elapsed() < Duration::from_secs(3),
-        "worker must exit promptly when elevated sudo dies with exit 143"
-    );
+    let exit_deadline = Instant::now() + Duration::from_secs(3);
+    let killed_status = loop {
+        if let Some(status) = sudo_killed_worker.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= exit_deadline {
+            let _ = sudo_killed_worker.kill();
+            let _ = sudo_killed_worker.wait();
+            panic!("worker spun instead of exiting promptly after elevated sudo died with exit 143");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(!killed_status.success());
     let mut retry_after_killed = std::process::Command::new("/bin/bash")
         .arg("-s")
         .env("HOME", &home_a)
@@ -1112,9 +1133,13 @@ kill -TERM "$$"
         String::from_utf8_lossy(&after_killed_out.stderr)
     );
 
-    // 3. Read-only host lock dir (`0555`, like root-owned Linux `/run/lock`) bootstraps
-    //    `runner-fleet-mutation.lock` (0644) via `run_as_root`, and different POSIX logins /
-    //    `XDG_STATE_HOME` / runner paths all share that one lock read-only.
+    // 3. Read-only host lock dir (`0555`, like root-owned Linux `/run/lock`):
+    //    (a) First use with `/bin/sh` denied in sudo provisions `runner-fleet-mutation.lock`
+    //        via narrow `touch` (no privileged shell), and different POSIX logins /
+    //        `XDG_STATE_HOME` / runner paths all share that one lock inode read-only.
+    //    (b) With the lock pre-provisioned by boot-time tmpfiles (`0644`), a strictly scoped
+    //        sudo policy allowing ONLY `./svc.sh` (denying `/bin/sh`, `touch`, and
+    //        `systemd-tmpfiles`) succeeds on first use and serializes concurrent logins.
     let ro_lock_dir = dir.path().join("ro-run-lock");
     std::fs::create_dir_all(&ro_lock_dir).unwrap();
     std::fs::set_permissions(&ro_lock_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
@@ -1171,12 +1196,60 @@ kill -TERM "$$"
     }
     std::fs::write(&shared_release, "go").unwrap();
     let w1_out = w1.wait_with_output().unwrap();
-    std::fs::set_permissions(&ro_lock_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
     assert!(w1_out.status.success(), "{}", String::from_utf8_lossy(&w1_out.stderr));
 
-    // Production POSIX preamble prefers host-managed `/run/lock` and `/run` over `/tmp`.
+    // Step 3b: Strictly scoped sudo (ONLY `./svc.sh` allowed; `/bin/sh`, `touch`, and
+    // `systemd-tmpfiles` denied) succeeds when the lock is pre-provisioned in `0555` dir.
+    let strict_bin = dir.path().join("bin-strict-sudo");
+    std::fs::create_dir_all(&strict_bin).unwrap();
+    let strict_sudo = strict_bin.join("sudo");
+    std::fs::write(
+        &strict_sudo,
+        r#"#!/bin/sh
+if [ "$1" = "-n" ] && [ "$2" = "true" ]; then
+  exit 0
+fi
+if [ "$1" = "-n" ]; then
+  shift
+fi
+if [ "$1" = "./svc.sh" ]; then
+  exit 0
+fi
+echo "sudo: command '$1' not allowed by policy" >&2
+exit 1
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&strict_sudo, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let strict_path = format!("{}:{}", strict_bin.display(), std::env::var("PATH").unwrap_or_default());
+    let strict_script = format!("set -euo pipefail\n{run_as_root_sh}\n{ro_lock_sh}\nrun_as_root ./svc.sh start\n");
+    let mut strict_proc = std::process::Command::new("/bin/bash")
+        .arg("-s")
+        .env("HOME", &home_b)
+        .env("PATH", &strict_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    strict_proc
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(strict_script.as_bytes())
+        .unwrap();
+    let strict_out = strict_proc.wait_with_output().unwrap();
+    std::fs::set_permissions(&ro_lock_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        strict_out.status.success(),
+        "narrowly scoped sudo policy must succeed with tmpfiles-provisioned host lock: stderr={}",
+        String::from_utf8_lossy(&strict_out.stderr)
+    );
+
+    // Production POSIX preamble prefers `/run/lock` and `/run`, never invokes a privileged shell.
     assert!(super::super::remote::POSIX_MUTATION_LOCK_SH.contains("/run/lock"));
     assert!(super::super::remote::POSIX_MUTATION_LOCK_SH.contains("/run"));
+    assert!(!super::super::remote::POSIX_MUTATION_LOCK_SH.contains("run_as_root /bin/sh"));
 
     // 4. Windows mutation lock uses machine-wide ProgramData / CommonApplicationData,
     //    never per-user LOCALAPPDATA or TEMP.

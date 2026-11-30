@@ -53,19 +53,17 @@ if [ ! -e "$_rf_lock" ]; then
     ln "$_rf_tmp" "$_rf_lock" 2>/dev/null || true
     rm -f "$_rf_tmp"
   elif declare -F run_as_root >/dev/null 2>&1; then
-    run_as_root /bin/sh -c '
-      lock="$1"
-      if [ ! -e "$lock" ]; then
-        tmp="$(mktemp "$lock.XXXXXX")" || exit 1
-        chmod 0644 "$tmp" || { rm -f "$tmp"; exit 1; }
-        ln "$tmp" "$lock" 2>/dev/null || true
-        rm -f "$tmp"
-      fi
-    ' _ "$_rf_lock" || exit 1
-  else
-    echo "Cannot create machine-wide worker lock $_rf_lock: $_rf_lock_dir is not writable and sudo is unavailable." >&2
-    exit 1
+    if [ -f /etc/tmpfiles.d/runner-fleet.conf ] && command -v systemd-tmpfiles >/dev/null 2>&1; then
+      run_as_root systemd-tmpfiles --create /etc/tmpfiles.d/runner-fleet.conf || true
+    fi
+    if [ ! -e "$_rf_lock" ]; then
+      run_as_root touch "$_rf_lock" || true
+    fi
   fi
+fi
+if [ ! -r "$_rf_lock" ]; then
+  echo "Cannot access machine-wide worker lock $_rf_lock. Provision it at boot with /etc/tmpfiles.d/runner-fleet.conf ('f $_rf_lock 0644 root root -') and run systemd-tmpfiles --create /etc/tmpfiles.d/runner-fleet.conf." >&2
+  exit 1
 fi
 exec 9<"$_rf_lock" || exit 1
 if command -v flock >/dev/null 2>&1; then
