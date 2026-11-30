@@ -64,7 +64,12 @@ describe("job board", () => {
     expect(keptBusyName).not.toBeNull();
     expect(unknownCount).toBeGreaterThan(0);
     const html = board(view);
-    expect(html).toContain(keptBusyName!);
+    const runningStart = html.indexOf('aria-label="Running now"');
+    const upNextStart = html.indexOf('aria-label="Up next"');
+    expect(runningStart).toBeGreaterThan(-1);
+    expect(upNextStart).toBeGreaterThan(runningStart);
+    const runningSection = html.slice(runningStart, upNextStart);
+    expect(runningSection).toContain(keptBusyName!);
     expect(html).toContain(`1 of ${view.summary.runners} runners working · 0 idle · ${unknownCount} unknown`);
     expect(html).not.toContain("No runner is working right now.");
   });
