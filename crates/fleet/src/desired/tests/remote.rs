@@ -359,12 +359,23 @@ fn installer_accepts_the_macos_lane_layout_and_nothing_wider() {
 }
 
 #[cfg(unix)]
+static WORKER_MUTATION_LOCK_TEST_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(unix)]
+fn lock_worker_mutation_test() -> std::sync::MutexGuard<'static, ()> {
+    WORKER_MUTATION_LOCK_TEST_GUARD
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(unix)]
 #[test]
 fn worker_mutation_lock_blocks_retry_while_disconnected_worker_still_runs() {
     use std::io::Write as _;
     use std::process::Stdio;
     use std::time::Instant;
 
+    let _serial = lock_worker_mutation_test();
     let worker_home = tempfile::tempdir().unwrap();
     let started = worker_home.path().join("started");
     let completed = worker_home.path().join("completed");
@@ -455,6 +466,7 @@ fn worker_mutation_lock_is_not_retained_by_detached_service_helper() {
     use std::os::unix::fs::PermissionsExt;
     use std::process::Stdio;
 
+    let _serial = lock_worker_mutation_test();
     let inventory = example_inventory();
     let (host, runner) = studio(&inventory);
     let (commands, remote) = recording_remote();
@@ -553,6 +565,7 @@ fn locked_runner_timeout_disconnects_transport_while_worker_mutation_lock_blocks
 
     use super::super::process::{CommandRunner, LockedSubprocessRunner, NonZeroExit};
 
+    let _serial = lock_worker_mutation_test();
     let dir = tempfile::tempdir().unwrap();
     let worker_home = dir.path().join("worker-home");
     std::fs::create_dir_all(&worker_home).unwrap();
@@ -705,6 +718,7 @@ fn worker_mutation_lock_survives_sighup_and_stops_service_child_on_sigterm() {
     use std::process::Stdio;
     use std::time::Instant;
 
+    let _serial = lock_worker_mutation_test();
     let inventory = example_inventory();
     let (host, runner) = studio(&inventory);
     let (commands, remote) = recording_remote();
@@ -873,6 +887,7 @@ fn worker_mutation_lock_closes_launch_boundary_elevated_sudo_and_shared_lock_rac
     use std::process::Stdio;
     use std::time::Instant;
 
+    let _serial = lock_worker_mutation_test();
     let run_as_root_sh = include_str!("../../../scripts/run-as-root.sh");
     let dir = tempfile::tempdir().unwrap();
     let home_a = dir.path().join("home-a");
@@ -1001,8 +1016,8 @@ wait $!
         "elevated sudo must finish shutting down cleanly rather than being SIGKILLed early"
     );
 
-    // 3. Different POSIX logins (HOME_A vs HOME_B) targeting the same shared absolute runner
-    //    directory share one lock file beside that runner directory.
+    // 3. Different POSIX logins (HOME_A vs HOME_B), different XDG_STATE_HOME, and different
+    //    runner paths (absolute outside $HOME vs under $HOME) all share one machine-wide lock.
     let shared_started = dir.path().join("shared.started");
     let shared_release = dir.path().join("shared.release");
     let shared_w1 = format!(
@@ -1028,28 +1043,32 @@ wait $!
         std::thread::sleep(Duration::from_millis(15));
     }
 
-    let shared_w2 = format!(
-        "set -euo pipefail\nRF_ROOT='{}'\n{}\necho SHARED_OK\n",
-        shared_runner.display(),
-        super::super::remote::POSIX_MUTATION_LOCK_SH
-    );
-    let mut w2 = std::process::Command::new("/bin/bash")
-        .arg("-s")
-        .env("HOME", &home_b)
-        .env("XDG_STATE_HOME", dir.path().join("xdg-b"))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    w2.stdin.take().unwrap().write_all(shared_w2.as_bytes()).unwrap();
-    let w2_out = w2.wait_with_output().unwrap();
-    assert_eq!(
-        w2_out.status.code(),
-        Some(75),
-        "second POSIX login targeting same shared runner dir must be blocked with exit 75: stderr={}",
-        String::from_utf8_lossy(&w2_out.stderr)
-    );
+    for target in [
+        shared_runner.display().to_string(),
+        home_b.join("gh-runners/acme/runner-02").display().to_string(),
+    ] {
+        let shared_w2 = format!(
+            "set -euo pipefail\nRF_ROOT='{target}'\n{}\necho SHARED_OK\n",
+            super::super::remote::POSIX_MUTATION_LOCK_SH
+        );
+        let mut w2 = std::process::Command::new("/bin/bash")
+            .arg("-s")
+            .env("HOME", &home_b)
+            .env("XDG_STATE_HOME", dir.path().join("xdg-b"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        w2.stdin.take().unwrap().write_all(shared_w2.as_bytes()).unwrap();
+        let w2_out = w2.wait_with_output().unwrap();
+        assert_eq!(
+            w2_out.status.code(),
+            Some(75),
+            "second POSIX session targeting {target} must share the machine-wide lock (exit 75): stderr={}",
+            String::from_utf8_lossy(&w2_out.stderr)
+        );
+    }
     std::fs::write(&shared_release, "go").unwrap();
     assert!(w1.wait_with_output().unwrap().status.success());
 

@@ -42,11 +42,12 @@ mkdir -p "$(dirname "$change_lock")"
 
 # Hold both locks directly in this shell process (fd 8 = canonical change.lock,
 # fd 9 = per-DEST_DIR install-lock) so there is no separate lock supervisor that
-# can die while the install body keeps running. Build, git, osascript, and
-# relaunch commands run via run_unlocked, which closes fd 8 and fd 9 in a child
-# process group so surviving background helpers can never retain either lock,
-# while the signal trap kills and reaps the active child group before this shell
-# exits and releases the locks.
+# can die while the install body keeps running. Foreground commands run via
+# run_unlocked / run_unlocked_capture inside a per-step Perl supervisor that keeps
+# fd 8 and fd 9 open with FD_CLOEXEC set before fork/exec, so SIGKILL to this shell
+# keeps locks held until the foreground step finishes while surviving background
+# helpers can never inherit either lock, and trapped signals stop active descendants
+# before this shell exits and releases the locks.
 # (macOS 13 and 14's lockf can't lock a descriptor; read-only open works across accounts.)
 rc=0
 perl -e '
