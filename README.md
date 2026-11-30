@@ -32,6 +32,8 @@ plans against your inventory, `inventory/fleet.toml`.
   instead; changes always use the `gh` login.
 - Rust 1.93+, Node 22 and pnpm, to build.
 - python3, only for `scripts/fleet-parity.sh`.
+- Bun on `PATH`, for agents. The PR gate hook in `.claude/settings.json` runs with Bun before
+  every Claude Code Bash call, and blocks the call when Bun is missing.
 
 ## Quick start
 
