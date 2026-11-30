@@ -331,6 +331,7 @@ cmd_capture() {
   local feature="$1" label="$2" out head requests url foreign part manifest dirty_status capture_rev
   need_name feature "$feature"
   need_name label "$label"
+  [ "$feature" != "manifest.tsv" ] || die "feature id 'manifest.tsv' is reserved for the run manifest"
   head="$(head_now)"
   [ "$head" = "$REV" ] ||
     die "HEAD moved from $REV to $head since launch, so this run's proof would name the wrong revision. Clean up this run and launch a new one."
@@ -343,6 +344,9 @@ cmd_capture() {
   out="$(evidence_dir)/$feature"
   manifest="$(evidence_dir)/manifest.tsv"
   mkdir -p "$out"
+  if [ -d "$manifest" ] || [ -L "$manifest" ]; then
+    die "manifest path $manifest must be a regular file, not a directory or symlink"
+  fi
   if [ -e "$manifest" ] && [ ! -w "$manifest" ]; then
     die "manifest $manifest is not writable"
   fi
@@ -394,7 +398,7 @@ cmd_capture() {
   }
   local manifest_tmp="$STAGE/manifest.new"
   if [ -f "$manifest" ]; then
-    awk -F'\t' -v f="$feature" -v l="$label" '!($2 == f && $3 == l)' "$manifest" >"$manifest_tmp"
+    awk -F'\t' -v f="$feature" -v l="$label" '!(("" $2) == ("" f) && ("" $3) == ("" l))' "$manifest" >"$manifest_tmp"
   else
     : >"$manifest_tmp"
   fi
