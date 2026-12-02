@@ -221,7 +221,7 @@ before the scratch disk ages it out.
 It includes reclaiming a stale reservation, which is one atomic step because of the port lock.
 `VerifyRuns.cfg` must hold: every ready run is the only listener on its port.
 `VerifyRunsPortRace.cfg` must fail: without the reservation and the owner check, two runs report
-ready on one port. Check both with everystate 0.4.3, the version `pr-kit` pins:
+ready on one port. Check both with everystate 0.4.3, the pinned version:
 
 ```sh
 cd .agents/skills/verify-runner-dashboard/model
