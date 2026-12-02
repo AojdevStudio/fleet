@@ -16,25 +16,34 @@ case "$(uname -s)-$(uname -m)" in
   *) echo "verify-models: no pinned everystate $version for $(uname -s)-$(uname -m)" >&2; exit 1 ;;
 esac
 
-dir="${TMPDIR:-/tmp}/everystate-$version-$platform"
-if [ ! -x "$dir/everystate" ]; then
-  mkdir -p "$dir"
-  asset="everystate-$platform.tar.gz"
-  curl -fsSL "https://github.com/mattzcarey/everystate/releases/download/v$version/$asset" -o "$dir/$asset"
-  got=$(shasum -a 256 "$dir/$asset" | cut -d' ' -f1)
-  [ "$got" = "$sha" ] || { echo "verify-models: sha256 mismatch for $asset ($got)" >&2; exit 1; }
-  tar -xzf "$dir/$asset" -C "$dir"
-  chmod 755 "$dir/everystate"
-fi
+# Download, verify and unpack into a fresh private directory every run: a shared cache path could
+# let another local user swap the binary after the checksum.
+dir=$(mktemp -d)
+trap 'rm -rf "$dir"' EXIT INT TERM
+asset="everystate-$platform.tar.gz"
+curl -fsSL "https://github.com/mattzcarey/everystate/releases/download/v$version/$asset" -o "$dir/$asset"
+got=$(shasum -a 256 "$dir/$asset" | cut -d' ' -f1)
+[ "$got" = "$sha" ] || { echo "verify-models: sha256 mismatch for $asset ($got)" >&2; exit 1; }
+tar -xzf "$dir/$asset" -C "$dir"
+chmod 755 "$dir/everystate"
 bin="$dir/everystate"
 
-
 cd .agents/skills/verify-runner-dashboard/model
-"$bin" -config VerifyRuns.cfg VerifyRuns.tla
+fail() { echo "verify-models: $*" >&2; exit 1; }
+
+# The search must pass: exit 0, status ok, at least one state, nothing left on the queue.
 status=0
-"$bin" -config VerifyRunsPortRace.cfg VerifyRuns.tla || status=$?
-if [ "$status" -ne 12 ]; then
-  echo "verify-models: VerifyRunsPortRace.cfg exited $status, expected 12 (NoSharedPort violated)" >&2
-  exit 1
-fi
+"$bin" -json -config VerifyRuns.cfg VerifyRuns.tla >"$dir/out.json" || status=$?
+out=$(tail -n 1 "$dir/out.json")
+[ "$status" -eq 0 ] || fail "VerifyRuns.cfg exited $status, expected 0"
+printf '%s' "$out" | grep -q '"status":"ok"' || fail "VerifyRuns.cfg did not finish ok: $out"
+printf '%s' "$out" | grep -Eq '"distinct":[1-9][0-9]*,' || fail "VerifyRuns.cfg searched no states: $out"
+printf '%s' "$out" | grep -q '"queue":0,' || fail "VerifyRuns.cfg left states on the queue: $out"
+
+# The race must still be reachable: exit 12 and the NoSharedPort invariant (not TypeOK or anything else).
+status=0
+"$bin" -json -config VerifyRunsPortRace.cfg VerifyRuns.tla >"$dir/out.json" || status=$?
+out=$(tail -n 1 "$dir/out.json")
+[ "$status" -eq 12 ] || fail "VerifyRunsPortRace.cfg exited $status, expected 12"
+printf '%s' "$out" | grep -q '"status":"invariant","name":"NoSharedPort"' || fail "VerifyRunsPortRace.cfg violated something other than NoSharedPort: $(printf '%s' "$out" | cut -c1-200)"
 echo "verify-models: ok"
