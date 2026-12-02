@@ -9,3 +9,4 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 pnpm typecheck
 pnpm test
+sh scripts/verify-models.sh
