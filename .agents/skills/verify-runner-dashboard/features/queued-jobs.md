@@ -10,6 +10,7 @@ wait over 30 minutes, no runner has its labels, or every match is offline.
 - `queue-list` lists each job with its name, workflow, repository and requested labels.
 - `queue-stuck-reasons` shows one sentence for each stuck reason.
 - `queue-waiting` shows a waiting job that is not stuck.
+- `queue-send-to-t3` offers `Send to T3` on each stuck job. The overview's `Stuck` column has it too.
 
 ## How to get to it (user POV)
 
@@ -37,6 +38,10 @@ Preconditions:
 - **Waiting, not stuck.** The same text lists `integration` and `ui-tests` without a `Stuck`
   badge.
 - **Proof.** Run `$V capture queued-jobs queue`. The text file holds all four reason sentences.
+- **Send to T3.** The same text has `Send to T3` four times, once per stuck job, and the waiting
+  jobs have none. Run `$V browser find text "Send to T3" click`. The preview can't start a
+  thread, so the first stuck job shows `"send_to_t3" is only available in the desktop app`
+  with `Try again` and `Copy brief`. Run `$V capture queued-jobs send-to-t3`.
 
 ## Gotchas
 
@@ -44,3 +49,5 @@ Preconditions:
 - Each job links to GitHub. Never choose a job name that is a link, or an `Open … on GitHub`
   button.
 - The overview's `Stuck` column shows the same four jobs. A pass there does not prove this page.
+- A send in the desktop app runs `t3 thread start` on this Mac. The preview never reaches it.
+  The Rust test `crates/fleet/tests/t3_send.rs` proves that path with a fake `t3`.
