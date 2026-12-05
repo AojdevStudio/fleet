@@ -179,6 +179,7 @@ pub fn run() {
             commands::test_desktop_notification,
             commands::set_demo_mode,
             commands::open_github_url,
+            commands::send_to_t3,
             commands::get_local_api_status,
             commands::get_gh_status,
             commands::use_gh_for_org,

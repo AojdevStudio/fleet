@@ -11,6 +11,7 @@
 //! - `this_mac`: the inventory host this app runs on, read without SSH
 //! - `local_api`: the read-only loopback HTTP API
 //! - `add_machine`: inventory entries for tailnet devices outside the inventory
+//! - `t3`: hands a stuck job to a T3 Code thread through the local `t3` CLI
 //! - `demo`, `demo_desired`: a fictional dataset run through the same `derive`
 
 pub mod add_machine;
@@ -34,6 +35,7 @@ pub mod monitoring;
 pub mod rollout;
 pub mod runner_up;
 pub mod sync;
+pub mod t3;
 pub mod tailscale;
 pub mod this_mac;
 
