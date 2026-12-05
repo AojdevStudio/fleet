@@ -13,7 +13,7 @@ use axum::{Json, Router};
 use chrono::Utc;
 use fleet::engine::{Engine, MemorySecrets, SecretStore};
 use fleet::github::{GithubClient, GithubError};
-use fleet::model::{AccountKind, AppConfig, OrgAuth, OrgConfig, RepoScope};
+use fleet::model::{AccountKind, AppConfig, JobPullRequest, OrgAuth, OrgConfig, RepoScope};
 use serde_json::{Value, json};
 
 mod common;
@@ -550,4 +550,161 @@ async fn inventory_listed_jobs_reach_the_queue_when_the_saved_scope_is_none() {
         RepoScope::None,
         "the saved scope is kept"
     );
+}
+
+#[tokio::test]
+async fn prioritizing_labels_the_pull_request_and_the_view_shows_it_after_the_rescan() {
+    let labeled = Arc::new(AtomicBool::new(false));
+    let closed = Arc::new(AtomicBool::new(false));
+    let state = closed.clone();
+    let writes = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (read, write, log) = (labeled.clone(), labeled.clone(), writes.clone());
+    let app = Router::new()
+        .route(
+            "/repos/{org}/{repo}/actions/runs",
+            get(|Query(q): Query<HashMap<String, String>>| async move {
+                let runs = if q["status"] == "queued" {
+                    json!([{"id": 1, "pull_requests": [{"number": 5}]}])
+                } else {
+                    json!([])
+                };
+                let total = runs.as_array().map_or(0, Vec::len);
+                Json(json!({"total_count": total, "workflow_runs": runs}))
+            }),
+        )
+        .route(
+            "/repos/{org}/{repo}/actions/runs/{run}/jobs",
+            get(|| async { Json(json!({"total_count": 1, "jobs": [job(10, 1, "queued")]})) }),
+        )
+        .route(
+            "/repos/{org}/{repo}/pulls",
+            get(move || {
+                let labels = if read.load(Ordering::SeqCst) {
+                    json!([{"name": "fleet-priority"}])
+                } else {
+                    json!([])
+                };
+                async move {
+                    Json(json!([{"number": 5, "head": {"ref": "feature", "repo": {"full_name": "acme/web"}}, "labels": labels}]))
+                }
+            }),
+        )
+        .route(
+            "/repos/{org}/{repo}/pulls/{n}",
+            get(move || {
+                let state = if state.load(Ordering::SeqCst) { "closed" } else { "open" };
+                async move { Json(json!({"number": 5, "state": state, "head": {"ref": "feature", "repo": {"full_name": "acme/web"}}})) }
+            }),
+        )
+        .route(
+            "/repos/{org}/{repo}/issues/{n}/labels",
+            axum::routing::post(move |Path((o, r, n)): Path<(String, String, u64)>| {
+                write.store(true, Ordering::SeqCst);
+                log.lock().unwrap().push(format!("{o}/{r}#{n}"));
+                async { Json(json!([{"name": "fleet-priority"}])) }
+            }),
+        );
+    let base = serve(app).await;
+    let dir = tempfile::tempdir().unwrap();
+    let secrets = Arc::new(MemorySecrets::default());
+    secrets.set("acme", "fake").unwrap();
+    let engine = configured_engine(dir.path(), base, secrets);
+    let link = |engine: &Engine| engine.view().queue.jobs[0].job.pull_request.clone();
+
+    let unscanned = engine
+        .set_pull_request_priority("acme", "acme/web", 5, true)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        unscanned.to_string(),
+        "The latest job scan doesn't show a job from open pull request #5 in acme/web. Wait for the next scan, then try again."
+    );
+    engine.poll_github_jobs().await;
+    let not_a_job = engine
+        .set_pull_request_priority("acme", "acme/web", 7, true)
+        .await
+        .unwrap_err();
+    assert!(not_a_job.to_string().contains("pull request #7"), "{not_a_job}");
+    assert_eq!(
+        link(&engine),
+        JobPullRequest::Open {
+            number: 5,
+            prioritized: false
+        }
+    );
+
+    let err = engine
+        .set_pull_request_priority("acme", "someone/web", 5, true)
+        .await
+        .unwrap_err();
+    assert_eq!(err.to_string(), "someone/web isn't a repository of acme.");
+    assert!(
+        writes.lock().unwrap().is_empty(),
+        "a repository outside the account is never written"
+    );
+
+    closed.store(true, Ordering::SeqCst);
+    let closed_now = engine
+        .set_pull_request_priority("acme", "acme/web", 5, true)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        closed_now.to_string(),
+        "Pull request #5 in acme/web isn't open now. Fleet didn't add the label."
+    );
+    assert!(
+        writes.lock().unwrap().is_empty(),
+        "a pull request closed since the scan is never labeled"
+    );
+    closed.store(false, Ordering::SeqCst);
+    engine
+        .set_pull_request_priority("acme", "acme/web", 5, true)
+        .await
+        .unwrap();
+    assert_eq!(*writes.lock().unwrap(), vec!["acme/web#5"]);
+    assert_eq!(
+        link(&engine),
+        JobPullRequest::Open {
+            number: 5,
+            prioritized: true
+        }
+    );
+}
+
+#[tokio::test]
+async fn exactly_three_full_pages_of_pull_requests_is_a_complete_read() {
+    let app = Router::new()
+        .route(
+            "/repos/{org}/{repo}/actions/runs",
+            get(|Query(q): Query<HashMap<String, String>>| async move {
+                let runs = if q["status"] == "queued" { json!([{"id": 1}]) } else { json!([]) };
+                let total = runs.as_array().map_or(0, Vec::len);
+                Json(json!({"total_count": total, "workflow_runs": runs}))
+            }),
+        )
+        .route(
+            "/repos/{org}/{repo}/actions/runs/{run}/jobs",
+            get(|| async { Json(json!({"total_count": 1, "jobs": [job(10, 1, "queued")]})) }),
+        )
+        .route(
+            "/repos/{org}/{repo}/pulls",
+            get(|Query(q): Query<HashMap<String, String>>| async move {
+                let page: u64 = q["page"].parse().unwrap();
+                assert!(page <= 3);
+                let pulls: Vec<Value> = (0..100)
+                    .map(|i| json!({"number": page * 100 + i, "head": {"ref": format!("b{page}-{i}"), "repo": {"full_name": "acme/web"}}}))
+                    .collect();
+                let mut headers = HeaderMap::new();
+                if page < 3 {
+                    headers.insert("link", "<https://api.invalid/next>; rel=\"next\"".parse().unwrap());
+                }
+                (headers, Json(pulls))
+            }),
+        );
+    let base = serve(app).await;
+    let scan = GithubClient::new(&base, "fake")
+        .scan_jobs("acme", &scope())
+        .await
+        .unwrap();
+    assert_eq!(scan.jobs[0].pull_request, JobPullRequest::None);
 }

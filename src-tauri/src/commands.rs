@@ -109,6 +109,23 @@ pub async fn remove_org(app: AppHandle, engine: EngineState<'_>, login: String) 
     Ok(())
 }
 
+/// Adds or removes `fleet-priority` on a job's pull request. Fleet's only GitHub write.
+#[tauri::command]
+pub async fn set_pull_request_priority(
+    app: AppHandle,
+    engine: EngineState<'_>,
+    org: String,
+    repo: String,
+    number: u64,
+    prioritized: bool,
+) -> Result<()> {
+    engine
+        .set_pull_request_priority(&org, &repo, number, prioritized)
+        .await?;
+    emit_view(&app, &engine);
+    Ok(())
+}
+
 #[tauri::command]
 pub fn set_machine_preferences(
     app: AppHandle,

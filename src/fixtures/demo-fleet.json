@@ -920,13 +920,18 @@
             "name": "test-unit",
             "workflowName": "CI",
             "repo": "acme-demo/web",
-            "branch": "main",
+            "branch": "fix-checkout",
             "startedAt": "2026-10-03T11:56:55Z",
             "htmlUrl": "https://github.com/acme-demo/web/actions/runs/90020/job/9002",
             "labels": [
               "self-hosted",
               "macOS"
-            ]
+            ],
+            "pullRequest": {
+              "kind": "open",
+              "number": 482,
+              "prioritized": true
+            }
           },
           "warnings": [],
           "desired": {
@@ -1395,7 +1400,10 @@
               "self-hosted",
               "macOS",
               "xcode-16"
-            ]
+            ],
+            "pullRequest": {
+              "kind": "none"
+            }
           },
           "warnings": [],
           "desired": {
@@ -2050,13 +2058,18 @@
         "name": "test / linux",
         "workflowName": "CI",
         "repo": "acme-demo/web",
-        "branch": "main",
+        "branch": "fix-checkout",
         "startedAt": "2026-10-03T11:53:40Z",
         "htmlUrl": "https://github.com/acme-demo/web/actions/runs/90100/job/9010",
         "labels": [
           "self-hosted",
           "central-linux"
-        ]
+        ],
+        "pullRequest": {
+          "kind": "open",
+          "number": 482,
+          "prioritized": true
+        }
       },
       "warnings": [],
       "desired": null
@@ -2088,7 +2101,10 @@
           "htmlUrl": "https://github.com/acme-demo/web/actions/runs/90070/job/9007",
           "labels": [
             "dependabot"
-          ]
+          ],
+          "pullRequest": {
+            "kind": "none"
+          }
         },
         "createdAt": "2026-10-02T17:48:00Z",
         "compatibleRunners": [],
@@ -2114,7 +2130,10 @@
             "self-hosted",
             "Linux",
             "X64"
-          ]
+          ],
+          "pullRequest": {
+            "kind": "none"
+          }
         },
         "createdAt": "2026-10-03T11:08:00Z",
         "compatibleRunners": [
@@ -2144,7 +2163,10 @@
             "self-hosted",
             "gpu",
             "a100"
-          ]
+          ],
+          "pullRequest": {
+            "kind": "none"
+          }
         },
         "createdAt": "2026-10-03T11:34:00Z",
         "compatibleRunners": [],
@@ -2169,7 +2191,10 @@
           "labels": [
             "self-hosted",
             "Windows"
-          ]
+          ],
+          "pullRequest": {
+            "kind": "none"
+          }
         },
         "createdAt": "2026-10-03T11:46:00Z",
         "compatibleRunners": [
@@ -2190,14 +2215,19 @@
           "name": "integration",
           "workflowName": "CI",
           "repo": "acme-demo/infra",
-          "branch": "main",
+          "branch": "bump-terraform",
           "startedAt": null,
           "htmlUrl": "https://github.com/acme-demo/infra/actions/runs/90060/job/9006",
           "labels": [
             "self-hosted",
             "Linux",
             "docker"
-          ]
+          ],
+          "pullRequest": {
+            "kind": "open",
+            "number": 77,
+            "prioritized": true
+          }
         },
         "createdAt": "2026-10-03T11:53:20Z",
         "compatibleRunners": [
@@ -2216,14 +2246,19 @@
           "name": "ui-tests",
           "workflowName": "CI",
           "repo": "acme-demo/ios-app",
-          "branch": "main",
+          "branch": "snapshot-tests",
           "startedAt": null,
           "htmlUrl": "https://github.com/acme-demo/ios-app/actions/runs/90030/job/9003",
           "labels": [
             "self-hosted",
             "macOS",
             "xcode-16"
-          ]
+          ],
+          "pullRequest": {
+            "kind": "open",
+            "number": 311,
+            "prioritized": false
+          }
         },
         "createdAt": "2026-10-03T11:57:30Z",
         "compatibleRunners": [

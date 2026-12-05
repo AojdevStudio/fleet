@@ -407,6 +407,27 @@ pub struct GhJob {
     pub started_at: Option<DateTime<Utc>>,
     pub html_url: Option<String>,
     pub head_branch: Option<String>,
+    pub pull_request: JobPullRequest,
+}
+
+/// The GitHub label that runner-up's `label:fleet-priority` order rule ranks ahead of other repositories' jobs.
+pub const PRIORITY_LABEL: &str = "fleet-priority";
+
+/// The open pull request a job's run belongs to, found by the run's linked pull requests or its branch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, schemars::JsonSchema)]
+#[ts(export)]
+#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum JobPullRequest {
+    /// No open pull request in the job's repository has the run or its branch.
+    None,
+    /// An open pull request. `prioritized` is true when it carries [`PRIORITY_LABEL`].
+    Open {
+        #[ts(type = "number")]
+        number: u64,
+        prioritized: bool,
+    },
+    /// The repository's open pull requests couldn't be read, so this isn't known.
+    Unknown { reason: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS, schemars::JsonSchema)]
@@ -650,6 +671,7 @@ pub struct JobView {
     pub started_at: Option<DateTime<Utc>>,
     pub html_url: Option<String>,
     pub labels: Vec<String>,
+    pub pull_request: JobPullRequest,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS, schemars::JsonSchema)]

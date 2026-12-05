@@ -10,7 +10,8 @@ use crate::desired::model::Inventory;
 use crate::gh;
 use crate::github::{GithubClient, GithubError};
 use crate::model::{
-    AccountKind, AppConfig, GhRunner, OrgAuth, OrgConfig, OrgObservation, RepoScope, Timed, default_api_base,
+    AccountKind, AppConfig, GhRunner, JobPullRequest, OrgAuth, OrgConfig, OrgObservation, RepoScope, Timed,
+    default_api_base,
 };
 use crate::sync::{MutexExt, RwLockExt};
 
@@ -189,6 +190,7 @@ impl Engine {
     }
 
     pub async fn poll_github_jobs(&self) {
+        let _one_scan = self.job_poll.lock().await;
         self.poll_github(
             async |client, polled| {
                 let org = &polled.config;
@@ -322,6 +324,61 @@ impl Engine {
                 o.repo_scope = scope;
             }
         })
+    }
+
+    /// Adds or removes the `fleet-priority` label on pull request `number` in `repo`
+    /// (`owner/name`, owned by the added account `org`), then scans jobs again so the view
+    /// shows the label. Fleet's only GitHub write. It runs only from the Prioritize toggle.
+    pub async fn set_pull_request_priority(
+        &self,
+        org: &str,
+        repo: &str,
+        number: u64,
+        prioritized: bool,
+    ) -> Result<(), EngineError> {
+        if self.config().demo_mode {
+            return Err(EngineError::Invalid(
+                "Demo data can't be prioritized. Turn off demo mode first.".into(),
+            ));
+        }
+        let config = self.find_org(org)?;
+        let (owner, name) = repo
+            .split_once('/')
+            .filter(|(owner, name)| {
+                owner.eq_ignore_ascii_case(&config.login) && !name.is_empty() && !name.contains('/')
+            })
+            .ok_or_else(|| EngineError::Invalid(format!("{repo} isn't a repository of {}.", config.login)))?;
+        let current = self
+            .obs
+            .read_locked()
+            .github
+            .get(&config.login.to_lowercase())
+            .is_some_and(|o| {
+                o.jobs.current().is_some_and(|scan| {
+                    scan.value.jobs.iter().any(|j| {
+                        j.repo.eq_ignore_ascii_case(repo)
+                            && matches!(j.pull_request, JobPullRequest::Open { number: n, .. } if n == number)
+                    })
+                })
+            });
+        if !current {
+            return Err(EngineError::Invalid(format!(
+                "The latest job scan doesn't show a job from open pull request #{number} in {repo}. Wait for the next scan, then try again."
+            )));
+        }
+        let client = self
+            .github_client(&config)
+            .await
+            .map_err(|e| EngineError::Invalid(e.to_string()))?;
+        // The scan can be up to a poll old, so the pull request is read again before a label goes on.
+        if prioritized && !client.is_open_pull_from_repo(owner, name, number).await? {
+            return Err(EngineError::Invalid(format!(
+                "Pull request #{number} in {repo} isn't open now. Fleet didn't add the label."
+            )));
+        }
+        client.set_priority_label(owner, name, number, prioritized).await?;
+        self.poll_github_jobs().await;
+        Ok(())
     }
 
     pub async fn remove_org(&self, login: &str) -> Result<(), EngineError> {

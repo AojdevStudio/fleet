@@ -124,6 +124,7 @@ fn job(id: u64, runner: Option<u64>, status: &str, labels: &[&str], started: Opt
         started_at: started,
         html_url: None,
         head_branch: None,
+        pull_request: JobPullRequest::None,
     }
 }
 

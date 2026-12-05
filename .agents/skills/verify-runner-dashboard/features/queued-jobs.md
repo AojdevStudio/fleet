@@ -11,6 +11,9 @@ wait over 30 minutes, no runner has its labels, or every match is offline.
 - `queue-stuck-reasons` shows one sentence for each stuck reason.
 - `queue-waiting` shows a waiting job that is not stuck.
 - `queue-send-to-t3` offers `Send to T3` on each stuck job. The overview's `Stuck` column has it too.
+- `queue-prioritize` shows a `Prioritize` toggle on each job from an open pull request, pressed
+  (`Prioritized`) when the pull request has the `fleet-priority` label. The overview's columns,
+  `Running now` included, have it too.
 
 ## How to get to it (user POV)
 
@@ -42,6 +45,10 @@ Preconditions:
   jobs have none. Run `$V browser find text "Send to T3" click`. The preview can't start a
   thread, so the first stuck job shows `"send_to_t3" is only available in the desktop app`
   with `Try again` and `Copy brief`. Run `$V capture queued-jobs send-to-t3`.
+- **Prioritize.** Run `$V browser snapshot -c -s main`. `integration` has `button "Prioritized"`
+  and `ui-tests` has `button "Prioritize"`, both disabled in the preview. No other job has one.
+  The text has the note that starts `Prioritize adds the fleet-priority label`. Run
+  `$V capture queued-jobs prioritize`.
 
 ## Gotchas
 
@@ -51,3 +58,5 @@ Preconditions:
 - The overview's `Stuck` column shows the same four jobs. A pass there does not prove this page.
 - A send in the desktop app runs `t3 thread start` on this Mac. The preview never reaches it.
   The Rust test `crates/fleet/tests/t3_send.rs` proves that path with a fake `t3`.
+- Prioritize writes a GitHub label only in the desktop app with live data. The preview never
+  writes. `crates/fleet/tests/github_reliability.rs` proves the write with a fake GitHub.

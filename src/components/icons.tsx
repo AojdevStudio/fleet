@@ -108,6 +108,12 @@ export function Icon({ name, size = 14 }: { name: IconName; size?: number }) {
           <path d="M5.5 6h5M5.5 8.5h5M5.5 11h3" />
         </svg>
       );
+    case "priority":
+      return (
+        <svg {...common}>
+          <path d="M8 13V3.5M4 7.5l4-4 4 4" />
+        </svg>
+      );
   }
 }
 
@@ -128,4 +134,5 @@ type IconName =
   | "check"
   | "x"
   | "dash"
-  | "plan";
+  | "plan"
+  | "priority";

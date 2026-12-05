@@ -411,6 +411,7 @@ fn job_view(j: &GhJob) -> JobView {
         started_at: j.started_at,
         html_url: j.html_url.clone(),
         labels: j.labels.clone(),
+        pull_request: j.pull_request.clone(),
     }
 }
 

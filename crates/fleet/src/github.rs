@@ -1,4 +1,5 @@
-//! Read-only GitHub REST client for org runners and in-flight jobs.
+//! GitHub REST client for org runners and in-flight jobs. Every call reads, except
+//! [`GithubClient::set_priority_label`], the one write.
 //!
 //! - Runners: `GET /orgs/{org}/actions/runners` (fine-grained PAT: org
 //!   "Self-hosted runners: read"; classic: `admin:org`). A personal account has
@@ -7,6 +8,10 @@
 //! - Jobs: there is no org-wide jobs endpoint, so we list
 //!   `GET /repos/{o}/{r}/actions/runs?status=queued|in_progress` per repo in scope,
 //!   then `GET .../runs/{id}/jobs` (repo "Actions: read").
+//! - Pull requests: `GET /repos/{o}/{r}/pulls?state=open` per repo with active jobs
+//!   (repo "Pull requests: read"), to link each job to its open pull request.
+//! - Priority: `POST` or `DELETE /repos/{o}/{r}/issues/{n}/labels` (repo "Pull requests: write"),
+//!   only from the user's Prioritize toggle.
 //! - Every GET is conditional (ETag); a 304 doesn't count against the rate limit.
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -20,7 +25,7 @@ use reqwest::header::{ACCEPT, ETAG, HeaderMap, IF_NONE_MATCH, LINK, USER_AGENT};
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::model::{AccountKind, GhJob, GhRunner, JobScan, RateLimit, RepoScope};
+use crate::model::{AccountKind, GhJob, GhRunner, JobPullRequest, JobScan, PRIORITY_LABEL, RateLimit, RepoScope};
 use crate::sync::MutexExt;
 
 pub const API_VERSION: &str = "2026-03-10";
@@ -30,6 +35,7 @@ const CONCURRENCY: usize = 4;
 // Bound each collection so a busy repository cannot monopolize a poll cycle.
 const MAX_RUN_PAGES: usize = 4;
 const MAX_JOB_PAGES: usize = 10;
+const MAX_PULL_PAGES: usize = 3;
 const MAX_RUNNER_PAGES: usize = 20;
 /// Repository runner lists are short; each repository is one or two pages.
 const MAX_REPO_RUNNER_PAGES: usize = 5;
@@ -165,28 +171,7 @@ impl GithubClient {
             return Ok(body);
         }
         if !status.is_success() {
-            let remaining_zero = resp
-                .headers()
-                .get("x-ratelimit-remaining")
-                .and_then(|v| v.to_str().ok())
-                == Some("0");
-            let body = resp.text().await.unwrap_or_default();
-            let msg = serde_json::from_str::<Value>(&body)
-                .ok()
-                .and_then(|v| v["message"].as_str().map(str::to_string))
-                .unwrap_or(body);
-            return Err(match status.as_u16() {
-                401 => GithubError::Unauthorized,
-                403 | 429 if remaining_zero => GithubError::RateLimited(
-                    self.rate_limit()
-                        .and_then(|r| r.resets_at)
-                        .map(|t| t.format("%H:%M UTC").to_string())
-                        .unwrap_or_else(|| "soon".into()),
-                ),
-                403 => GithubError::Forbidden(msg),
-                404 => GithubError::NotFound(msg),
-                code => GithubError::Http(code, msg),
-            });
+            return Err(self.error_from(resp).await);
         }
         let etag = resp
             .headers()
@@ -211,6 +196,130 @@ impl GithubClient {
             self.cache.locked().insert(url, etag, body.clone());
         }
         Ok(body)
+    }
+
+    async fn error_from(&self, resp: reqwest::Response) -> GithubError {
+        let status = resp.status();
+        let remaining_zero = resp
+            .headers()
+            .get("x-ratelimit-remaining")
+            .and_then(|v| v.to_str().ok())
+            == Some("0");
+        let body = resp.text().await.unwrap_or_default();
+        let msg = serde_json::from_str::<Value>(&body)
+            .ok()
+            .and_then(|v| v["message"].as_str().map(str::to_string))
+            .unwrap_or(body);
+        match status.as_u16() {
+            401 => GithubError::Unauthorized,
+            403 | 429 if remaining_zero => GithubError::RateLimited(
+                self.rate_limit()
+                    .and_then(|r| r.resets_at)
+                    .map(|t| t.format("%H:%M UTC").to_string())
+                    .unwrap_or_else(|| "soon".into()),
+            ),
+            403 => GithubError::Forbidden(msg),
+            404 => GithubError::NotFound(msg),
+            code => GithubError::Http(code, msg),
+        }
+    }
+
+    /// One write request. Writes are never cached and never retried here.
+    async fn write(&self, method: reqwest::Method, path: &str, body: Option<Value>) -> Result<(), GithubError> {
+        let mut req = self
+            .http
+            .request(method, format!("{}{}", self.api_base, path))
+            .header(ACCEPT, "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", API_VERSION)
+            .header(USER_AGENT, "runner-dashboard")
+            .bearer_auth(&self.token);
+        if let Some(body) = body {
+            req = req.json(&body);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| GithubError::Network(e.without_url().to_string()))?;
+        self.record_rate(resp.headers());
+        if resp.status().is_success() {
+            return Ok(());
+        }
+        Err(self.error_from(resp).await)
+    }
+
+    /// Adds or removes [`PRIORITY_LABEL`] on a pull request in `owner/repo`. This is Fleet's only
+    /// GitHub write. Adding creates the label in the repository when GitHub says it is missing.
+    /// Removing a label the pull request doesn't carry succeeds, so a repeat converges.
+    pub async fn set_priority_label(
+        &self,
+        owner: &str,
+        repo: &str,
+        number: u64,
+        prioritized: bool,
+    ) -> Result<(), GithubError> {
+        let labels = format!("/repos/{owner}/{repo}/issues/{number}/labels");
+        let result = if prioritized {
+            let add = || {
+                self.write(
+                    reqwest::Method::POST,
+                    &labels,
+                    Some(serde_json::json!({ "labels": [PRIORITY_LABEL] })),
+                )
+            };
+            match add().await {
+                Err(GithubError::Http(422, _)) => {
+                    self.create_priority_label(owner, repo).await?;
+                    add().await
+                }
+                other => other,
+            }
+        } else {
+            match self
+                .write(reqwest::Method::DELETE, &format!("{labels}/{PRIORITY_LABEL}"), None)
+                .await
+            {
+                Err(GithubError::NotFound(msg)) if msg == "Label does not exist" => Ok(()),
+                other => other,
+            }
+        };
+        result.map_err(|e| hint_label_permission(e, owner, repo))
+    }
+
+    /// Whether pull request `number` is open now and comes from `owner/repo` itself, read from GitHub.
+    pub async fn is_open_pull_from_repo(&self, owner: &str, repo: &str, number: u64) -> Result<bool, GithubError> {
+        #[derive(Deserialize)]
+        struct Pull {
+            state: String,
+            head: RawPullHead,
+        }
+        let page = self.get(&format!("/repos/{owner}/{repo}/pulls/{number}")).await?;
+        let pull: Pull = decode(page.body)?;
+        let full = format!("{owner}/{repo}");
+        Ok(pull.state == "open"
+            && pull
+                .head
+                .repo
+                .as_ref()
+                .is_some_and(|r| r.full_name.eq_ignore_ascii_case(&full)))
+    }
+
+    async fn create_priority_label(&self, owner: &str, repo: &str) -> Result<(), GithubError> {
+        let created = self
+            .write(
+                reqwest::Method::POST,
+                &format!("/repos/{owner}/{repo}/labels"),
+                Some(serde_json::json!({
+                    "name": PRIORITY_LABEL,
+                    "color": "d93f0b",
+                    "description": "runner-up runs these jobs ahead of other repositories' jobs on the shared pools.",
+                })),
+            )
+            .await;
+        match created {
+            // Another client made it first.
+            Err(GithubError::Http(422, _)) | Ok(()) => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
     fn record_rate(&self, headers: &HeaderMap) {
@@ -447,23 +556,36 @@ impl GithubClient {
         Ok(runners)
     }
 
-    async fn runs(&self, org: &str, repo: &str, status: &str) -> Result<Collection<u64>, GithubError> {
-        #[derive(Deserialize)]
-        struct Run {
-            id: u64,
+    async fn runs(&self, org: &str, repo: &str, status: &str) -> Result<Collection<RawRun>, GithubError> {
+        self.collection::<RawRun>(
+            &format!("/repos/{org}/{repo}/actions/runs?status={status}"),
+            "workflow_runs",
+            50,
+            MAX_RUN_PAGES,
+        )
+        .await
+    }
+
+    /// A repository's open pull requests. More than fit in [`MAX_PULL_PAGES`] is an error,
+    /// so a missing pull request never reads as "not from a pull request".
+    async fn open_pulls(&self, org: &str, repo: &str) -> Result<Vec<RawPull>, GithubError> {
+        let mut pulls = Vec::new();
+        for page in 1..=MAX_PULL_PAGES {
+            let v = self
+                .get(&format!(
+                    "/repos/{org}/{repo}/pulls?state=open&per_page=100&page={page}"
+                ))
+                .await?;
+            let batch: Vec<RawPull> = decode(v.body)?;
+            pulls.extend(batch);
+            if !v.has_next {
+                return Ok(pulls);
+            }
         }
-        let runs = self
-            .collection::<Run>(
-                &format!("/repos/{org}/{repo}/actions/runs?status={status}"),
-                "workflow_runs",
-                50,
-                MAX_RUN_PAGES,
-            )
-            .await?;
-        Ok(Collection {
-            items: runs.items.into_iter().map(|r| r.id).collect(),
-            truncated: runs.truncated,
-        })
+        Err(GithubError::Incomplete(format!(
+            "It has more than {} of them.",
+            MAX_PULL_PAGES * 100
+        )))
     }
 
     async fn run_jobs(&self, org: &str, repo: &str, run_id: u64) -> Result<Collection<GhJob>, GithubError> {
@@ -507,13 +629,13 @@ impl GithubClient {
                 let active = self.runs(org, &repo, "in_progress").await?;
                 let queued = self.runs(org, &repo, "queued").await?;
                 let mut truncated = active.truncated || queued.truncated;
-                let mut run_ids = active.items;
-                run_ids.extend(queued.items);
-                run_ids.sort_unstable();
-                run_ids.dedup();
+                let mut runs = active.items;
+                runs.extend(queued.items);
+                runs.sort_unstable_by_key(|r| r.id);
+                runs.dedup_by_key(|r| r.id);
                 let mut jobs = Vec::new();
-                for id in run_ids {
-                    let batch = self.run_jobs(org, &repo, id).await?;
+                for run in &runs {
+                    let batch = self.run_jobs(org, &repo, run.id).await?;
                     truncated |= batch.truncated;
                     jobs.extend(
                         batch
@@ -521,6 +643,16 @@ impl GithubClient {
                             .into_iter()
                             .filter(|j| j.status == "queued" || j.status == "in_progress"),
                     );
+                }
+                if !jobs.is_empty() {
+                    let pulls = self
+                        .open_pulls(org, &repo)
+                        .await
+                        .map_err(|e| pull_read_reason(e, org, &repo));
+                    for job in &mut jobs {
+                        let run = runs.iter().find(|r| r.id == job.run_id);
+                        job.pull_request = job_pull_request(job, run, &pulls);
+                    }
                 }
                 Ok(Collection { items: jobs, truncated })
             })
@@ -584,6 +716,67 @@ fn hint_repo_runner_permission(e: GithubError, owner: &str) -> GithubError {
     }
 }
 
+fn hint_label_permission(e: GithubError, owner: &str, repo: &str) -> GithubError {
+    match e {
+        GithubError::Forbidden(msg) | GithubError::NotFound(msg) => GithubError::Forbidden(format!(
+            "{msg}. Changing labels on {owner}/{repo}'s pull requests needs a fine-grained token with the repository permission \"Pull requests: write\" (classic tokens and gh logins: `repo`)."
+        )),
+        other => other,
+    }
+}
+
+fn pull_read_reason(e: GithubError, owner: &str, repo: &str) -> String {
+    match e {
+        GithubError::Forbidden(_) | GithubError::NotFound(_) => format!(
+            "Couldn't read {owner}/{repo}'s open pull requests: {e}. Reading them needs the repository permission \"Pull requests: read\"."
+        ),
+        GithubError::Incomplete(msg) => format!("Couldn't read all of {owner}/{repo}'s open pull requests. {msg}"),
+        e => format!("Couldn't read {owner}/{repo}'s open pull requests: {e}"),
+    }
+}
+
+/// The one open pull request from the job's own repository that a job's run belongs to: one GitHub
+/// linked to the run, or, when GitHub linked none, the one whose branch the run ran on in the job's
+/// own repository. runner-up's `label:` rule ignores forks, so a fork's pull request or run never matches.
+fn job_pull_request(job: &GhJob, run: Option<&RawRun>, pulls: &Result<Vec<RawPull>, String>) -> JobPullRequest {
+    let pulls = match pulls {
+        Ok(pulls) => pulls,
+        Err(reason) => return JobPullRequest::Unknown { reason: reason.clone() },
+    };
+    let same_repo = |p: &&RawPull| {
+        p.head
+            .repo
+            .as_ref()
+            .is_some_and(|r| r.full_name.eq_ignore_ascii_case(&job.repo))
+    };
+    let Some(run) = run else {
+        return JobPullRequest::None;
+    };
+    let linked = run.linked();
+    let mut matches: Vec<&RawPull> = if linked.is_empty() {
+        pulls
+            .iter()
+            .filter(same_repo)
+            .filter(|p| run.ran_in(&job.repo) && job.head_branch.as_deref() == Some(p.head.ref_name.as_str()))
+            .collect()
+    } else {
+        pulls
+            .iter()
+            .filter(same_repo)
+            .filter(|p| linked.iter().any(|l| l.number == p.number))
+            .collect()
+    };
+    // With two candidates Fleet can't tell which one runner-up ranks the job by, so it offers neither.
+    let only = matches.pop().filter(|_| matches.is_empty());
+    match only {
+        Some(p) => JobPullRequest::Open {
+            number: p.number,
+            prioritized: p.labels.iter().any(|l| l.name == PRIORITY_LABEL),
+        },
+        None => JobPullRequest::None,
+    }
+}
+
 fn decode<T: for<'de> Deserialize<'de>>(v: Value) -> Result<T, GithubError> {
     serde_json::from_value(v).map_err(|e| GithubError::Decode(e.to_string()))
 }
@@ -626,6 +819,54 @@ impl RawRunner {
 }
 
 #[derive(Deserialize)]
+struct RawRun {
+    id: u64,
+    /// Pull requests in this repository whose head GitHub matched to the run. GitHub may send null.
+    #[serde(default)]
+    pull_requests: Option<Vec<RawRunPull>>,
+    /// The repository the run's commit came from. A fork's run names the fork.
+    head_repository: Option<RawPullRepo>,
+}
+
+impl RawRun {
+    fn linked(&self) -> &[RawRunPull] {
+        self.pull_requests.as_deref().unwrap_or_default()
+    }
+
+    fn ran_in(&self, repo: &str) -> bool {
+        self.head_repository
+            .as_ref()
+            .is_some_and(|r| r.full_name.eq_ignore_ascii_case(repo))
+    }
+}
+
+#[derive(Deserialize)]
+struct RawRunPull {
+    number: u64,
+}
+
+#[derive(Deserialize)]
+struct RawPull {
+    number: u64,
+    head: RawPullHead,
+    #[serde(default)]
+    labels: Vec<RawLabel>,
+}
+
+#[derive(Deserialize)]
+struct RawPullHead {
+    #[serde(rename = "ref")]
+    ref_name: String,
+    /// None when the head repository was deleted.
+    repo: Option<RawPullRepo>,
+}
+
+#[derive(Deserialize)]
+struct RawPullRepo {
+    full_name: String,
+}
+
+#[derive(Deserialize)]
 struct RawJob {
     id: u64,
     run_id: u64,
@@ -658,6 +899,7 @@ impl RawJob {
             started_at: self.started_at,
             html_url: self.html_url,
             head_branch: self.head_branch,
+            pull_request: JobPullRequest::None,
         }
     }
 }
@@ -951,6 +1193,216 @@ mod tests {
         assert!(msg.contains("1 of 3 repositories"), "{msg}");
         assert!(msg.contains("solo/locked: GitHub refused access (403)"), "{msg}");
         assert!(msg.contains("solo/gone: Not found (404)"), "{msg}");
+    }
+
+    fn pr_scan_router(pulls: Router) -> Router {
+        pulls
+            .route(
+                "/repos/{owner}/{repo}/actions/runs",
+                get(|Query(q): Query<HashMap<String, String>>| async move {
+                    let runs = if q["status"] == "queued" {
+                        json!([
+                            {"id": 1, "pull_requests": [{"number": 5}], "head_repository": {"full_name": "acme/web"}},
+                            {"id": 2, "pull_requests": [], "head_repository": {"full_name": "acme/web"}},
+                            {"id": 3, "pull_requests": null, "head_repository": {"full_name": "someone/web"}},
+                            {"id": 4, "pull_requests": [{"number": 9}], "head_repository": {"full_name": "acme/web"}},
+                            {"id": 5, "pull_requests": [], "head_repository": {"full_name": "someone/web"}}
+                        ])
+                    } else {
+                        json!([])
+                    };
+                    let total = runs.as_array().map_or(0, Vec::len);
+                    Json(json!({"total_count": total, "workflow_runs": runs}))
+                }),
+            )
+            .route(
+                "/repos/{owner}/{repo}/actions/runs/{run}/jobs",
+                get(|Path((_o, _r, run)): Path<(String, String, u64)>| async move {
+                    let branch = match run {
+                        1 => "feature",
+                        2 | 4 | 5 => "branch-only",
+                        _ => "forked",
+                    };
+                    Json(
+                        json!({"total_count": 1, "jobs": [{"id": run * 10, "run_id": run, "name": "build",
+                        "status": "queued", "labels": ["self-hosted"], "head_branch": branch}]}),
+                    )
+                }),
+            )
+    }
+
+    #[tokio::test]
+    async fn links_jobs_to_open_pull_requests_by_run_or_branch() {
+        let router = pr_scan_router(Router::new().route(
+            "/repos/{owner}/{repo}/pulls",
+            get(|Query(q): Query<HashMap<String, String>>| async move {
+                assert_eq!(q["state"], "open");
+                Json(json!([
+                    {"number": 5, "head": {"ref": "feature", "repo": {"full_name": "acme/web"}},
+                     "labels": [{"name": "bug"}, {"name": "fleet-priority"}]},
+                    {"number": 6, "head": {"ref": "branch-only", "repo": {"full_name": "Acme/Web"}}, "labels": []},
+                    {"number": 7, "head": {"ref": "forked", "repo": {"full_name": "someone/web"}}, "labels": []}
+                ]))
+            }),
+        ));
+        let base = serve(router).await;
+        let scope = RepoScope::Selected {
+            repos: vec!["web".into()],
+        };
+        let scan = GithubClient::new(&base, "t").scan_jobs("acme", &scope).await.unwrap();
+        let links: Vec<_> = scan.jobs.iter().map(|j| (j.id, j.pull_request.clone())).collect();
+        assert_eq!(
+            links,
+            vec![
+                (
+                    10,
+                    JobPullRequest::Open {
+                        number: 5,
+                        prioritized: true
+                    }
+                ),
+                (
+                    20,
+                    JobPullRequest::Open {
+                        number: 6,
+                        prioritized: false
+                    }
+                ),
+                (30, JobPullRequest::None),
+                (40, JobPullRequest::None),
+                (50, JobPullRequest::None),
+            ],
+            "a fork's run or pull request, or a run linked to a closed pull request, matches no open one"
+        );
+    }
+
+    #[tokio::test]
+    async fn unreadable_pull_requests_keep_jobs_and_mark_their_link_unknown() {
+        let router = pr_scan_router(Router::new().route(
+            "/repos/{owner}/{repo}/pulls",
+            get(|| async {
+                (
+                    AxStatus::FORBIDDEN,
+                    Json(json!({"message": "Resource not accessible by personal access token"})),
+                )
+            }),
+        ));
+        let base = serve(router).await;
+        let scope = RepoScope::Selected {
+            repos: vec!["web".into()],
+        };
+        let scan = GithubClient::new(&base, "t").scan_jobs("acme", &scope).await.unwrap();
+        assert_eq!(scan.jobs.len(), 5);
+        assert!(!scan.truncated);
+        for job in &scan.jobs {
+            let JobPullRequest::Unknown { reason } = &job.pull_request else {
+                panic!("{:?}", job.pull_request)
+            };
+            assert!(reason.contains("acme/web's open pull requests"), "{reason}");
+            assert!(reason.contains("Pull requests: read"), "{reason}");
+        }
+    }
+
+    type Calls = std::sync::Arc<Mutex<Vec<String>>>;
+
+    /// A fake labels API. Adding fails with 422 until the label exists, like a repository without it.
+    fn labels_router(calls: Calls, label_exists: bool) -> Router {
+        use axum::routing::{delete, post};
+        let exists = std::sync::Arc::new(Mutex::new(label_exists));
+        let (add_calls, add_exists) = (calls.clone(), exists.clone());
+        let (create_calls, del_calls) = (calls.clone(), calls);
+        Router::new()
+            .route(
+                "/repos/{owner}/{repo}/issues/{n}/labels",
+                post(
+                    move |Path((o, r, n)): Path<(String, String, u64)>, Json(body): Json<Value>| {
+                        let (calls, exists) = (add_calls.clone(), add_exists.clone());
+                        async move {
+                            calls.locked().push(format!("POST {o}/{r}#{n} {}", body["labels"]));
+                            if *exists.locked() {
+                                (AxStatus::OK, Json(json!([{"name": PRIORITY_LABEL}])))
+                            } else {
+                                (
+                                    AxStatus::UNPROCESSABLE_ENTITY,
+                                    Json(json!({"message": "Validation Failed"})),
+                                )
+                            }
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/repos/{owner}/{repo}/labels",
+                post(move |Json(body): Json<Value>| {
+                    let (calls, exists) = (create_calls.clone(), exists.clone());
+                    async move {
+                        calls.locked().push(format!("CREATE {}", body["name"]));
+                        *exists.locked() = true;
+                        (AxStatus::CREATED, Json(body))
+                    }
+                }),
+            )
+            .route(
+                "/repos/{owner}/{repo}/issues/{n}/labels/{label}",
+                delete(move |Path((_o, _r, n, label)): Path<(String, String, u64, String)>| {
+                    let calls = del_calls.clone();
+                    async move {
+                        calls.locked().push(format!("DELETE #{n} {label}"));
+                        (AxStatus::NOT_FOUND, Json(json!({"message": "Label does not exist"})))
+                    }
+                }),
+            )
+    }
+
+    #[tokio::test]
+    async fn prioritizing_creates_the_missing_label_then_adds_it() {
+        let calls = Calls::default();
+        let base = serve(labels_router(calls.clone(), false)).await;
+        GithubClient::new(&base, "t")
+            .set_priority_label("acme", "web", 5, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            *calls.locked(),
+            vec![
+                "POST acme/web#5 [\"fleet-priority\"]",
+                "CREATE \"fleet-priority\"",
+                "POST acme/web#5 [\"fleet-priority\"]",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn removing_a_label_the_pull_request_lacks_succeeds() {
+        let calls = Calls::default();
+        let base = serve(labels_router(calls.clone(), true)).await;
+        GithubClient::new(&base, "t")
+            .set_priority_label("acme", "web", 5, false)
+            .await
+            .unwrap();
+        assert_eq!(*calls.locked(), vec!["DELETE #5 fleet-priority"]);
+    }
+
+    #[tokio::test]
+    async fn a_refused_label_change_names_the_token_permission() {
+        let router = Router::new().route(
+            "/repos/{owner}/{repo}/issues/{n}/labels",
+            axum::routing::post(|| async {
+                (
+                    AxStatus::FORBIDDEN,
+                    Json(json!({"message": "Resource not accessible by personal access token"})),
+                )
+            }),
+        );
+        let base = serve(router).await;
+        let err = GithubClient::new(&base, "t")
+            .set_priority_label("acme", "web", 5, true)
+            .await
+            .unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("acme/web's pull requests"), "{text}");
+        assert!(text.contains("\"Pull requests: write\""), "{text}");
+        assert!(text.contains("`repo`"), "{text}");
     }
 
     #[tokio::test]

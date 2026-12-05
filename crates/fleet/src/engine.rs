@@ -46,6 +46,8 @@ pub struct Engine {
     this_mac: Arc<dyn crate::this_mac::LocalSource>,
     pool_source: Arc<dyn crate::runner_up::PoolSource>,
     machine_poll: tokio::sync::Mutex<()>,
+    /// One job scan at a time, so a slower older scan never replaces a newer one.
+    job_poll: tokio::sync::Mutex<()>,
     desired_refresh_gate: tokio::sync::Mutex<()>,
     doctor_gate: tokio::sync::Mutex<()>,
     monitoring: Mutex<crate::monitoring::MonitorStore>,
@@ -106,6 +108,7 @@ impl Engine {
             this_mac: Arc::new(crate::this_mac::local_client()),
             pool_source: Arc::new(crate::machine::remote_client()),
             machine_poll: tokio::sync::Mutex::new(()),
+            job_poll: tokio::sync::Mutex::new(()),
             desired_refresh_gate: tokio::sync::Mutex::new(()),
             doctor_gate: tokio::sync::Mutex::new(()),
             monitoring: Mutex::new(monitoring),

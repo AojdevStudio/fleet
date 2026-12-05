@@ -171,6 +171,7 @@ pub fn run() {
             commands::set_org_scope,
             commands::remove_org,
             commands::set_machine_preferences,
+            commands::set_pull_request_priority,
             commands::set_machine_maintenance,
             commands::clear_issue,
             commands::restore_issue,

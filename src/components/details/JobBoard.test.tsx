@@ -80,4 +80,43 @@ describe("job board", () => {
     const html = board(view);
     expect(html.split(">Send to T3</button>").length - 1).toBe(jobBoard(view).stuck.length);
   });
+
+  it("shows no priority note when no job has a Prioritize toggle", () => {
+    const view = structuredClone(previewFleet());
+    const [first] = view.queue.jobs;
+    first.job.pullRequest = { kind: "unknown", reason: "Couldn't read acme-demo/web's open pull requests." };
+    view.queue.jobs = [first];
+    for (const r of allRunners(view)) r.currentJob = null;
+    const html = board(view);
+    expect(html).toContain("Priority unknown");
+    expect(html).not.toContain("Prioritize adds the fleet-priority label");
+  });
+
+  it("shows a Prioritize toggle only on jobs from a pull request, pressed when it has the label", () => {
+    const view = structuredClone(previewFleet());
+    const [first, second, third, fourth] = view.queue.jobs;
+    first.job.pullRequest = { kind: "open", number: 482, prioritized: true };
+    second.job.pullRequest = { kind: "open", number: 311, prioritized: false };
+    third.job.pullRequest = { kind: "none" };
+    fourth.job.pullRequest = { kind: "unknown", reason: "Couldn't read acme-demo/web's open pull requests." };
+    view.queue.jobs = [first, second, third, fourth];
+    for (const r of allRunners(view)) r.currentJob = null;
+    const html = board(view);
+    expect(html.match(/aria-pressed="true"[^>]*>.*?Prioritized</g)).toHaveLength(1);
+    expect(html.match(/aria-pressed="false"[^>]*>.*?Prioritize</g)).toHaveLength(1);
+    expect(html).toContain("Priority unknown");
+    expect(html).toContain("On the shared runner-up pools, its jobs then go ahead of other repositories&#x27; jobs. It takes up to a minute to count.");
+    expect(html).toContain("Among one repository&#x27;s jobs, and on per-repository runners, GitHub still picks the order.");
+    expect(html.match(/aria-pressed/g), "the preview can't write, so no toggle is enabled").toHaveLength(2);
+    expect(html.match(/aria-pressed="(true|false)" title="[^"]*" disabled=""/g)).toHaveLength(2);
+  });
+
+  it("shows no toggle or note when no job comes from a pull request", () => {
+    const view = structuredClone(previewFleet());
+    for (const q of view.queue.jobs) q.job.pullRequest = { kind: "none" };
+    for (const r of allRunners(view)) if (r.currentJob) r.currentJob.pullRequest = { kind: "none" };
+    const html = board(view);
+    expect(html).not.toContain("aria-pressed");
+    expect(html).not.toContain("fleet-priority");
+  });
 });
