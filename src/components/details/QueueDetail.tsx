@@ -7,6 +7,7 @@ import { Button, Card, Elapsed, Label, Pill } from "../ui";
 import { Icon } from "../icons";
 import { GitHubLink, List, PageHeader } from "./shared";
 import { CopyValue } from "../CopyValue";
+import { SendToT3 } from "./SendToT3";
 
 /** What an empty queue means: nothing waiting, or no job data yet. */
 function emptyQueueText(q: QueueView): string {
@@ -51,6 +52,7 @@ function QueueList({ view }: { view: FleetView }) {
             <div className="mt-0.5 truncate font-mono text-[12px] text-ink-2">{q.job.workflowName && <>{q.job.workflowName} · </>}<CopyValue value={q.job.repo} label="Repository" /></div>
             {q.stuck && <div className="mt-1 text-[12.5px] text-ink">{q.stuck.detail}</div>}
             <div className="mt-1.5 flex flex-wrap gap-1">{q.job.labels.map((l) => <Label key={l}>{l}</Label>)}</div>
+            {q.stuck && <div className="mt-2"><SendToT3 view={view} q={q} /></div>}
           </div>
           <div className="flex shrink-0 flex-col items-end gap-2">
             {q.stuck ? <Pill tone="warn">Stuck</Pill>
