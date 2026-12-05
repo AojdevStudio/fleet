@@ -10,7 +10,8 @@ use crate::desired::model::Inventory;
 use crate::gh;
 use crate::github::{GithubClient, GithubError};
 use crate::model::{
-    AccountKind, AppConfig, GhRunner, OrgAuth, OrgConfig, OrgObservation, RepoScope, Timed, default_api_base,
+    AccountKind, AppConfig, GhRunner, JobPullRequest, OrgAuth, OrgConfig, OrgObservation, RepoScope, Timed,
+    default_api_base,
 };
 use crate::sync::{MutexExt, RwLockExt};
 
@@ -189,6 +190,7 @@ impl Engine {
     }
 
     pub async fn poll_github_jobs(&self) {
+        let _one_scan = self.job_poll.lock().await;
         self.poll_github(
             async |client, polled| {
                 let org = &polled.config;
@@ -346,6 +348,24 @@ impl Engine {
                 owner.eq_ignore_ascii_case(&config.login) && !name.is_empty() && !name.contains('/')
             })
             .ok_or_else(|| EngineError::Invalid(format!("{repo} isn't a repository of {}.", config.login)))?;
+        let current = self
+            .obs
+            .read_locked()
+            .github
+            .get(&config.login.to_lowercase())
+            .is_some_and(|o| {
+                o.jobs.current().is_some_and(|scan| {
+                    scan.value.jobs.iter().any(|j| {
+                        j.repo.eq_ignore_ascii_case(repo)
+                            && matches!(j.pull_request, JobPullRequest::Open { number: n, .. } if n == number)
+                    })
+                })
+            });
+        if !current {
+            return Err(EngineError::Invalid(format!(
+                "The latest job scan doesn't show a job from open pull request #{number} in {repo}. Wait for the next scan, then try again."
+            )));
+        }
         let client = self
             .github_client(&config)
             .await

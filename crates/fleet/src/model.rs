@@ -410,7 +410,7 @@ pub struct GhJob {
     pub pull_request: JobPullRequest,
 }
 
-/// The GitHub label that runner-up's `label:fleet-priority` order rule ranks first.
+/// The GitHub label that runner-up's `label:fleet-priority` order rule ranks ahead of other repositories' jobs.
 pub const PRIORITY_LABEL: &str = "fleet-priority";
 
 /// The open pull request a job's run belongs to, found by the run's linked pull requests or its branch.

@@ -602,7 +602,20 @@ async fn prioritizing_labels_the_pull_request_and_the_view_shows_it_after_the_re
     let engine = configured_engine(dir.path(), base, secrets);
     let link = |engine: &Engine| engine.view().queue.jobs[0].job.pull_request.clone();
 
+    let unscanned = engine
+        .set_pull_request_priority("acme", "acme/web", 5, true)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        unscanned.to_string(),
+        "The latest job scan doesn't show a job from open pull request #5 in acme/web. Wait for the next scan, then try again."
+    );
     engine.poll_github_jobs().await;
+    let not_a_job = engine
+        .set_pull_request_priority("acme", "acme/web", 7, true)
+        .await
+        .unwrap_err();
+    assert!(not_a_job.to_string().contains("pull request #7"), "{not_a_job}");
     assert_eq!(
         link(&engine),
         JobPullRequest::Open {
@@ -633,4 +646,42 @@ async fn prioritizing_labels_the_pull_request_and_the_view_shows_it_after_the_re
             prioritized: true
         }
     );
+}
+
+#[tokio::test]
+async fn exactly_three_full_pages_of_pull_requests_is_a_complete_read() {
+    let app = Router::new()
+        .route(
+            "/repos/{org}/{repo}/actions/runs",
+            get(|Query(q): Query<HashMap<String, String>>| async move {
+                let runs = if q["status"] == "queued" { json!([{"id": 1}]) } else { json!([]) };
+                let total = runs.as_array().map_or(0, Vec::len);
+                Json(json!({"total_count": total, "workflow_runs": runs}))
+            }),
+        )
+        .route(
+            "/repos/{org}/{repo}/actions/runs/{run}/jobs",
+            get(|| async { Json(json!({"total_count": 1, "jobs": [job(10, 1, "queued")]})) }),
+        )
+        .route(
+            "/repos/{org}/{repo}/pulls",
+            get(|Query(q): Query<HashMap<String, String>>| async move {
+                let page: u64 = q["page"].parse().unwrap();
+                assert!(page <= 3);
+                let pulls: Vec<Value> = (0..100)
+                    .map(|i| json!({"number": page * 100 + i, "head": {"ref": format!("b{page}-{i}"), "repo": {"full_name": "acme/web"}}}))
+                    .collect();
+                let mut headers = HeaderMap::new();
+                if page < 3 {
+                    headers.insert("link", "<https://api.invalid/next>; rel=\"next\"".parse().unwrap());
+                }
+                (headers, Json(pulls))
+            }),
+        );
+    let base = serve(app).await;
+    let scan = GithubClient::new(&base, "fake")
+        .scan_jobs("acme", &scope())
+        .await
+        .unwrap();
+    assert_eq!(scan.jobs[0].pull_request, JobPullRequest::None);
 }

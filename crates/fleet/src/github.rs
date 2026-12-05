@@ -293,7 +293,7 @@ impl GithubClient {
                 Some(serde_json::json!({
                     "name": PRIORITY_LABEL,
                     "color": "d93f0b",
-                    "description": "runner-up starts this pull request's jobs first in the shared runner pools.",
+                    "description": "runner-up runs these jobs ahead of other repositories' jobs on the shared pools.",
                 })),
             )
             .await;
@@ -559,14 +559,14 @@ impl GithubClient {
                 ))
                 .await?;
             let batch: Vec<RawPull> = decode(v.body)?;
-            let count = batch.len();
             pulls.extend(batch);
-            if !v.has_next && count < 100 {
+            if !v.has_next {
                 return Ok(pulls);
             }
         }
         Err(GithubError::Incomplete(format!(
-            "{org}/{repo} has more open pull requests than {MAX_PULL_PAGES} pages hold."
+            "It has more than {} of them.",
+            MAX_PULL_PAGES * 100
         )))
     }
 
@@ -715,28 +715,41 @@ fn pull_read_reason(e: GithubError, owner: &str, repo: &str) -> String {
         GithubError::Forbidden(_) | GithubError::NotFound(_) => format!(
             "Couldn't read {owner}/{repo}'s open pull requests: {e}. Reading them needs the repository permission \"Pull requests: read\"."
         ),
+        GithubError::Incomplete(msg) => format!("Couldn't read all of {owner}/{repo}'s open pull requests. {msg}"),
         e => format!("Couldn't read {owner}/{repo}'s open pull requests: {e}"),
     }
 }
 
-/// The open pull request a job's run belongs to: one GitHub linked to the run, or one whose
-/// branch in the job's own repository the run ran on. runner-up's `label:` rule matches the same way.
+/// The one open pull request from the job's own repository that a job's run belongs to: one GitHub
+/// linked to the run, or, when GitHub linked none, the one whose branch the run ran on.
+/// runner-up's `label:` rule ignores pull requests from forks, so they never match.
 fn job_pull_request(job: &GhJob, linked: &[RawRunPull], pulls: &Result<Vec<RawPull>, String>) -> JobPullRequest {
     let pulls = match pulls {
         Ok(pulls) => pulls,
         Err(reason) => return JobPullRequest::Unknown { reason: reason.clone() },
     };
-    let from_run = pulls.iter().find(|p| linked.iter().any(|l| l.number == p.number));
-    let from_branch = || {
-        pulls.iter().find(|p| {
-            job.head_branch.as_deref() == Some(p.head.ref_name.as_str())
-                && p.head
-                    .repo
-                    .as_ref()
-                    .is_some_and(|r| r.full_name.eq_ignore_ascii_case(&job.repo))
-        })
+    let same_repo = |p: &&RawPull| {
+        p.head
+            .repo
+            .as_ref()
+            .is_some_and(|r| r.full_name.eq_ignore_ascii_case(&job.repo))
     };
-    match from_run.or_else(from_branch) {
+    let mut matches: Vec<&RawPull> = if linked.is_empty() {
+        pulls
+            .iter()
+            .filter(same_repo)
+            .filter(|p| job.head_branch.as_deref() == Some(p.head.ref_name.as_str()))
+            .collect()
+    } else {
+        pulls
+            .iter()
+            .filter(same_repo)
+            .filter(|p| linked.iter().any(|l| l.number == p.number))
+            .collect()
+    };
+    // With two candidates Fleet can't tell which one runner-up ranks the job by, so it offers neither.
+    let only = matches.pop().filter(|_| matches.is_empty());
+    match only {
         Some(p) => JobPullRequest::Open {
             number: p.number,
             prioritized: p.labels.iter().any(|l| l.name == PRIORITY_LABEL),
@@ -1155,7 +1168,7 @@ mod tests {
                 "/repos/{owner}/{repo}/actions/runs",
                 get(|Query(q): Query<HashMap<String, String>>| async move {
                     let runs = if q["status"] == "queued" {
-                        json!([{"id": 1, "pull_requests": [{"number": 5}]}, {"id": 2, "pull_requests": []}, {"id": 3}])
+                        json!([{"id": 1, "pull_requests": [{"number": 5}]}, {"id": 2, "pull_requests": []}, {"id": 3}, {"id": 4, "pull_requests": [{"number": 9}]}])
                     } else {
                         json!([])
                     };
@@ -1168,7 +1181,7 @@ mod tests {
                 get(|Path((_o, _r, run)): Path<(String, String, u64)>| async move {
                     let branch = match run {
                         1 => "feature",
-                        2 => "branch-only",
+                        2 | 4 => "branch-only",
                         _ => "forked",
                     };
                     Json(
@@ -1217,8 +1230,9 @@ mod tests {
                     }
                 ),
                 (30, JobPullRequest::None),
+                (40, JobPullRequest::None),
             ],
-            "a run on a fork's branch of the same name isn't the pull request's"
+            "a fork's branch of the same name, or a run linked to a closed pull request, matches no open one"
         );
     }
 
@@ -1238,7 +1252,7 @@ mod tests {
             repos: vec!["web".into()],
         };
         let scan = GithubClient::new(&base, "t").scan_jobs("acme", &scope).await.unwrap();
-        assert_eq!(scan.jobs.len(), 3);
+        assert_eq!(scan.jobs.len(), 4);
         assert!(!scan.truncated);
         for job in &scan.jobs {
             let JobPullRequest::Unknown { reason } = &job.pull_request else {
