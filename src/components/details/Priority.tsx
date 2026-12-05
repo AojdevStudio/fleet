@@ -11,7 +11,7 @@ export const PRIORITY_NOTE =
 
 /** Whether any job in the list can show a Prioritize toggle. */
 export function anyFromPullRequest(jobs: JobView[]): boolean {
-  return jobs.some((j) => j.pullRequest.kind !== "none");
+  return jobs.some((j) => j.pullRequest.kind === "open");
 }
 
 /**

@@ -81,6 +81,17 @@ describe("job board", () => {
     expect(html.split(">Send to T3</button>").length - 1).toBe(jobBoard(view).stuck.length);
   });
 
+  it("shows no priority note when no job has a Prioritize toggle", () => {
+    const view = structuredClone(previewFleet());
+    const [first] = view.queue.jobs;
+    first.job.pullRequest = { kind: "unknown", reason: "Couldn't read acme-demo/web's open pull requests." };
+    view.queue.jobs = [first];
+    for (const r of allRunners(view)) r.currentJob = null;
+    const html = board(view);
+    expect(html).toContain("Priority unknown");
+    expect(html).not.toContain("Prioritize adds the fleet-priority label");
+  });
+
   it("shows a Prioritize toggle only on jobs from a pull request, pressed when it has the label", () => {
     const view = structuredClone(previewFleet());
     const [first, second, third, fourth] = view.queue.jobs;
