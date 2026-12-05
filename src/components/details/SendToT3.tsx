@@ -23,14 +23,15 @@ export function T3SendControl({ state, onSend: start }: { state: T3Send | undefi
     return <div className="flex min-w-0 items-center gap-1.5 text-[12px] text-ink-2" role="status">
       <span className="text-ok">Sent to T3.</span>
       <span>Thread</span>
-      <CopyValue value={state.thread.threadId} label="Thread id" className="font-mono" truncate />
+      <CopyValue value={state.threadId} label="Thread id" className="font-mono" truncate />
     </div>;
   }
-  if (state?.kind === "failed") {
+  if (state?.kind === "failed" || state?.kind === "unconfirmed") {
+    const failed = state.kind === "failed";
     return <div className="space-y-1.5">
-      <p role="alert" className="break-words text-[12px] text-bad selectable">{state.message}</p>
+      <p role="alert" className={`break-words text-[12px] selectable ${failed ? "text-bad" : "text-warn"}`}>{state.message}</p>
       <div className="flex flex-wrap items-center gap-2">
-        <Button small onClick={start}>Try again</Button>
+        {failed && <Button small onClick={start}>Try again</Button>}
         <CopyValue value={state.brief} label="Brief" className="text-[12px] text-ink-2">Copy brief</CopyValue>
       </div>
     </div>;

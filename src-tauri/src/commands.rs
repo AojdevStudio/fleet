@@ -138,7 +138,7 @@ pub fn open_github_url(url: String) -> Result<()> {
 
 /// Starts a T3 Code thread with a stuck job's brief. A local action on this Mac only.
 #[tauri::command]
-pub async fn send_to_t3(repo: String, title: String, brief: String) -> Result<fleet::t3::T3Thread> {
+pub async fn send_to_t3(repo: String, title: String, brief: String) -> Result<fleet::t3::T3Handoff> {
     let paths = fleet::t3::T3Paths::find()?;
     Ok(fleet::t3::start_thread(&paths, &repo, &title, &brief).await?)
 }

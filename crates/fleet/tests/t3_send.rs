@@ -8,7 +8,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use fleet::t3::{T3Error, T3Paths, find_checkout, start_thread};
+use fleet::t3::{T3Error, T3Handoff, T3Paths, find_checkout, start_thread};
 
 /// A fake `t3` that saves its arguments and stdin next to itself, then runs `reply`.
 fn fake_t3(dir: &Path, reply: &str) -> PathBuf {
@@ -48,7 +48,8 @@ fn checkout(dir: &Path, remote: &str) {
 async fn the_brief_goes_to_the_checkout_of_the_jobs_repository() {
     let bin = tempfile::tempdir().unwrap();
     let projects = tempfile::tempdir().unwrap();
-    checkout(&projects.path().join("web"), "git@github.com:other-org/web.git");
+    checkout(&projects.path().join("web"), "git@gitlab.com:acme-demo/web.git");
+    checkout(&projects.path().join("a-other/web"), "git@github.com:other-org/web.git");
     checkout(
         &projects.path().join("acme/web"),
         "https://github.com/Acme-Demo/web.git",
@@ -62,13 +63,18 @@ async fn the_brief_goes_to_the_checkout_of_the_jobs_repository() {
     };
     let brief = "A job is stuck.\nIts title says \"$(rm -rf ~)\" and `that` stays text.";
 
-    let thread = start_thread(&paths, "acme-demo/web", "CI · build", brief)
+    let handoff = start_thread(&paths, "acme-demo/web", "CI · build", brief)
         .await
         .unwrap();
 
     let expected_dir = projects.path().join("acme/web");
-    assert_eq!(thread.thread_id, "thread-1");
-    assert_eq!(thread.project_dir, expected_dir.display().to_string());
+    assert_eq!(
+        handoff,
+        T3Handoff::Started {
+            thread_id: "thread-1".into(),
+            project_dir: expected_dir.display().to_string()
+        }
+    );
     let args = std::fs::read_to_string(bin.path().join("t3-call.args")).unwrap();
     let expected_args = format!(
         "thread\nstart\n--json\n--title\nStuck job: CI · build\n{}\n-\n",
@@ -99,7 +105,7 @@ async fn a_repository_with_no_checkout_is_explained_and_t3_is_not_run() {
     assert!(
         error
             .to_string()
-            .starts_with("No checkout of acme-demo/web was found in "),
+            .starts_with("No GitHub checkout of acme-demo/web was found in "),
         "{error}"
     );
     assert!(
@@ -133,7 +139,7 @@ async fn a_t3_failure_comes_back_with_its_message() {
 }
 
 #[tokio::test]
-async fn a_reply_without_a_thread_id_says_a_thread_may_exist() {
+async fn a_reply_without_a_thread_id_is_unconfirmed_not_a_failure() {
     let bin = tempfile::tempdir().unwrap();
     let projects = tempfile::tempdir().unwrap();
     checkout(&projects.path().join("web"), "git@github.com:acme-demo/web.git");
@@ -142,9 +148,12 @@ async fn a_reply_without_a_thread_id_says_a_thread_may_exist() {
         projects: projects.path().to_path_buf(),
     };
 
-    let error = start_thread(&paths, "acme-demo/web", "CI · build", "brief")
+    let handoff = start_thread(&paths, "acme-demo/web", "CI · build", "brief")
         .await
-        .unwrap_err();
+        .unwrap();
 
-    assert_eq!(error, T3Error::UnknownReply);
+    assert!(
+        matches!(&handoff, T3Handoff::Unconfirmed { message } if message.contains("Check T3 Code before you send this job again")),
+        "{handoff:?}"
+    );
 }

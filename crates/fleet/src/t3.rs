@@ -24,41 +24,28 @@ pub const PROJECTS_DIR_ENV: &str = "RUNNER_DASHBOARD_PROJECTS";
 /// How long `t3 thread start` may take. It returns once the thread exists.
 const START_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// A thread T3 Code started for a stuck job.
+/// What happened when Fleet handed a stuck job to T3 Code.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[ts(export)]
-#[serde(rename_all = "camelCase")]
-pub struct T3Thread {
-    pub thread_id: String,
-    /// The checkout whose T3 project got the thread.
-    pub project_dir: String,
+#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum T3Handoff {
+    /// T3 Code started the thread. `project_dir` is the checkout whose project got it.
+    Started { thread_id: String, project_dir: String },
+    /// T3 Code may have started a thread, so sending again could start a second one.
+    Unconfirmed { message: String },
 }
 
+/// T3 Code started no thread.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum T3Error {
     #[error("The T3 Code command line tool (t3) isn't installed. Copy the brief and start the thread yourself.")]
     NotInstalled,
     #[error(
-        "No checkout of {repo} was found in {root}, so Fleet can't tell which T3 project to use. Copy the brief and start the thread yourself."
+        "No GitHub checkout of {repo} was found in {root}, so Fleet can't tell which T3 project to use. Copy the brief and start the thread yourself."
     )]
     NoCheckout { repo: String, root: String },
     #[error("T3 Code couldn't start the thread. {0}")]
     Failed(String),
-    #[error("T3 Code didn't answer within {0} seconds. Check that T3 Code is running, then try again.")]
-    TimedOut(u64),
-    #[error(
-        "T3 Code may have started a thread, but its reply had no thread id. Check T3 Code before you send this job again."
-    )]
-    UnknownReply,
-}
-
-impl From<CliError> for T3Error {
-    fn from(e: CliError) -> Self {
-        match e {
-            CliError::Spawn(e) => Self::Failed(format!("Fleet couldn't run t3: {e}.")),
-            CliError::TimedOut(limit) => Self::TimedOut(limit.as_secs()),
-        }
-    }
 }
 
 /// Where the `t3` binary and the local checkouts are.
@@ -99,7 +86,7 @@ impl T3Paths {
 
 /// Starts a T3 Code thread in the project for `repo` (`owner/name`). The brief goes
 /// to `t3` on stdin and the title as one argument, never through a shell.
-pub async fn start_thread(paths: &T3Paths, repo: &str, title: &str, brief: &str) -> Result<T3Thread, T3Error> {
+pub async fn start_thread(paths: &T3Paths, repo: &str, title: &str, brief: &str) -> Result<T3Handoff, T3Error> {
     let dir = find_checkout(&paths.projects, repo)
         .await
         .ok_or_else(|| T3Error::NoCheckout {
@@ -112,7 +99,18 @@ pub async fn start_thread(paths: &T3Paths, repo: &str, title: &str, brief: &str)
         .arg(format!("Stuck job: {title}"))
         .arg(&dir)
         .arg("-");
-    let out = output_with_stdin(command, brief.as_bytes(), START_TIMEOUT).await?;
+    let out = match output_with_stdin(command, brief.as_bytes(), START_TIMEOUT).await {
+        Ok(out) => out,
+        Err(CliError::Spawn(e)) => return Err(T3Error::Failed(format!("Fleet couldn't run t3: {e}."))),
+        Err(CliError::TimedOut(limit)) => {
+            return Ok(T3Handoff::Unconfirmed {
+                message: format!(
+                    "T3 Code didn't answer within {} seconds, so it may have started a thread. Check T3 Code before you send this job again.",
+                    limit.as_secs()
+                ),
+            });
+        }
+    };
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         let stdout = String::from_utf8_lossy(&out.stdout);
@@ -127,15 +125,19 @@ pub async fn start_thread(paths: &T3Paths, repo: &str, title: &str, brief: &str)
     struct Launched {
         thread_id: String,
     }
-    let launched: Launched = serde_json::from_slice(&out.stdout).map_err(|_| T3Error::UnknownReply)?;
-    Ok(T3Thread {
-        thread_id: launched.thread_id,
-        project_dir: dir.display().to_string(),
+    Ok(match serde_json::from_slice::<Launched>(&out.stdout) {
+        Ok(launched) => T3Handoff::Started {
+            thread_id: launched.thread_id,
+            project_dir: dir.display().to_string(),
+        },
+        Err(_) => T3Handoff::Unconfirmed {
+            message: "T3 Code may have started a thread, but its reply had no thread id. Check T3 Code before you send this job again.".into(),
+        },
     })
 }
 
 /// The checkout of `repo` under `root`: `root/<name>` first, then `root/<group>/<name>`.
-/// A folder counts only when its `origin` remote names the same repository.
+/// A folder counts only when its `origin` remote is that repository on github.com.
 pub async fn find_checkout(root: &Path, repo: &str) -> Option<PathBuf> {
     let name = repo
         .rsplit('/')
@@ -149,14 +151,18 @@ pub async fn find_checkout(root: &Path, repo: &str) -> Option<PathBuf> {
         .collect();
     nested.sort();
     for dir in std::iter::once(root.join(name)).chain(nested) {
-        if dir.is_dir() && origin_repo(&dir).await.is_some_and(|r| r.eq_ignore_ascii_case(repo)) {
+        if dir.is_dir()
+            && origin_repo(&dir)
+                .await
+                .is_some_and(|(host, r)| host.eq_ignore_ascii_case("github.com") && r.eq_ignore_ascii_case(repo))
+        {
             return Some(dir);
         }
     }
     None
 }
 
-async fn origin_repo(dir: &Path) -> Option<String> {
+async fn origin_repo(dir: &Path) -> Option<(String, String)> {
     let mut command = Command::new("git");
     command.arg("-C").arg(dir).args(["remote", "get-url", "origin"]);
     let out = cli::output(command, CLI_TIMEOUT).await.ok()?;
@@ -166,13 +172,16 @@ async fn origin_repo(dir: &Path) -> Option<String> {
         .flatten()
 }
 
-/// `git@github.com:Owner/Name.git` or `https://github.com/Owner/Name` -> `Owner/Name`.
-fn repo_from_remote(url: &str) -> Option<String> {
-    let path = url.trim_end_matches('/').trim_end_matches(".git");
-    let mut parts = path.rsplit(['/', ':']);
+/// `git@github.com:Owner/Name.git` or `https://github.com/Owner/Name` -> (`github.com`, `Owner/Name`).
+fn repo_from_remote(url: &str) -> Option<(String, String)> {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let rest = rest.split_once('@').map_or(rest, |(_, rest)| rest);
+    let (host, path) = rest.split_once([':', '/'])?;
+    let path = path.trim_end_matches('/').trim_end_matches(".git");
+    let mut parts = path.rsplit('/');
     let name = parts.next().filter(|s| !s.is_empty())?;
     let owner = parts.next().filter(|s| !s.is_empty())?;
-    Some(format!("{owner}/{name}"))
+    Some((host.to_string(), format!("{owner}/{name}")))
 }
 
 /// Like [`cli::output`], with `input` written to the command's stdin.
@@ -216,19 +225,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn remote_urls_name_their_repository() {
+    fn remote_urls_name_their_host_and_repository() {
+        let parsed = |url| repo_from_remote(url).map(|(host, repo)| format!("{host} {repo}"));
         assert_eq!(
-            repo_from_remote("git@github.com:AcmeDemo/web.git").as_deref(),
-            Some("AcmeDemo/web")
+            parsed("git@github.com:AcmeDemo/web.git").as_deref(),
+            Some("github.com AcmeDemo/web")
         );
         assert_eq!(
-            repo_from_remote("https://github.com/acme-demo/web").as_deref(),
-            Some("acme-demo/web")
+            parsed("https://github.com/acme-demo/web").as_deref(),
+            Some("github.com acme-demo/web")
         );
         assert_eq!(
-            repo_from_remote("https://github.com/acme-demo/web.git/").as_deref(),
-            Some("acme-demo/web")
+            parsed("ssh://git@github.com/acme-demo/web.git/").as_deref(),
+            Some("github.com acme-demo/web")
         );
-        assert_eq!(repo_from_remote("web"), None);
+        assert_eq!(
+            parsed("https://gitlab.com/acme-demo/web").as_deref(),
+            Some("gitlab.com acme-demo/web")
+        );
+        assert_eq!(parsed("web"), None);
     }
 }

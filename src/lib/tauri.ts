@@ -13,7 +13,7 @@ import type { ReviewView } from "../bindings/ReviewView";
 import type { GhStatus } from "../bindings/GhStatus";
 import type { OrgAuth } from "../bindings/OrgAuth";
 import type { RepoScope } from "../bindings/RepoScope";
-import type { T3Thread } from "../bindings/T3Thread";
+import type { T3Handoff } from "../bindings/T3Handoff";
 import { previewFleet } from "./preview";
 
 const previewConfigEvents = new EventTarget();
@@ -65,7 +65,7 @@ export const commands = {
   testDesktopNotification: () => invoke<void>("test_desktop_notification"),
   openGithubUrl: (url: string) => (isTauri ? invoke<void>("open_github_url", { url }) : Promise.resolve(void window.open(url))),
   /** Starts a T3 Code thread for a stuck job. A local action on this Mac only. */
-  sendToT3: (repo: string, title: string, brief: string) => invoke<T3Thread>("send_to_t3", { repo, title, brief }),
+  sendToT3: (repo: string, title: string, brief: string) => invoke<T3Handoff>("send_to_t3", { repo, title, brief }),
 
   // Desired state (inventory/fleet.toml). Checks only read; changes run from a
   // review, and only if the host still matches it.

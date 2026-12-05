@@ -11,7 +11,7 @@ describe("Send to T3", () => {
   });
 
   it("shows the thread id once sent, with no button", () => {
-    const html = render({ kind: "sent", thread: { threadId: "thread-42", projectDir: "/p" } });
+    const html = render({ kind: "sent", threadId: "thread-42" });
     expect(html).toContain("Sent to T3.");
     expect(html).toContain("thread-42");
     expect(html).not.toContain("Send to T3</button>");
@@ -23,5 +23,13 @@ describe("Send to T3", () => {
     expect(html).toContain("No checkout of acme-demo/web was found in /p.");
     expect(html).toContain("Try again");
     expect(html).toContain("Copy brief");
+  });
+
+  it("offers no retry when T3 Code may have started a thread", () => {
+    const html = render({ kind: "unconfirmed", message: "T3 Code may have started a thread. Check T3 Code before you send this job again.", brief: "the brief" });
+    expect(html).toContain("Check T3 Code before you send this job again.");
+    expect(html).toContain("Copy brief");
+    expect(html).not.toContain("Try again");
+    expect(html).not.toContain("Send to T3</button>");
   });
 });
