@@ -56,6 +56,9 @@ export const commands = {
   setMachinePreferences: (id: string, displayName: string, description: string) =>
     updateConfig("set_machine_preferences", { id, displayName, description }),
   setDemoMode: (on: boolean) => updateConfig("set_demo_mode", { on }),
+  // Fleet's only GitHub write: adds or removes fleet-priority on a job's pull request.
+  setPullRequestPriority: (org: string, repo: string, number: number, prioritized: boolean) =>
+    invoke<void>("set_pull_request_priority", { org, repo, number, prioritized }),
   setMachineMaintenance: (id: string, paused: boolean) => invoke<void>("set_machine_maintenance", { id, paused }),
   clearIssue: (id: string, fingerprint: string) => invoke<void>("clear_issue", { id, fingerprint }),
   restoreIssue: (id: string) => invoke<void>("restore_issue", { id }),

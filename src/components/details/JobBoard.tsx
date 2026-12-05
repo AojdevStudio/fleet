@@ -14,6 +14,7 @@ import { calloutSurface, Card, Elapsed, EmptyLine, StatusDot } from "../ui";
 import { Icon } from "../icons";
 import { GitHubLink, RunnerCells } from "./shared";
 import { SendToT3 } from "./SendToT3";
+import { anyFromPullRequest, Priority, PRIORITY_NOTE } from "./Priority";
 
 /** The first screen: what runs now, what comes next, and what is stuck. */
 export function JobBoard({ view }: { view: FleetView }) {
@@ -21,6 +22,10 @@ export function JobBoard({ view }: { view: FleetView }) {
   const runners = activityCounts(allRunners(view));
   const limit = Math.round(view.queue.stuckAfterSecs / 60);
   const q = view.queue;
+  const prioritizable = anyFromPullRequest([
+    ...board.running.flatMap((r) => (r.currentJob ? [r.currentJob] : [])),
+    ...q.jobs.map((j) => j.job),
+  ]);
   return (
     <section className="@container mt-8" aria-label="Jobs">
       <div className="grid grid-cols-1 gap-3 @min-[860px]:grid-cols-3">
@@ -43,10 +48,11 @@ export function JobBoard({ view }: { view: FleetView }) {
           {board.stuck.map((q) => <QueuedRow key={`${q.org}:${q.job.id}`} q={q} view={view} />)}
         </Column>
       </div>
-      {(!q.complete || q.otherQueued > 0) && (
+      {(!q.complete || q.otherQueued > 0 || prioritizable) && (
         <div className="mt-2 space-y-1 px-0.5 text-[12px] text-ink-2">
           {!q.complete && <p className="text-warn">Job data is partial. Some organizations or repositories have no recent scan.</p>}
           {q.otherQueued > 0 && <p>{plural(q.otherQueued, "queued job")} {q.otherQueued === 1 ? "matches" : "match"} no self-hosted runner and {q.otherQueued === 1 ? "is" : "are"} not shown.</p>}
+          {prioritizable && <p>{PRIORITY_NOTE}</p>}
         </div>
       )}
       <MachineStrip machines={view.machines} />
@@ -102,17 +108,20 @@ function RunningRow({ r, view }: { r: RunnerView; view: FleetView }) {
   const since = busySince(r);
   const machine = findMachine(view, r.machineId)?.displayName;
   return (
-    <button type="button" onClick={() => select({ kind: "runner", key: r.key })}
-      className="flex w-full items-start gap-3 px-4 py-2.5 text-left hover:bg-hover">
-      <div className="min-w-0 flex-1">
-        <div className={`truncate font-medium ${job ? "" : "text-ink-2"}`} title={job ? jobTitle(job) : undefined}>
-          {job ? jobTitle(job) : "Job details unavailable"}
+    <div className="flex items-start gap-3 px-4 py-2.5 hover:bg-hover">
+      <button type="button" onClick={() => select({ kind: "runner", key: r.key })}
+        className="flex min-w-0 flex-1 items-start gap-3 text-left">
+        <div className="min-w-0 flex-1">
+          <div className={`truncate font-medium ${job ? "" : "text-ink-2"}`} title={job ? jobTitle(job) : undefined}>
+            {job ? jobTitle(job) : "Job details unavailable"}
+          </div>
+          {job && <JobPlace job={job} />}
+          <div className="truncate text-[12px] text-ink-3">{r.name}{machine && ` on ${machine}`}</div>
         </div>
-        {job && <JobPlace job={job} />}
-        <div className="truncate text-[12px] text-ink-3">{r.name}{machine && ` on ${machine}`}</div>
-      </div>
-      <span className="shrink-0 pt-px font-mono text-[12px] text-ink-2 tabular">{since ? <Elapsed since={since} /> : "—"}</span>
-    </button>
+        <span className="shrink-0 pt-px font-mono text-[12px] text-ink-2 tabular">{since ? <Elapsed since={since} /> : "—"}</span>
+      </button>
+      {job && <Priority view={view} org={r.org} job={job} />}
+    </div>
   );
 }
 
@@ -147,11 +156,14 @@ function QueuedRow({ q, view }: { q: QueuedJobView; view: FleetView }) {
         </div>
         {q.stuck && <div className="mt-2"><SendToT3 view={view} q={q} /></div>}
       </div>
-      {wait && (
-        <span className={`shrink-0 pt-px font-mono text-[12px] tabular ${q.stuck ? "text-warn" : "text-ink-2"}`} title="Time in the queue">
-          {wait}
-        </span>
-      )}
+      <div className="flex shrink-0 flex-col items-end gap-1.5">
+        {wait && (
+          <span className={`pt-px font-mono text-[12px] tabular ${q.stuck ? "text-warn" : "text-ink-2"}`} title="Time in the queue">
+            {wait}
+          </span>
+        )}
+        <Priority view={view} org={q.org} job={q.job} />
+      </div>
     </div>
   );
 }
