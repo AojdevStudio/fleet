@@ -208,6 +208,7 @@ pub fn dataset(now: DateTime<Utc>) -> (AppConfig, Observations) {
             ago(7 * 60),
         ),
     ];
+    let jobs: Vec<GhJob> = jobs.into_iter().map(on_pull_request).collect();
 
     let mut obs = Observations {
         tailscale: Polled::read(Timed::new(
@@ -407,6 +408,22 @@ fn job(
         started_at: started,
         html_url: Some(format!("https://github.com/{repo}/actions/runs/{}/job/{id}", id * 10)),
         head_branch: Some("main".into()),
+        pull_request: JobPullRequest::None,
+    }
+}
+
+/// Puts some demo jobs on an open pull request, two of them with the priority label.
+fn on_pull_request(job: GhJob) -> GhJob {
+    let (branch, number, prioritized) = match job.id {
+        9002 | 9010 => ("fix-checkout", 482, true),
+        9003 => ("snapshot-tests", 311, false),
+        9006 => ("bump-terraform", 77, false),
+        _ => return job,
+    };
+    GhJob {
+        head_branch: Some(branch.into()),
+        pull_request: JobPullRequest::Open { number, prioritized },
+        ..job
     }
 }
 

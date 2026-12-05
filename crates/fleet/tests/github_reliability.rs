@@ -13,7 +13,7 @@ use axum::{Json, Router};
 use chrono::Utc;
 use fleet::engine::{Engine, MemorySecrets, SecretStore};
 use fleet::github::{GithubClient, GithubError};
-use fleet::model::{AccountKind, AppConfig, OrgAuth, OrgConfig, RepoScope};
+use fleet::model::{AccountKind, AppConfig, JobPullRequest, OrgAuth, OrgConfig, RepoScope};
 use serde_json::{Value, json};
 
 mod common;
@@ -549,5 +549,88 @@ async fn inventory_listed_jobs_reach_the_queue_when_the_saved_scope_is_none() {
         engine.config().orgs[0].repo_scope,
         RepoScope::None,
         "the saved scope is kept"
+    );
+}
+
+#[tokio::test]
+async fn prioritizing_labels_the_pull_request_and_the_view_shows_it_after_the_rescan() {
+    let labeled = Arc::new(AtomicBool::new(false));
+    let writes = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (read, write, log) = (labeled.clone(), labeled.clone(), writes.clone());
+    let app = Router::new()
+        .route(
+            "/repos/{org}/{repo}/actions/runs",
+            get(|Query(q): Query<HashMap<String, String>>| async move {
+                let runs = if q["status"] == "queued" {
+                    json!([{"id": 1, "pull_requests": [{"number": 5}]}])
+                } else {
+                    json!([])
+                };
+                let total = runs.as_array().map_or(0, Vec::len);
+                Json(json!({"total_count": total, "workflow_runs": runs}))
+            }),
+        )
+        .route(
+            "/repos/{org}/{repo}/actions/runs/{run}/jobs",
+            get(|| async { Json(json!({"total_count": 1, "jobs": [job(10, 1, "queued")]})) }),
+        )
+        .route(
+            "/repos/{org}/{repo}/pulls",
+            get(move || {
+                let labels = if read.load(Ordering::SeqCst) {
+                    json!([{"name": "fleet-priority"}])
+                } else {
+                    json!([])
+                };
+                async move {
+                    Json(json!([{"number": 5, "head": {"ref": "feature", "repo": {"full_name": "acme/web"}}, "labels": labels}]))
+                }
+            }),
+        )
+        .route(
+            "/repos/{org}/{repo}/issues/{n}/labels",
+            axum::routing::post(move |Path((o, r, n)): Path<(String, String, u64)>| {
+                write.store(true, Ordering::SeqCst);
+                log.lock().unwrap().push(format!("{o}/{r}#{n}"));
+                async { Json(json!([{"name": "fleet-priority"}])) }
+            }),
+        );
+    let base = serve(app).await;
+    let dir = tempfile::tempdir().unwrap();
+    let secrets = Arc::new(MemorySecrets::default());
+    secrets.set("acme", "fake").unwrap();
+    let engine = configured_engine(dir.path(), base, secrets);
+    let link = |engine: &Engine| engine.view().queue.jobs[0].job.pull_request.clone();
+
+    engine.poll_github_jobs().await;
+    assert_eq!(
+        link(&engine),
+        JobPullRequest::Open {
+            number: 5,
+            prioritized: false
+        }
+    );
+
+    let err = engine
+        .set_pull_request_priority("acme", "someone/web", 5, true)
+        .await
+        .unwrap_err();
+    assert_eq!(err.to_string(), "someone/web isn't a repository of acme.");
+    assert!(
+        writes.lock().unwrap().is_empty(),
+        "a repository outside the account is never written"
+    );
+
+    engine
+        .set_pull_request_priority("acme", "acme/web", 5, true)
+        .await
+        .unwrap();
+    assert_eq!(*writes.lock().unwrap(), vec!["acme/web#5"]);
+    assert_eq!(
+        link(&engine),
+        JobPullRequest::Open {
+            number: 5,
+            prioritized: true
+        }
     );
 }

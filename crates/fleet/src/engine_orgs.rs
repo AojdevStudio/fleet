@@ -324,6 +324,37 @@ impl Engine {
         })
     }
 
+    /// Adds or removes the `fleet-priority` label on pull request `number` in `repo`
+    /// (`owner/name`, owned by the added account `org`), then scans jobs again so the view
+    /// shows the label. Fleet's only GitHub write. It runs only from the Prioritize toggle.
+    pub async fn set_pull_request_priority(
+        &self,
+        org: &str,
+        repo: &str,
+        number: u64,
+        prioritized: bool,
+    ) -> Result<(), EngineError> {
+        if self.config().demo_mode {
+            return Err(EngineError::Invalid(
+                "Demo data can't be prioritized. Turn off demo mode first.".into(),
+            ));
+        }
+        let config = self.find_org(org)?;
+        let (owner, name) = repo
+            .split_once('/')
+            .filter(|(owner, name)| {
+                owner.eq_ignore_ascii_case(&config.login) && !name.is_empty() && !name.contains('/')
+            })
+            .ok_or_else(|| EngineError::Invalid(format!("{repo} isn't a repository of {}.", config.login)))?;
+        let client = self
+            .github_client(&config)
+            .await
+            .map_err(|e| EngineError::Invalid(e.to_string()))?;
+        client.set_priority_label(owner, name, number, prioritized).await?;
+        self.poll_github_jobs().await;
+        Ok(())
+    }
+
     pub async fn remove_org(&self, login: &str) -> Result<(), EngineError> {
         let key = login.to_lowercase();
         self.update_config(|c| c.orgs.retain(|o| o.login.to_lowercase() != key))?;
