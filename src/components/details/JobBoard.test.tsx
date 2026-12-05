@@ -5,6 +5,7 @@ import type { QueuedJobView } from "../../bindings/QueuedJobView";
 import { allRunners } from "../../lib/nav";
 import { previewFleet } from "../../lib/preview";
 import { JobBoard } from "./JobBoard";
+import { jobBoard } from "../../lib/board";
 
 function board(view: ReturnType<typeof previewFleet>): string {
   return renderToStaticMarkup(<QueryClientProvider client={new QueryClient()}><JobBoard view={view} /></QueryClientProvider>);
@@ -72,5 +73,11 @@ describe("job board", () => {
     expect(runningSection).toContain(keptBusyName!);
     expect(html).toContain(`1 of ${view.summary.runners} runners working · 0 idle · ${unknownCount} unknown`);
     expect(html).not.toContain("No runner is working right now.");
+  });
+
+  it("offers Send to T3 on each stuck job only", () => {
+    const view = previewFleet();
+    const html = board(view);
+    expect(html.split(">Send to T3</button>").length - 1).toBe(jobBoard(view).stuck.length);
   });
 });

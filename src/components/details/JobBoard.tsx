@@ -13,6 +13,7 @@ import { useUi } from "../../store";
 import { calloutSurface, Card, Elapsed, EmptyLine, StatusDot } from "../ui";
 import { Icon } from "../icons";
 import { GitHubLink, RunnerCells } from "./shared";
+import { SendToT3 } from "./SendToT3";
 
 /** The first screen: what runs now, what comes next, and what is stuck. */
 export function JobBoard({ view }: { view: FleetView }) {
@@ -34,12 +35,12 @@ export function JobBoard({ view }: { view: FleetView }) {
         </Column>
         <Column title="Up next" tone="ok" count={board.upNext.length} note="Oldest first"
           empty={q.asOf ? "Nothing is waiting for a runner." : "Waiting for job data from GitHub."}>
-          {board.upNext.map((q) => <QueuedRow key={`${q.org}:${q.job.id}`} q={q} />)}
+          {board.upNext.map((q) => <QueuedRow key={`${q.org}:${q.job.id}`} q={q} view={view} />)}
         </Column>
         <Column title="Stuck" tone="warn" count={board.stuck.length}
           note={`No match online, or over ${limit} min with one idle`}
           empty="Nothing is stuck.">
-          {board.stuck.map((q) => <QueuedRow key={`${q.org}:${q.job.id}`} q={q} />)}
+          {board.stuck.map((q) => <QueuedRow key={`${q.org}:${q.job.id}`} q={q} view={view} />)}
         </Column>
       </div>
       {(!q.complete || q.otherQueued > 0) && (
@@ -124,7 +125,7 @@ function takers(q: QueuedJobView): { tone: Tone; text: string } {
     : { tone: "busy", text: `${plural(q.compatibleOnline, "runner")} ${q.compatibleOnline === 1 ? "matches" : "match"}, all working` };
 }
 
-function QueuedRow({ q }: { q: QueuedJobView }) {
+function QueuedRow({ q, view }: { q: QueuedJobView; view: FleetView }) {
   const now = useNow();
   const who = takers(q);
   const wait = q.createdAt ? shortDuration(Math.round((now - Date.parse(q.createdAt)) / 1000)) : null;
@@ -144,6 +145,7 @@ function QueuedRow({ q }: { q: QueuedJobView }) {
           <span className="flex h-[1lh] items-center"><StatusDot tone={who.tone} size={6} /></span>
           <span className="min-w-0">{who.text}</span>
         </div>
+        {q.stuck && <div className="mt-2"><SendToT3 view={view} q={q} /></div>}
       </div>
       {wait && (
         <span className={`shrink-0 pt-px font-mono text-[12px] tabular ${q.stuck ? "text-warn" : "text-ink-2"}`} title="Time in the queue">

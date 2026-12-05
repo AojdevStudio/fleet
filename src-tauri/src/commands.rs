@@ -16,6 +16,8 @@ use crate::poller::{Poller, emit_view};
 pub enum AppError {
     #[error(transparent)]
     Engine(#[from] EngineError),
+    #[error(transparent)]
+    T3(#[from] fleet::t3::T3Error),
     #[error("{0}")]
     Invalid(String),
 }
@@ -132,6 +134,13 @@ pub fn open_github_url(url: String) -> Result<()> {
         return Err(AppError::Invalid("Only github.com links can be opened".into()));
     }
     tauri_plugin_opener::open_url(url, None::<&str>).map_err(|e| AppError::Invalid(e.to_string()))
+}
+
+/// Starts a T3 Code thread with a stuck job's brief. A local action on this Mac only.
+#[tauri::command]
+pub async fn send_to_t3(repo: String, title: String, brief: String) -> Result<fleet::t3::T3Handoff> {
+    let paths = fleet::t3::T3Paths::find()?;
+    Ok(fleet::t3::start_thread(&paths, &repo, &title, &brief).await?)
 }
 
 #[tauri::command]
