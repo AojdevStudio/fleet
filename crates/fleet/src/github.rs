@@ -285,6 +285,24 @@ impl GithubClient {
         result.map_err(|e| hint_label_permission(e, owner, repo))
     }
 
+    /// Whether pull request `number` is open now and comes from `owner/repo` itself, read from GitHub.
+    pub async fn is_open_pull_from_repo(&self, owner: &str, repo: &str, number: u64) -> Result<bool, GithubError> {
+        #[derive(Deserialize)]
+        struct Pull {
+            state: String,
+            head: RawPullHead,
+        }
+        let page = self.get(&format!("/repos/{owner}/{repo}/pulls/{number}")).await?;
+        let pull: Pull = decode(page.body)?;
+        let full = format!("{owner}/{repo}");
+        Ok(pull.state == "open"
+            && pull
+                .head
+                .repo
+                .as_ref()
+                .is_some_and(|r| r.full_name.eq_ignore_ascii_case(&full)))
+    }
+
     async fn create_priority_label(&self, owner: &str, repo: &str) -> Result<(), GithubError> {
         let created = self
             .write(
@@ -632,11 +650,8 @@ impl GithubClient {
                         .await
                         .map_err(|e| pull_read_reason(e, org, &repo));
                     for job in &mut jobs {
-                        let linked = runs
-                            .iter()
-                            .find(|r| r.id == job.run_id)
-                            .map_or(&[][..], |r| r.pull_requests.as_slice());
-                        job.pull_request = job_pull_request(job, linked, &pulls);
+                        let run = runs.iter().find(|r| r.id == job.run_id);
+                        job.pull_request = job_pull_request(job, run, &pulls);
                     }
                 }
                 Ok(Collection { items: jobs, truncated })
@@ -721,9 +736,9 @@ fn pull_read_reason(e: GithubError, owner: &str, repo: &str) -> String {
 }
 
 /// The one open pull request from the job's own repository that a job's run belongs to: one GitHub
-/// linked to the run, or, when GitHub linked none, the one whose branch the run ran on.
-/// runner-up's `label:` rule ignores pull requests from forks, so they never match.
-fn job_pull_request(job: &GhJob, linked: &[RawRunPull], pulls: &Result<Vec<RawPull>, String>) -> JobPullRequest {
+/// linked to the run, or, when GitHub linked none, the one whose branch the run ran on in the job's
+/// own repository. runner-up's `label:` rule ignores forks, so a fork's pull request or run never matches.
+fn job_pull_request(job: &GhJob, run: Option<&RawRun>, pulls: &Result<Vec<RawPull>, String>) -> JobPullRequest {
     let pulls = match pulls {
         Ok(pulls) => pulls,
         Err(reason) => return JobPullRequest::Unknown { reason: reason.clone() },
@@ -734,11 +749,15 @@ fn job_pull_request(job: &GhJob, linked: &[RawRunPull], pulls: &Result<Vec<RawPu
             .as_ref()
             .is_some_and(|r| r.full_name.eq_ignore_ascii_case(&job.repo))
     };
+    let Some(run) = run else {
+        return JobPullRequest::None;
+    };
+    let linked = run.linked();
     let mut matches: Vec<&RawPull> = if linked.is_empty() {
         pulls
             .iter()
             .filter(same_repo)
-            .filter(|p| job.head_branch.as_deref() == Some(p.head.ref_name.as_str()))
+            .filter(|p| run.ran_in(&job.repo) && job.head_branch.as_deref() == Some(p.head.ref_name.as_str()))
             .collect()
     } else {
         pulls
@@ -802,9 +821,23 @@ impl RawRunner {
 #[derive(Deserialize)]
 struct RawRun {
     id: u64,
-    /// Pull requests in this repository whose head GitHub matched to the run.
+    /// Pull requests in this repository whose head GitHub matched to the run. GitHub may send null.
     #[serde(default)]
-    pull_requests: Vec<RawRunPull>,
+    pull_requests: Option<Vec<RawRunPull>>,
+    /// The repository the run's commit came from. A fork's run names the fork.
+    head_repository: Option<RawPullRepo>,
+}
+
+impl RawRun {
+    fn linked(&self) -> &[RawRunPull] {
+        self.pull_requests.as_deref().unwrap_or_default()
+    }
+
+    fn ran_in(&self, repo: &str) -> bool {
+        self.head_repository
+            .as_ref()
+            .is_some_and(|r| r.full_name.eq_ignore_ascii_case(repo))
+    }
 }
 
 #[derive(Deserialize)]
@@ -1168,7 +1201,13 @@ mod tests {
                 "/repos/{owner}/{repo}/actions/runs",
                 get(|Query(q): Query<HashMap<String, String>>| async move {
                     let runs = if q["status"] == "queued" {
-                        json!([{"id": 1, "pull_requests": [{"number": 5}]}, {"id": 2, "pull_requests": []}, {"id": 3}, {"id": 4, "pull_requests": [{"number": 9}]}])
+                        json!([
+                            {"id": 1, "pull_requests": [{"number": 5}], "head_repository": {"full_name": "acme/web"}},
+                            {"id": 2, "pull_requests": [], "head_repository": {"full_name": "acme/web"}},
+                            {"id": 3, "pull_requests": null, "head_repository": {"full_name": "someone/web"}},
+                            {"id": 4, "pull_requests": [{"number": 9}], "head_repository": {"full_name": "acme/web"}},
+                            {"id": 5, "pull_requests": [], "head_repository": {"full_name": "someone/web"}}
+                        ])
                     } else {
                         json!([])
                     };
@@ -1181,7 +1220,7 @@ mod tests {
                 get(|Path((_o, _r, run)): Path<(String, String, u64)>| async move {
                     let branch = match run {
                         1 => "feature",
-                        2 | 4 => "branch-only",
+                        2 | 4 | 5 => "branch-only",
                         _ => "forked",
                     };
                     Json(
@@ -1231,8 +1270,9 @@ mod tests {
                 ),
                 (30, JobPullRequest::None),
                 (40, JobPullRequest::None),
+                (50, JobPullRequest::None),
             ],
-            "a fork's branch of the same name, or a run linked to a closed pull request, matches no open one"
+            "a fork's run or pull request, or a run linked to a closed pull request, matches no open one"
         );
     }
 
@@ -1252,7 +1292,7 @@ mod tests {
             repos: vec!["web".into()],
         };
         let scan = GithubClient::new(&base, "t").scan_jobs("acme", &scope).await.unwrap();
-        assert_eq!(scan.jobs.len(), 4);
+        assert_eq!(scan.jobs.len(), 5);
         assert!(!scan.truncated);
         for job in &scan.jobs {
             let JobPullRequest::Unknown { reason } = &job.pull_request else {

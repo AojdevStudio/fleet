@@ -555,6 +555,8 @@ async fn inventory_listed_jobs_reach_the_queue_when_the_saved_scope_is_none() {
 #[tokio::test]
 async fn prioritizing_labels_the_pull_request_and_the_view_shows_it_after_the_rescan() {
     let labeled = Arc::new(AtomicBool::new(false));
+    let closed = Arc::new(AtomicBool::new(false));
+    let state = closed.clone();
     let writes = Arc::new(Mutex::new(Vec::<String>::new()));
     let (read, write, log) = (labeled.clone(), labeled.clone(), writes.clone());
     let app = Router::new()
@@ -585,6 +587,13 @@ async fn prioritizing_labels_the_pull_request_and_the_view_shows_it_after_the_re
                 async move {
                     Json(json!([{"number": 5, "head": {"ref": "feature", "repo": {"full_name": "acme/web"}}, "labels": labels}]))
                 }
+            }),
+        )
+        .route(
+            "/repos/{org}/{repo}/pulls/{n}",
+            get(move || {
+                let state = if state.load(Ordering::SeqCst) { "closed" } else { "open" };
+                async move { Json(json!({"number": 5, "state": state, "head": {"ref": "feature", "repo": {"full_name": "acme/web"}}})) }
             }),
         )
         .route(
@@ -634,6 +643,20 @@ async fn prioritizing_labels_the_pull_request_and_the_view_shows_it_after_the_re
         "a repository outside the account is never written"
     );
 
+    closed.store(true, Ordering::SeqCst);
+    let closed_now = engine
+        .set_pull_request_priority("acme", "acme/web", 5, true)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        closed_now.to_string(),
+        "Pull request #5 in acme/web isn't open now. Fleet didn't add the label."
+    );
+    assert!(
+        writes.lock().unwrap().is_empty(),
+        "a pull request closed since the scan is never labeled"
+    );
+    closed.store(false, Ordering::SeqCst);
     engine
         .set_pull_request_priority("acme", "acme/web", 5, true)
         .await

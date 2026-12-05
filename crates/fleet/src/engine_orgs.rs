@@ -370,6 +370,12 @@ impl Engine {
             .github_client(&config)
             .await
             .map_err(|e| EngineError::Invalid(e.to_string()))?;
+        // The scan can be up to a poll old, so the pull request is read again before a label goes on.
+        if prioritized && !client.is_open_pull_from_repo(owner, name, number).await? {
+            return Err(EngineError::Invalid(format!(
+                "Pull request #{number} in {repo} isn't open now. Fleet didn't add the label."
+            )));
+        }
         client.set_priority_label(owner, name, number, prioritized).await?;
         self.poll_github_jobs().await;
         Ok(())
