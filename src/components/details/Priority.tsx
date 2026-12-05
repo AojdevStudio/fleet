@@ -7,7 +7,7 @@ import { Icon } from "../icons";
 
 /** Where priority applies. Shown beside lists with a Prioritize toggle. */
 export const PRIORITY_NOTE =
-  "Prioritize adds the fleet-priority label to a job's pull request, and runner-up then starts that pull request's jobs first in the shared pools. Per-repository runners serve one repository, and GitHub picks their order.";
+  "Prioritize adds the fleet-priority label to a job's pull request. On the shared runner-up pools, its jobs then go ahead of other repositories' jobs. It takes up to a minute to count. Among one repository's jobs, and on per-repository runners, GitHub still picks the order.";
 
 /** Whether any job in the list can show a Prioritize toggle. */
 export function anyFromPullRequest(jobs: JobView[]): boolean {
@@ -35,7 +35,7 @@ export function Priority({ view, org, job }: { view: FleetView; org: string | nu
     ? `Pull request #${pr.number}${pr.prioritized ? " has the fleet-priority label" : ""}. Prioritize works in the desktop app with live data.`
     : pr.prioritized
       ? `Pull request #${pr.number} has the fleet-priority label. Click to remove it.`
-      : `Add the fleet-priority label to pull request #${pr.number}. runner-up starts its jobs first in the shared pools.`;
+      : `Add the fleet-priority label to pull request #${pr.number}. Its jobs go ahead of other repositories' jobs on the shared pools. It takes up to a minute to count.`;
   const look = pr.prioritized
     ? "border-accent/40 bg-accent/10 text-accent"
     : "border-line bg-card text-ink-2 hover:bg-hover hover:text-ink";

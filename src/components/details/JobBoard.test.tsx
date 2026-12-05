@@ -94,8 +94,8 @@ describe("job board", () => {
     expect(html.match(/aria-pressed="true"[^>]*>.*?Prioritized</g)).toHaveLength(1);
     expect(html.match(/aria-pressed="false"[^>]*>.*?Prioritize</g)).toHaveLength(1);
     expect(html).toContain("Priority unknown");
-    expect(html).toContain("runner-up then starts that pull request&#x27;s jobs first in the shared pools");
-    expect(html).toContain("Per-repository runners serve one repository, and GitHub picks their order.");
+    expect(html).toContain("On the shared runner-up pools, its jobs then go ahead of other repositories&#x27; jobs. It takes up to a minute to count.");
+    expect(html).toContain("Among one repository&#x27;s jobs, and on per-repository runners, GitHub still picks the order.");
     expect(html.match(/aria-pressed/g), "the preview can't write, so no toggle is enabled").toHaveLength(2);
     expect(html.match(/aria-pressed="(true|false)" title="[^"]*" disabled=""/g)).toHaveLength(2);
   });
