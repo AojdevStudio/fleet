@@ -412,12 +412,12 @@ fn job(
     }
 }
 
-/// Puts some demo jobs on an open pull request, two of them with the priority label.
+/// Puts some demo jobs on an open pull request, three of them with the priority label.
 fn on_pull_request(job: GhJob) -> GhJob {
     let (branch, number, prioritized) = match job.id {
         9002 | 9010 => ("fix-checkout", 482, true),
         9003 => ("snapshot-tests", 311, false),
-        9006 => ("bump-terraform", 77, false),
+        9006 => ("bump-terraform", 77, true),
         _ => return job,
     };
     GhJob {

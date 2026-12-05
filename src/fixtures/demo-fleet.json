@@ -2226,7 +2226,7 @@
           "pullRequest": {
             "kind": "open",
             "number": 77,
-            "prioritized": false
+            "prioritized": true
           }
         },
         "createdAt": "2026-10-03T11:53:20Z",
