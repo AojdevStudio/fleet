@@ -89,7 +89,9 @@ case "${1:-}" in
     # screen that nobody answers. voxl's web client is driven in a private agent-browser session
     # sized to the screen, so page pixels are screen pixels.
     x="${2:-}"; y="${3:-}"
-    case "$x$y" in ''|*[!0-9]*) die "usage: desktop.sh click <x> <y> (whole screen pixels)";; esac
+    for n in "$x" "$y"; do
+      case "$n" in ''|*[!0-9]*) die "usage: desktop.sh click <x> <y> (whole screen pixels)";; esac
+    done
     command -v agent-browser >/dev/null || die "agent-browser is missing (agent-browser install)."
     case "$(agent-browser --session "$SESSION" get url 2>/dev/null)" in
       "$VOXL_URL"/*) ;;
