@@ -94,7 +94,7 @@ export function MachineMonitoring({ machine, view }: { machine: MachineView; vie
 }
 
 /** Freeze a contiguous history snapshot while paging; new events get a separate refresh action. */
-export function EventTimeline({ latest, view, machineKey = null }: { latest: FleetMachineEvent[]; view: FleetView; machineKey?: string | null }) {
+export function EventTimeline({ latest, view, machineKey = null, fold }: { latest: FleetMachineEvent[]; view: FleetView; machineKey?: string | null; fold?: "open" | "closed" }) {
   const now = useNow();
   const select = useUi((s) => s.select);
   const [snapshot, setSnapshot] = useState<FleetMachineEvent[] | null>(null);
@@ -117,7 +117,10 @@ export function EventTimeline({ latest, view, machineKey = null }: { latest: Fle
     else if (events.length) more.mutate(events[events.length - 1].id);
   }
   const newEvents = snapshot && latest[0]?.id && latest[0].id !== snapshot[0]?.id;
-  return <Section title="Event history" action={newEvents && <Button small variant="ghost" disabled={more.isPending} onClick={() => {
+  const last = events[0];
+  return <Section title="Event history" icon={<Icon name="history" />} fold={fold}
+    summary={last ? `Latest: ${eventStyle[last.kind].label}${machineKey ? "" : ` on ${last.machineName}`}, ${timeAgo(last.at, now)}` : "No events yet"}
+    action={newEvents && <Button small variant="ghost" disabled={more.isPending} onClick={() => {
     setSnapshot(null); setShown(8); setEnded(false); more.reset();
   }}>Show latest events</Button>}>
     <p className="mb-3 text-[12px] text-ink-2">Observations while the app is running. Saved on this Mac for 30 days, up to 5,000 events.</p>

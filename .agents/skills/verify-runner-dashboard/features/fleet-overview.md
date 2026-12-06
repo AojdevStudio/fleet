@@ -1,8 +1,10 @@
 # Fleet overview
 
-The fleet overview is the home page. It shows the fleet's size, a job board of running, waiting
-and stuck jobs, the findings that need attention, active alerts, a table of machines, and the
-central runner pools.
+The fleet overview is the home page. It runs in the order an operator works: first what to fix
+(findings under `Needs attention`, active alerts), then what to watch (the job board of running,
+waiting and stuck jobs), then what to check (the `Machines` table). Reference sections come last
+and start folded: `Central pools`, `Not linked to a machine`, `Event history` and `Runner checks`.
+A folded section shows a one-line summary beside its heading, and choosing the heading opens it.
 
 ## Sub-features
 
@@ -11,6 +13,7 @@ central runner pools.
 - `overview-jobs` shows the job board columns `Running now`, `Up next` and `Stuck`.
 - `overview-attention` lists findings under `Needs attention`, each with a `Clear` button.
 - `overview-machines` lists every machine in the `Machines` table, and a row opens its machine.
+- `overview-fold` opens a folded reference section from its heading and remembers it.
 
 ## How to get to it (user POV)
 
@@ -49,6 +52,10 @@ Preconditions:
   `dev-laptop`, `mac-mini-02`, `mac-mini-03`, `studio`, `win-builder`. Choose the `studio` row.
   Run `$V browser scrollintoview 'main table button[title^="studio"]'` and
   `$V browser click 'main table button[title^="studio"]'`. The breadcrumb reads `Fleet` › `studio`.
+- **Folded sections.** Run `$V browser find text "Central pools" click` on the overview (not the
+  sidebar row: scope it with `$V browser click 'main button[aria-expanded="false"]:has(h2)'` if
+  `find text` picks the sidebar). The pool table and its place rows show, and the button has
+  `aria-expanded="true"`.
 - **Proof.** Go back to the overview, then capture it. Run
   `$V browser click '[data-nav="overview"]'` and `$V capture fleet-overview overview`. The tree
   and text show the heading, the counts and the three job board columns.

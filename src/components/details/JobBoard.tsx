@@ -1,18 +1,17 @@
 import type { ReactNode } from "react";
 import type { FleetView } from "../../bindings/FleetView";
 import type { JobView } from "../../bindings/JobView";
-import type { MachineView } from "../../bindings/MachineView";
 import type { QueuedJobView } from "../../bindings/QueuedJobView";
 import type { RunnerView } from "../../bindings/RunnerView";
 import { useNow } from "../../hooks";
 import { jobBoard } from "../../lib/board";
 import { plural, shortDuration } from "../../lib/format";
 import { allRunners, findMachine } from "../../lib/nav";
-import { activityCounts, busySince, machineDot, machineSummary, machineTooltip, type Tone } from "../../lib/status";
+import { activityCounts, busySince, type Tone } from "../../lib/status";
 import { useUi } from "../../store";
 import { calloutSurface, Card, Elapsed, EmptyLine, StatusDot } from "../ui";
 import { Icon } from "../icons";
-import { GitHubLink, RunnerCells } from "./shared";
+import { GitHubLink } from "./shared";
 import { SendToT3 } from "./SendToT3";
 import { anyFromPullRequest, Priority, PRIORITY_NOTE } from "./Priority";
 
@@ -48,14 +47,19 @@ export function JobBoard({ view }: { view: FleetView }) {
           {board.stuck.map((q) => <QueuedRow key={`${q.org}:${q.job.id}`} q={q} view={view} />)}
         </Column>
       </div>
-      {(!q.complete || q.otherQueued > 0 || prioritizable) && (
-        <div className="mt-2 space-y-1 px-0.5 text-[12px] text-ink-2">
-          {!q.complete && <p className="text-warn">Job data is partial. Some organizations or repositories have no recent scan.</p>}
-          {q.otherQueued > 0 && <p>{plural(q.otherQueued, "queued job")} {q.otherQueued === 1 ? "matches" : "match"} no self-hosted runner and {q.otherQueued === 1 ? "is" : "are"} not shown.</p>}
-          {prioritizable && <p>{PRIORITY_NOTE}</p>}
-        </div>
+      {!q.complete && <p className="mt-2 px-0.5 text-[12px] text-warn">Job data is partial. Some organizations or repositories have no recent scan.</p>}
+      {(q.otherQueued > 0 || prioritizable) && (
+        <details className="group mt-2 px-0.5 text-[12px] text-ink-2">
+          <summary className="flex w-fit cursor-pointer list-none items-center gap-1.5 hover:text-ink">
+            <span className="transition-transform group-open:rotate-90"><Icon name="chevron" size={11} /></span>
+            About these jobs
+          </summary>
+          <div className="mt-1.5 space-y-1 pl-[17px]">
+            {q.otherQueued > 0 && <p>{plural(q.otherQueued, "queued job")} {q.otherQueued === 1 ? "matches" : "match"} no self-hosted runner and {q.otherQueued === 1 ? "is" : "are"} not shown.</p>}
+            {prioritizable && <p>{PRIORITY_NOTE}</p>}
+          </div>
+        </details>
       )}
-      <MachineStrip machines={view.machines} />
     </section>
   );
 }
@@ -165,27 +169,5 @@ function QueuedRow({ q, view }: { q: QueuedJobView; view: FleetView }) {
         <Priority view={view} org={q.org} job={q.job} />
       </div>
     </div>
-  );
-}
-
-/** One compact row: each machine's state and its runners. */
-function MachineStrip({ machines }: { machines: MachineView[] }) {
-  const select = useUi((s) => s.select);
-  if (!machines.length) return null;
-  return (
-    <Card className="mt-3 flex flex-wrap items-center gap-x-1 gap-y-0.5 px-1.5 py-1">
-      {machines.map((m) => {
-        const dot = machineDot(m);
-        return (
-          <button key={m.id} type="button" title={machineTooltip(m)} onClick={() => select({ kind: "machine", id: m.id })}
-            className="flex min-h-[32px] items-center gap-2 rounded-md px-2.5 text-left hover:bg-hover">
-            <StatusDot tone={dot.tone} hollow={dot.hollow} />
-            <span className="text-[12.5px] font-medium whitespace-nowrap">{m.displayName}</span>
-            {m.runners.length > 0 && <RunnerCells runners={m.runners} />}
-            <span className="font-mono text-[11px] whitespace-nowrap text-ink-2">{machineSummary(m)}</span>
-          </button>
-        );
-      })}
-    </Card>
   );
 }

@@ -2,13 +2,17 @@ import type { FleetView } from "../../bindings/FleetView";
 import type { RunnerUpPoolsView } from "../../bindings/RunnerUpPoolsView";
 import { plural } from "../../lib/format";
 import { Card, Section, TimeAgo } from "../ui";
+import { Icon } from "../icons";
 import { List, RunnerLine } from "./shared";
 
 /** runner-up central pools: ephemeral places per pool, read from the coordinator, and the runners in each place. */
-export function Pools({ pools, view }: { pools: RunnerUpPoolsView; view: FleetView }) {
+export function Pools({ pools, view, fold }: { pools: RunnerUpPoolsView; view: FleetView; fold?: "open" | "closed" }) {
   const running = pools.tartVms?.filter((vm) => vm.running).length;
+  const busy = pools.pools.reduce((n, p) => n + p.busy, 0);
+  const free = pools.pools.reduce((n, p) => n + p.free, 0);
   return (
-    <Section title="Central pools" count={pools.pools.length}>
+    <Section title="Central pools" count={pools.pools.length} icon={<Icon name="layers" />} fold={fold}
+      summary={pools.error ? "Couldn't be read" : `${busy} busy · ${free} free`}>
       <Card className="overflow-x-auto">
         <table className="w-full min-w-[620px] text-[13px]">
           <thead className="border-b border-line bg-sunken/40 text-left text-[12px] text-ink-2">

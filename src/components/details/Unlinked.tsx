@@ -6,11 +6,12 @@ import { Icon } from "../icons";
 import { List, RunnerLine } from "./shared";
 
 /** Runners GitHub lists that aren't on any machine, grouped by name. */
-export function Unlinked({ view }: { view: FleetView }) {
+export function Unlinked({ view, fold }: { view: FleetView; fold?: "open" | "closed" }) {
   const [open, setOpen] = useState<string | null>(null);
   const groups = groupByStem(view.unmatchedRunners);
   return (
-    <Section title="Not linked to a machine" count={view.unmatchedRunners.length}>
+    <Section title="Not linked to a machine" count={view.unmatchedRunners.length} icon={<Icon name="unlink" />} fold={fold}
+      summary="GitHub lists these, but no machine or pool place has them">
       <p className="mb-2 px-0.5 text-[12px] text-ink-2">
         GitHub lists these runners, but none is on a known machine or pool place: typically machines not in the inventory, or
         pool runners whose place the coordinator didn't report.

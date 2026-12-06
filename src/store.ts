@@ -6,21 +6,33 @@ interface UiStore {
   selection: Selection;
   query: string;
   setQuery: (query: string) => void;
-  collapsed: Set<string>;
+  /** Machines whose runners show in the sidebar. Machines start folded. */
+  expanded: Set<string>;
   /** Collapsible sidebar groups. */
   open: OpenGroups;
   select: (s: Selection) => void;
-  toggleCollapsed: (machineId: string, collapse?: boolean) => void;
+  toggleExpanded: (machineId: string, expand?: boolean) => void;
   setOpen: (group: keyof OpenGroups, open: boolean) => void;
 }
 
-const COLLAPSED_KEY = "rd.collapsed";
+const EXPANDED_KEY = "rd.expanded";
+const OPEN_KEY = "rd.groups";
+const DEFAULT_OPEN: OpenGroups = { rollout: false, machines: true, unlinked: false, pools: false };
 
-function loadCollapsed(): Set<string> {
+function load<T>(key: string, fallback: T, parse: (raw: unknown) => T): T {
   try {
-    return new Set(JSON.parse(localStorage.getItem(COLLAPSED_KEY) ?? "[]"));
+    const raw = localStorage.getItem(key);
+    return raw === null ? fallback : parse(JSON.parse(raw));
   } catch {
-    return new Set();
+    return fallback;
+  }
+}
+
+function save(key: string, value: unknown) {
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    // Non-essential: the sidebar opens at its defaults next time.
   }
 }
 
@@ -28,20 +40,24 @@ export const useUi = create<UiStore>((set, get) => ({
   selection: { kind: "overview" },
   query: "",
   setQuery: (query) => set({ query }),
-  collapsed: loadCollapsed(),
-  open: { unlinked: false, pools: false },
+  expanded: load(EXPANDED_KEY, new Set<string>(), (raw) => new Set(Array.isArray(raw) ? raw.map(String) : [])),
+  open: load(OPEN_KEY, DEFAULT_OPEN, (raw) => ({ ...DEFAULT_OPEN, ...(raw as Partial<OpenGroups>) })),
   select: (selection) => set({ selection }),
-  toggleCollapsed: (id, collapse) => {
-    const next = new Set(get().collapsed);
-    const shouldCollapse = collapse ?? !next.has(id);
-    if (shouldCollapse) next.add(id);
+  toggleExpanded: (id, expand) => {
+    const next = new Set(get().expanded);
+    if (expand ?? !next.has(id)) next.add(id);
     else next.delete(id);
-    try {
-      localStorage.setItem(COLLAPSED_KEY, JSON.stringify([...next]));
-    } catch {
-      // Non-essential.
-    }
-    set({ collapsed: next });
+    save(EXPANDED_KEY, [...next]);
+    set({ expanded: next });
   },
-  setOpen: (group, open) => set((s) => ({ open: { ...s.open, [group]: open } })),
+  setOpen: (group, open) => {
+    const next = { ...get().open, [group]: open };
+    save(OPEN_KEY, next);
+    set({ open: next });
+  },
 }));
+
+/** Machine ids whose runners are hidden, for keyboard navigation. */
+export function collapsedMachines(machineIds: string[], expanded: ReadonlySet<string>): Set<string> {
+  return new Set(machineIds.filter((id) => !expanded.has(id)));
+}

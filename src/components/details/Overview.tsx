@@ -3,6 +3,7 @@ import { useNow } from "../../hooks";
 import { plural, timeAgo } from "../../lib/format";
 import { isLive } from "../../lib/tauri";
 import { Section } from "../ui";
+import { Icon } from "../icons";
 import { activeAlerts } from "../../lib/monitoring";
 import { Attention, ClearedList } from "./Attention";
 import { OperationCard, operationIssue } from "./changes";
@@ -32,18 +33,22 @@ export function Overview({ view }: { view: FleetView }) {
         subtitle={`${plural(machines.length, "machine")} · ${plural(s.runners, "runner")}${orgs ? ` · ${orgs}` : ""}`}
       />
       <PlanLine view={view} />
+
+      {/* 1. Fix: what blocks the fleet right now. Each part is absent while it has nothing to say. */}
       <InventoryProblem view={view} />
       {view.plan.operation && <OperationCard op={view.plan.operation} issue={operationIssue(view)} />}
-      <JobBoard view={view} />
-
       <Attention issues={view.issues.filter((i) => i.id !== "inventory")} />
-      <ClearedList issues={view.issues} />
       <MonitoringError view={view} />
-      {alerts.length > 0 && <Section title="Active alerts" count={alerts.length}>
+      {alerts.length > 0 && <Section title="Active alerts" count={alerts.length} icon={<span className="text-warn"><Icon name="pulse" /></span>}>
         <ActiveAlerts alerts={alerts} view={view} showMachine />
       </Section>}
+      <ClearedList issues={view.issues} />
 
-      <Section title="Machines" count={machines.length} action={
+      {/* 2. Watch: jobs running, waiting and stuck. */}
+      <JobBoard view={view} />
+
+      {/* 3. Check: each machine and its runners. */}
+      <Section title="Machines" count={machines.length} icon={<Icon name="machine" />} action={
         <div className="flex items-center gap-3 text-[12px] text-ink-2">
           <Legend color="bg-busy">Working</Legend>
           <Legend color="bg-ok">Idle</Legend>
@@ -54,9 +59,10 @@ export function Overview({ view }: { view: FleetView }) {
         <MachineTable machines={machines} />
       </Section>
 
-      {view.pools && <Pools pools={view.pools} view={view} />}
-      {view.unmatchedRunners.length > 0 && <Unlinked view={view} />}
-      <EventTimeline key={view.source} view={view} latest={view.monitoring.events} />
+      {/* 4. Look up: reference that waits behind one click. */}
+      {view.pools && <Pools pools={view.pools} view={view} fold="closed" />}
+      {view.unmatchedRunners.length > 0 && <Unlinked view={view} fold="closed" />}
+      <EventTimeline key={view.source} view={view} latest={view.monitoring.events} fold="closed" />
       {(view.plan.organization || view.plan.controlChecks.length > 0) && (
         <RunnerChecks
           host={null}
@@ -64,6 +70,7 @@ export function Overview({ view }: { view: FleetView }) {
           checkedAt={view.plan.checksAt}
           running={view.plan.doctorRunning}
           live={isLive(view)}
+          fold="closed"
           notRun="Read-only: GitHub access and the inventory here, and each machine over SSH. Each machine's results appear on its page."
         />
       )}

@@ -1,11 +1,20 @@
 @import "tailwindcss";
 
-/* Semantic tokens; light first, dark via prefers-color-scheme (follows macOS). */
+/*
+ * Semantic tokens; light first, dark via prefers-color-scheme (follows macOS).
+ * Surfaces are frosted glass: translucent fills over a backdrop. In the desktop app the backdrop
+ * is macOS vibrancy (`html.glass`, set in index.html); in a browser it is a soft painted wash.
+ */
 :root {
-  --bg: oklch(0.99 0.002 260);
-  --sidebar: oklch(0.975 0.003 260);
-  --card: #ffffff;
-  --card-sunken: oklch(0.955 0.004 260);
+  --backdrop: oklch(0.955 0.008 250);
+  --wash-1: oklch(0.86 0.06 235 / 0.55);
+  --wash-2: oklch(0.9 0.05 175 / 0.45);
+  --bg: oklch(0.99 0.002 260 / 0.74);
+  --sidebar: oklch(0.975 0.004 260 / 0.55);
+  --card: oklch(1 0 0 / 0.62);
+  --card-sunken: oklch(0.955 0.004 260 / 0.6);
+  --edge: oklch(1 0 0 / 0.7);
+  --blur: blur(24px) saturate(170%);
   --hover: oklch(0.955 0.004 260 / 0.6);
   --selected: oklch(0.935 0.006 260);
   --border: oklch(0.915 0.005 260);
@@ -25,16 +34,20 @@
   --demo-bg: #fff4dc;
   --demo-text: #7a5207;
   --demo-border: #f0d9a6;
-  --shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
+  --shadow: 0 1px 2px rgba(0, 0, 0, 0.04), 0 4px 16px -8px rgba(15, 23, 42, 0.12);
   color-scheme: light;
 }
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: #1c1c1e;
-    --sidebar: #232325;
-    --card: #2a2a2d;
-    --card-sunken: #242426;
+    --backdrop: #141416;
+    --wash-1: rgba(56, 108, 196, 0.28);
+    --wash-2: rgba(40, 150, 130, 0.18);
+    --bg: rgba(30, 30, 33, 0.72);
+    --sidebar: rgba(38, 38, 42, 0.5);
+    --card: rgba(58, 58, 63, 0.42);
+    --card-sunken: rgba(255, 255, 255, 0.035);
+    --edge: rgba(255, 255, 255, 0.06);
     --hover: rgba(255, 255, 255, 0.05);
     --selected: rgba(255, 255, 255, 0.09);
     --border: rgba(255, 255, 255, 0.08);
@@ -54,8 +67,22 @@
     --demo-bg: #3a2f17;
     --demo-text: #f3cf86;
     --demo-border: #57461f;
-    --shadow: 0 1px 2px rgba(0, 0, 0, 0.3);
+    --shadow: 0 1px 2px rgba(0, 0, 0, 0.3), 0 8px 24px -12px rgba(0, 0, 0, 0.5);
     color-scheme: dark;
+  }
+}
+
+/* Desktop window: native vibrancy is the backdrop, so the sidebar shows it bare and the pane tints it. */
+html.glass {
+  --backdrop: transparent;
+  --wash-1: transparent;
+  --wash-2: transparent;
+  --sidebar: transparent;
+  --bg: oklch(0.99 0.002 260 / 0.7);
+}
+@media (prefers-color-scheme: dark) {
+  html.glass {
+    --bg: rgba(26, 26, 29, 0.66);
   }
 }
 
@@ -91,12 +118,15 @@ body,
 
 html {
   font-size: 16px;
-  background: var(--bg);
+  background: var(--backdrop);
 }
 
 body {
   margin: 0;
-  background: var(--bg);
+  background:
+    radial-gradient(60% 50% at 85% 0%, var(--wash-1), transparent 70%),
+    radial-gradient(50% 45% at 10% 100%, var(--wash-2), transparent 70%),
+    var(--backdrop);
   color: var(--text);
   font-family: var(--font-sans);
   font-size: 13px;
@@ -164,10 +194,10 @@ button:focus-visible {
 .tree-child::before {
   content: "";
   position: absolute;
-  left: 11px;
-  top: 0;
-  bottom: 0;
-  border-left: 1px solid var(--border-strong);
+  left: 15.5px;
+  top: 2px;
+  bottom: 2px;
+  border-left: 1px solid var(--border);
 }
 
 /* Layered so Tailwind width/size utilities can override it. */
@@ -175,9 +205,16 @@ button:focus-visible {
   .panel {
     position: relative;
     border: 1px solid var(--border);
-    border-radius: 8px;
+    border-radius: 10px;
     background: var(--card);
-    box-shadow: var(--shadow);
+    box-shadow: var(--shadow), inset 0 1px 0 var(--edge);
+    -webkit-backdrop-filter: var(--blur);
+    backdrop-filter: var(--blur);
+  }
+  /* Frosted bars and sheets that are not cards, such as the pane header. */
+  .frost {
+    -webkit-backdrop-filter: var(--blur);
+    backdrop-filter: var(--blur);
   }
   .input {
     width: 100%;

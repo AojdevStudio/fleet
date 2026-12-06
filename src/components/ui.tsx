@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import { useNow } from "../hooks";
 import { elapsedSince, timeAgo } from "../lib/format";
 import type { Tone } from "../lib/status";
@@ -55,32 +55,74 @@ export function Card({ children, className = "" }: { children: ReactNode; classN
   return <div className={`panel min-w-0 ${className}`}>{children}</div>;
 }
 
+/**
+ * A titled block of a page. With `fold`, the title folds it like an accordion: reference content
+ * waits behind one click, and `summary` says what is inside while it is shut. The choice is remembered.
+ */
 export function Section({
   title,
   count,
   icon,
   action,
+  fold,
+  summary,
   children,
 }: {
   title: string;
   count?: number;
   icon?: ReactNode;
   action?: ReactNode;
+  fold?: "open" | "closed";
+  summary?: ReactNode;
   children: ReactNode;
 }) {
+  const [open, setOpen] = useFold(fold ? `rd.fold.${title}` : null, fold !== "closed");
+  const heading = (
+    <>
+      {icon && <span className="flex text-ink-2">{icon}</span>}
+      <h2 className="text-[13px] font-semibold text-ink">{title}</h2>
+      {count !== undefined && (
+        <span className="font-mono text-[12px] font-normal text-ink-2 tabular">{count}</span>
+      )}
+    </>
+  );
   return (
-    <section className="mt-8 min-w-0">
+    <section className={`${fold ? "mt-5" : "mt-8"} min-w-0`}>
       <div className="mb-2 flex min-h-7 flex-wrap items-center gap-2">
-        {icon && <span className="text-ink-3">{icon}</span>}
-        <h2 className="text-[13px] font-semibold text-ink">{title}</h2>
-        {count !== undefined && (
-          <span className="font-mono text-[12px] font-normal text-ink-2 tabular">{count}</span>
-        )}
-        {action && <div className="ml-auto min-w-0">{action}</div>}
+        {fold ? (
+          <button type="button" aria-expanded={open} onClick={() => setOpen(!open)} className="-ml-1 flex min-w-0 items-center gap-2 rounded-md px-1 py-0.5 text-left hover:bg-hover">
+            <span className="text-ink-3 transition-transform" style={{ transform: open ? "rotate(90deg)" : undefined }}><Icon name="chevron" size={12} /></span>
+            {heading}
+            {!open && summary && <span className="truncate text-[12px] text-ink-2">· {summary}</span>}
+          </button>
+        ) : heading}
+        {action && (!fold || open) && <div className="ml-auto min-w-0">{action}</div>}
       </div>
-      {children}
+      {open && children}
     </section>
   );
+}
+
+function useFold(key: string | null, initial: boolean): [boolean, (open: boolean) => void] {
+  const [open, setOpen] = useState(() => {
+    if (!key) return true;
+    try {
+      const saved = localStorage.getItem(key);
+      return saved === null ? initial : saved === "1";
+    } catch {
+      return initial;
+    }
+  });
+  const set = (next: boolean) => {
+    setOpen(next);
+    if (!key) return;
+    try {
+      localStorage.setItem(key, next ? "1" : "0");
+    } catch {
+      // Non-essential: the section opens at its default next time.
+    }
+  };
+  return [open, set];
 }
 
 export function StatStrip({ children, cols = 4 }: { children: ReactNode; cols?: 3 | 4 }) {

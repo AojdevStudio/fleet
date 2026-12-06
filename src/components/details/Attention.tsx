@@ -40,7 +40,7 @@ export function Attention({ issues, machineId }: { issues: FleetIssue[]; machine
   const items = issues.filter((i) => !i.cleared && !SHOWN_ELSEWHERE.includes(i.category));
   if (items.length === 0) return null;
   return (
-    <Section title="Needs attention" count={items.length}>
+    <Section title="Needs attention" count={items.length} icon={<span className="text-warn"><Icon name="alert" /></span>}>
       <Card className={`divide-y divide-warn/15 overflow-hidden ${calloutSurface.warn}`}>
         {items.map((issue) => {
           const { runnerKey, machineId: target } = issue;

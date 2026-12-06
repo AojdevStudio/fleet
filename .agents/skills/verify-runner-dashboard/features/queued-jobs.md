@@ -47,7 +47,8 @@ Preconditions:
   with `Try again` and `Copy brief`. Run `$V capture queued-jobs send-to-t3`.
 - **Prioritize.** Run `$V browser snapshot -c -s main`. `integration` has `button "Prioritized"`
   and `ui-tests` has `button "Prioritize"`, both disabled in the preview. No other job has one.
-  The text has the note that starts `Prioritize adds the fleet-priority label`. Run
+  Under the board, `About these jobs` is folded. Run `$V browser click '[aria-label="Jobs"] details > summary'`.
+  The text then has the note that starts `Prioritize adds the fleet-priority label`. Run
   `$V capture queued-jobs prioritize`.
 
 ## Gotchas

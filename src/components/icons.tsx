@@ -108,6 +108,70 @@ export function Icon({ name, size = 14 }: { name: IconName; size?: number }) {
           <path d="M5.5 6h5M5.5 8.5h5M5.5 11h3" />
         </svg>
       );
+    case "apple":
+      return (
+        <svg {...common}>
+          <path d="M10.6 8.6c0-1.5 1.2-2.2 1.3-2.3-.7-1-1.8-1.2-2.2-1.2-.9-.1-1.8.6-2.3.6-.5 0-1.2-.5-2-.5-1 0-2 .6-2.5 1.6-1.1 1.9-.3 4.7.8 6.2.5.8 1.1 1.6 1.9 1.6.8 0 1-.5 2-.5s1.2.5 2 .5c.8 0 1.4-.8 1.9-1.5.6-.9.8-1.7.8-1.8 0 0-1.6-.6-1.7-2.7z" />
+          <path d="M9.3 3.6c.4-.5.7-1.2.6-1.9-.6 0-1.4.4-1.8.9-.4.4-.7 1.1-.6 1.8.7.1 1.4-.3 1.8-.8z" />
+        </svg>
+      );
+    case "linux":
+      return (
+        <svg {...common}>
+          <rect x="1.8" y="2.5" width="12.4" height="11" rx="2" />
+          <path d="M4.5 6.5l2 1.6-2 1.6M8 10h3.5" />
+        </svg>
+      );
+    case "windows":
+      return (
+        <svg {...common}>
+          <path d="M2.5 3.6l4.6-.7v4.6H2.5zM8.6 2.7l4.9-.7v5.5H8.6zM2.5 9h4.6v4.6l-4.6-.7zM8.6 9h4.9v5.5l-4.9-.7z" />
+        </svg>
+      );
+    case "layers":
+      return (
+        <svg {...common}>
+          <path d="M8 2.5l5.5 2.8L8 8.1 2.5 5.3z" />
+          <path d="M2.5 8l5.5 2.8L13.5 8M2.5 10.7l5.5 2.8 5.5-2.8" />
+        </svg>
+      );
+    case "unlink":
+      return (
+        <svg {...common}>
+          <path d="M6.5 4.5l1-1a2.8 2.8 0 0 1 4 4l-1 1M9.5 11.5l-1 1a2.8 2.8 0 0 1-4-4l1-1M2.5 2.5l11 11" />
+        </svg>
+      );
+    case "move":
+      return (
+        <svg {...common}>
+          <path d="M2.5 5.5h10M10 3l2.5 2.5L10 8M13.5 10.5h-10M6 8l-2.5 2.5L6 13" />
+        </svg>
+      );
+    case "retire":
+      return (
+        <svg {...common}>
+          <path d="M2.5 4.5h11M6 4.5V3h4v1.5M4 4.5l.7 9h6.6l.7-9M6.8 7v4M9.2 7v4" />
+        </svg>
+      );
+    case "pulse":
+      return (
+        <svg {...common}>
+          <path d="M1.5 8.5h3l1.5-4 3 7 1.5-3h4" />
+        </svg>
+      );
+    case "history":
+      return (
+        <svg {...common}>
+          <path d="M2.8 8a5.2 5.2 0 1 0 1.5-3.7M2.5 2.5v2.4h2.4M8 5v3.2l2 1.3" />
+        </svg>
+      );
+    case "stethoscope":
+      return (
+        <svg {...common}>
+          <path d="M4 2.5H3v4a3 3 0 0 0 6 0v-4H8M6 9.5v1a3 3 0 0 0 6 0V9" />
+          <circle cx="12" cy="7.5" r="1.5" />
+        </svg>
+      );
     case "priority":
       return (
         <svg {...common}>
@@ -117,7 +181,7 @@ export function Icon({ name, size = 14 }: { name: IconName; size?: number }) {
   }
 }
 
-type IconName =
+export type IconName =
   | "search"
   | "server"
   | "inbox"
@@ -135,4 +199,14 @@ type IconName =
   | "x"
   | "dash"
   | "plan"
-  | "priority";
+  | "priority"
+  | "apple"
+  | "linux"
+  | "windows"
+  | "layers"
+  | "unlink"
+  | "move"
+  | "retire"
+  | "pulse"
+  | "history"
+  | "stethoscope";
