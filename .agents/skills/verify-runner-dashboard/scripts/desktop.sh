@@ -3,37 +3,49 @@
 # Native looks (window vibrancy, traffic lights, the title bar) exist only here, not in the preview.
 #
 #   desktop.sh build          build the .app from this checkout
-#   desktop.sh open           open the build (refuses while another Runner Dashboard runs)
+#   desktop.sh open           open the build on demo data (refuses while another Runner Dashboard runs)
 #   desktop.sh shot <file>    wait for the screen to settle, then save a voxl screenshot
 #   desktop.sh click <x> <y>  click at screen pixel x,y (as in a shot) through voxl's own input
-#   desktop.sh quit           quit the build this script opened and close the click session
+#   desktop.sh quit           quit the build this checkout opened and close the click session
 #
 # Environment:
-#   CARGO_TARGET_DIR    build folder (default: AgentStorage when mounted, else ./target)
+#   CARGO_TARGET_DIR    build folder (default: one per checkout on /Volumes/AgentStorage)
 #   VOXL_URL            voxl on this Mac (default http://127.0.0.1:16901)
 #   VOXL_PASSWORD_FILE  voxl's password cache (default ~/.config/voxl/password)
 set -eu
 
 APP="Runner Dashboard.app"
+CONFIG_DIR="Library/Application Support/dev.runnerdashboard.app"
 VOXL_URL="${VOXL_URL:-http://127.0.0.1:16901}"
 VOXL_PASSWORD_FILE="${VOXL_PASSWORD_FILE:-$HOME/.config/voxl/password}"
 SESSION="voxl-desktop-$(id -u)"
 
+die() { echo "desktop.sh: $*" >&2; exit 1; }
+
+[ -f package.json ] && [ -d src-tauri ] || die "run it from the repository root."
+CHECKOUT="$(pwd -P)"
 if [ -z "${CARGO_TARGET_DIR:-}" ]; then
-  if [ "$(df -P /Volumes/AgentStorage 2>/dev/null | awk 'NR==2 {print $6}')" = /Volumes/AgentStorage ]; then
-    CARGO_TARGET_DIR=/Volumes/AgentStorage/build/cargo-target/fleet
-  else
-    CARGO_TARGET_DIR="$(pwd)/target"
-  fi
+  [ "$(df -P /Volumes/AgentStorage 2>/dev/null | awk 'NR==2 {print $6}')" = /Volumes/AgentStorage ] ||
+    die "/Volumes/AgentStorage is not mounted. Set CARGO_TARGET_DIR to choose a build folder."
+  CARGO_TARGET_DIR="/Volumes/AgentStorage/build/cargo-target/fleet-desktop-$(printf %s "$CHECKOUT" | cksum | cut -d' ' -f1)"
 fi
 export CARGO_TARGET_DIR
 BUILT="$CARGO_TARGET_DIR/release/bundle/macos/$APP"
-EXE="$BUILT/Contents/MacOS"
-
-die() { echo "desktop.sh: $*" >&2; exit 1; }
+EXE="$BUILT/Contents/MacOS/runner-dashboard"
+# The build runs with its own HOME, so its settings, history and cleared findings never touch
+# the user's, and it starts on demo data with no live polling.
+STATE="$CARGO_TARGET_DIR/desktop-proof"
+PID_FILE="$STATE/pid"
 
 running_pids() { pgrep -f "/$APP/Contents/MacOS/" || true; }
-build_pids() { pgrep -f "$EXE/" || true; }
+# The pid open recorded, only while that process still runs this build's executable.
+own_pid() {
+  [ -r "$PID_FILE" ] || return 0
+  pid="$(cat "$PID_FILE")"
+  case "$pid" in ''|*[!0-9]*) return 0;; esac
+  [ "$(ps -o comm= -p "$pid" 2>/dev/null)" = "$EXE" ] && echo "$pid"
+  return 0
+}
 
 voxl() {
   [ -r "$VOXL_PASSWORD_FILE" ] || die "no voxl password at $VOXL_PASSWORD_FILE. Set VOXL_PASSWORD_FILE, or install voxl (homelab mac-mini-server/voxl/README.md)."
@@ -44,22 +56,25 @@ voxl() {
 
 case "${1:-}" in
   build)
-    [ -f package.json ] && [ -d src-tauri ] || die "run it from the repository root."
     pnpm tauri build
-    [ -d "$BUILT" ] || die "the build finished without $BUILT."
+    [ -x "$EXE" ] || die "the build finished without $EXE."
     echo "built: $BUILT"
     ;;
   open)
-    [ -d "$BUILT" ] || die "no build at $BUILT. Run desktop.sh build first."
+    [ -x "$EXE" ] || die "no build at $BUILT. Run desktop.sh build first."
     others="$(running_pids)"
-    [ -z "$others" ] || die "a Runner Dashboard already runs (pids: $(echo $others)). It may be the user's copy, so quit it yourself or use another Mac."
-    open -n "$BUILT"
+    [ -z "$others" ] || die "a Runner Dashboard already runs (pids: $(echo $others)). It may be the user's copy or another checkout's build, so leave it alone or use another Mac."
+    rm -rf "$STATE/home"
+    mkdir -p "$STATE/home/$CONFIG_DIR"
+    printf '{"demoMode": true}\n' >"$STATE/home/$CONFIG_DIR/config.json"
+    HOME="$STATE/home" nohup "$EXE" >"$STATE/app.log" 2>&1 &
+    echo "$!" >"$PID_FILE"
     i=0
-    while [ -z "$(build_pids)" ]; do
-      i=$((i + 1)); [ "$i" -lt 50 ] || die "the build did not start."
+    while [ -z "$(own_pid)" ]; do
+      i=$((i + 1)); [ "$i" -lt 50 ] || die "the build did not start. See $STATE/app.log."
       sleep 0.2
     done
-    echo "opened: $BUILT (pid $(build_pids | head -1))"
+    echo "opened: $BUILT (pid $(own_pid), demo data)"
     ;;
   shot)
     out="${2:-}"; [ -n "$out" ] || die "usage: desktop.sh shot <file.png>"
@@ -79,14 +94,17 @@ case "${1:-}" in
     case "$(agent-browser --session "$SESSION" get url 2>/dev/null)" in
       "$VOXL_URL"/*) ;;
       *)
-        shot="$(mktemp -t voxl-size).png"
-        voxl -o "$shot" "$VOXL_URL/screenshot" || die "voxl refused the screenshot. Check the password file."
-        w="$(sips -g pixelWidth "$shot" | awk '/pixelWidth/ {print $2}')"
-        h="$(sips -g pixelHeight "$shot" | awk '/pixelHeight/ {print $2}')"
-        rm -f "$shot"
-        agent-browser --session "$SESSION" set viewport "$w" "$h" >/dev/null
-        # voxl signs a page in from ?token=. Any process of this user can read the cache anyway.
-        agent-browser --session "$SESSION" open "$VOXL_URL/?token=$(tr -d '\r\n' <"$VOXL_PASSWORD_FILE")" >/dev/null
+        mkdir -p "$STATE"
+        size="$STATE/screen-size.png"
+        voxl -o "$size" "$VOXL_URL/screenshot" || die "voxl refused the screenshot. Check the password file."
+        w="$(sips -g pixelWidth "$size" | awk '/pixelWidth/ {print $2}')"
+        h="$(sips -g pixelHeight "$size" | awk '/pixelHeight/ {print $2}')"
+        rm -f "$size"
+        # voxl signs a page in from ?token=. jq reads the password file and the batch goes in
+        # on stdin, so the password never appears in a process's arguments.
+        jq -cn --rawfile p "$VOXL_PASSWORD_FILE" --arg u "$VOXL_URL" --arg w "$w" --arg h "$h" \
+          '[["set", "viewport", $w, $h], ["open", ($u + "/?token=" + ($p | gsub("[\r\n]"; "") | @uri))]]' |
+          agent-browser --session "$SESSION" batch --bail >/dev/null || die "the voxl page did not open."
         voxl -o /dev/null "$VOXL_URL/wait?idle=600&timeout=10000" || true
         ;;
     esac
@@ -97,15 +115,19 @@ case "${1:-}" in
     ;;
   quit)
     agent-browser --session "$SESSION" close >/dev/null 2>&1 || true
-    pids="$(build_pids)"
-    [ -n "$pids" ] || { echo "the build is not running."; exit 0; }
-    # Signal only processes whose executable sits inside this build, never the user's copy.
-    kill $pids
+    pid="$(own_pid)"
+    if [ -z "$pid" ]; then
+      rm -f "$PID_FILE"
+      echo "this checkout's build is not running."
+      exit 0
+    fi
+    kill "$pid"
     i=0
-    while [ -n "$(build_pids)" ]; do
-      i=$((i + 1)); [ "$i" -lt 50 ] || die "the build did not quit (pids: $(echo $(build_pids)))."
+    while [ -n "$(own_pid)" ]; do
+      i=$((i + 1)); [ "$i" -lt 50 ] || die "the build did not quit (pid $pid)."
       sleep 0.2
     done
+    rm -f "$PID_FILE"
     echo "quit: $BUILT"
     ;;
   *)

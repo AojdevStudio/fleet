@@ -108,7 +108,7 @@ function useFold(key: string | null, initial: boolean): [boolean, (open: boolean
     if (!key) return true;
     try {
       const saved = localStorage.getItem(key);
-      return saved === null ? initial : saved === "1";
+      return saved === "1" ? true : saved === "0" ? false : initial;
     } catch {
       return initial;
     }

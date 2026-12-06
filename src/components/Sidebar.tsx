@@ -32,9 +32,15 @@ export function Sidebar({ view, filtered, selection }: { view: FleetView; filter
   const hasRunnerGroups = filtered.poolRunners.length > 0 || filtered.unmatchedRunners.length > 0;
   const nothingMatches = searching && !filtered.machines.length && !filtered.poolRunners.length && !filtered.unmatchedRunners.length && !filtered.tailnetDevices.length;
 
+  // Scroll once per selection, when its row exists: a runner's row appears only after its machine unfolds.
+  const scrolledTo = useRef<string | null>(null);
   useEffect(() => {
-    scrollRef.current?.querySelector(`[data-nav="${CSS.escape(selectedId)}"]`)?.scrollIntoView({ block: "nearest" });
-  }, [selectedId]);
+    if (scrolledTo.current === selectedId) return;
+    const row = scrollRef.current?.querySelector(`[data-nav="${CSS.escape(selectedId)}"]`);
+    if (!row) return;
+    row.scrollIntoView({ block: "nearest" });
+    scrolledTo.current = selectedId;
+  });
 
   return (
     <aside aria-label="Fleet navigation" className="flex h-full w-[256px] shrink-0 flex-col border-r border-line bg-sidebar">

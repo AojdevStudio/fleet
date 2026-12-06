@@ -117,7 +117,7 @@ export function EventTimeline({ latest, view, machineKey = null, fold }: { lates
     else if (events.length) more.mutate(events[events.length - 1].id);
   }
   const newEvents = snapshot && latest[0]?.id && latest[0].id !== snapshot[0]?.id;
-  const last = events[0];
+  const last = latest[0];
   return <Section title="Event history" icon={<Icon name="history" />} fold={fold}
     summary={last ? `Latest: ${eventStyle[last.kind].label}${machineKey ? "" : ` on ${last.machineName}`}, ${timeAgo(last.at, now)}` : "No events yet"}
     action={newEvents && <Button small variant="ghost" disabled={more.isPending} onClick={() => {

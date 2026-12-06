@@ -28,6 +28,13 @@ function load<T>(key: string, fallback: T, parse: (raw: unknown) => T): T {
   }
 }
 
+/** Only true or false for a known group counts. Anything else keeps that group's default. */
+function parseOpen(raw: unknown): OpenGroups {
+  const stored = typeof raw === "object" && raw !== null ? (raw as Record<string, unknown>) : {};
+  const pick = (key: keyof OpenGroups) => (typeof stored[key] === "boolean" ? stored[key] : DEFAULT_OPEN[key]);
+  return { rollout: pick("rollout"), machines: pick("machines"), unlinked: pick("unlinked"), pools: pick("pools") };
+}
+
 function save(key: string, value: unknown) {
   try {
     localStorage.setItem(key, JSON.stringify(value));
@@ -40,8 +47,8 @@ export const useUi = create<UiStore>((set, get) => ({
   selection: { kind: "overview" },
   query: "",
   setQuery: (query) => set({ query }),
-  expanded: load(EXPANDED_KEY, new Set<string>(), (raw) => new Set(Array.isArray(raw) ? raw.map(String) : [])),
-  open: load(OPEN_KEY, DEFAULT_OPEN, (raw) => ({ ...DEFAULT_OPEN, ...(raw as Partial<OpenGroups>) })),
+  expanded: load(EXPANDED_KEY, new Set<string>(), (raw) => new Set(Array.isArray(raw) ? raw.filter((id) => typeof id === "string") : [])),
+  open: load(OPEN_KEY, DEFAULT_OPEN, parseOpen),
   select: (selection) => set({ selection }),
   toggleExpanded: (id, expand) => {
     const next = new Set(get().expanded);

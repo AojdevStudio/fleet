@@ -227,20 +227,20 @@ The helper is `scripts/desktop.sh`, beside `verify.sh`. Call it `D`:
 
 ```sh
 D=.agents/skills/verify-runner-dashboard/scripts/desktop.sh
-$D build                      # pnpm tauri build; output on AgentStorage when it is mounted
-$D open                       # refuses while any Runner Dashboard runs on this Mac
+$D build                      # pnpm tauri build into this checkout's own folder on AgentStorage
+$D open                       # demo data, own HOME; refuses while any Runner Dashboard runs
 $D shot "$EVIDENCE/desktop-1.png"
 $D click 452 495              # screen pixels, read off the last shot
 $D shot "$EVIDENCE/desktop-2.png"
-$D quit                       # quits only the build it opened, and closes the click session
+$D quit                       # quits only the process this checkout's open started
 ```
 
 `shot` uses [voxl](https://github.com/tembo/voxl) on this Mac (`127.0.0.1:16901`). It waits
 until the screen stays still, then saves a PNG of the whole screen. Read the PNG to check it,
 and crop it with `sips -c <h> <w> --cropOffset <y> <x>` to read small text. `click` sends a
 click through voxl's web client, so voxl's own Accessibility grant does the input.
-The voxl password comes from `~/.config/voxl/password` and goes into a request header, never
-onto a command line. Setup and the password per Mac are in the homelab repo,
+The voxl password comes from `~/.config/voxl/password`. It goes into a request header or a
+stdin batch, never into a process's arguments. Setup and the password per Mac are in the homelab repo,
 `mac-mini-server/voxl/README.md`.
 
 Rules:
@@ -252,12 +252,14 @@ Rules:
 - A new build may ask to find devices on local networks. Answer `Don't Allow` with `$D click`:
   the look does not need it, and the grant would stay with that build path.
 
-- The build shares `~/Library/Application Support/dev.runnerdashboard.app` with any other copy
-  on that Mac, and it polls the real tailnet and GitHub. Polling only reads, so a look is safe.
-  The live actions listed above stay off-limits here too. Use only keys and clicks that change
-  the view: selection, folding and scrolling. Leave other apps' windows and dialogs alone.
-- Run `quit` when you finish, also after a failure. It stops only processes inside the build's
-  own bundle.
+- `open` gives the build its own HOME under the build folder, with `demoMode` on. It shows the
+  demo fleet, polls nothing, and never touches the user's settings, history, cleared findings
+  or alerts. The web view's saved folds still live in the user's WebKit storage for the app.
+- The live actions listed above stay off-limits here too. Click only what changes the view:
+  selection, folding and scrolling. Leave other apps' windows and dialogs alone.
+- Run `quit` when you finish, also after a failure. It signals only the process ID that this
+  checkout's `open` recorded, and only while that process runs this checkout's build.
+- `build` refuses when `/Volumes/AgentStorage` is not mounted and `CARGO_TARGET_DIR` is unset.
 - Look at both appearances when a change touches colour or glass: System Settings decides the
   appearance, so take the screenshot in the one the Mac is in and say which one it was.
 
@@ -285,7 +287,7 @@ everystate -config VerifyRunsPortRace.cfg VerifyRuns.tla   # exit 12, NoSharedPo
 | `VRD_RUN=<id> $V capture <feature> <label>` | Save screenshot, tree, text and origins |
 | `VRD_RUN=<id> $V cleanup` | Stop the run, keep the evidence |
 | `$V runs` | List runs with state on disk and whether their Vite still runs |
-| `$D build` / `open` / `shot <file>` / `key <keys>` / `quit` | Build this checkout's app, open it, take a voxl screenshot, send a key, quit it |
+| `$D build` / `open` / `shot <file>` / `click <x> <y>` / `quit` | Build this checkout's app, open it on demo data, take a voxl screenshot, click through voxl, quit it |
 
 Needs `agent-browser` (with its Chrome, `agent-browser install`), Node, pnpm, `curl`, `lsof`,
 `perl` and `git`. `launch` stops with an install hint when agent-browser is missing.

@@ -24,7 +24,12 @@ export function RunnerChecks({ host, checks, checkedAt, running, live, notRun, f
   const doctor = useMutation({ mutationFn: () => commands.desiredDoctor(host) });
   const fails = checks.filter((c) => c.status === "fail").length;
   const warns = checks.filter((c) => c.status === "warn").length;
-  const summary = running ? "Running…" : !checkedAt ? "Not run yet" : fails || warns ? `${fails} failing · ${warns} warnings` : "Every check passed";
+  const summary = running ? "Running…"
+    : doctor.isError ? "The last run failed"
+    : !checkedAt ? "Not run yet"
+    : checks.length === 0 ? "No results"
+    : fails || warns ? `${fails} failing · ${warns} warnings`
+    : "Every check passed";
   return (
     <Section
       title="Runner checks"
