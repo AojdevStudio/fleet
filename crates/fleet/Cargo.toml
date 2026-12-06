@@ -35,6 +35,7 @@ test-support = []
 
 [dev-dependencies]
 fleet = { path = ".", features = ["test-support"] }
+proptest = "1.12.0"
 tower = { version = "0.5", features = ["util"] }
 
 [lints]

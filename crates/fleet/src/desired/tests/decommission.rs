@@ -1,9 +1,96 @@
-use super::super::model::{FleetPlanAction, PlanItem};
+use proptest::prelude::*;
+
+use super::super::model::FleetPlanAction;
 use super::super::operations::OperationError;
 use super::super::plan::generate_plan;
 use super::super::remote::FleetRemote;
 use super::super::state::build_status_rows;
 use super::*;
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(300))]
+
+    #[test]
+    fn decommission_plan_never_applies_and_enforces_safety_matrix(
+        github_error in prop::option::of(Just("token expired")),
+        host_error in prop::option::of(Just("ssh timeout")),
+        gh_state in prop::option::of((prop_oneof![Just("online"), Just("offline")], any::<bool>())),
+        local_state in prop::option::of((any::<bool>(), prop_oneof![Just("running"), Just("active"), Just("stopped"), Just("missing")])),
+    ) {
+        let inventory = decom();
+        let mut snap = FleetSnapshot {
+            github_error: github_error.map(str::to_string),
+            ..Default::default()
+        };
+        if let Some(e) = host_error {
+            snap.host_errors.insert("win".into(), e.into());
+        }
+        if let Some((status, busy)) = gh_state {
+            snap.github.insert("win-02".into(), dg("win-02", status, busy, 7));
+        }
+        if let Some((configured, service)) = local_state {
+            snap.local.insert("win-02".into(), dl("win-02", configured, service));
+        }
+
+        let plan = generate_plan(&inventory, &snap, Some("win"), Some("win-02")).unwrap();
+        prop_assert_eq!(plan.len(), 1);
+        let item = &plan[0];
+        // A decommissioned runner is NEVER installed, started, or label/group-reconciled.
+        prop_assert!(!item.apply);
+        prop_assert!(!item.is_runnable());
+
+        let rows = build_status_rows(&inventory, &snap, Some("win")).unwrap();
+        let row = rows.iter().find(|r| r.runner == "win-02").unwrap();
+        prop_assert!(!row.desired);
+
+        if github_error.is_some() || host_error.is_some() {
+            prop_assert_eq!(item.action, FleetPlanAction::Inspect);
+            prop_assert!(item.blocked);
+            prop_assert_eq!(&row.drift, "decommission state unavailable");
+            return Ok(());
+        }
+
+        let configured = local_state.is_some_and(|(cfg, _)| cfg);
+        match gh_state {
+            None if configured => {
+                prop_assert_eq!(item.action, FleetPlanAction::RepairRegistration);
+                prop_assert!(item.blocked);
+                prop_assert_eq!(&row.drift, "decommission pending");
+            }
+            None => {
+                prop_assert_eq!(item.action, FleetPlanAction::NoChange);
+                prop_assert!(!item.blocked);
+                prop_assert_eq!(
+                    &item.reason,
+                    "decommissioned; exact directory C:\\gh-runners\\acme\\runner-02 is preserved"
+                );
+                prop_assert_eq!(&row.drift, "decommissioned");
+            }
+            Some((_, true)) => {
+                prop_assert_eq!(item.action, FleetPlanAction::PreserveDecommission);
+                prop_assert!(item.blocked);
+                prop_assert_eq!(&row.drift, "decommission pending");
+            }
+            Some(("online", false)) if !configured => {
+                prop_assert_eq!(item.action, FleetPlanAction::Inspect);
+                prop_assert!(item.blocked);
+                prop_assert_eq!(&row.drift, "decommission pending");
+            }
+            Some((_, false)) => {
+                prop_assert_eq!(item.action, FleetPlanAction::Decommission);
+                prop_assert!(!item.blocked);
+                prop_assert_eq!(item.command.as_deref(), Some("bin/fleet decommission win --runner win-02"));
+                if !configured {
+                    prop_assert_eq!(
+                        &item.reason,
+                        "delete the offline GitHub registration; no local directory is configured"
+                    );
+                }
+                prop_assert_eq!(&row.drift, "decommission pending");
+            }
+        }
+    }
+}
 
 /// A Windows host with a desired and a decommissioned runner, and a Linux
 /// host whose only runner is decommissioned.
@@ -96,85 +183,6 @@ runners = [{ name = "linux-01", directory = "runner-01", decommission = true, re
     assert_eq!(
         load_err(&text),
         "linux-01: a decommissioned runner cannot declare replaces"
-    );
-}
-
-fn decom_plan(github: Vec<GithubRunner>, local: Vec<LocalRunner>) -> PlanItem {
-    generate_plan(&decom(), &snapshot(github, local), Some("win"), Some("win-02"))
-        .unwrap()
-        .remove(0)
-}
-
-#[test]
-fn registered_runner_plans_guarded_decommission() {
-    let item = decom_plan(
-        vec![dg("win-02", "online", false, 7)],
-        vec![dl("win-02", true, "running")],
-    );
-    assert_eq!(item.action, FleetPlanAction::Decommission);
-    assert_eq!(
-        item.command.as_deref(),
-        Some("bin/fleet decommission win --runner win-02")
-    );
-    assert!(!item.blocked);
-}
-
-#[test]
-fn removed_runner_is_satisfied() {
-    let item = decom_plan(vec![], vec![dl("win-02", false, "missing")]);
-    assert_eq!(item.action, FleetPlanAction::NoChange);
-    assert_eq!(
-        item.reason,
-        "decommissioned; exact directory C:\\gh-runners\\acme\\runner-02 is preserved"
-    );
-}
-
-#[test]
-fn busy_runner_blocks_decommission() {
-    let item = decom_plan(
-        vec![dg("win-02", "online", true, 7)],
-        vec![dl("win-02", true, "running")],
-    );
-    assert_eq!(item.action, FleetPlanAction::PreserveDecommission);
-    assert!(item.blocked);
-}
-
-#[test]
-fn offline_orphan_registration_plans_deletion() {
-    let item = decom_plan(vec![dg("win-02", "offline", false, 7)], vec![]);
-    assert_eq!(item.action, FleetPlanAction::Decommission);
-    assert_eq!(
-        item.reason,
-        "delete the offline GitHub registration; no local directory is configured"
-    );
-}
-
-#[test]
-fn online_registration_without_local_directory_is_blocked() {
-    let item = decom_plan(vec![dg("win-02", "online", false, 7)], vec![]);
-    assert_eq!(item.action, FleetPlanAction::Inspect);
-    assert!(item.blocked);
-}
-
-#[test]
-fn status_reports_decommission_drift_as_not_desired() {
-    let inventory = decom();
-    let rows = build_status_rows(
-        &inventory,
-        &snapshot(
-            vec![dg("win-02", "online", false, 7)],
-            vec![dl("win-02", true, "running")],
-        ),
-        Some("win"),
-    )
-    .unwrap();
-    let row = rows.iter().find(|r| r.runner == "win-02").unwrap();
-    assert_eq!(row.drift, "decommission pending");
-    assert!(!row.desired);
-    let gone = build_status_rows(&inventory, &FleetSnapshot::default(), Some("win")).unwrap();
-    assert_eq!(
-        gone.iter().find(|r| r.runner == "win-02").unwrap().drift,
-        "decommissioned"
     );
 }
 

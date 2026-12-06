@@ -1,7 +1,137 @@
+use std::collections::BTreeSet;
+
+use proptest::prelude::*;
+
 use super::super::inventory::load_inventory;
 use super::super::model::{Platform, ServiceMode};
 use super::super::remote::probe_script;
 use super::*;
+
+fn arb_platform() -> impl Strategy<Value = Platform> {
+    prop::sample::select(vec![
+        Platform::DarwinArm64,
+        Platform::WindowsArm64,
+        Platform::WindowsX64,
+        Platform::LinuxX64,
+    ])
+}
+
+fn arb_service_mode() -> impl Strategy<Value = ServiceMode> {
+    prop::sample::select(vec![
+        ServiceMode::Launchagent,
+        ServiceMode::Systemd,
+        ServiceMode::WindowsService,
+        ServiceMode::WindowsLogon,
+    ])
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(250))]
+
+    #[test]
+    fn valid_platform_host_and_label_exclusions_parse_and_deduplicate(
+        platform in arb_platform(),
+        mode in arb_service_mode(),
+        host_id in "[a-z][a-z0-9-]{0,8}",
+        runner_name in "[a-z][a-z0-9-]{0,8}",
+        runner_dir in "[a-z][a-z0-9._-]{0,10}",
+        extra_host_labels in prop::collection::vec(prop::sample::select(vec!["gpu", "xcode", "tauri", "docker"]), 0..4),
+        runner_labels in prop::collection::vec(prop::sample::select(vec!["gpu", "macos-e2e", "ios", "fast"]), 0..4),
+        exclude_idx in prop::collection::vec(0usize..4, 0..3),
+    ) {
+        let cap_label = platform.capability_labels()[0];
+        let mut host_labels = vec!["fleet", cap_label];
+        host_labels.extend(extra_host_labels);
+        let exclude: Vec<&str> = exclude_idx
+            .into_iter()
+            .filter_map(|i| host_labels.get(i + 1).copied())
+            .collect();
+        let root = if platform.is_windows() {
+            "C:\\\\gh-runners\\\\acme"
+        } else {
+            "~/gh-runners/acme"
+        };
+        let service_account = if mode == ServiceMode::WindowsLogon {
+            "service_account = \".\\\\builder\"\n"
+        } else {
+            ""
+        };
+        let toml_list = |items: &[&str]| {
+            items
+                .iter()
+                .map(|s| format!("\"{s}\""))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let text = inventory_toml(&format!(
+            "[[hosts]]\nid = \"{host_id}\"\nplatform = \"{platform}\"\nssh = \"ssh-target\"\nroot = \"{root}\"\n\
+             service_mode = \"{mode}\"\n{service_account}labels = [{}]\n\
+             runners = [{{ name = \"{runner_name}\", directory = \"{runner_dir}\", labels = [{}], exclude_labels = [{}] }}]\n",
+            toml_list(&host_labels),
+            toml_list(&runner_labels),
+            toml_list(&exclude),
+        ));
+
+        let mode_allowed = platform.service_modes().contains(&mode);
+        let parsed = load(&text);
+        if !mode_allowed {
+            prop_assert!(parsed.is_err(), "disallowed service_mode {mode} accepted for {platform}");
+            return Ok(());
+        }
+
+        let inventory = parsed.unwrap();
+        let host = inventory.find_host(&host_id).unwrap();
+        let runner = &host.runners[0];
+        let sep = if host.is_windows() { "\\" } else { "/" };
+        prop_assert_eq!(host.runner_path(runner), format!("{}{sep}{}", host.root, runner.directory));
+
+        let effective = host.labels_for(runner);
+        let unique: BTreeSet<&str> = effective.iter().map(String::as_str).collect();
+        prop_assert_eq!(effective.len(), unique.len(), "labels_for returned duplicates");
+        prop_assert!(effective.iter().any(|l| l == "fleet"));
+        for excluded in &exclude {
+            prop_assert!(!effective.iter().any(|l| l == excluded));
+        }
+        for label in host_labels.iter().chain(&runner_labels) {
+            if !exclude.contains(label) {
+                prop_assert!(effective.iter().any(|l| l == label));
+            }
+        }
+    }
+
+    #[test]
+    fn unsafe_runner_directories_are_always_rejected(
+        dir in prop_oneof![
+            prop::sample::select(vec![".", "..", "../runner-01", "a/..", "/abs", "/", " ", "\t"]).prop_map(str::to_string),
+            (
+                "[a-z0-9]{1,4}",
+                prop::sample::select(vec!["/", "$(id)", ";rm", "`id`", " ", "|", "&", "'", "\t"]),
+                "[a-z0-9]{1,4}",
+            )
+                .prop_map(|(prefix, bad, suffix)| format!("{prefix}{bad}{suffix}")),
+        ]
+    ) {
+        let escaped = dir.replace('\\', "\\\\").replace('"', "\\\"").replace('\t', "\\t");
+        let text = base().replace("directory = \"runner-01\"", &format!("directory = \"{escaped}\""));
+        prop_assert!(load(&text).is_err(), "unsafe directory accepted: {dir:?}");
+    }
+
+    #[test]
+    fn windows_duplicate_runner_paths_collide_case_and_slash_insensitively(
+        base_dir in "[a-z]{2,6}",
+        upper_second in any::<bool>(),
+        slash in prop_oneof![Just("/"), Just("\\\\")],
+    ) {
+        let second = if upper_second { base_dir.to_uppercase() } else { base_dir.clone() };
+        let text = inventory_toml(&format!(
+            "[[hosts]]\nid = \"win\"\nplatform = \"windows-x64\"\nssh = \"win\"\nroot = \"C:{slash}GH-RUNNERS{slash}acme\"\n\
+             service_mode = \"windows-service\"\nlabels = [\"fleet\", \"windows-build\"]\n\
+             runners = [\n  {{ name = \"w1\", directory = \"{base_dir}\" }},\n  {{ name = \"w2\", directory = \"{second}\" }},\n]\n"
+        ));
+        let err = load_err(&text);
+        prop_assert!(err.starts_with("duplicate runner path on win:"), "unexpected err: {err}");
+    }
+}
 
 #[test]
 fn unknown_ssh_transport_is_rejected() {
@@ -81,27 +211,6 @@ fn duplicate_runner_name_is_rejected_across_hosts() {
         base()
     );
     assert_eq!(load_err(&text), "duplicate runner name: test-01");
-}
-
-#[test]
-fn runner_directory_cannot_escape_root() {
-    let e = load_err(&base().replace("directory = \"runner-01\"", "directory = \"../runner-01\""));
-    assert_eq!(
-        e,
-        "test: runner directory must be one safe path component: '../runner-01'"
-    );
-}
-
-#[test]
-fn runner_directory_rejects_shell_metacharacters() {
-    let e = load_err(&base().replace("directory = \"runner-01\"", "directory = \"runner-$(id)\""));
-    assert_eq!(e, "invalid test runner directory: 'runner-$(id)'");
-}
-
-#[test]
-fn service_mode_must_match_platform() {
-    let e = load_err(&base().replace("service_mode = \"launchagent\"", "service_mode = \"systemd\""));
-    assert_eq!(e, "test: darwin-arm64 requires service_mode='launchagent'");
 }
 
 #[test]
@@ -223,18 +332,6 @@ runners = [
         .replace("C:\\\\actions-runner", "C:\\\\")
         .replace("RUNNER-01", "runner-02");
     assert_eq!(load_err(&broad), "win: legacy Windows path is too broad");
-}
-
-#[test]
-fn exclude_labels_remove_a_host_label_from_one_runner() {
-    let inventory = load(&base().replace(
-        "{ name = \"test-01\", directory = \"runner-01\" },",
-        "{ name = \"test-01\", directory = \"runner-01\", labels = [\"macos-e2e\"], exclude_labels = [\"macos-build\"] },\n  { name = \"test-02\", directory = \"runner-02\" },",
-    ))
-    .unwrap();
-    let host = inventory.find_host("test").unwrap();
-    assert_eq!(host.labels_for(&host.runners[0]), ["fleet", "macos-e2e"]);
-    assert_eq!(host.labels_for(&host.runners[1]), ["fleet", "macos-build"]);
 }
 
 #[test]

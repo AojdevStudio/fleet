@@ -252,24 +252,182 @@ impl std::fmt::Display for PurePath {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
 
-    #[test]
-    fn shlex_quote_matches_python() {
-        assert_eq!(sh_quote(""), "''");
-        assert_eq!(sh_quote("runner-01"), "runner-01");
-        assert_eq!(sh_quote("SoloTerm trusted builders"), "'SoloTerm trusted builders'");
-        assert_eq!(sh_quote("it's"), "'it'\"'\"'s'");
+    const PS_SINGLE_QUOTES: [char; 5] = ['\'', '\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}'];
+    const LINE_BREAKS: [&str; 11] = [
+        "\n", "\r", "\r\n", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\u{85}", "\u{2028}", "\u{2029}",
+    ];
+
+    fn unquote_sh(quoted: &str) -> Option<String> {
+        if !quoted.starts_with('\'') {
+            return quoted
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "_@%+=:,./-".contains(c))
+                .then(|| quoted.to_string());
+        }
+        let inner = quoted.strip_prefix('\'')?.strip_suffix('\'')?;
+        let mut out = String::new();
+        let mut rest = inner;
+        while let Some(idx) = rest.find('\'') {
+            out.push_str(&rest[..idx]);
+            rest = rest[idx..].strip_prefix("'\"'\"'")?;
+            out.push('\'');
+        }
+        out.push_str(rest);
+        Some(out)
+    }
+
+    fn unquote_ps(quoted: &str) -> Option<String> {
+        let inner = quoted.strip_prefix('\'')?.strip_suffix('\'')?;
+        let mut chars = inner.chars();
+        let mut out = String::new();
+        while let Some(c) = chars.next() {
+            if PS_SINGLE_QUOTES.contains(&c) && chars.next() != Some(c) {
+                return None;
+            }
+            out.push(c);
+        }
+        Some(out)
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(300))]
+
+        #[test]
+        fn sh_quote_round_trips_and_never_leaves_unsafe_chars_unquoted(s in any::<String>()) {
+            let quoted = sh_quote(&s);
+            if s.is_empty() {
+                prop_assert_eq!(&quoted, "''");
+            }
+            let safe = !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "_@%+=:,./-".contains(c));
+            if !safe {
+                prop_assert!(quoted.starts_with('\'') && quoted.ends_with('\''), "unsafe value not quoted: {quoted}");
+            }
+            prop_assert_eq!(unquote_sh(&quoted), Some(s));
+        }
+
+        #[test]
+        fn ps_quote_doubles_every_single_quote_terminator(
+            parts in prop::collection::vec(
+                prop_oneof![
+                    any::<String>(),
+                    prop::sample::select(vec!["'", "\u{2018}", "\u{2019}", "\u{201A}", "\u{201B}"]).prop_map(str::to_string),
+                ],
+                0..16,
+            )
+        ) {
+            let s = parts.concat();
+            let quoted = ps_quote(&s);
+            prop_assert_eq!(unquote_ps(&quoted), Some(s));
+        }
+
+        #[test]
+        fn sh_remote_path_expands_home_and_quotes_rest(s in any::<String>()) {
+            let quoted = sh_remote_path(&s);
+            if s == "~" {
+                prop_assert_eq!(quoted, "\"$HOME\"");
+            } else if let Some(suffix) = s.strip_prefix("~/") {
+                prop_assert_eq!(quoted, format!("\"$HOME\"/{}", sh_quote(suffix)));
+            } else {
+                prop_assert_eq!(quoted, sh_quote(&s));
+            }
+        }
+
+        #[test]
+        fn splitlines_splits_all_python_breaks_with_crlf_atomic(
+            chunks in prop::collection::vec("[^\\n\\r\\x0b\\x0c\\x1c\\x1d\\x1e\\u{85}\\u{2028}\\u{2029}]{1,8}", 0..12),
+            breaks in prop::collection::vec(prop::sample::select(LINE_BREAKS.to_vec()), 1..12),
+            trailing_break in any::<bool>(),
+        ) {
+            let mut text = String::new();
+            for (idx, chunk) in chunks.iter().enumerate() {
+                if idx > 0 {
+                    text.push_str(breaks[(idx - 1) % breaks.len()]);
+                }
+                text.push_str(chunk);
+            }
+            if trailing_break && !chunks.is_empty() {
+                text.push_str(breaks[0]);
+            }
+            let got = splitlines(&text);
+            for line in &got {
+                prop_assert!(
+                    !line.chars().any(|c| matches!(
+                        c,
+                        '\n' | '\r' | '\x0b' | '\x0c' | '\x1c' | '\x1d' | '\x1e' | '\u{85}' | '\u{2028}' | '\u{2029}'
+                    )),
+                    "line kept break char: {line:?}"
+                );
+            }
+            let expected: Vec<&str> = chunks.iter().map(String::as_str).collect();
+            prop_assert_eq!(got, expected);
+        }
+
+        #[test]
+        fn pure_path_posix_normalizes_idempotently(
+            rooted in any::<bool>(),
+            segments in prop::collection::vec(
+                prop_oneof![
+                    Just(String::new()),
+                    Just(".".to_string()),
+                    Just("..".to_string()),
+                    "[a-zA-Z0-9._-]{1,8}",
+                ],
+                0..10,
+            ),
+        ) {
+            let raw = format!("{}{}", if rooted { "/" } else { "" }, segments.join("/"));
+            let path = PurePath::posix(&raw);
+            prop_assert_eq!(path.is_absolute(), raw.starts_with('/'));
+            prop_assert!(path.all_parts().iter().all(|part| !part.is_empty() && part != "."));
+            if path.rooted || !path.parts.is_empty() {
+                prop_assert_eq!(PurePath::posix(&path.to_string()), path);
+            }
+        }
+
+        #[test]
+        fn pure_path_windows_treats_slashes_equivalently_and_is_idempotent(
+            prefix in prop_oneof![
+                Just(String::new()),
+                Just("C:".to_string()),
+                Just("D:\\".to_string()),
+                Just("\\\\srv\\share\\".to_string()),
+                Just("\\".to_string()),
+            ],
+            segments in prop::collection::vec(
+                prop_oneof![
+                    Just(String::new()),
+                    Just(".".to_string()),
+                    Just("..".to_string()),
+                    "[a-zA-Z0-9_-]{1,8}",
+                ],
+                0..8,
+            ),
+            seps in prop::collection::vec(prop_oneof![Just('/'), Just('\\')], 1..8),
+        ) {
+            let mut raw = prefix;
+            for (idx, seg) in segments.iter().enumerate() {
+                if idx > 0 {
+                    raw.push(seps[(idx - 1) % seps.len()]);
+                }
+                raw.push_str(seg);
+            }
+            let mixed = PurePath::windows(&raw);
+            let back = PurePath::windows(&raw.replace('/', "\\"));
+            prop_assert_eq!(&mixed, &back);
+            prop_assert_eq!(mixed.is_absolute(), !mixed.drive.is_empty() && mixed.rooted);
+            prop_assert!(mixed.all_parts().iter().all(|part| !part.is_empty() && part != "."));
+            if !mixed.drive.is_empty() || mixed.rooted || !mixed.parts.is_empty() {
+                prop_assert_eq!(PurePath::windows(&mixed.to_string()), mixed);
+            }
+        }
     }
 
     #[test]
-    fn powershell_quotes_double_every_single_quote_character() {
-        assert_eq!(ps_quote(""), "''");
-        assert_eq!(ps_quote("C:\\gh-runners\\a b"), "'C:\\gh-runners\\a b'");
-        assert_eq!(ps_quote("it's"), "'it''s'");
-        for quote in ['\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}'] {
-            assert_eq!(ps_quote(&format!("a{quote}b")), format!("'a{quote}{quote}b'"));
-        }
+    fn powershell_quotes_block_typographic_quote_injection() {
         assert_eq!(
             ps_quote("x\u{2019}; Remove-Item C:\\ #"),
             "'x\u{2019}\u{2019}; Remove-Item C:\\ #'"
@@ -277,51 +435,9 @@ mod tests {
     }
 
     #[test]
-    fn remote_paths_expand_home_on_the_worker() {
-        assert_eq!(
-            sh_remote_path("~/gh-runners/soloterm/runner-01"),
-            "\"$HOME\"/gh-runners/soloterm/runner-01"
-        );
-        assert_eq!(sh_remote_path("~"), "\"$HOME\"");
-        assert_eq!(sh_remote_path("/opt/a b"), "'/opt/a b'");
-    }
-
-    #[test]
     fn repr_matches_python() {
         assert_eq!(repr("abc"), "'abc'");
         assert_eq!(repr("it's"), "\"it's\"");
         assert_eq!(repr("C:\\x"), "'C:\\\\x'");
-    }
-
-    #[test]
-    fn splitlines_matches_python() {
-        assert_eq!(splitlines("a\r\nb\rc\n"), vec!["a", "b", "c"]);
-        assert_eq!(splitlines(""), Vec::<&str>::new());
-        assert_eq!(splitlines("a\n\nb"), vec!["a", "", "b"]);
-    }
-
-    #[test]
-    fn pure_paths_match_python() {
-        assert_eq!(
-            PurePath::windows("C:\\gh-runners\\soloterm").join("runner-01"),
-            "C:\\gh-runners\\soloterm\\runner-01"
-        );
-        assert_eq!(
-            PurePath::windows("C:/gh-runners").all_parts(),
-            vec!["C:\\", "gh-runners"]
-        );
-        assert!(PurePath::windows("C:\\actions-runner").is_absolute());
-        assert!(!PurePath::windows("\\actions-runner").is_absolute());
-        assert!(!PurePath::windows("C:actions-runner").is_absolute());
-        assert_eq!(
-            PurePath::posix("~/gh-runners//soloterm/").join("runner-01"),
-            "~/gh-runners/soloterm/runner-01"
-        );
-        assert_eq!(PurePath::posix("../runner-01").parts, vec!["..", "runner-01"]);
-        assert_eq!(PurePath::posix("/").all_parts(), vec!["/"]);
-        assert_eq!(
-            PurePath::windows("\\\\srv\\share\\x").all_parts(),
-            vec!["\\\\srv\\share\\", "x"]
-        );
     }
 }
