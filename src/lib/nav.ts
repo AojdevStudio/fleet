@@ -35,11 +35,18 @@ interface NavItem {
 
 /** Which collapsible sidebar groups are open. */
 export interface OpenGroups {
+  /** The Moving to central and Retiring pages. */
+  rollout: boolean;
+  /** Every inventory machine, and Add machine. */
+  machines: boolean;
   /** Runners GitHub lists that aren't on any machine. */
   unlinked: boolean;
   /** Runners in a runner-up pool place. */
   pools: boolean;
 }
+
+/** Every group open, as a search shows them. */
+export const ALL_OPEN: OpenGroups = { rollout: true, machines: true, unlinked: true, pools: true };
 
 export function findMachine(view: FleetView, id: string | null): MachineView | undefined {
   return id ? view.machines.find((m) => m.id === id) : undefined;
@@ -87,12 +94,15 @@ export function showsAddMachine(view: FleetView): boolean {
 /** Sidebar rows in visual order, honoring collapsed machines and groups. */
 export function flattenNav(view: FleetView, collapsed: ReadonlySet<string>, open: OpenGroups): NavItem[] {
   const items: NavItem[] = [{ selection: { kind: "overview" } }, { selection: { kind: "queue" } }];
-  if (view.rollout.length > 0) items.push({ selection: { kind: "moving" } }, { selection: { kind: "retiring" } });
-  for (const m of view.machines) {
-    items.push({ selection: { kind: "machine", id: m.id } });
-    if (!collapsed.has(m.id)) {
-      for (const r of m.runners) items.push({ selection: { kind: "runner", key: r.key }, parent: m.id });
+  if (view.rollout.length > 0 && open.rollout) items.push({ selection: { kind: "moving" } }, { selection: { kind: "retiring" } });
+  if (open.machines) {
+    for (const m of view.machines) {
+      items.push({ selection: { kind: "machine", id: m.id } });
+      if (!collapsed.has(m.id)) {
+        for (const r of m.runners) items.push({ selection: { kind: "runner", key: r.key }, parent: m.id });
+      }
     }
+    if (showsAddMachine(view)) items.push({ selection: { kind: "add-machine" } });
   }
   if (open.pools) {
     for (const r of view.poolRunners) items.push({ selection: { kind: "runner", key: r.key } });
@@ -100,7 +110,6 @@ export function flattenNav(view: FleetView, collapsed: ReadonlySet<string>, open
   if (open.unlinked) {
     for (const r of view.unmatchedRunners) items.push({ selection: { kind: "runner", key: r.key } });
   }
-  if (showsAddMachine(view)) items.push({ selection: { kind: "add-machine" } });
   return items;
 }
 

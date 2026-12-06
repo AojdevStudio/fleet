@@ -1,54 +1,59 @@
 import { useEffect, useRef, useState } from "react";
 import type { FleetView } from "../bindings/FleetView";
 import type { MachineView } from "../bindings/MachineView";
+import type { OsFamily } from "../bindings/OsFamily";
 import type { RunnerView } from "../bindings/RunnerView";
 import { formatClock } from "../lib/format";
-import { selectionId, showsAddMachine, type Selection } from "../lib/nav";
+import { ALL_OPEN, selectionId, showsAddMachine, type OpenGroups, type Selection } from "../lib/nav";
 import { machineNeedsChanges, runnerNeedsChanges } from "../lib/desired";
 import { busySince, hasWarning, machineDot, machineSummary, machineTooltip, runnerStatus, tailnetState } from "../lib/status";
 import { movingRepos, retiringRepos } from "../lib/rollout";
 import { commands, emitEvent, type AppUpdate } from "../lib/tauri";
 import { useUi } from "../store";
-import { Icon } from "./icons";
+import { Icon, type IconName } from "./icons";
 import { Elapsed, EmptyLine, StatusDot, TimeAgo } from "./ui";
 
 /** `filtered` is `view` narrowed by the search query. */
 export function Sidebar({ view, filtered, selection }: { view: FleetView; filtered: FleetView; selection: Selection }) {
-  const collapsed = useUi((s) => s.collapsed);
-  const open = useUi((s) => s.open);
+  const expanded = useUi((s) => s.expanded);
+  const stored = useUi((s) => s.open);
   const setOpen = useUi((s) => s.setOpen);
   const query = useUi((s) => s.query);
   const setQuery = useUi((s) => s.setQuery);
   const scrollRef = useRef<HTMLDivElement>(null);
   const selectedId = selectionId(selection);
   const searching = !!query.trim();
+  const open = searching ? ALL_OPEN : stored;
+  const fold = (group: keyof OpenGroups) => searching ? undefined : () => setOpen(group, !stored[group]);
   const orgs = view.orgs.map((o) => o.login).join(", ") || view.plan.organization?.name;
   const isSelected = (sel: Selection) => selectionId(sel) === selectedId;
+  const moving = movingRepos(view.rollout).length;
+  const retiring = retiringRepos(view.rollout).length;
+  const hasRunnerGroups = filtered.poolRunners.length > 0 || filtered.unmatchedRunners.length > 0;
+  const nothingMatches = searching && !filtered.machines.length && !filtered.poolRunners.length && !filtered.unmatchedRunners.length && !filtered.tailnetDevices.length;
 
+  // Scroll once per selection, when its row exists: a runner's row appears only after its machine unfolds.
+  const scrolledTo = useRef<string | null>(null);
   useEffect(() => {
-    scrollRef.current?.querySelector(`[data-nav="${CSS.escape(selectedId)}"]`)?.scrollIntoView({ block: "nearest" });
-  }, [selectedId]);
+    if (scrolledTo.current === selectedId) return;
+    const row = scrollRef.current?.querySelector(`[data-nav="${CSS.escape(selectedId)}"]`);
+    if (!row) return;
+    row.scrollIntoView({ block: "nearest" });
+    scrolledTo.current = selectedId;
+  });
 
   return (
     <aside aria-label="Fleet navigation" className="flex h-full w-[256px] shrink-0 flex-col border-r border-line bg-sidebar">
-      <div data-tauri-drag-region="deep" className="flex h-[52px] shrink-0 items-center gap-2 border-b border-line pr-3 pl-[92px]">
-        <span className="flex size-6 shrink-0 items-center justify-center rounded-md bg-ink text-bg"><Icon name="server" /></span>
+      <div data-tauri-drag-region="deep" className="flex h-[52px] shrink-0 items-center gap-2 pr-3 pl-[92px]">
+        <span className="flex size-6 shrink-0 items-center justify-center rounded-md bg-ink text-bg shadow-sm"><Icon name="server" /></span>
         <div className="min-w-0 leading-tight">
           <div className="text-[13px] font-semibold">Runner Dashboard</div>
           <div className="mt-0.5 truncate text-[11px] text-ink-2" title={orgs}>{orgs ? `${orgs} · self-hosted` : "Self-hosted runners"}</div>
         </div>
       </div>
-      <nav className="space-y-0.5 p-2" aria-label="Overview">
-        <Row sel={{ kind: "overview" }} selected={isSelected({ kind: "overview" })} icon={<Icon name="grid" size={16} />} label="Fleet overview" trailing={view.machines.length} />
-        <Row sel={{ kind: "queue" }} selected={isSelected({ kind: "queue" })} icon={<Icon name="queue" size={16} />} label="Queued jobs" trailing={view.queue.jobs.length} />
-        {view.rollout.length > 0 && <>
-          <Row sel={{ kind: "moving" }} selected={isSelected({ kind: "moving" })} icon={<Icon name="plan" size={16} />} label="Moving to central" trailing={movingRepos(view.rollout).length} />
-          <Row sel={{ kind: "retiring" }} selected={isSelected({ kind: "retiring" })} icon={<Icon name="runner" size={16} />} label="Retiring" trailing={retiringRepos(view.rollout).length} />
-        </>}
-      </nav>
-      <div className="px-2 pb-2">
+      <div className="px-2.5 pt-1 pb-2">
         <label className="relative block">
-          <span className="sr-only">Filter</span>
+          <span className="sr-only">Filter machines and runners</span>
           <span className="pointer-events-none absolute top-1/2 left-2 -translate-y-1/2 text-ink-2"><Icon name="search" /></span>
           <input
             className="input !pl-7 !pr-7 text-[13px]"
@@ -60,30 +65,95 @@ export function Sidebar({ view, filtered, selection }: { view: FleetView; filter
         </label>
         {query && <button aria-label="Clear filter" className="float-right relative -mt-7 flex h-7 w-7 items-center justify-center text-ink-2 hover:text-ink" onClick={() => setQuery("")}><Icon name="x" size={12} /></button>}
       </div>
-      <nav ref={scrollRef} className="scroll min-h-0 flex-1 px-2 pb-2" aria-label="Machines and runners">
-        <Heading title="Machines" count={filtered.machines.length} />
-        {view.machines.length === 0 && !searching && <EmptyLine>{view.plan.inventoryError ? "The inventory couldn't be loaded. The overview says why." : "Add machines to the inventory to see them here."}</EmptyLine>}
-        {filtered.machines.map((m) => <MachineRows key={m.id} m={m} open={searching || !collapsed.has(m.id)} searching={searching} isSelected={isSelected} />)}
-        {filtered.poolRunners.length > 0 && <>
-          <Heading title="Pool runners" count={filtered.poolRunners.length} open={searching || open.pools} onToggle={() => setOpen("pools", !open.pools)} />
-          {(searching || open.pools) && filtered.poolRunners.map((r) => <RunnerRow key={r.key} r={r} isSelected={isSelected} />)}
-        </>}
-        {filtered.unmatchedRunners.length > 0 && <>
-          <Heading title="Not linked to a machine" count={filtered.unmatchedRunners.length} open={searching || open.unlinked} onToggle={() => setOpen("unlinked", !open.unlinked)} />
-          {(searching || open.unlinked) && filtered.unmatchedRunners.map((r) => <RunnerRow key={r.key} r={r} isSelected={isSelected} />)}
-        </>}
-        {showsAddMachine(filtered) && <div className="mt-2">
-          <Row sel={{ kind: "add-machine" }} selected={isSelected({ kind: "add-machine" })} icon={<Icon name="plus" />} label="Add machine" title="Tailnet devices that no inventory host names" trailing={filtered.tailnetDevices.length} />
-        </div>}
-        {searching && !filtered.machines.length && !filtered.poolRunners.length && !filtered.unmatchedRunners.length && !filtered.tailnetDevices.length && <EmptyLine>No machines or runners match “{query}”.</EmptyLine>}
+      <nav ref={scrollRef} className="scroll min-h-0 flex-1 px-2.5 pb-3" aria-label="Machines and runners">
+        <Group label="Fleet" icon="pulse">
+          <Row sel={{ kind: "overview" }} selected={isSelected({ kind: "overview" })} icon={<Icon name="grid" />} label="Fleet overview" />
+          <Row sel={{ kind: "queue" }} selected={isSelected({ kind: "queue" })} icon={<Icon name="queue" />} label="Queued jobs" trailing={view.queue.jobs.length || undefined} />
+          {view.rollout.length > 0 && <>
+            <FoldRow icon="move" label="Rollout" count={moving + retiring} open={open.rollout} onToggle={fold("rollout")} />
+            {open.rollout && <div className="tree-child">
+              <Row sel={{ kind: "moving" }} selected={isSelected({ kind: "moving" })} label="Moving to central" trailing={moving} indent />
+              <Row sel={{ kind: "retiring" }} selected={isSelected({ kind: "retiring" })} label="Retiring" trailing={retiring} indent />
+            </div>}
+          </>}
+        </Group>
+
+        <Group label="Machines" icon="machine" count={filtered.machines.length} open={open.machines} onToggle={fold("machines")}>
+          {view.machines.length === 0 && !searching && <EmptyLine>{view.plan.inventoryError ? "The inventory couldn't be loaded. The overview says why." : "Add machines to the inventory to see them here."}</EmptyLine>}
+          {filtered.machines.map((m) => <MachineRows key={m.id} m={m} open={searching || expanded.has(m.id)} searching={searching} isSelected={isSelected} />)}
+          {showsAddMachine(filtered) && (
+            <Row sel={{ kind: "add-machine" }} selected={isSelected({ kind: "add-machine" })} icon={<Icon name="plus" />} label="Add machine" title="Tailnet devices that no inventory host names" trailing={filtered.tailnetDevices.length} muted />
+          )}
+        </Group>
+
+        {hasRunnerGroups && <Group label="Other runners" icon="runner">
+          {filtered.poolRunners.length > 0 && <>
+            <FoldRow icon="layers" label="Central pools" count={filtered.poolRunners.length} open={open.pools} onToggle={fold("pools")} summary={busyText(filtered.poolRunners)} />
+            {open.pools && <div className="tree-child">{filtered.poolRunners.map((r) => <RunnerRow key={r.key} r={r} label={r.place ?? r.name} isSelected={isSelected} />)}</div>}
+          </>}
+          {filtered.unmatchedRunners.length > 0 && <>
+            <FoldRow icon="unlink" label="Not linked to a machine" count={filtered.unmatchedRunners.length} open={open.unlinked} onToggle={fold("unlinked")} />
+            {open.unlinked && <div className="tree-child">{filtered.unmatchedRunners.map((r) => <RunnerRow key={r.key} r={r} isSelected={isSelected} />)}</div>}
+          </>}
+        </Group>}
+
+        {nothingMatches && <EmptyLine>No machines or runners match “{query}”.</EmptyLine>}
       </nav>
       <Footer view={view} />
     </aside>
   );
 }
 
+const OS_ICON: Record<OsFamily, IconName> = { macos: "apple", linux: "linux", windows: "windows", other: "machine" };
+
+function busyText(runners: RunnerView[]): string | undefined {
+  const busy = runners.filter((r) => runnerStatus(r).tone === "busy").length;
+  return busy ? `${busy} working` : undefined;
+}
+
+/** A labelled sidebar group. With `onToggle` its label folds the group. */
+function Group({ label, icon, count, open = true, onToggle, children }: {
+  label: string; icon: IconName; count?: number; open?: boolean; onToggle?: () => void; children: React.ReactNode;
+}) {
+  const content = <>
+    <Icon name={icon} size={12} />
+    <span className="truncate">{label}</span>
+    {count !== undefined && <span className="ml-auto font-normal tabular">{count}</span>}
+    {onToggle && <span className={`text-ink-3 transition-transform ${count === undefined ? "ml-auto" : ""}`} style={{ transform: open ? "rotate(90deg)" : undefined }}><Icon name="chevron" size={11} /></span>}
+  </>;
+  const className = "flex h-7 w-full items-center gap-1.5 rounded-md px-2 text-left text-[11px] font-semibold tracking-[0.04em] text-ink-2 uppercase";
+  return (
+    <section className="mt-3 first:mt-0" aria-label={label}>
+      {onToggle
+        ? <button type="button" onClick={onToggle} aria-expanded={open} className={`${className} hover:text-ink`}>{content}</button>
+        : <div className={className}>{content}</div>}
+      {open && <div className="space-y-px">{children}</div>}
+    </section>
+  );
+}
+
+/** A row that only folds what's under it: it has no page of its own. */
+function FoldRow({ icon, label, count, summary, open, onToggle }: {
+  icon: IconName; label: string; count: number; summary?: string; open: boolean; onToggle?: () => void;
+}) {
+  return (
+    <button type="button" onClick={onToggle} aria-expanded={open} disabled={!onToggle}
+      className="flex h-7 w-full items-center gap-2 rounded-md px-2 text-left text-[13px] hover:bg-hover disabled:hover:bg-transparent">
+      <span className="flex size-4 shrink-0 items-center justify-center text-ink-2"><Icon name={icon} /></span>
+      <span className="min-w-0 flex-1 truncate">{label}</span>
+      {summary && <span className="shrink-0 text-[11px] text-accent">{summary}</span>}
+      <span className="shrink-0 text-[11px] text-ink-2 tabular">{count}</span>
+      <Chevron open={open} />
+    </button>
+  );
+}
+
+function Chevron({ open }: { open: boolean }) {
+  return <span className="flex w-3 shrink-0 justify-center text-ink-3 transition-transform" style={{ transform: open ? "rotate(90deg)" : undefined }}><Icon name="chevron" size={11} /></span>;
+}
+
 function MachineRows({ m, open, searching, isSelected }: { m: MachineView; open: boolean; searching: boolean; isSelected: (sel: Selection) => boolean }) {
-  const toggle = useUi((s) => s.toggleCollapsed);
+  const toggle = useUi((s) => s.toggleExpanded);
   const dot = machineDot(m);
   const sel: Selection = { kind: "machine", id: m.id };
   return (
@@ -91,64 +161,61 @@ function MachineRows({ m, open, searching, isSelected }: { m: MachineView; open:
       <Row
         sel={sel}
         selected={isSelected(sel)}
-        icon={<StatusDot tone={dot.tone} hollow={dot.hollow} />}
+        icon={<span className="relative flex">
+          <Icon name={OS_ICON[m.os ?? "other"]} />
+          <span className="absolute -right-1 -bottom-0.5"><StatusDot tone={dot.tone} hollow={dot.hollow} size={6} /></span>
+        </span>}
         label={m.displayName}
         title={machineTooltip(m)}
         trailing={machineSummary(m)}
         warn={machineNeedsChanges(m)}
         disclosure={m.runners.length ? { open, onToggle: () => { if (!searching) toggle(m.id); } } : undefined}
       />
-      {open && m.runners.map((r) => <RunnerRow key={r.key} r={r} isSelected={isSelected} nested />)}
+      {open && m.runners.length > 0 && <div className="tree-child">{m.runners.map((r) => <RunnerRow key={r.key} r={r} isSelected={isSelected} />)}</div>}
     </div>
   );
 }
 
-function RunnerRow({ r, isSelected, nested }: { r: RunnerView; isSelected: (sel: Selection) => boolean; nested?: boolean }) {
+function RunnerRow({ r, label = r.name, isSelected }: { r: RunnerView; label?: string; isSelected: (sel: Selection) => boolean }) {
   const status = runnerStatus(r);
   const since = busySince(r);
   const sel: Selection = { kind: "runner", key: r.key };
   return (
-    <div className={nested ? "tree-child" : undefined}>
-      <Row
-        sel={sel}
-        selected={isSelected(sel)}
-        label={r.name}
-        indent={nested}
-        warn={hasWarning(r) || runnerNeedsChanges(r)}
-        title={`${r.name}: ${status.label}${status.hollow ? " (last known state)" : ""}`}
-        trailing={<span className={`flex items-center gap-1.5 ${status.tone === "busy" ? "text-accent" : ""}`}>
-          {since ? <span title={`Working since ${formatClock(since)}`}><Elapsed since={since} /></span> : status.tone === "busy" ? status.label : <span className="sr-only">{status.label}</span>}
-          <StatusDot tone={status.tone} hollow={status.hollow} size={6} />
-        </span>}
-      />
-    </div>
+    <Row
+      sel={sel}
+      selected={isSelected(sel)}
+      icon={<StatusDot tone={status.tone} hollow={status.hollow} size={6} />}
+      label={label}
+      indent
+      warn={hasWarning(r) || runnerNeedsChanges(r)}
+      title={`${r.name}: ${status.label}${status.hollow ? " (last known state)" : ""}`}
+      trailing={since
+        ? <span className="text-accent" title={`Working since ${formatClock(since)}`}><Elapsed since={since} /></span>
+        : status.tone === "busy" ? <span className="text-accent">{status.label}</span> : <span className="sr-only">{status.label}</span>}
+    />
   );
 }
 
-function Row({ sel, selected, icon, label, trailing, indent, warn, disclosure, title }: {
+function Row({ sel, selected, icon, label, trailing, indent, warn, disclosure, title, muted }: {
   sel: Selection; selected: boolean; icon?: React.ReactNode; label: string; trailing?: React.ReactNode; indent?: boolean; warn?: boolean;
-  disclosure?: { open: boolean; onToggle: () => void }; title?: string;
+  disclosure?: { open: boolean; onToggle: () => void }; title?: string; muted?: boolean;
 }) {
   const select = useUi((s) => s.select);
   return (
-    <div className={`group flex rounded-md ${indent ? "ml-5 h-6" : "h-7"} ${selected ? "bg-selected" : "hover:bg-hover"}`}>
-      {disclosure && <button type="button" aria-label={`${disclosure.open ? "Collapse" : "Expand"} ${label}`} aria-expanded={disclosure.open} onClick={disclosure.onToggle} className="flex w-6 shrink-0 items-center justify-center text-ink-2">
-        <span style={{ transform: disclosure.open ? "rotate(90deg)" : undefined, transition: "transform 120ms" }}><Icon name="chevron" size={13} /></span>
-      </button>}
-      <button data-nav={selectionId(sel)} type="button" title={title} aria-current={selected ? "page" : undefined} onClick={() => select(sel)} className={`flex min-w-0 flex-1 items-center gap-2 pr-2 text-left ${disclosure ? "" : "pl-2"} ${selected ? "font-medium" : ""}`}>
-        {icon && <span className="flex size-4 shrink-0 items-center justify-center text-ink-2">{icon}</span>}
-        <span className={`min-w-0 flex-1 truncate ${sel.kind === "runner" ? "text-[12px]" : "text-[13px]"}`}>{label}</span>
+    <div className={`group flex items-center rounded-md ${indent ? "ml-[22px] h-6" : "h-7"} ${selected ? "bg-selected shadow-[inset_0_0_0_1px_var(--border)]" : "hover:bg-hover"}`}>
+      <button data-nav={selectionId(sel)} type="button" title={title} aria-current={selected ? "page" : undefined} onClick={() => select(sel)}
+        className={`flex h-full min-w-0 flex-1 items-center gap-2 pl-2 text-left ${disclosure ? "pr-1" : "pr-2"} ${selected ? "font-medium" : ""} ${muted && !selected ? "text-ink-2" : ""}`}>
+        {icon && <span className={`flex size-4 shrink-0 items-center justify-center ${selected ? "text-ink" : "text-ink-2"}`}>{icon}</span>}
+        <span className={`min-w-0 flex-1 truncate ${indent ? "text-[12px]" : "text-[13px]"}`}>{label}</span>
         {warn && <span className="text-warn" title="Needs attention"><Icon name="alert" size={12} /></span>}
         {trailing != null && <span className="shrink-0 text-[11px] text-ink-2 tabular">{trailing}</span>}
       </button>
+      {disclosure && <button type="button" aria-label={`${disclosure.open ? "Collapse" : "Expand"} ${label}`} aria-expanded={disclosure.open} onClick={disclosure.onToggle}
+        className={`flex h-full w-6 shrink-0 items-center justify-center rounded-md text-ink-3 hover:text-ink focus-visible:opacity-100 group-hover:opacity-100 ${disclosure.open ? "" : "opacity-0"}`}>
+        <Chevron open={disclosure.open} />
+      </button>}
     </div>
   );
-}
-
-function Heading({ title, count, open, onToggle }: { title: string; count: number; open?: boolean; onToggle?: () => void }) {
-  const content = <><span className="truncate">{title}</span><span className="ml-auto tabular">{count}</span>{onToggle && <span style={{ transform: open ? "rotate(90deg)" : undefined }}><Icon name="chevron" size={12} /></span>}</>;
-  const className = "mt-2 flex h-7 w-full items-center gap-2 px-2 text-left text-[11px] font-medium tracking-wide text-ink-2 uppercase";
-  return onToggle ? <button type="button" onClick={onToggle} aria-expanded={open} className={className}>{content}</button> : <div className={className}>{content}</div>;
 }
 
 function Footer({ view }: { view: FleetView }) {
@@ -159,7 +226,7 @@ function Footer({ view }: { view: FleetView }) {
     : checked ? <>GitHub checked <TimeAgo iso={checked} /></>
     : view.orgs.length ? "Waiting for GitHub" : "No GitHub org · using last check";
   return (
-    <div className="flex h-9 shrink-0 items-center gap-2 border-t border-line px-3 text-[11px] text-ink-2">
+    <div className="flex h-9 shrink-0 items-center gap-2 border-t border-line px-3.5 text-[11px] text-ink-2">
       <StatusDot tone={problem ? "warn" : "ok"} size={6} />
       <span className="min-w-0 flex-1 truncate" title={typeof text === "string" ? text : undefined}>{text}</span>
       <UpdateButton />

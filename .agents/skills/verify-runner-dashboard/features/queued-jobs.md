@@ -47,7 +47,8 @@ Preconditions:
   with `Try again` and `Copy brief`. Run `$V capture queued-jobs send-to-t3`.
 - **Prioritize.** Run `$V browser snapshot -c -s main`. `integration` has `button "Prioritized"`
   and `ui-tests` has `button "Prioritize"`, both disabled in the preview. No other job has one.
-  The text has the note that starts `Prioritize adds the fleet-priority label`. Run
+  The text has the note that starts `Prioritize adds the fleet-priority label` and the line
+  `1 queued job matches no self-hosted runner`. Both always show on this page. Run
   `$V capture queued-jobs prioritize`.
 
 ## Gotchas

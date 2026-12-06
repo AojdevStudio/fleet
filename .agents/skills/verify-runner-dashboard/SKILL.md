@@ -1,6 +1,6 @@
 ---
 name: verify-runner-dashboard
-description: Launch Runner Dashboard's React UI in an isolated browser preview (Vite + the demo fleet fixture), drive it with agent-browser, and save screenshot, accessibility-tree and text proof. Use to prove a UI change works end to end (sidebar, fleet overview, machine and runner panes, queued jobs, Add machine) without touching the desktop app, real machines or GitHub.
+description: Launch Runner Dashboard's React UI in an isolated browser preview (Vite + the demo fleet fixture), drive it with agent-browser, and save screenshot, accessibility-tree and text proof. Then build the desktop app and look at its real window through voxl. Use to prove a UI change works end to end (sidebar, fleet overview, machine and runner panes, queued jobs, Add machine), and to see native looks such as window vibrancy, without changing real machines or GitHub.
 ---
 
 # Verify Runner Dashboard
@@ -23,9 +23,9 @@ V=.agents/skills/verify-runner-dashboard/scripts/verify.sh
 
 Refuse these and say why. Do not work around them.
 
-- **The desktop app** (`pnpm tauri dev`, `/Applications/Runner Dashboard.app`). A second copy
-  shares `~/Library/Application Support/dev.runnerdashboard.app` (settings, history, cleared
-  issues) with the user's copy, polls the real tailnet and GitHub, and can run fleet changes.
+- **The user's running copy** of the desktop app. Look at the desktop app only through
+  [Desktop proof](#desktop-proof): a build of this checkout that `desktop.sh` opens and quits
+  itself, on a Mac where no other copy runs.
 - **The local HTTP API** on port 47622. It exists only inside the desktop app.
 - **Live actions:** Check now, Run checks, reviews, apply, retire, decommission, restart,
   Update, Settings edits, token entry. In the preview they are disabled or fail with
@@ -138,10 +138,11 @@ Stable handles, in order of preference:
 | Handle | Where |
 | --- | --- |
 | `[data-nav="<selection id>"]` | Every sidebar row: `overview`, `queue`, `moving`, `retiring`, `add-machine`, `machine:<machine id>`, `runner:<runner key>` |
-| `aria-label` | `Fleet navigation`, `Overview`, `Machines and runners`, `Breadcrumb`, `Clear filter`, `Settings`, `Jobs`, `Collapse <machine>` / `Expand <machine>` |
+| `aria-label` | `Fleet navigation`, the sidebar groups `Fleet`, `Machines` and `Other runners`, `Machines and runners`, `Breadcrumb`, `Clear filter`, `Settings`, `Jobs`, `Collapse <machine>` / `Expand <machine>` |
 | `[role=region][aria-label="<column>"]` | Job board columns `Running now`, `Up next`, `Stuck` |
 | `aria-current="page"` | The selected sidebar row and the last breadcrumb |
 | Headings | Pane title (`h1`) and its sections (`h2`), read from `snapshot -s main` |
+| `[data-section="<h2 title>"]` | Each section of a page. A folded section opens with `[data-section="<title>"] button[aria-expanded]` |
 
 Machine IDs and runner keys come from the fixture. List them with
 `jq -r '.machines[] | "\(.id)  \(.displayName)  \([.runners[].key] | join(" "))"' src/fixtures/demo-fleet.json`.
@@ -215,6 +216,53 @@ forgot to clean up.
 Evidence folders are scratch. Copy what a PR needs (for example with the `pr-media` skill)
 before the scratch disk ages it out.
 
+## Desktop proof
+
+The preview can't show native looks: window vibrancy and see-through glass, the traffic lights,
+the title bar, menus. A change to any of them, or to how a page looks, is not done until you
+have seen it in the desktop app. Never stop and ask the user to look. Look yourself, and show
+them the screenshot.
+
+The helper is `scripts/desktop.sh`, beside `verify.sh`. Call it `D`:
+
+```sh
+D=.agents/skills/verify-runner-dashboard/scripts/desktop.sh
+$D build                      # pnpm tauri build into this checkout's own folder on AgentStorage
+$D open                       # demo data, own HOME; refuses while any Runner Dashboard runs
+$D shot "$EVIDENCE/desktop-1.png"
+$D click 452 495              # screen pixels, read off the last shot
+$D shot "$EVIDENCE/desktop-2.png"
+$D quit                       # quits only the process this checkout's open started
+```
+
+`shot` uses [voxl](https://github.com/tembo/voxl) on this Mac (`127.0.0.1:16901`). It waits
+until the screen stays still, then saves a PNG of the whole screen. Read the PNG to check it,
+and crop it with `sips -c <h> <w> --cropOffset <y> <x>` to read small text. `click` sends a
+click through voxl's web client, so voxl's own Accessibility grant does the input.
+The voxl password comes from `~/.config/voxl/password`. It goes into a request header or a
+stdin batch, never into a process's arguments. Setup and the password per Mac are in the homelab repo,
+`mac-mini-server/voxl/README.md`.
+
+Rules:
+
+- Never send input with `osascript` or System Events from an agent shell. macOS answers with a
+  permission question ("wants to control System Events") on the Mac's screen, and an
+  unattended Mac leaves it there. Use `$D click`. If such a question is already on screen,
+  click its `Don't Allow` with `$D click`.
+- A new build may ask to find devices on local networks. Answer `Don't Allow` with `$D click`:
+  the look does not need it, and the grant would stay with that build path.
+
+- `open` gives the build its own HOME under the build folder, with `demoMode` on. It shows the
+  demo fleet, polls nothing, and never touches the user's settings, history, cleared findings
+  or alerts. The web view's saved folds still live in the user's WebKit storage for the app.
+- The live actions listed above stay off-limits here too. Click only what changes the view:
+  selection, folding and scrolling. Leave other apps' windows and dialogs alone.
+- Run `quit` when you finish, also after a failure. It signals only the process ID that this
+  checkout's `open` recorded, and only while that process runs this checkout's build.
+- `build` refuses when `/Volumes/AgentStorage` is not mounted and `CARGO_TARGET_DIR` is unset.
+- Look at both appearances when a change touches colour or glass: System Settings decides the
+  appearance, so take the screenshot in the one the Mac is in and say which one it was.
+
 ## Model
 
 `model/VerifyRuns.tla` models concurrent launches picking ports, and their cleanup.
@@ -239,6 +287,7 @@ everystate -config VerifyRunsPortRace.cfg VerifyRuns.tla   # exit 12, NoSharedPo
 | `VRD_RUN=<id> $V capture <feature> <label>` | Save screenshot, tree, text and origins |
 | `VRD_RUN=<id> $V cleanup` | Stop the run, keep the evidence |
 | `$V runs` | List runs with state on disk and whether their Vite still runs |
+| `$D build` / `open` / `shot <file>` / `click <x> <y>` / `quit` | Build this checkout's app, open it on demo data, take a voxl screenshot, click through voxl, quit it |
 
 Needs `agent-browser` (with its Chrome, `agent-browser install`), Node, pnpm, `curl`, `lsof`,
 `perl` and `git`. `launch` stops with an install hint when agent-browser is missing.

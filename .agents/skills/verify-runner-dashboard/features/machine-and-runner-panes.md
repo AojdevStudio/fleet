@@ -19,7 +19,8 @@ The breadcrumb links a runner back to its machine and the fleet.
 
 ## How to get to it (user POV)
 
-- Choose a machine or runner row in the sidebar.
+- Choose a machine row in the sidebar, or a runner row once its machine is unfolded with the
+  chevron beside it.
 - Choose a machine row in the overview's `Machines` table.
 - Choose a job card on the overview's job board, which opens the runner doing it.
 - Choose the machine name in a runner's breadcrumb.
@@ -37,7 +38,9 @@ Preconditions:
   eight section headings in the order listed above.
 - **Event history.** Run `$V browser get text main`. The `Event history` section lists
   `Runner service changed` with `studio-1: inactive → running.` and `Reboot observed`.
-- **Open a runner.** Run `$V browser click '[data-nav="runner:gh:acme-demo:101"]'`. The
+- **Open a runner.** Machines start folded, so unfold `studio` first. Run
+  `$V browser click '[aria-label="Expand studio"]'`, then
+  `$V browser click '[data-nav="runner:gh:acme-demo:101"]'`. The
   breadcrumb reads `Fleet` › `studio` › `studio-1`. The pane text shows `Working`,
   `Installed` `Yes`, `Connected to GitHub` `Yes`, `Doing work` `Running job`, and the job
   `build (macOS)` in `acme-demo/ios-app`.

@@ -5,12 +5,13 @@ import type { FleetDoctorCheck } from "../../bindings/FleetDoctorCheck";
 import type { Tone } from "../../lib/status";
 import { commands } from "../../lib/tauri";
 import { Button, Card, EmptyLine, ErrorText, KeyValue, Section, StatusDot, TimeAgo } from "../ui";
+import { Icon } from "../icons";
 import { List } from "./shared";
 
 const CHECK_TONE: Record<FleetCheckStatus, Tone> = { pass: "ok", warn: "warn", fail: "bad" };
 
 /** Runner checks (Runner Fleet's doctor) for one inventory host, or for the fleet with `host` null. */
-export function RunnerChecks({ host, checks, checkedAt, running, live, notRun }: {
+export function RunnerChecks({ host, checks, checkedAt, running, live, notRun, fold }: {
   host: string | null;
   checks: FleetDoctorCheck[];
   checkedAt: string | null;
@@ -18,11 +19,23 @@ export function RunnerChecks({ host, checks, checkedAt, running, live, notRun }:
   live: boolean;
   /** What the checks look at, shown until they first run. */
   notRun: string;
+  fold?: "open" | "closed";
 }) {
   const doctor = useMutation({ mutationFn: () => commands.desiredDoctor(host) });
+  const fails = checks.filter((c) => c.status === "fail").length;
+  const warns = checks.filter((c) => c.status === "warn").length;
+  const summary = running ? "Running…"
+    : doctor.isError ? "The last run failed"
+    : !checkedAt ? "Not run yet"
+    : checks.length === 0 ? "No results"
+    : fails || warns ? `${fails} failing · ${warns} warnings`
+    : "Every check passed";
   return (
     <Section
       title="Runner checks"
+      icon={<Icon name="stethoscope" />}
+      fold={fold}
+      summary={summary}
       action={
         <Button small variant="ghost" disabled={!live || running || doctor.isPending} onClick={() => doctor.mutate()}>
           {running ? "Running checks…" : "Run checks"}

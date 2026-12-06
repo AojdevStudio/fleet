@@ -5,10 +5,16 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Runner Dashboard</title>
     <script>
-      // Paint the right background before anything renders (no white flash in dark mode).
+      // The main desktop window is translucent over macOS vibrancy: frosted glass, so nothing paints behind it.
+      // Elsewhere, paint the right background before anything renders (no white flash in dark mode).
       (function () {
+        var root = document.documentElement;
+        if ("__TAURI_INTERNALS__" in window && location.hash !== "#settings") {
+          root.classList.add("glass");
+          return;
+        }
         var dark = matchMedia("(prefers-color-scheme: dark)").matches;
-        document.documentElement.style.backgroundColor = dark ? "#1c1c1e" : "#f6f6f4";
+        root.style.backgroundColor = dark ? "#1c1c1e" : "#f6f6f4";
       })();
     </script>
   </head>

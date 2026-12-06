@@ -14,10 +14,11 @@ device is open when the page opens. A user opens another device to read its entr
 
 ## How to get to it (user POV)
 
-- Choose `Add machine` at the bottom of the machine list in the sidebar. Its count is the
-  number of offered devices.
-- Press `ArrowDown` from the row above `Add machine`. With both runner groups closed, that is
-  the `win-builder` runner under the `win-builder` machine.
+- Choose `Add machine`, the last row of the sidebar's `Machines` group. Its count is the
+  number of offered devices. The `Machines` group heading has its own count, the number of
+  machines. When that group is folded, the row is hidden and the keyboard skips it.
+- Press `ArrowDown` from the row above `Add machine`. At the baseline every machine is folded,
+  so that is the `win-builder` machine row.
 
 ## Driving it with verify.sh
 

@@ -1,8 +1,10 @@
 # Fleet overview
 
-The fleet overview is the home page. It shows the fleet's size, a job board of running, waiting
-and stuck jobs, the findings that need attention, active alerts, a table of machines, and the
-central runner pools.
+The fleet overview is the home page. It runs in the order an operator works: first what to fix
+(findings under `Needs attention`, active alerts), then what to watch (the job board of running,
+waiting and stuck jobs), then what to check (the `Machines` table). Reference sections come last
+and start folded: `Central pools`, `Not linked to a machine`, `Event history` and `Runner checks`.
+A folded section shows a one-line summary beside its heading, and choosing the heading opens it.
 
 ## Sub-features
 
@@ -11,6 +13,9 @@ central runner pools.
 - `overview-jobs` shows the job board columns `Running now`, `Up next` and `Stuck`.
 - `overview-attention` lists findings under `Needs attention`, each with a `Clear` button.
 - `overview-machines` lists every machine in the `Machines` table, and a row opens its machine.
+- `overview-fold` opens a folded reference section from its heading and remembers it.
+- `overview-notes` folds the job board's notes under `About these jobs`, and cleared findings
+  under `Cleared`.
 
 ## How to get to it (user POV)
 
@@ -42,13 +47,27 @@ Preconditions:
   `CI · test-unit`, `Release · build (macOS)` and `CI · test / linux`. The `Up next` region names
   `CI · integration` and `CI · ui-tests`. The `Stuck` region names `Dependabot`,
   `migrate-check`, `train-small` and `package (windows)`.
-- **Needs attention.** The pane has `heading "Needs attention"` with rows for
-  `build-linux-01 couldn't be checked` and `mac-mini-03 couldn't be checked`, each with a
-  `Clear` button.
+- **Needs attention.** The pane has `heading "Needs attention"` with count `4` and rows for
+  `build-linux-01 couldn't be checked`, `mac-mini-02: runner plan needs attention`,
+  `mac-mini-03 couldn't be checked` and `studio: runner plan needs attention`, each with a
+  `Clear` button. Below it, `Active alerts` `1` shows `mac-mini-02` `Low disk space`, and a
+  folded `Cleared 1` holds `win-builder couldn't be checked` with `Bring back`.
+- **About these jobs.** Under the job board, run
+  `$V browser click '[aria-label="Jobs"] details > summary'`. The text then has
+  `1 queued job matches no self-hosted runner and is not shown.` and the note that starts
+  `Prioritize adds the fleet-priority label`.
 - **Machine table.** The `Machines` section has one row per machine: `build-linux-01`,
   `dev-laptop`, `mac-mini-02`, `mac-mini-03`, `studio`, `win-builder`. Choose the `studio` row.
   Run `$V browser scrollintoview 'main table button[title^="studio"]'` and
   `$V browser click 'main table button[title^="studio"]'`. The breadcrumb reads `Fleet` › `studio`.
+- **Folded sections.** Read the pane before opening anything. `Central pools` shows
+  `· 2 busy · 2 free`, `Not linked to a machine` shows
+  `· GitHub lists these, but no machine or pool place has them`, `Event history` shows
+  `· Latest: Low disk space on mac-mini-02, …` and `Runner checks` shows `· Not run yet`. Open
+  one with `$V browser click '[data-section="Central pools"] button[aria-expanded]'`. Use this
+  handle, because the sidebar has its own `Central pools` row. The pool table and the
+  `ci-kvm-1` and `ci-linux-1` place rows show, and the button has `aria-expanded="true"`. Open a
+  machine, then come back to the overview: `Central pools` is still open.
 - **Proof.** Go back to the overview, then capture it. Run
   `$V browser click '[data-nav="overview"]'` and `$V capture fleet-overview overview`. The tree
   and text show the heading, the counts and the three job board columns.

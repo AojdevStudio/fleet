@@ -3,10 +3,10 @@ import { DetailPane } from "./components/DetailPane";
 import { Sidebar } from "./components/Sidebar";
 import { ErrorText } from "./components/ui";
 import { useFleet } from "./hooks";
-import { filterNavView, flattenNav, keepsArrowKeys, moveSelection, reconcileSelection, selectionId } from "./lib/nav";
+import { ALL_OPEN, filterNavView, findRunner, flattenNav, keepsArrowKeys, moveSelection, reconcileSelection, selectionId } from "./lib/nav";
 import { emitEvent } from "./lib/tauri";
 import { Settings } from "./settings/Settings";
-import { useUi } from "./store";
+import { collapsedMachines, useUi } from "./store";
 import { CopyFeedback } from "./components/CopyValue";
 
 export function App() {
@@ -22,19 +22,38 @@ function Main() {
   const { data: view, error } = useFleet();
   const stored = useUi((s) => s.selection);
   const select = useUi((s) => s.select);
-  const collapsed = useUi((s) => s.collapsed);
-  const toggleCollapsed = useUi((s) => s.toggleCollapsed);
+  const expanded = useUi((s) => s.expanded);
+  const toggleExpanded = useUi((s) => s.toggleExpanded);
   const open = useUi((s) => s.open);
   const query = useUi((s) => s.query);
 
   const filtered = useMemo(() => (view ? filterNavView(view, query) : undefined), [view, query]);
   const searching = !!query.trim();
+  const collapsed = useMemo(() => collapsedMachines(view?.machines.map((m) => m.id) ?? [], expanded), [view, expanded]);
   const nav = useMemo(
-    () => (filtered ? flattenNav(filtered, searching ? new Set() : collapsed, searching ? { unlinked: true, pools: true } : open) : []),
+    () => (filtered ? flattenNav(filtered, searching ? new Set() : collapsed, searching ? ALL_OPEN : open) : []),
     [filtered, searching, collapsed, open],
   );
   // Machines and runners come and go; a vanished selection shows the overview.
   const selection = view ? reconcileSelection(view, stored) : stored;
+
+  // A page opened from the overview (a job's runner, a machine) unfolds its sidebar row so it stays in sight.
+  const runnerMachine = view && selection.kind === "runner" ? findRunner(view, selection.key)?.machineId : undefined;
+  const shownMachine = selection.kind === "machine" ? selection.id : runnerMachine;
+  const runnerKey = selection.kind === "runner" ? selection.key : null;
+  const runnerGroup = view && runnerKey && !runnerMachine
+    ? view.poolRunners.some((r) => r.key === runnerKey) ? "pools" : "unlinked"
+    : null;
+  // Runs when the selection changes only, so folding a group by hand afterwards sticks.
+  // A search shows everything open for the moment, so it saves no folds. When it ends, only the
+  // selected row's place unfolds, so the selection stays in sight.
+  useEffect(() => {
+    const ui = useUi.getState();
+    if (searching) return;
+    if (shownMachine && !ui.open.machines) ui.setOpen("machines", true);
+    if (runnerMachine && !ui.expanded.has(runnerMachine)) ui.toggleExpanded(runnerMachine, true);
+    if (runnerGroup && !ui.open[runnerGroup]) ui.setOpen(runnerGroup, true);
+  }, [shownMachine, runnerMachine, runnerGroup, searching]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -44,21 +63,21 @@ function Main() {
         select(moveSelection(nav, selection, e.key === "ArrowDown" ? 1 : -1));
       } else if (e.key === "ArrowLeft") {
         e.preventDefault();
-        if (selection.kind === "machine" && !collapsed.has(selection.id)) toggleCollapsed(selection.id, true);
+        if (selection.kind === "machine" && !searching && !collapsed.has(selection.id)) toggleExpanded(selection.id, false);
         else if (selection.kind === "runner") {
           const parent = nav.find((n) => selectionId(n.selection) === selectionId(selection))?.parent;
           if (parent) select({ kind: "machine", id: parent });
         }
       } else if (e.key === "ArrowRight") {
         e.preventDefault();
-        if (selection.kind === "machine" && collapsed.has(selection.id)) toggleCollapsed(selection.id, false);
+        if (selection.kind === "machine" && !searching && collapsed.has(selection.id)) toggleExpanded(selection.id, true);
       } else if (e.key === "Home") {
         select({ kind: "overview" });
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [nav, selection, select, collapsed, toggleCollapsed]);
+  }, [nav, selection, select, collapsed, toggleExpanded, searching]);
 
   if (error) {
     return (
