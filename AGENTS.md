@@ -4,8 +4,9 @@ Rust work follows `.agents/skills/rust-practices` (also linked from `.claude/ski
 specifics that take precedence:
 
 - **Verify loop:** `sh scripts/verify.sh` runs fmt, clippy, `cargo test --workspace`,
-  `pnpm typecheck` and `pnpm test`. Solo's "Tests" process and the `verify` CI workflow run that
-  same file, so add a check there, never to only one of them. `cargo-nextest` isn't installed.
+  `pnpm typecheck`, `pnpm test`, and `sh scripts/verify-models.sh`. Solo's "Tests" process and the
+  `verify` CI workflow run that same file, so add a check there, never to only one of them.
+  `cargo-nextest` isn't installed.
 - **Toolchain:** rustc 1.93, edition 2024, `rustfmt.toml` width 120. Don't change the global
   toolchain.
 - **Lints** live in `[workspace.lints]` in the root `Cargo.toml`. Integration tests and examples
@@ -33,7 +34,7 @@ highest level that works, and add its row.
 | --- | --- |
 | A decision about what Tailscale, GitHub, a machine or runner-up reports now uses data from a read that worked. A failed or missing read is not an empty answer. | Type: poll results are `Polled<T>` (`crates/fleet/src/model.rs`) with private fields. Use `current()` for current-state decisions, and `last_good()` only to show old data with its age and `error()`, for historical comparisons (such as idle-timer continuity in `model.rs`), or in documented cached-identity guards. |
 | `src/fixtures/demo-fleet.json` matches the demo view. Regenerate it with `cargo run -q -p fleet --example demo_json > src/fixtures/demo-fleet.json`. | Test: `crates/fleet/tests/demo_fixture.rs` fails with that command. |
-| Every PR and push to `main` passes fmt, clippy, the Rust tests, `pnpm typecheck` and `pnpm test`. | CI: the `verify` workflow runs `scripts/verify.sh` on PR merge commits and pushes to `main` (Solo's "Tests" runs the same file locally); require the `Verify loop` check in the `main` ruleset to gate merges. |
+| Every PR and push to `main` passes fmt, clippy, the Rust tests, `pnpm typecheck`, `pnpm test`, and `scripts/verify-models.sh`. | CI: the `verify` workflow runs `scripts/verify.sh` on PR merge commits and pushes to `main` (Solo's "Tests" runs the same file locally); require the `Verify loop` check in the `main` ruleset to gate merges. |
 | Tests never contact a real host, the GitHub org or a machine-wide path. | Docs only (Safety above). |
 | A visual change is seen in the built desktop app before it is called done or handed back. Never ask the user to look: build, open, screenshot and fix it yourself. | Tool: `.agents/skills/verify-runner-dashboard/scripts/desktop.sh` (build, open, voxl `shot` and `click`, quit). The skill's Desktop proof section makes it the required step. |
 | Agent input on a Mac goes through voxl, never `osascript` or System Events, which leaves a permission question on an unattended screen. | Tool: `desktop.sh click` is the only input path the skill offers. |
@@ -60,6 +61,30 @@ carry over from Runner Fleet:
   until its replacement is online, idle, configured and active.
 - Native services only: per-user LaunchAgents on macOS, systemd on Linux, a Windows service or
   a logon task (`windows-logon`) on Windows. No containers, ARC, Ansible or VMs.
+
+## Verification
+
+Follow `Skill("testing-discipline")`. Prove rules, not piles of example unit tests. Climb the
+Verification Ladder top-down and stop at the lowest-cost rung that rules out the bug class:
+
+- **Level 0 (Types & edge parsing):** let Rust's type system (`Polled<T>`, enums, newtypes,
+  `Result`, generated `ts-rs` bindings) and strict TypeScript (`pnpm typecheck`) eliminate shape
+  and invalid-state unit tests at compile time.
+- **Level 1 (Property tests):** use `proptest` (`cargo test --workspace`) in Rust and `fast-check`
+  (`pnpm test`) in TypeScript for pure domain logic, planners, inventory parsers, shell/path
+  quoters, formatters, and transforms. Keep CI runs bounded (`200` to `500` cases); run deeper
+  sweeps (`2000+` cases, e.g. `PROPTEST_CASES=3000`) while authoring, and pin shrunk
+  counterexamples as compact regression tests.
+- **Level 2 (Sequence models):** use TLA+ models checked with `everystate`
+  (`sh scripts/verify-models.sh`, part of `scripts/verify.sh`) and TLC
+  (`sh .agents/skills/verify-change-locks/scripts/check.sh`) for concurrent, lock, retry, queue,
+  or multi-actor flows. Drive new models and upkeep with `/t3-pstack:statechart`,
+  `/t3-pstack:create-formal-verification-skill`, and `/t3-pstack:maintain-formal-verification-skill`.
+- **Thin boundary & smoke checks:** keep fake-boundary integration tests (fake GitHub, SSH, and
+  native services; never real hosts or the GitHub org) and desktop/browser smoke checks
+  (`.agents/skills/verify-runner-dashboard/scripts/desktop.sh`). Never mock the behavior under test.
+- **Subtract before you add:** delete unit tests made redundant by types, `proptest` / `fast-check`
+  invariants, or real boundary tests.
 
 ## Pull requests
 

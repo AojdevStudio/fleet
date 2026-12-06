@@ -177,7 +177,9 @@ fn append_legacy_plan(items: &mut Vec<PlanItem>, host_id: &str, runner: &Runner,
     if old_github.is_none() && !old_local.is_some_and(|l| l.configured) {
         return;
     }
-    let healthy = replacement_healthy(snapshot.github.get(&runner.name), snapshot.local.get(&runner.name));
+    let healthy = snapshot.github_error.is_none()
+        && !snapshot.host_errors.contains_key(host_id)
+        && replacement_healthy(snapshot.github.get(&runner.name), snapshot.local.get(&runner.name));
     let item = if !healthy {
         PlanItem::new(
             FleetPlanAction::PreserveLegacy,
