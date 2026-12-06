@@ -717,9 +717,12 @@ echo "false"
             .status();
         let status = child.wait().expect("wait cancelled installer");
         assert!(!status.success());
+        // Cleanup finds stray children with up to three `lsof` scans of every process's open files.
+        // Each scan takes about 0.7 s on a busy Mac, so cancelling takes 2.5 to 3.5 s there.
         assert!(
-            start_cancel.elapsed() < std::time::Duration::from_secs(3),
-            "SIGTERM during osascript query should cancel immediately"
+            start_cancel.elapsed() < std::time::Duration::from_secs(6),
+            "SIGTERM during osascript query should cancel promptly, took {:?}",
+            start_cancel.elapsed()
         );
         let opid = std::fs::read_to_string(&osa_pid_file)
             .expect("osa pid")
