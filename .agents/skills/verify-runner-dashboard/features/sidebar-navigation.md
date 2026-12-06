@@ -35,10 +35,10 @@ Preconditions:
   `$V browser get attr '[aria-current="page"][data-nav]' data-nav` prints `machine:ts:nWin` and
   the breadcrumb reads `Fleet` › `win-builder`.
 - **Filter match.** Type `win`. Run `$V browser fill 'input[placeholder="Filter"]' 'win'`.
-  `$V browser get text '[aria-label="Machines and runners"]'` shows `Machines` `1` and only the
+  `$V browser get text '[aria-label="Machines and runners"]'` shows `MACHINES` `1` and only the
   `win-builder` machine and runner.
 - **Filter by runner label.** Type `gpu`. Run `$V browser fill 'input[placeholder="Filter"]' 'gpu'`.
-  The list shows `Machines` `0` and `Not linked to a machine` with `cloud-gpu-1`.
+  The list shows `MACHINES` `0` and `Not linked to a machine` with `cloud-gpu-1`.
 - **Filter empty.** Type `zzzz`. Run `$V browser fill 'input[placeholder="Filter"]' 'zzzz'`. The
   list reads `No machines or runners match “zzzz”.`
 - **Clear with the button.** Run `$V browser click '[aria-label="Clear filter"]'`.
@@ -57,9 +57,15 @@ Preconditions:
   `studio-2`). Run `$V browser click '[aria-label="Collapse studio"]'` and the count is `0` again.
 - **Open a group.** Run `$V browser find text "Central pools" click`.
   `$V browser snapshot -c -s '[aria-label="Machines and runners"]'` shows the `ci-kvm-1` and
-  `ci-linux-1` rows (`data-nav` `runner:gh:acme-demo:601` and `runner:gh:acme-demo:602`).
-- **Open from a page.** Choose a job's runner on the overview. Its machine unfolds in the
-  sidebar and the runner row is current.
+  `ci-linux-1` rows (`data-nav` `runner:gh:acme-demo:602` and `runner:gh:acme-demo:601`).
+- **Fold with the keys.** Choose `build-linux-01` and press `ArrowRight`. Run
+  `$V browser click '[data-nav="machine:ts:nLinux"]'` and `$V browser press ArrowRight`.
+  `$V browser get count '[data-nav="runner:gh:acme-demo:301"]'` prints `1`. Press `ArrowDown`
+  and the current row is `runner:gh:acme-demo:301`. Press `ArrowLeft` and it is
+  `machine:ts:nLinux` again. Press `ArrowLeft` once more and the runner row is gone.
+- **Open from a page.** Choose a job's runner on the overview, for example the `mini-02` job.
+  The sidebar opens what holds it: the `Machines` group and the runner's machine, or
+  `Central pools` or `Not linked to a machine` for those runners. The runner row is current.
 - **Proof.** Capture the filtered list and the cleared list. Run
   `$V capture sidebar-navigation filter-win` after the filter match and
   `$V capture sidebar-navigation filter-cleared` after clearing.
@@ -70,7 +76,7 @@ Preconditions:
 - While the filter has text, every machine and group shows expanded, whatever its collapsed
   state. Collapse and group toggles do nothing until the filter is empty.
 - Group headings are uppercase only by CSS. `find text` matches the DOM text (`Machines`),
-  while the screen shows `MACHINES`.
+  while `get text` and the screen show `MACHINES`.
 - `Studio-Old-2` has key `runner:gh:acme-demo:90`, so a `runner:gh:acme-demo:10` prefix counts
   only `studio-1` and `studio-2`.
 - A reload resets the selection and the filter, but unfolded machines and open groups stay as

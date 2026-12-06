@@ -35,6 +35,8 @@ highest level that works, and add its row.
 | `src/fixtures/demo-fleet.json` matches the demo view. Regenerate it with `cargo run -q -p fleet --example demo_json > src/fixtures/demo-fleet.json`. | Test: `crates/fleet/tests/demo_fixture.rs` fails with that command. |
 | Every PR and push to `main` passes fmt, clippy, the Rust tests, `pnpm typecheck` and `pnpm test`. | CI: the `verify` workflow runs `scripts/verify.sh` on PR merge commits and pushes to `main` (Solo's "Tests" runs the same file locally); require the `Verify loop` check in the `main` ruleset to gate merges. |
 | Tests never contact a real host, the GitHub org or a machine-wide path. | Docs only (Safety above). |
+| A visual change is seen in the built desktop app before it is called done or handed back. Never ask the user to look: build, open, screenshot and fix it yourself. | Tool: `.agents/skills/verify-runner-dashboard/scripts/desktop.sh` (build, open, voxl `shot` and `click`, quit). The skill's Desktop proof section makes it the required step. |
+| Agent input on a Mac goes through voxl, never `osascript` or System Events, which leaves a permission question on an unattended screen. | Tool: `desktop.sh click` is the only input path the skill offers. |
 
 ## The runner fleet
 
