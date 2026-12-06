@@ -87,7 +87,7 @@ export function Section({
     </>
   );
   return (
-    <section className={`${fold ? "mt-5" : "mt-8"} min-w-0`}>
+    <section data-section={title} className={`${fold ? "mt-5" : "mt-8"} min-w-0`}>
       <div className="mb-2 flex min-h-7 flex-wrap items-center gap-2">
         {fold ? (
           <button type="button" aria-expanded={open} onClick={() => setOpen(!open)} className="-ml-1 flex min-w-0 items-center gap-2 rounded-md px-1 py-0.5 text-left hover:bg-hover">

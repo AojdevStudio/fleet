@@ -78,11 +78,11 @@ html.glass {
   --wash-1: transparent;
   --wash-2: transparent;
   --sidebar: transparent;
-  --bg: oklch(0.99 0.002 260 / 0.7);
+  --bg: oklch(0.99 0.002 260 / 0.5);
 }
 @media (prefers-color-scheme: dark) {
   html.glass {
-    --bg: rgba(26, 26, 29, 0.66);
+    --bg: rgba(26, 26, 29, 0.52);
   }
 }
 
