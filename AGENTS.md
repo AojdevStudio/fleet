@@ -89,3 +89,4 @@ Verification Ladder top-down and stop at the lowest-cost rung that rules out the
 ## Pull requests
 
 - Verify the change and show the proof (failing-then-passing). No PR body contract, no mandatory video. `Verify loop` is the required check.
+- **Merge rule (Ossie, 2026-12-07).** Agents merge without asking when required checks (`Verify loop`) are green on the exact head and the PR shows the check that failed before the change and passes after it. Named holds (high-risk infra, auth, or explicit stops) still wait for Ossie.
