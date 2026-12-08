@@ -3,7 +3,8 @@
 # Native looks (window vibrancy, traffic lights, the title bar) exist only here, not in the preview.
 #
 #   desktop.sh build          build the .app from this checkout
-#   desktop.sh open           open the build on demo data (refuses while another Runner Dashboard runs)
+#   desktop.sh open [json]    open the build on demo data (refuses while another Runner Dashboard runs);
+#                             json adds settings, such as '{"seeThrough": 0}'. demoMode stays on.
 #   desktop.sh shot <file>    wait for the screen to settle, then save a voxl screenshot
 #   desktop.sh click <x> <y>  click at screen pixel x,y (as in a shot) through voxl's own input
 #   desktop.sh quit           quit the build this checkout opened and close the click session
@@ -66,7 +67,9 @@ case "${1:-}" in
     [ -z "$others" ] || die "a Runner Dashboard already runs (pids: $(echo $others)). It may be the user's copy or another checkout's build, so leave it alone or use another Mac."
     rm -rf "$STATE/home"
     mkdir -p "$STATE/home/$CONFIG_DIR"
-    printf '{"demoMode": true}\n' >"$STATE/home/$CONFIG_DIR/config.json"
+    extra="${2:-}"; [ -n "$extra" ] || extra='{}'
+    jq -n --argjson extra "$extra" '$extra + {demoMode: true}' >"$STATE/home/$CONFIG_DIR/config.json" ||
+      die "settings must be a JSON object, such as '{\"seeThrough\": 0}'."
     HOME="$STATE/home" nohup "$EXE" >"$STATE/app.log" 2>&1 &
     echo "$!" >"$PID_FILE"
     i=0

@@ -51,7 +51,7 @@ export function DetailPane({ view, selection }: { view: FleetView; selection: Se
 
   return (
     <main className="flex min-w-0 flex-1 flex-col bg-bg">
-      <header data-tauri-drag-region="deep" className="flex h-[52px] shrink-0 items-center gap-2 border-b border-line px-4 xl:px-6">
+      <header data-tauri-drag-region="deep" className="frost flex h-[52px] shrink-0 items-center gap-2 border-b border-line px-4 xl:px-6">
         <nav aria-label="Breadcrumb" className="min-w-0 flex-1">
           <ol className="flex min-w-0 items-center gap-1 text-[13px]">
             {crumbs.map((crumb, i) => {

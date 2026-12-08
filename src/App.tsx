@@ -1,8 +1,8 @@
-import { useEffect, useMemo } from "react";
+import { useEffect, useLayoutEffect, useMemo } from "react";
 import { DetailPane } from "./components/DetailPane";
 import { Sidebar } from "./components/Sidebar";
 import { ErrorText } from "./components/ui";
-import { useFleet } from "./hooks";
+import { useConfig, useFleet } from "./hooks";
 import { ALL_OPEN, filterNavView, findRunner, flattenNav, keepsArrowKeys, moveSelection, reconcileSelection, selectionId } from "./lib/nav";
 import { emitEvent } from "./lib/tauri";
 import { Settings } from "./settings/Settings";
@@ -11,10 +11,15 @@ import { CopyFeedback } from "./components/CopyValue";
 
 export function App() {
   const isSettings = window.location.hash === "#settings";
+  const seeThrough = useConfig().data?.seeThrough;
+  useLayoutEffect(() => {
+    if (seeThrough !== undefined) document.documentElement.style.setProperty("--see-through", String(seeThrough));
+  }, [seeThrough]);
+  const levelSet = seeThrough !== undefined;
   useEffect(() => {
-    // Show the native window once the first frame is painted.
-    requestAnimationFrame(() => emitEvent("frontend-ready"));
-  }, []);
+    // Show the native window once the first frame is painted at the saved see-through level, so the glass never jumps.
+    if (levelSet) requestAnimationFrame(() => emitEvent("frontend-ready"));
+  }, [levelSet]);
   return <CopyFeedback>{isSettings ? <Settings /> : <Main />}</CopyFeedback>;
 }
 

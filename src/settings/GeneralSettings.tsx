@@ -1,4 +1,5 @@
 import { useMutation, useQuery } from "@tanstack/react-query";
+import { useState } from "react";
 import type { AppConfig } from "../bindings/AppConfig";
 import { Card, ErrorText, Pill, Switch } from "../components/ui";
 import { CopyValue } from "../components/CopyValue";
@@ -20,6 +21,8 @@ export function GeneralSettings({ config }: { config: AppConfig }) {
         {demo.isError && <ErrorText error={demo.error} className="mt-2" />}
       </Card>
 
+      <SeeThroughSlider saved={config.seeThrough} />
+
       <Notifications enabled={config.desktopNotifications} demo={config.demoMode} />
 
       <h2 className="mt-5 text-[13px] font-semibold">Local API for agents</h2>
@@ -36,6 +39,38 @@ export function GeneralSettings({ config }: { config: AppConfig }) {
         <li>Busy/idle state and current jobs come from GitHub.</li>
         <li>Monitoring is read-only. Runner changes require a reviewed plan and use your existing SSH access.</li>
       </ul>
+    </>
+  );
+}
+
+/** How much of the desktop shows through the main window. Each step saves, and the main window follows live. */
+function SeeThroughSlider({ saved }: { saved: number }) {
+  const [level, setLevel] = useState(saved);
+  const save = useMutation({ mutationFn: commands.setSeeThrough });
+  return (
+    <>
+      <h2 className="mt-5 text-[13px] font-semibold">See-through</h2>
+      <Card className="mt-2 px-4 py-3">
+        <div className="flex items-center gap-3">
+          <input
+            type="range"
+            min={0}
+            max={100}
+            step={1}
+            value={level}
+            aria-label="See-through"
+            disabled={!isTauri}
+            onChange={(e) => {
+              const next = e.currentTarget.valueAsNumber;
+              setLevel(next);
+              save.mutate(next);
+            }}
+            className="min-w-0 flex-1 accent-accent disabled:opacity-50"
+          />
+          <span className="w-8 text-right text-[12.5px] tabular">{level}</span>
+        </div>
+        {save.isError && <ErrorText error={save.error} className="mt-2" />}
+      </Card>
     </>
   );
 }
