@@ -435,7 +435,8 @@ fn on_pull_request(job: GhJob) -> GhJob {
 }
 
 /// A Slopalytics read for the demo machines' Recording rows: proof on one machine, a stale
-/// report with a failed attempt on another, and no UI pull requests on a third.
+/// report with a failed attempt on another, no UI pull requests on a third, and a usage report
+/// Slopalytics never read on the MacBook.
 fn pr_evidence(now: DateTime<Utc>) -> crate::recording::PrEvidence {
     let at = |s: i64| (now - Duration::seconds(s)).to_rfc3339();
     let machine = |key: crate::recording::SlopalyticsMachine| {
@@ -452,6 +453,7 @@ fn pr_evidence(now: DateTime<Utc>) -> crate::recording::PrEvidence {
                 serde_json::json!({ "attempt": "d2", "at": at(6 * 3600), "tool": "cirro", "purpose": "demo",
                     "step": "capture", "result": "failed", "error": "screen recording permission", "reviewed": false }),
             ),
+            crate::recording::SlopalyticsMachine::Macbook => (None, true, serde_json::Value::Null),
             _ => (Some(at(900)), false, serde_json::Value::Null),
         };
         serde_json::json!({ "machine": key.as_str(), "scannedAt": scanned, "stale": stale, "lastAttempt": attempt,

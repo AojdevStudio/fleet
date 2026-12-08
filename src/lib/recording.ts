@@ -51,6 +51,7 @@ export function attemptFact(e: RecordingEvidence, now: number): RecordingFact {
   if (e.kind !== "current") return noEvidence(e)!;
   const stale = e.scanStale;
   const a = e.lastAttempt;
+  if (e.scannedAt === null) return { tone: "muted", value: "Unknown", sub: "usage report never read", hollow: true, stale };
   if (!a) return { tone: "muted", value: "None", sub: `no attempts in ${e.windowDays} days`, hollow: true, stale };
   const result = RESULT[a.result];
   const sub = [a.tool, a.step, timeAgo(a.at, now), a.error].filter(Boolean).join(" · ");
@@ -66,9 +67,12 @@ export function proofFact(e: RecordingEvidence): RecordingFact {
   return { tone, value: p.rate, sub: p.summary, hollow: stale, stale };
 }
 
-/** The plain stale mark: which Slopalytics data is older than its limit, or null. */
+/** The plain stale mark: which Slopalytics data was never read or is older than its limit, or null. */
 export function staleMark(e: RecordingEvidence): string | null {
   if (e.kind !== "current") return null;
-  const parts = [e.scanStale && "this machine's usage report", e.attributionStale && "the PR attribution"].filter(Boolean);
-  return parts.length ? `Stale: ${parts.join(" and ")} is older than 2 hours.` : null;
+  const neverRead = e.scanStale && e.scannedAt === null;
+  const old = [e.scanStale && !neverRead && "this machine's usage report", e.attributionStale && "the PR attribution"].filter(Boolean);
+  const oldText = old.length ? `${old.join(" and ")} ${old.length > 1 ? "are" : "is"} older than 2 hours.` : "";
+  if (neverRead) return `Stale: Slopalytics never read this machine's usage report.${oldText && ` ${oldText[0].toUpperCase()}${oldText.slice(1)}`}`;
+  return oldText ? `Stale: ${oldText}` : null;
 }

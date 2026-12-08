@@ -85,4 +85,18 @@ describe("Recording row properties", () => {
       { numRuns: NUM_RUNS },
     );
   });
+
+  it("says a usage report Slopalytics never read was never read, not old or empty", () => {
+    fc.assert(
+      fc.property(current, (e) => {
+        const mark = staleMark(e) ?? "";
+        expect(mark).not.toMatch(/ and the PR attribution is /);
+        if (e.scannedAt !== null || !e.scanStale) return;
+        expect(mark).toMatch(/never read this machine's usage report/);
+        expect(mark).not.toMatch(/usage report (is|and)/);
+        expect(attemptFact(e, NOW).sub).not.toMatch(/no attempts/);
+      }),
+      { numRuns: NUM_RUNS },
+    );
+  });
 });
