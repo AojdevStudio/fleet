@@ -25,6 +25,9 @@ pub struct AppConfig {
     pub desktop_notifications: bool,
     #[serde(default)]
     pub demo_mode: bool,
+    /// How much of the desktop shows through the main window.
+    #[serde(default)]
+    pub see_through: SeeThrough,
     /// Serve the read-only local API on 127.0.0.1 (applies at next launch).
     #[serde(default = "default_true")]
     pub local_api: bool,
@@ -42,9 +45,41 @@ impl Default for AppConfig {
             machine_preferences: BTreeMap::new(),
             desktop_notifications: false,
             demo_mode: false,
+            see_through: SeeThrough::default(),
             local_api: true,
             inventory_path: None,
         }
+    }
+}
+
+/// A see-through level from 0 (solid) to 100 (the clearest glass). Any integer clamps into that
+/// range when read, so a hand-edited settings file or a caller can't hold a level outside it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, TS, schemars::JsonSchema)]
+#[ts(export, type = "number")]
+#[serde(from = "i64", into = "u8")]
+pub struct SeeThrough(u8);
+
+impl SeeThrough {
+    pub fn new(level: i64) -> Self {
+        Self(u8::try_from(level.clamp(0, 100)).unwrap_or(100))
+    }
+}
+
+impl Default for SeeThrough {
+    fn default() -> Self {
+        Self(50)
+    }
+}
+
+impl From<i64> for SeeThrough {
+    fn from(level: i64) -> Self {
+        Self::new(level)
+    }
+}
+
+impl From<SeeThrough> for u8 {
+    fn from(level: SeeThrough) -> Self {
+        level.0
     }
 }
 
@@ -763,4 +798,34 @@ pub struct TailnetStatusView {
     /// Whether Tailscale reports MagicDNS on. Add machine offers entries only then.
     #[serde(default)]
     pub magic_dns: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    #[test]
+    fn a_settings_file_from_before_see_through_loads_the_picked_look() {
+        let config: AppConfig = serde_json::from_str(r#"{"demoMode": true}"#).expect("old settings parse");
+        assert_eq!(u8::from(config.see_through), 50);
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(300))]
+
+        #[test]
+        fn see_through_reads_any_integer_into_0_to_100_keeping_order(a in any::<i64>(), b in any::<i64>()) {
+            let level: SeeThrough = serde_json::from_str(&a.to_string()).expect("any integer parses");
+            let stored = u8::from(level);
+            prop_assert!(stored <= 100);
+            if (0..=100).contains(&a) {
+                prop_assert_eq!(i64::from(stored), a);
+            }
+            prop_assert!(a > b || SeeThrough::new(a) <= SeeThrough::new(b));
+            let json = serde_json::to_string(&level).expect("a level serializes");
+            prop_assert_eq!(serde_json::from_str::<SeeThrough>(&json).expect("round trip"), level);
+        }
+    }
 }

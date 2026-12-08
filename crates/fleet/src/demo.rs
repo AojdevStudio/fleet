@@ -47,6 +47,7 @@ pub fn dataset(now: DateTime<Utc>) -> (AppConfig, Observations) {
             kind: Default::default(),
         }],
         demo_mode: true,
+        see_through: Default::default(),
         local_api: true,
         inventory_path: None,
         machine_preferences: Default::default(),

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use fleet::engine::desired::{ChangeSecrets, ReviewView};
 use fleet::engine::{Engine, EngineError};
 use fleet::fleet_plan::ChangeRequest;
-use fleet::model::{AppConfig, FleetView, OrgAuth, RepoScope};
+use fleet::model::{AppConfig, FleetView, OrgAuth, RepoScope, SeeThrough};
 use fleet::sync::MutexExt;
 use tauri::{AppHandle, Manager, State};
 
@@ -142,6 +142,11 @@ pub fn set_machine_preferences(
 #[tauri::command]
 pub fn set_demo_mode(app: AppHandle, engine: EngineState, poller: State<'_, Poller>, on: bool) -> Result<()> {
     switch_demo_mode(&app, &engine, &poller, on)
+}
+
+#[tauri::command]
+pub fn set_see_through(engine: EngineState, level: SeeThrough) -> Result<()> {
+    Ok(engine.set_see_through(level)?)
 }
 
 /// Opens GitHub links in the browser. Only github.com https URLs are allowed.
