@@ -676,9 +676,9 @@
           "kind": "current",
           "machine": "macbook",
           "generatedAt": "2026-10-03T11:59:20Z",
-          "scanStale": false,
+          "scanStale": true,
           "attributionStale": false,
-          "scannedAt": "2026-10-03T11:45:00Z",
+          "scannedAt": null,
           "lastAttempt": null,
           "windowDays": 30,
           "proof": {
