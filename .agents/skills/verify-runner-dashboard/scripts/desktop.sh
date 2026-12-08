@@ -68,6 +68,7 @@ case "${1:-}" in
     rm -rf "$STATE/home"
     mkdir -p "$STATE/home/$CONFIG_DIR"
     extra="${2:-}"; [ -n "$extra" ] || extra='{}'
+    command -v jq >/dev/null || die "jq is not installed."
     jq -n --argjson extra "$extra" '$extra + {demoMode: true}' >"$STATE/home/$CONFIG_DIR/config.json" ||
       die "settings must be a JSON object, such as '{\"seeThrough\": 0}'."
     HOME="$STATE/home" nohup "$EXE" >"$STATE/app.log" 2>&1 &

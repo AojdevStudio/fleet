@@ -290,7 +290,7 @@ everystate -config VerifyRunsPortRace.cfg VerifyRuns.tla   # exit 12, NoSharedPo
 | `$V runs` | List runs with state on disk and whether their Vite still runs |
 | `$D build` / `open [settings json]` / `shot <file>` / `click <x> <y>` / `quit` | Build this checkout's app, open it on demo data, take a voxl screenshot, click through voxl, quit it |
 
-Needs `agent-browser` (with its Chrome, `agent-browser install`), Node, pnpm, `curl`, `lsof`,
-`perl` and `git`. `launch` stops with an install hint when agent-browser is missing.
+Needs `agent-browser` (with its Chrome, `agent-browser install`), Node, pnpm, `curl`, `jq`,
+`lsof`, `perl` and `git`. `launch` stops with an install hint when agent-browser is missing.
 
 Keep the feature map honest as the UI changes: `/maintain-verification-skill`.
