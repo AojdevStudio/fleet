@@ -1,0 +1,52 @@
+# pr-evidence-copy: header start
+# fleet's copy of the pr-evidence gate. fleet is public, and a public repo cannot call the private reusable workflow,
+# so fleet runs this copy. The source is copies/fleet/pr-evidence.yml in AojdevStudio/shared-workflows, and the
+# script's source is scripts/pr-evidence.ts there. The Fleet copy drift workflow there fails when this file or
+# scripts/pr-evidence/pr-evidence.ts differs from its source outside this header block, or when the block holds
+# anything but plain comments. Change the source first.
+# pr-evidence-copy: header end
+name: PR evidence
+
+# Both events run this workflow from the default branch, so a PR cannot edit its own gate.
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, edited]
+  issue_comment:
+    types: [created, edited, deleted]
+
+permissions: {}
+
+jobs:
+  pr-evidence:
+    name: Post the pr-evidence status
+    # A comment on a plain issue has no PR to check. The script skips one too.
+    if: github.event_name == 'pull_request_target' || (github.event_name == 'issue_comment' && github.event.issue.pull_request)
+    # fleet is public, so anyone can start these events. A self-hosted runner must never take them, and hosted
+    # minutes are free on a public repo.
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+      statuses: write
+      issues: read
+    # One run per PR. The newest event wins, and every run reads the PR's live state anyway.
+    concurrency:
+      group: pr-evidence-${{ github.repository }}-${{ github.event.pull_request.number || github.event.issue.number }}
+      cancel-in-progress: true
+    steps:
+      # The default branch's script folder only. Never PR code.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          sparse-checkout: scripts/pr-evidence/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.4
+      - name: Post the pr-evidence status
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        # The script reads the event from GITHUB_EVENT_PATH. No event text reaches this shell.
+        run: bun scripts/pr-evidence/pr-evidence.ts
