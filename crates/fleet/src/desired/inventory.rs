@@ -10,6 +10,7 @@ use super::model::{
     SshTransport,
 };
 use super::py::{PurePath, repr};
+use crate::recording::SlopalyticsMachine;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{0}")]
@@ -79,12 +80,22 @@ fn inventory_from_table(data: &toml::Table, environ: &HashMap<String, String>) -
         Some(Value::Array(raw)) => raw.iter().map(parse_rollout).collect::<Result<Vec<_>>>()?,
         Some(_) => return err("rollout must be an array of tables"),
     };
+    let slopalytics_url = optional_string(data, "slopalytics_url")?;
+    if let Some(value) = &slopalytics_url
+        && !url::Url::parse(value).is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.has_host())
+    {
+        return err(format!(
+            "slopalytics_url must be an http or https URL, not {}",
+            repr(value)
+        ));
+    }
     let inventory = Inventory {
         organization,
         hosts,
         repositories,
         runner_up,
         rollout,
+        slopalytics_url,
     };
     validate_inventory(&inventory)?;
     Ok(inventory)
@@ -239,6 +250,18 @@ fn parse_host(raw: &Value, environ: &HashMap<String, String>) -> Result<Host> {
     let platform = Platform::parse(&platform)
         .ok_or_else(|| InventoryError(format!("{id}: unsupported platform {}", repr(&platform))))?;
     let service_mode = ServiceMode::parse(&service_mode).ok_or_else(|| service_mode_error(&id, platform))?;
+    let slopalytics = match data.get("slopalytics") {
+        None => None,
+        Some(Value::String(s)) => Some(SlopalyticsMachine::parse(s).ok_or_else(|| {
+            let names: Vec<String> = SlopalyticsMachine::ALL.iter().map(|m| repr(m.as_str())).collect();
+            InventoryError(format!(
+                "{id}: slopalytics must be one of {}, not {}",
+                names.join(", "),
+                repr(s)
+            ))
+        })?),
+        Some(_) => return err(format!("{id}: slopalytics must be a string")),
+    };
     Ok(Host {
         id,
         platform,
@@ -251,6 +274,7 @@ fn parse_host(raw: &Value, environ: &HashMap<String, String>) -> Result<Host> {
         service_account,
         enabled,
         ssh_transport,
+        slopalytics,
     })
 }
 
@@ -274,6 +298,8 @@ fn safe_service_account(value: &str) -> bool {
 #[derive(Default)]
 struct Declared<'a> {
     host_ids: HashSet<&'a str>,
+    /// Each Slopalytics machine names one host.
+    slopalytics: HashSet<SlopalyticsMachine>,
     /// Inventory and legacy runner names share one namespace on GitHub.
     names: HashSet<&'a str>,
     /// Inventory and legacy runner directories, normalized, per host.
@@ -357,6 +383,15 @@ fn validate_host<'a>(host: &'a Host, declared: &mut Declared<'a>) -> Result<()> 
     validate_name(&host.id, "host id")?;
     if !declared.host_ids.insert(&host.id) {
         return err(format!("duplicate host id: {}", host.id));
+    }
+    if let Some(machine) = host.slopalytics
+        && !declared.slopalytics.insert(machine)
+    {
+        return err(format!(
+            "{}: slopalytics {} names another host too",
+            host.id,
+            repr(machine.as_str())
+        ));
     }
     if !host.platform.service_modes().contains(&host.service_mode) {
         return Err(service_mode_error(&host.id, host.platform));

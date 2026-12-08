@@ -1,0 +1,88 @@
+import fc from "fast-check";
+import { describe, expect, it } from "vitest";
+import type { ProofView } from "../bindings/ProofView";
+import type { RecordingEvidence } from "../bindings/RecordingEvidence";
+import { attemptFact, proofFact, staleMark } from "./recording";
+
+const NUM_RUNS = Number(process.env.FC_NUM_RUNS) || 300;
+const NOW = Date.parse("2026-12-07T12:00:00Z");
+
+const iso = fc.integer({ min: 0, max: 40 * 86_400_000 }).map((ms) => new Date(NOW - ms).toISOString());
+
+const proof: fc.Arbitrary<ProofView> = fc.oneof(
+  fc.constant({ kind: "noUiPrs" } as const),
+  fc
+    .integer({ min: 1, max: 500 })
+    .chain((uiPrs) => fc.tuple(fc.constant(uiPrs), fc.integer({ min: 0, max: uiPrs })))
+    .chain(([uiPrs, withProof]) => fc.tuple(fc.constant(uiPrs), fc.constant(withProof), fc.integer({ min: 0, max: withProof })))
+    .map(([uiPrs, withProof, unverified]): ProofView => ({
+      kind: "counts",
+      uiPrs,
+      withProof,
+      unverified,
+      summary: `${withProof} of ${uiPrs} UI PRs with proof (${unverified} unverified)`,
+      rate: `${Math.floor((withProof * 100) / uiPrs)}%`,
+    })),
+);
+
+const current = fc.record({
+  kind: fc.constant("current" as const),
+  machine: fc.constantFrom("macmini", "aojdevmac-m5", "aojdevlinux", "aojdevlinux2", "dev-substrate", "macbook" as const),
+  generatedAt: iso,
+  scanStale: fc.boolean(),
+  attributionStale: fc.boolean(),
+  scannedAt: fc.option(iso, { nil: null }),
+  lastAttempt: fc.option(
+    fc.record({
+      at: iso,
+      tool: fc.constantFrom("cirro", "agent-browser"),
+      step: fc.constantFrom("setup", "capture", "edit", "share"),
+      result: fc.constantFrom("succeeded", "failed", "rejected" as const),
+      error: fc.option(fc.string(), { nil: null }),
+    }),
+    { nil: null },
+  ),
+  windowDays: fc.integer({ min: 1, max: 90 }),
+  proof,
+});
+
+const evidence: fc.Arbitrary<RecordingEvidence> = fc.oneof(
+  fc.constant({ kind: "notLinked" } as const),
+  fc.constant({ kind: "pending" } as const),
+  fc.record({ kind: fc.constant("down" as const), reason: fc.string(), since: iso }),
+  current,
+);
+
+describe("Recording row properties", () => {
+  it("shows the stale mark exactly when Slopalytics says a part is stale, and greys only stale parts", () => {
+    fc.assert(
+      fc.property(evidence, (e) => {
+        const stale = e.kind === "current" && (e.scanStale || e.attributionStale);
+        expect(staleMark(e) !== null).toBe(stale);
+        expect(Boolean(attemptFact(e, NOW).stale)).toBe(e.kind === "current" && e.scanStale);
+        expect(Boolean(proofFact(e).stale)).toBe(e.kind === "current" && e.attributionStale);
+      }),
+      { numRuns: NUM_RUNS },
+    );
+  });
+
+  it("never shows numbers unless the evidence is current", () => {
+    fc.assert(
+      fc.property(evidence, (e) => {
+        const shown = [attemptFact(e, NOW), proofFact(e)].map((f) => `${f.value} ${f.sub}`).join(" ");
+        if (e.kind !== "current") expect(shown).not.toMatch(/\d/);
+      }),
+      { numRuns: NUM_RUNS },
+    );
+  });
+
+  it("never shows a percent when there are no UI PRs", () => {
+    fc.assert(
+      fc.property(current, (e) => {
+        const fact = proofFact(e);
+        expect(fact.value.endsWith("%")).toBe(e.proof.kind === "counts");
+      }),
+      { numRuns: NUM_RUNS },
+    );
+  });
+});

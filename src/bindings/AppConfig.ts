@@ -24,4 +24,9 @@ localApi: boolean,
  * The desired-state inventory (`fleet.toml`). Defaults to this
  * repository's `inventory/fleet.toml`.
  */
-inventoryPath: string | null, };
+inventoryPath: string | null, 
+/**
+ * Slopalytics' base URL for the Recording rows. Overrides the inventory's `slopalytics_url`.
+ * With demo data on, the app reads Slopalytics only when this is set.
+ */
+slopalyticsUrl: string | null, };

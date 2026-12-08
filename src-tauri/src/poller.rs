@@ -25,20 +25,30 @@ pub fn emit_view(app: &AppHandle, engine: &Engine) {
 pub fn start(app: AppHandle, engine: Arc<Engine>) -> Poller {
     let refresh = Arc::new(Notify::new());
 
-    spawn_loop(&app, &engine, &refresh, Duration::from_secs(15), |e| async move {
+    let live = |e: &Engine| !e.config().demo_mode;
+    spawn_loop(&app, &engine, &refresh, Duration::from_secs(15), live, |e| async move {
         e.poll_tailscale().await
     });
-    spawn_loop(&app, &engine, &refresh, Duration::from_secs(60), |e| async move {
+    spawn_loop(&app, &engine, &refresh, Duration::from_secs(60), live, |e| async move {
         if !e.tailnet_available() {
             e.poll_tailscale().await;
         }
         e.poll_machines().await;
         e.poll_pools().await
     });
-    spawn_loop(&app, &engine, &refresh, Duration::from_secs(20), |e| async move {
+    // One fleet-wide read for every machine's Recording row, at the machine check's cadence.
+    spawn_loop(
+        &app,
+        &engine,
+        &refresh,
+        Duration::from_secs(60),
+        Engine::reads_slopalytics,
+        |e| async move { e.poll_slopalytics().await },
+    );
+    spawn_loop(&app, &engine, &refresh, Duration::from_secs(20), live, |e| async move {
         e.poll_github_runners().await
     });
-    spawn_loop(&app, &engine, &refresh, Duration::from_secs(45), |e| async move {
+    spawn_loop(&app, &engine, &refresh, Duration::from_secs(45), live, |e| async move {
         e.poll_github_jobs().await
     });
 
@@ -114,8 +124,15 @@ async fn deliver_notifications(app: &AppHandle, engine: &Arc<Engine>, events: Ve
     }
 }
 
-fn spawn_loop<F, Fut>(app: &AppHandle, engine: &Arc<Engine>, refresh: &Arc<Notify>, period: Duration, poll: F)
-where
+/// Polls every `period` and on refresh, while `runs` holds for the engine's current settings.
+fn spawn_loop<F, Fut>(
+    app: &AppHandle,
+    engine: &Arc<Engine>,
+    refresh: &Arc<Notify>,
+    period: Duration,
+    runs: fn(&Engine) -> bool,
+    poll: F,
+) where
     F: Fn(Arc<Engine>) -> Fut + Send + 'static,
     Fut: Future<Output = ()> + Send + 'static,
 {
@@ -124,7 +141,7 @@ where
     let refresh = refresh.clone();
     tauri::async_runtime::spawn(async move {
         loop {
-            if !engine.config().demo_mode {
+            if runs(&engine) {
                 poll(engine.clone()).await;
                 emit_view(&app, &engine);
             }

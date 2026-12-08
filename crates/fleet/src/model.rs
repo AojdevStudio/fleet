@@ -35,6 +35,17 @@ pub struct AppConfig {
     /// repository's `inventory/fleet.toml`.
     #[serde(default)]
     pub inventory_path: Option<String>,
+    /// Slopalytics' base URL for the Recording rows. Overrides the inventory's `slopalytics_url`.
+    /// With demo data on, the app reads Slopalytics only when this is set.
+    #[serde(default)]
+    pub slopalytics_url: Option<String>,
+}
+
+impl AppConfig {
+    /// The `slopalyticsUrl` setting, trimmed. Empty counts as unset.
+    pub fn slopalytics_setting(&self) -> Option<&str> {
+        self.slopalytics_url.as_deref().map(str::trim).filter(|u| !u.is_empty())
+    }
 }
 
 /// Matches the serde defaults, so a missing settings file and an empty one mean the same.
@@ -48,6 +59,7 @@ impl Default for AppConfig {
             see_through: SeeThrough::default(),
             local_api: true,
             inventory_path: None,
+            slopalytics_url: None,
         }
     }
 }
@@ -261,6 +273,8 @@ pub struct Observations {
     pub machines: BTreeMap<String, MachineObservation>,
     /// The runner-up coordinator, when the inventory names one.
     pub pools: Option<PoolsObservation>,
+    /// The Slopalytics PR evidence for the Recording rows.
+    pub slopalytics: Polled<crate::recording::PrEvidence>,
 }
 
 /// The runner-up reads for the coordinator the inventory names.
@@ -554,6 +568,8 @@ pub struct MachineView {
     pub connection: MachineConnection,
     pub health: Option<HealthView>,
     pub diagnostics: Option<crate::machine_diagnostics::MachineDiagnostics>,
+    /// Cirro on the machine and its PR evidence from Slopalytics.
+    pub recording: crate::recording::RecordingView,
     pub monitoring: crate::monitoring::FleetMachineMonitoring,
     pub runners: Vec<RunnerView>,
     pub warnings: Vec<String>,

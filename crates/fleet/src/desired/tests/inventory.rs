@@ -536,3 +536,52 @@ runners = [{{ name = "m4-ios", directory = "{directory}" }}]
         "the lane layout is macOS only"
     );
 }
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(300))]
+
+    /// `slopalytics` parses only as one of the API's machine names, and each name links one host.
+    #[test]
+    fn slopalytics_names_one_api_machine_per_host(
+        value in prop_oneof![
+            proptest::sample::select(crate::recording::SlopalyticsMachine::ALL.to_vec()).prop_map(|m| m.as_str().to_string()),
+            "[a-zA-Z0-9-]{0,14}",
+        ],
+        twice in any::<bool>(),
+    ) {
+        let linked = |id: &str| format!(
+            "\n[[hosts]]\nid = \"{id}\"\nplatform = \"linux-x64\"\nssh = \"{id}\"\nroot = \"~/gh-runners/acme\"\n\
+             service_mode = \"systemd\"\nslopalytics = \"{value}\"\n"
+        );
+        let text = format!("{}{}{}", base(), linked("one"), if twice { linked("two") } else { String::new() });
+        match (crate::recording::SlopalyticsMachine::parse(&value), load(&text)) {
+            (Some(machine), Ok(inventory)) => {
+                prop_assert!(!twice);
+                prop_assert_eq!(inventory.find_host("one").unwrap().slopalytics, Some(machine));
+                prop_assert_eq!(inventory.find_host("test").unwrap().slopalytics, None);
+            }
+            (Some(_), Err(e)) => {
+                prop_assert!(twice);
+                prop_assert_eq!(e.0, format!("two: slopalytics '{value}' names another host too"));
+            }
+            (None, Ok(_)) => prop_assert!(false, "{value:?} is not an API machine"),
+            (None, Err(e)) => prop_assert!(e.0.starts_with("one: slopalytics must be one of 'macmini', "), "{}", e.0),
+        }
+    }
+}
+
+#[test]
+fn slopalytics_url_must_be_an_http_url() {
+    let parsed = |value: &str| load(&format!("slopalytics_url = \"{value}\"\n{}", base())).map(|i| i.slopalytics_url);
+    assert_eq!(
+        parsed("https://slopalytics.example.ts.net:8449"),
+        Ok(Some("https://slopalytics.example.ts.net:8449".into()))
+    );
+    for bad in ["slopalytics.example.ts.net", "ftp://example.com", "http://"] {
+        assert_eq!(
+            parsed(bad).unwrap_err().0,
+            format!("slopalytics_url must be an http or https URL, not '{bad}'")
+        );
+    }
+    assert_eq!(load(&base()).unwrap().slopalytics_url, None);
+}

@@ -194,6 +194,8 @@ pub struct Host {
     pub service_account: Option<String>,
     pub enabled: bool,
     pub ssh_transport: SshTransport,
+    /// The machine's name in Slopalytics, which links its Recording row to the PR evidence.
+    pub slopalytics: Option<crate::recording::SlopalyticsMachine>,
 }
 
 impl Host {
@@ -278,6 +280,9 @@ pub struct Inventory {
     pub runner_up: Option<RunnerUp>,
     /// `[[rollout]]`: each repository's move to the central pools, as written by hand.
     pub rollout: Vec<RolloutRepo>,
+    /// Slopalytics' base URL for the Recording rows. It is private, like the hosts, so it lives
+    /// here and not in the app.
+    pub slopalytics_url: Option<String>,
 }
 
 /// Where a repository is in its move to the central pools.

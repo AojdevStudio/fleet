@@ -15,6 +15,7 @@ import { MachineChanges } from "./MachineChanges";
 import { MachineDiagnostics } from "./MachineDiagnostics";
 import { MachineFacts } from "./MachineFacts";
 import { MachineGlance } from "./MachineGlance";
+import { MachineRecording } from "./MachineRecording";
 import { MachinePreferencesForm } from "../MachinePreferencesForm";
 import { MachineMonitoring } from "./Monitoring";
 import { RunnerChecks } from "./RunnerChecks";
@@ -66,6 +67,7 @@ export function MachineDetail({ machine: m, view }: { machine: MachineView; view
       <Attention machineId={m.id} issues={view.issues.filter((i) => i.machineId === m.id && i.category !== "connection")} />
       <ConnectionNotice m={m} action={view.issues.find((i) => i.id === `${m.id}:connection` && !i.cleared)?.action} />
       <MachineMonitoring key={`${view.source}:${m.id}`} machine={m} view={view} />
+      <MachineRecording machine={m} />
       <MachineDiagnostics machine={m} />
 
       <Section title="Runners" count={m.runners.length} action={<span className="font-mono text-[12px] text-ink-2">{runnerSummary(m)}</span>}>

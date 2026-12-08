@@ -11,8 +11,8 @@ accepting feature requests, but you're welcome to fork it and make it your own.
 
 - **Mac app** (Tauri 2 + React). The `[[hosts]]` entries in the inventory define the fleet. The
   sidebar lists each machine with its runners nested under it, below a fleet overview. A
-  machine's pane shows its status, SSH health, diagnostics, inventory configuration, runner
-  checks and pending changes. A runner's pane shows its GitHub and service state, its jobs,
+  machine's pane shows its status, SSH health, its Recording row, diagnostics, inventory
+  configuration, runner checks and pending changes. A runner's pane shows its GitHub and service state, its jobs,
   and how it compares with the inventory.
 - **SSH monitoring** reads CPU, load, memory, free disk, uptime and runner configuration from
   the machines. Nothing is installed on the machines.
@@ -96,6 +96,18 @@ checks AC sleep and power recovery; Linux checks systemd sleep masks and logind 
 Windows checks AC and battery power plans and Tailscale unattended mode. The app never changes
 these settings. **Runner checks** (**Run checks**) are the deeper, on-demand inventory and
 prerequisite checks.
+
+**Recording** on each machine pane shows whether the machine can record UI proof for pull
+requests, and how many of its merged UI pull requests carry that proof. The minute-by-minute
+check reads `cirro --version` (stopped after 5 seconds). The proof numbers come from the
+Slopalytics API (`GET <slopalyticsUrl>/api/pr-evidence`, schema `pr-evidence-api/1`), read once
+a minute for the whole fleet. Its address is private like the hosts, so it lives in the
+inventory as the top-level `slopalytics_url`, and `slopalyticsUrl` in the app's `config.json`
+overrides it. A host links to its Slopalytics machine with the inventory's `slopalytics` key
+([docs/FLEET.md](docs/FLEET.md#inventory-format)). A report or attribution older than two hours
+is marked stale, whatever the API's flag says. A missing URL, an API that doesn't answer,
+answers with anything but HTTP 200, or sends another schema shows the cause and no numbers.
+With demo data on, the app reads Slopalytics only when `slopalyticsUrl` is set.
 
 **Rename…** beside a machine's name, or **Edit…** in Settings ▸ Machines, gives it a display
 name and description, saved in this Mac's app settings. The sidebar filter searches names,

@@ -293,6 +293,30 @@
           }
         ]
       },
+      "recording": {
+        "cirro": {
+          "kind": "unread",
+          "reason": "SSH connection timed out."
+        },
+        "evidence": {
+          "kind": "current",
+          "machine": "aojdevlinux",
+          "generatedAt": "2026-10-03T11:59:20Z",
+          "scanStale": false,
+          "attributionStale": false,
+          "scannedAt": "2026-10-03T11:45:00Z",
+          "lastAttempt": null,
+          "windowDays": 30,
+          "proof": {
+            "kind": "counts",
+            "uiPrs": 3,
+            "withProof": 1,
+            "unverified": 0,
+            "summary": "1 of 3 UI PRs with proof (0 unverified)",
+            "rate": "33%"
+          }
+        }
+      },
       "monitoring": {
         "machineKey": "inv:build-linux-01",
         "maintenanceUntil": null,
@@ -485,7 +509,8 @@
           ],
           "serviceAccount": null,
           "enabled": true,
-          "sshTransport": "tailscale"
+          "sshTransport": "tailscale",
+          "slopalytics": "aojdevlinux"
         },
         "plan": [
           {
@@ -643,6 +668,24 @@
           }
         ]
       },
+      "recording": {
+        "cirro": {
+          "kind": "notInstalled"
+        },
+        "evidence": {
+          "kind": "current",
+          "machine": "macbook",
+          "generatedAt": "2026-10-03T11:59:20Z",
+          "scanStale": false,
+          "attributionStale": false,
+          "scannedAt": "2026-10-03T11:45:00Z",
+          "lastAttempt": null,
+          "windowDays": 30,
+          "proof": {
+            "kind": "noUiPrs"
+          }
+        }
+      },
       "monitoring": {
         "machineKey": "inv:dev-laptop",
         "maintenanceUntil": null,
@@ -675,7 +718,8 @@
           "runners": [],
           "serviceAccount": null,
           "enabled": true,
-          "sshTransport": "openssh"
+          "sshTransport": "openssh",
+          "slopalytics": "macbook"
         },
         "plan": [],
         "pendingChanges": 0,
@@ -842,6 +886,31 @@
           }
         ]
       },
+      "recording": {
+        "cirro": {
+          "kind": "installed",
+          "version": "0.4.0 (demo)"
+        },
+        "evidence": {
+          "kind": "current",
+          "machine": "aojdevmac-m5",
+          "generatedAt": "2026-10-03T11:59:20Z",
+          "scanStale": true,
+          "attributionStale": false,
+          "scannedAt": "2026-10-03T07:00:00Z",
+          "lastAttempt": {
+            "at": "2026-10-03T06:00:00Z",
+            "tool": "cirro",
+            "step": "capture",
+            "result": "failed",
+            "error": "screen recording permission"
+          },
+          "windowDays": 30,
+          "proof": {
+            "kind": "noUiPrs"
+          }
+        }
+      },
       "monitoring": {
         "machineKey": "inv:mac-mini-02",
         "maintenanceUntil": null,
@@ -992,7 +1061,8 @@
           ],
           "serviceAccount": null,
           "enabled": true,
-          "sshTransport": "openssh"
+          "sshTransport": "openssh",
+          "slopalytics": "aojdevmac-m5"
         },
         "plan": [
           {
@@ -1039,6 +1109,15 @@
       },
       "health": null,
       "diagnostics": null,
+      "recording": {
+        "cirro": {
+          "kind": "unread",
+          "reason": "SSH permission denied. Check the host's SSH login and tailnet access."
+        },
+        "evidence": {
+          "kind": "notLinked"
+        }
+      },
       "monitoring": {
         "machineKey": "inv:mac-mini-03",
         "maintenanceUntil": null,
@@ -1135,7 +1214,8 @@
           ],
           "serviceAccount": null,
           "enabled": true,
-          "sshTransport": "openssh"
+          "sshTransport": "openssh",
+          "slopalytics": null
         },
         "plan": [
           {
@@ -1319,6 +1399,36 @@
             "detail": "Service: active · version: 2.329.0 · ~/gh-runners/acme-demo/runner-02"
           }
         ]
+      },
+      "recording": {
+        "cirro": {
+          "kind": "installed",
+          "version": "0.4.0 (demo)"
+        },
+        "evidence": {
+          "kind": "current",
+          "machine": "macmini",
+          "generatedAt": "2026-10-03T11:59:20Z",
+          "scanStale": false,
+          "attributionStale": false,
+          "scannedAt": "2026-10-03T11:50:00Z",
+          "lastAttempt": {
+            "at": "2026-10-03T09:00:00Z",
+            "tool": "cirro",
+            "step": "share",
+            "result": "succeeded",
+            "error": null
+          },
+          "windowDays": 30,
+          "proof": {
+            "kind": "counts",
+            "uiPrs": 5,
+            "withProof": 4,
+            "unverified": 1,
+            "summary": "4 of 5 UI PRs with proof (1 unverified)",
+            "rate": "80%"
+          }
+        }
       },
       "monitoring": {
         "machineKey": "inv:studio",
@@ -1616,7 +1726,8 @@
           ],
           "serviceAccount": null,
           "enabled": true,
-          "sshTransport": "openssh"
+          "sshTransport": "openssh",
+          "slopalytics": "macmini"
         },
         "plan": [
           {
@@ -1835,6 +1946,15 @@
           }
         ]
       },
+      "recording": {
+        "cirro": {
+          "kind": "unread",
+          "reason": "The machine is offline on the tailnet."
+        },
+        "evidence": {
+          "kind": "notLinked"
+        }
+      },
       "monitoring": {
         "machineKey": "inv:win-builder",
         "maintenanceUntil": null,
@@ -1938,7 +2058,8 @@
           ],
           "serviceAccount": ".\\builder",
           "enabled": true,
-          "sshTransport": "openssh"
+          "sshTransport": "openssh",
+          "slopalytics": null
         },
         "plan": [
           {

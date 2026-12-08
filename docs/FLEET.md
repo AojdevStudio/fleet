@@ -77,6 +77,11 @@ labels = ["fleet", "linux-build", "host-linux"]
 runners = [{ name = "linux-01", directory = "runner-01" }]
 ```
 
+An optional top-level `slopalytics_url = "https://…"` key, also written before
+`[organization]`, is the Slopalytics address the Recording rows read
+(`GET <slopalytics_url>/api/pr-evidence`). It is private like the hosts, so it belongs here and
+not in the app. `slopalyticsUrl` in the app's `config.json` overrides it.
+
 An optional top-level `repositories = ["owner/repo", ...]` key, written before
 `[organization]`, lists the repositories to watch. When an added GitHub account owns entries
 there, the app reads runners and jobs from exactly those repositories. It never lists the
@@ -103,6 +108,7 @@ report that there is nothing to read rather than show an empty fleet. Apply stil
 | `service_account` | Windows only, and required for `windows-logon`. |
 | `labels` | Labels on every runner of the host: `fleet`, one platform capability label (`macos-build`, `windows-build`, `linux-build` or `linux-experimental`) and, by convention, `host-<id>`. |
 | `enabled` | `false` leaves the host out of checks and changes. Defaults to `true`. |
+| `slopalytics` | Optional. The machine's name in Slopalytics, which links its Recording row to its PR evidence: `macmini`, `aojdevmac-m5`, `aojdevlinux`, `aojdevlinux2`, `dev-substrate` or `macbook`. Each name links one host. Without it, the row says the machine is not linked. |
 | `runners` | The host's runners. Leave it out for a machine watched only for SSH health, such as a central pool's VM or its coordinator. A host without runners needs no labels. |
 
 A runner takes `name`, unique across the inventory, and `directory`, one path component below

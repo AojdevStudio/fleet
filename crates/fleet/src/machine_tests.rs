@@ -95,6 +95,7 @@ fn parses_health_and_exact_runner_facts() {
             memory_available_bytes: Some(8_000_000_000),
             uptime_secs: Some(86400),
             boot_id: None,
+            cirro: CirroFact::NotReported,
             disks: vec![DiskStats {
                 mount_point: "/".into(),
                 total_bytes: 500_000_000_000,
@@ -278,4 +279,80 @@ fn one_ssh_session_delivers_health_and_runner_checks_on_stdin() {
     assert!(argv.contains(&"ForwardAgent=no".into()));
     assert!(stdin.contains("/proc/meminfo"));
     assert!(stdin.contains("$HOME/gh-runners/acme-demo/runner-01") || stdin.contains("gh-runners/acme-demo/runner-01"));
+}
+
+/// The Cirro row from `machine-cirro.sh` against fake `cirro` programs: a version, a failure,
+/// hangs whose child keeps the output open, and no program at all.
+#[cfg(unix)]
+#[test]
+fn cirro_script_reports_version_failure_timeout_and_absence() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    let commands = tempfile::tempdir().unwrap();
+    let run = |cirro: Option<&str>| {
+        let path = commands.path().join("cirro");
+        match cirro {
+            Some(script) => {
+                fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            None => drop(fs::remove_file(&path)),
+        }
+        let started = Instant::now();
+        let output = Command::new("/bin/sh")
+            .args(["-c", POSIX_CIRRO])
+            .env(
+                "PATH",
+                std::env::join_paths([commands.path(), Path::new("/usr/bin"), Path::new("/bin")]).unwrap(),
+            )
+            .env("HOME", commands.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{:?}", output.stderr);
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let row = stdout.strip_prefix("RFM\tcirro\t").and_then(|r| r.strip_suffix('\n'));
+        (parse_cirro(row), started.elapsed())
+    };
+
+    assert_eq!(
+        run(Some("printf 'cirro 0.4.0 (751e388)\\n'")).0,
+        CirroFact::Installed("0.4.0 (751e388)".into())
+    );
+    assert_eq!(
+        run(Some("echo 'no display' >&2; exit 3")).0,
+        CirroFact::Failed("exit code 3, no display".into())
+    );
+    // A plain hang, and a wrapper that would turn its stopped child into an ordinary failure.
+    for hang in ["sleep 30", "sleep 30 || exit 1"] {
+        let (fact, took) = run(Some(hang));
+        assert_eq!(fact, CirroFact::TimedOut, "{hang}");
+        assert!(took < Duration::from_secs(15), "{hang}: the check waited {took:?}");
+    }
+    // The script also looks in fixed install folders, which this machine may have.
+    if !["/opt/homebrew/bin/cirro", "/usr/local/bin/cirro"]
+        .iter()
+        .any(|p| Path::new(p).exists())
+    {
+        assert_eq!(run(None).0, CirroFact::NotInstalled);
+    }
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(300))]
+
+    /// Every row reads as a fact without panicking, and a version row keeps the version.
+    #[test]
+    fn cirro_rows_parse_without_guessing(row in "[ -~]{0,40}", version in "[!-~][ -~]{0,30}") {
+        proptest::prop_assert_ne!(parse_cirro(Some(&row)), CirroFact::Installed(String::new()));
+        let version = version.trim();
+        proptest::prop_assert_eq!(
+            parse_cirro(Some(&format!("ok cirro {version}"))),
+            CirroFact::Installed(version.to_string())
+        );
+        proptest::prop_assert_eq!(parse_cirro(None), CirroFact::NotReported);
+    }
 }
