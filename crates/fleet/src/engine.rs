@@ -45,6 +45,8 @@ pub struct Engine {
     /// Runs reads and runner scripts for the inventory host that is this Mac.
     this_mac: Arc<dyn crate::this_mac::LocalSource>,
     pool_source: Arc<dyn crate::runner_up::PoolSource>,
+    /// Reads the Slopalytics API for the Recording rows.
+    http: reqwest::Client,
     machine_poll: tokio::sync::Mutex<()>,
     /// One job scan at a time, so a slower older scan never replaces a newer one.
     job_poll: tokio::sync::Mutex<()>,
@@ -107,6 +109,9 @@ impl Engine {
             machine_source: Arc::new(crate::machine::remote_client()),
             this_mac: Arc::new(crate::this_mac::local_client()),
             pool_source: Arc::new(crate::machine::remote_client()),
+            http: reqwest::Client::builder()
+                .build()
+                .map_err(|e| EngineError::Storage(format!("Couldn't start the HTTP client: {e}")))?,
             machine_poll: tokio::sync::Mutex::new(()),
             job_poll: tokio::sync::Mutex::new(()),
             desired_refresh_gate: tokio::sync::Mutex::new(()),
@@ -161,7 +166,12 @@ impl Engine {
     fn view_with(&self, config: AppConfig, clears: &crate::issues::cleared::ClearStore) -> FleetView {
         let now = Utc::now();
         if config.demo_mode {
-            let (demo_config, demo_obs) = demo::dataset(now);
+            let (demo_config, mut demo_obs) = demo::dataset(now);
+            // A Slopalytics URL set while demo data is on is read for real, so its Recording
+            // rows can be checked against a test server without touching any machine.
+            if config.slopalytics_setting().is_some() {
+                demo_obs.slopalytics = self.obs.read_locked().slopalytics.clone();
+            }
             let mut view = derive_without_issues(
                 &demo_config,
                 &demo_obs,
@@ -205,6 +215,37 @@ impl Engine {
             .record(result.map(|s| Timed::new(now, s)).map_err(|e| Timed::new(now, e)));
     }
 
+    /// Reads the Slopalytics API once and records the result for the Recording rows. Without a
+    /// URL in the settings or the inventory, it records that as the reason.
+    pub async fn poll_slopalytics(&self) {
+        let base = self.config().slopalytics_setting().map(str::to_string).or_else(|| {
+            self.plan_inputs()
+                .inventory
+                .and_then(Result::ok)
+                .and_then(|inventory| inventory.slopalytics_url)
+        });
+        let result = match base {
+            Some(base) => crate::recording::read_pr_evidence(&self.http, &base)
+                .await
+                .map_err(|e| e.to_string()),
+            None => Err("No Slopalytics URL is set. Add slopalytics_url to the inventory (docs/FLEET.md).".into()),
+        };
+        if let Err(e) = &result {
+            tracing::warn!("slopalytics read failed: {e}");
+        }
+        let now = Utc::now();
+        self.obs
+            .write_locked()
+            .slopalytics
+            .record(result.map(|e| Timed::new(now, e)).map_err(|e| Timed::new(now, e)));
+    }
+
+    /// Live data reads Slopalytics. Demo data reads it only when the user set its URL.
+    pub fn reads_slopalytics(&self) -> bool {
+        let config = self.config.read_locked();
+        !config.demo_mode || config.slopalytics_setting().is_some()
+    }
+
     /// Whether a Tailscale status has been read since launch.
     pub fn tailnet_available(&self) -> bool {
         self.obs.read_locked().tailscale.last_good().is_some()
@@ -216,6 +257,16 @@ impl Engine {
 
     pub fn set_demo_mode(&self, on: bool) -> Result<(), EngineError> {
         self.update_config(|c| c.demo_mode = on)
+    }
+
+    /// `None`, or only spaces, falls back to the inventory's `slopalytics_url`. The old server's
+    /// numbers are dropped, so they never show under the new one.
+    pub fn set_slopalytics_url(&self, url: Option<String>) -> Result<(), EngineError> {
+        let url = url.map(|u| u.trim().to_string()).filter(|u| !u.is_empty());
+        self.update_config(|c| c.slopalytics_url = url)?;
+        self.obs.write_locked().slopalytics = Polled::default();
+        self.view_changed();
+        Ok(())
     }
 
     pub fn set_see_through(&self, level: SeeThrough) -> Result<(), EngineError> {

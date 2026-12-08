@@ -5,6 +5,7 @@ import type { MachineConnection } from "./MachineConnection";
 import type { MachineDesired } from "./MachineDesired";
 import type { MachineDiagnostics } from "./MachineDiagnostics";
 import type { OsFamily } from "./OsFamily";
+import type { RecordingView } from "./RecordingView";
 import type { RunnerView } from "./RunnerView";
 import type { TailnetPeer } from "./TailnetPeer";
 
@@ -16,7 +17,11 @@ id: string, displayName: string, description: string | null, host: string, os: O
 /**
  * The Mac this app runs on. It is read locally, never over SSH.
  */
-thisMac: boolean, connection: MachineConnection, health: HealthView | null, diagnostics: MachineDiagnostics | null, monitoring: FleetMachineMonitoring, runners: Array<RunnerView>, warnings: Array<string>, 
+thisMac: boolean, connection: MachineConnection, health: HealthView | null, diagnostics: MachineDiagnostics | null, 
+/**
+ * Cirro on the machine and its PR evidence from Slopalytics.
+ */
+recording: RecordingView, monitoring: FleetMachineMonitoring, runners: Array<RunnerView>, warnings: Array<string>, 
 /**
  * What the inventory declares for this machine, if it's a fleet host.
  */

@@ -50,6 +50,7 @@ pub fn dataset(now: DateTime<Utc>) -> (AppConfig, Observations) {
         see_through: Default::default(),
         local_api: true,
         inventory_path: None,
+        slopalytics_url: None,
         machine_preferences: Default::default(),
     };
 
@@ -237,6 +238,7 @@ pub fn dataset(now: DateTime<Utc>) -> (AppConfig, Observations) {
                     .expect("the runner-up fixture parses"),
             )),
         }),
+        slopalytics: Polled::read(Timed::new(ago(40), pr_evidence(now))),
         ..Default::default()
     };
     let mut acme = OrgObservation::default();
@@ -307,7 +309,11 @@ pub fn dataset(now: DateTime<Utc>) -> (AppConfig, Observations) {
                 runners.insert(old.name.clone(), local.clone());
             }
         }
-        let mut read = Polled::read(Timed::new(ago(age), report(os, cpu, memory, disk, runners)));
+        let mut machine = report(os, cpu, memory, disk, runners);
+        if id == "dev-laptop" {
+            machine.cirro = crate::recording::CirroFact::NotInstalled;
+        }
+        let mut read = Polled::read(Timed::new(ago(age), machine));
         if let Some(message) = error {
             read.record(Err(Timed::new(ago(5), message.into())));
         }
@@ -428,6 +434,47 @@ fn on_pull_request(job: GhJob) -> GhJob {
     }
 }
 
+/// A Slopalytics read for the demo machines' Recording rows: proof on one machine, a stale
+/// report with a failed attempt on another, and no UI pull requests on a third.
+fn pr_evidence(now: DateTime<Utc>) -> crate::recording::PrEvidence {
+    let at = |s: i64| (now - Duration::seconds(s)).to_rfc3339();
+    let machine = |key: crate::recording::SlopalyticsMachine| {
+        let (scanned, stale, attempt) = match key {
+            crate::recording::SlopalyticsMachine::Macmini => (
+                Some(at(600)),
+                false,
+                serde_json::json!({ "attempt": "d1", "at": at(3 * 3600), "tool": "cirro", "purpose": "test",
+                    "step": "share", "result": "succeeded", "error": null, "reviewed": true }),
+            ),
+            crate::recording::SlopalyticsMachine::AojdevmacM5 => (
+                Some(at(5 * 3600)),
+                true,
+                serde_json::json!({ "attempt": "d2", "at": at(6 * 3600), "tool": "cirro", "purpose": "demo",
+                    "step": "capture", "result": "failed", "error": "screen recording permission", "reviewed": false }),
+            ),
+            _ => (Some(at(900)), false, serde_json::Value::Null),
+        };
+        serde_json::json!({ "machine": key.as_str(), "scannedAt": scanned, "stale": stale, "lastAttempt": attempt,
+            "attempts": { "total": 0, "succeeded": 0, "failed": 0, "rejected": 0 } })
+    };
+    let body = serde_json::json!({
+        "schema": crate::recording::API_SCHEMA,
+        "generatedAt": at(40),
+        "windowDays": 30,
+        "machines": crate::recording::SlopalyticsMachine::ALL.map(machine),
+        "evidence": {
+            "attributedAt": at(900),
+            "attributionStale": false,
+            "byMachine": [
+                { "machine": "macmini", "uiPrs": 5, "withProof": 4, "unverified": 1 },
+                { "machine": "aojdevlinux", "uiPrs": 3, "withProof": 1, "unverified": 0 },
+                { "machine": "unknown", "uiPrs": 2, "withProof": 0, "unverified": 0 },
+            ],
+        },
+    });
+    crate::recording::parse_pr_evidence(body.to_string().as_bytes()).expect("the demo PR evidence parses")
+}
+
 fn report(
     os: OsFamily,
     cpu: f32,
@@ -462,6 +509,7 @@ fn report(
         }],
         runners,
         warnings: vec![],
+        cirro: crate::recording::CirroFact::Installed("0.4.0 (demo)".into()),
         diagnostics: [
             ("identity", "ci"),
             ("architecture", "arm64"),

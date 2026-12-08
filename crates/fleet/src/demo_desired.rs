@@ -18,6 +18,7 @@ runner_group = "Acme trusted builders"
 
 [[hosts]]
 id = "studio"
+slopalytics = "macmini"
 platform = "darwin-arm64"
 ssh = "studio"
 root = "~/gh-runners/acme-demo"
@@ -30,6 +31,7 @@ runners = [
 
 [[hosts]]
 id = "mac-mini-02"
+slopalytics = "aojdevmac-m5"
 platform = "darwin-arm64"
 ssh = "mac-mini-02"
 root = "~/gh-runners/acme-demo"
@@ -39,6 +41,7 @@ runners = [{ name = "mini-02", directory = "runner-01" }]
 
 [[hosts]]
 id = "build-linux-01"
+slopalytics = "aojdevlinux"
 platform = "linux-x64"
 ssh = "builder@build-linux-01.demo.ts.net"
 ssh_transport = "tailscale"
@@ -72,6 +75,7 @@ runners = [{ name = "mini-03-01", directory = "runner-01" }]
 # The Mac the app runs on: read locally, without SSH.
 [[hosts]]
 id = "dev-laptop"
+slopalytics = "macbook"
 platform = "darwin-arm64"
 ssh = "localhost"
 root = "~/gh-runners/acme-demo"

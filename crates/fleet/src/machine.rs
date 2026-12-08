@@ -16,11 +16,14 @@ use crate::desired::process::SubprocessRunner;
 use crate::desired::remote::{
     Connection, Programs, RemoteClient, RemoteError, parse_posix_probe, parse_windows_probe, probe_script,
 };
+use crate::recording::CirroFact;
 
 const POSIX_HEALTH: &str = include_str!("../scripts/machine-health.sh");
 const WINDOWS_HEALTH: &str = include_str!("../scripts/machine-health.ps1");
 const POSIX_DIAGNOSTICS: &str = include_str!("../scripts/machine-diagnostics.sh");
 const WINDOWS_DIAGNOSTICS: &str = include_str!("../scripts/machine-diagnostics.ps1");
+const POSIX_CIRRO: &str = include_str!("../scripts/machine-cirro.sh");
+const WINDOWS_CIRRO: &str = include_str!("../scripts/machine-cirro.ps1");
 const RUNNERS_MARKER: &str = "RFM_RUNNERS";
 /// Limit for one SSH inspection, connection included.
 const SSH_TIMEOUT: Duration = Duration::from_secs(30);
@@ -99,6 +102,8 @@ pub struct MachineReport {
     pub runners: BTreeMap<String, LocalRunner>,
     /// Selected, non-secret facts; absent or unreadable settings remain unknown.
     pub diagnostics: BTreeMap<String, String>,
+    /// What `cirro --version` gave, for the Recording row.
+    pub cirro: CirroFact,
     pub warnings: Vec<String>,
 }
 
@@ -124,9 +129,11 @@ impl MachineSource for RemoteClient {
 pub fn inspection_script(host: &Host) -> String {
     let probe = probe_script(host);
     if host.is_windows() {
-        format!("{WINDOWS_HEALTH}\n& {{\n{WINDOWS_DIAGNOSTICS}\n}}\nWrite-Output '{RUNNERS_MARKER}'\n{probe}")
+        format!(
+            "& {{\n{WINDOWS_CIRRO}\n}}\n{WINDOWS_HEALTH}\n& {{\n{WINDOWS_DIAGNOSTICS}\n}}\nWrite-Output '{RUNNERS_MARKER}'\n{probe}"
+        )
     } else {
-        format!("{POSIX_HEALTH}\n(\n{POSIX_DIAGNOSTICS}\n)\nprintf '{RUNNERS_MARKER}\\n'\n{probe}")
+        format!("(\n{POSIX_CIRRO}\n)\n{POSIX_HEALTH}\n(\n{POSIX_DIAGNOSTICS}\n)\nprintf '{RUNNERS_MARKER}\\n'\n{probe}")
     }
 }
 
@@ -248,6 +255,7 @@ pub fn parse_inspection(host: &Host, output: &str) -> Result<MachineReport, Remo
         } else {
             BTreeMap::new()
         },
+        cirro: parse_cirro(fields.get("cirro").copied()),
         warnings: if cpu_percent.is_none()
             || memory_total_bytes.is_none()
             || memory_available_bytes.is_none()
@@ -260,6 +268,37 @@ pub fn parse_inspection(host: &Host, output: &str) -> Result<MachineReport, Remo
             Vec::new()
         },
     })
+}
+
+/// Reads the `cirro` row of `machine-cirro.sh` or `machine-cirro.ps1`.
+pub(crate) fn parse_cirro(row: Option<&str>) -> CirroFact {
+    let Some(row) = row else {
+        return CirroFact::NotReported;
+    };
+    let (kind, rest) = row.split_once(' ').unwrap_or((row, ""));
+    let rest = rest.trim();
+    match kind {
+        "ok" => {
+            let version = rest.strip_prefix("cirro ").unwrap_or(rest).trim();
+            if version.is_empty() {
+                CirroFact::Failed("it printed no version".into())
+            } else {
+                CirroFact::Installed(version.into())
+            }
+        }
+        "missing" => CirroFact::NotInstalled,
+        "timeout" => CirroFact::TimedOut,
+        "failed" => {
+            let (code, output) = rest.split_once(' ').unwrap_or((rest, ""));
+            let output = output.trim();
+            CirroFact::Failed(if output.is_empty() {
+                format!("exit code {code}")
+            } else {
+                format!("exit code {code}, {output}")
+            })
+        }
+        _ => CirroFact::NotReported,
+    }
 }
 
 #[cfg(test)]

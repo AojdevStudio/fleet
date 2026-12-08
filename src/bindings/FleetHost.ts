@@ -3,6 +3,7 @@ import type { FleetPlatform } from "./FleetPlatform";
 import type { FleetRunner } from "./FleetRunner";
 import type { FleetServiceMode } from "./FleetServiceMode";
 import type { FleetSshTransport } from "./FleetSshTransport";
+import type { SlopalyticsMachine } from "./SlopalyticsMachine";
 
 export type FleetHost = { id: string, platform: FleetPlatform, 
 /**
@@ -12,4 +13,8 @@ sshTarget: string | null,
 /**
  * The `ssh` value exactly as written in the inventory.
  */
-sshSetting: string, root: string, serviceMode: FleetServiceMode, labels: Array<string>, runners: Array<FleetRunner>, serviceAccount: string | null, enabled: boolean, sshTransport: FleetSshTransport, };
+sshSetting: string, root: string, serviceMode: FleetServiceMode, labels: Array<string>, runners: Array<FleetRunner>, serviceAccount: string | null, enabled: boolean, sshTransport: FleetSshTransport, 
+/**
+ * The machine's name in Slopalytics, which links its Recording row to the PR evidence.
+ */
+slopalytics: SlopalyticsMachine | null, };

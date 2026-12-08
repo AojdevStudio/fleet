@@ -236,6 +236,22 @@ fn machine_view(slot: &Slot<'_>, ctx: &DeriveCtx<'_>, matched: &mut HashSet<Stri
     }
     runners.sort_by_key(|r| (r.name.to_lowercase(), r.key.clone()));
 
+    // Cirro shows only from a current read. Otherwise it is unknown, with the reason the
+    // machine's connection gives, never an old version shown as current.
+    let recording = crate::recording::recording_view(
+        slot.host.slopalytics,
+        &ctx.obs.slopalytics,
+        match &connection {
+            MachineConnection::Connected { .. } => report.map(|r| Ok(&r.value.cirro)),
+            MachineConnection::Stale { reason, .. } => Some(Err(reason.as_str())),
+            MachineConnection::Error { detail } => Some(Err(detail.as_str())),
+            MachineConnection::Offline { .. } => Some(Err("The machine is offline on the tailnet.")),
+            MachineConnection::Disabled => Some(Err("Checks are off for this machine in the inventory.")),
+            MachineConnection::Pending => None,
+        },
+        ctx.now,
+    );
+
     MachineView {
         id: slot.id.clone(),
         description: None,
@@ -262,6 +278,7 @@ fn machine_view(slot: &Slot<'_>, ctx: &DeriveCtx<'_>, matched: &mut HashSet<Stri
             stale: !fresh,
             checks: crate::machine_diagnostics::evaluate(&r.value, Some(slot.host)),
         }),
+        recording,
         monitoring: crate::monitoring::FleetMachineMonitoring::default(),
         runners,
         warnings: report.map(|r| r.value.warnings.clone()).unwrap_or_default(),
