@@ -206,3 +206,5 @@ here exactly.
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): data flow, status rules and boundaries.
 - [docs/HTTP_API.md](docs/HTTP_API.md): the local API.
 - [AGENTS.md](AGENTS.md): rules for coding agents.
+
+<!-- Disposable PR evidence Actions policy probe. -->
