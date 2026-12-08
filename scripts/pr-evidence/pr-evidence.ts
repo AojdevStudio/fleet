@@ -13,8 +13,9 @@
 //
 // uiGlobs, uiGlobOf, prUiGlobOf, captionedMedia, and proofOf copy AojdevStudio/homelab
 // apps/slopalytics/src/pr-evidence-rate.ts at commit 03360c5b5ee5aea1f2c327a93e08f9f11f4d9554 (the Tauri table rows
-// came in 29e2c0698), with the same behavior. The merge-commit file filter in verdictOf copies verdictOf in
-// apps/slopalytics/scripts/collect-pr-evidence-rate.ts at the same commit. Change the rules in both places together.
+// came in 29e2c0698, and fileUiGlobOf's version-only tauri.conf.json rule in homelab #2365), with the same behavior.
+// The merge-commit file filter in verdictOf copies verdictOf in apps/slopalytics/scripts/collect-pr-evidence-rate.ts at
+// the same commit. Change the rules in both places together.
 // This file imports only node built-ins, because fleet runs it with no install.
 // The verdict tags here are kind "not_ui", "proof", and "no_proof", where the source uses _tag.
 
@@ -28,7 +29,8 @@ export interface UiTable {
 
 // One table of UI paths per repo. A repo is added only with evidence of its UI paths. Wiki pages under
 // apps/homelab-docs/src/content/ are text, and almost every homelab PR touches them by rule, so only the wiki's site
-// shell counts as UI there. A Tauri app's tauri.conf.json sets the window size and title bar, so it is UI too.
+// shell counts as UI there. A Tauri app's tauri.conf.json sets the window size and title bar, so it is UI too, unless
+// its diff changes only the "version" line (fileUiGlobOf).
 export const uiGlobs: ReadonlyMap<string, UiTable> = new Map([
   ["aojdevstudio/fleet", { include: ["src/**", "index.html", "src-tauri/tauri.conf.json"], exclude: [] }],
   ["aojdevstudio/homelab", {
@@ -69,8 +71,31 @@ export const uiGlobOf = (repo: string, path: string): string | undefined => {
   return table.include.find((glob) => globRegex(glob).test(path));
 };
 
-export const prUiGlobOf = (repo: string, files: readonly string[]) =>
-  files.map((file) => uiGlobOf(repo, file)).find((glob) => glob !== undefined);
+// A changed file as GitHub reports it. GitHub leaves out the patch of a large or binary diff.
+export interface ChangedFile {
+  readonly path: string;
+  readonly patch: string | undefined;
+}
+
+const tauriConf = /(?:^|\/)tauri\.conf\.json$/u;
+const versionLine = /^\s*"version"\s*:\s*"[^"]*"\s*,?\s*$/u;
+
+// A release bumps only the "version" line of tauri.conf.json, and that changes no pixel. The added and removed lines of
+// the patch decide it. Hunk headers and context lines do not count. A patch with no changed line decides nothing.
+const versionOnly = (patch: string) => {
+  const changed = patch.split("\n").filter((line) => line.startsWith("+") || line.startsWith("-"));
+  return changed.length > 0 && changed.every((line) => versionLine.test(line.slice(1)));
+};
+
+// The include glob a changed file matches, or undefined when it is not UI in that repo. A tauri.conf.json glob does
+// not count a version-only patch. A file with no patch still counts, because the gate fails closed.
+export const fileUiGlobOf = (repo: string, { path, patch }: ChangedFile): string | undefined => {
+  const glob = uiGlobOf(repo, path);
+  return glob !== undefined && tauriConf.test(glob) && patch !== undefined && versionOnly(patch) ? undefined : glob;
+};
+
+export const prUiGlobOf = (repo: string, files: readonly ChangedFile[]) =>
+  files.map((file) => fileUiGlobOf(repo, file)).find((glob) => glob !== undefined);
 
 export interface CaptionedMedia {
   readonly url: string;
@@ -120,7 +145,7 @@ export interface PullRequest {
   // Commit SHAs, oldest first. GitHub lists at most 250, so a longer PR's list does not end at its head.
   readonly commits: readonly string[];
   // The files the PR changes, from the pulls files API.
-  readonly files: readonly string[];
+  readonly files: readonly ChangedFile[];
   // The body and every issue comment.
   readonly texts: readonly string[];
 }
@@ -155,7 +180,7 @@ const decide = (pr: PullRequest): Decision => {
 
 // A caption counts when its sha is the head, or when every commit after it touches no UI path. An old screenshot
 // reused after new UI commits does not count.
-export const proofOf = (pr: PullRequest, filesOf: (sha: string) => readonly string[]): Proof => {
+export const proofOf = (pr: PullRequest, filesOf: (sha: string) => readonly ChangedFile[]): Proof => {
   const decision = decide(pr);
   if (decision.kind === "none") return { kind: "no_proof", reason: decision.reason };
   if (decision.kind === "later" && decision.after.some((later) => prUiGlobOf(pr.repo, filesOf(later)) !== undefined)) {
@@ -177,7 +202,7 @@ export const commitsToRead = (pr: PullRequest): readonly string[] => {
 };
 
 export interface CommitFiles {
-  readonly files: readonly string[];
+  readonly files: readonly ChangedFile[];
   readonly parents: number;
 }
 
@@ -187,10 +212,10 @@ export const verdictOf = (pr: PullRequest, commitFilesOf: (sha: string) => Commi
   if (!uiGlobs.has(pr.repo.toLowerCase())) return { kind: "not_ui", why: "no_table" };
   const glob = prUiGlobOf(pr.repo, pr.files);
   if (glob === undefined) return { kind: "not_ui", why: "no_ui_path" };
-  const prFiles = new Set(pr.files);
+  const prFiles = new Set(pr.files.map((file) => file.path));
   const proof = proofOf(pr, (sha) => {
     const { files, parents } = commitFilesOf(sha);
-    return parents > 1 ? files.filter((file) => prFiles.has(file)) : files;
+    return parents > 1 ? files.filter((file) => prFiles.has(file.path)) : files;
   });
   return proof.kind === "proof" ? { kind: "proof", glob, sha: proof.sha, url: proof.url } : { kind: "no_proof", glob, reason: proof.reason };
 };
@@ -245,6 +270,11 @@ const repoOf = (value: unknown, what: string): string => {
   return /^[\w.-]+\/[\w.-]+$/u.test(repo) ? repo : fail(`${what} is not owner/name`);
 };
 
+const changedFileOf = (value: unknown): ChangedFile => {
+  const file = objectOf(value, "file");
+  return { path: stringOf(file.filename, "file.filename"), patch: file.patch === undefined ? undefined : stringOf(file.patch, "file.patch") };
+};
+
 // The PR an event is about, or undefined for a comment on a plain issue. Any other event is a caller mistake.
 export const targetOf = (eventName: string, payload: unknown): Target | undefined => {
   const event = objectOf(payload, "event");
@@ -289,11 +319,11 @@ const pages = async (request: Request, path: string): Promise<readonly unknown[]
 };
 
 const commitFilesOf = async (request: Request, repo: string, sha: string): Promise<CommitFiles> => {
-  const files: string[] = [];
+  const files: ChangedFile[] = [];
   for (let page = 1; ; page++) {
     // oxlint-disable-next-line eslint/no-await-in-loop
     const detail = objectOf(await request("GET", `/repos/${repo}/commits/${sha}?per_page=100&page=${page}`), `commit ${sha}`);
-    const batch = arrayOf(detail.files, `commit ${sha} files`).map((file) => stringOf(objectOf(file, "file").filename, "file.filename"));
+    const batch = arrayOf(detail.files, `commit ${sha} files`).map((file) => changedFileOf(file));
     files.push(...batch);
     if (batch.length < 100) return { files, parents: arrayOf(detail.parents, `commit ${sha} parents`).length };
   }
@@ -312,7 +342,7 @@ export const gather = async (request: Request, { repo, number }: Target) => {
     repo,
     head,
     commits: commits.map((commit) => shaOf(objectOf(commit, "commit").sha, "commit.sha")),
-    files: files.map((file) => stringOf(objectOf(file, "file").filename, "file.filename")),
+    files: files.map((file) => changedFileOf(file)),
     texts: [textOf(pull.body, "pull.body"), ...comments.map((comment) => textOf(objectOf(comment, "comment").body, "comment.body"))],
   };
   // One commit at a time. A PR can name up to 250, and a burst of parallel reads trips GitHub's secondary rate limit.
