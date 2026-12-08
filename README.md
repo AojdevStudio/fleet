@@ -165,6 +165,29 @@ None of them start automatically.
   [docs/FLEET.md](docs/FLEET.md#parity-with-runner-fleet).
 - **Tests** runs the verify loop from [AGENTS.md](AGENTS.md).
 
+## UI proof on pull requests (`pr-evidence`)
+
+The `PR evidence` workflow posts a `pr-evidence` commit status on each PR's current head. A PR
+that touches a UI path (`src/**`, `index.html`, `src-tauri/tauri.conf.json`, but not test files)
+stays red until the PR body or a comment carries media captioned `pr-evidence head <sha>`. The
+`<sha>` is the full 40-character lowercase commit SHA. It must name the head, or a commit after
+which no commit in the PR touches a UI path. The caption goes in the image's alt text, on the
+media line, or on the nearest line above it. Only GitHub attachments and
+`artifacts.aojdevstudio.me` links count as media. The `pr-media` skill records the proof with
+Cirro and posts it in this form. A PR that touches no UI path passes.
+
+The workflow runs on `pull_request_target` and `issue_comment`, so it always runs from `main`
+and a PR cannot edit its own gate. It runs on `ubuntu-latest`, never a self-hosted runner,
+because fleet is public and anyone can start those events.
+
+`.github/workflows/pr-evidence.yml` and `scripts/pr-evidence/pr-evidence.ts` are copies of
+`copies/fleet/pr-evidence.yml` and `scripts/pr-evidence.ts` in the private
+`AojdevStudio/shared-workflows` repo. A public repo cannot call a private reusable workflow,
+so fleet keeps a copy. Each file may differ from its source only inside its
+`pr-evidence-copy: header` comment block, and the `Fleet copy drift` workflow in
+shared-workflows fails on any other difference. Change the source there first, then copy it
+here exactly.
+
 ## More
 
 - [docs/FLEET.md](docs/FLEET.md): operating the fleet and the inventory format.
