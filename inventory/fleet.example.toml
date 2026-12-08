@@ -3,6 +3,9 @@
 # fleet.toml is ignored by Git. Tokens and passwords never belong in it: GitHub
 # tokens live in the macOS Keychain, and passwords are entered for each change.
 
+# Where the Recording rows read PR evidence. Private, like the hosts below.
+slopalytics_url = "https://slopalytics.example.ts.net:8449"
+
 [organization]
 name = "acme"
 url = "https://github.com/acme"
@@ -27,6 +30,8 @@ id = "mini"
 platform = "darwin-arm64"
 ssh = "builder@mac-mini.example.ts.net"
 ssh_transport = "tailscale"
+# Links this machine's Recording row to its PR evidence in Slopalytics.
+slopalytics = "macmini"
 root = "~/gh-runners/acme"
 service_mode = "launchagent"
 labels = ["fleet", "macos-build", "xcode", "host-mini"]
