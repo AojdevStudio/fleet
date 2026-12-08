@@ -168,10 +168,13 @@ None of them start automatically.
 ## UI proof on pull requests (`pr-evidence`)
 
 The `PR evidence` workflow posts a `pr-evidence` commit status on each PR's current head. A PR
-that touches a UI path (`src/**`, `index.html`, `src-tauri/tauri.conf.json`) stays red until the
-PR body or a comment carries media captioned `pr-evidence head <sha>`. The caption must name
-the head, or a commit after which no commit in the PR touches a UI path. The `pr-media` skill
-records the proof with Cirro and posts it with that caption. A PR that touches no UI path passes.
+that touches a UI path (`src/**`, `index.html`, `src-tauri/tauri.conf.json`, but not test files)
+stays red until the PR body or a comment carries media captioned `pr-evidence head <sha>`. The
+`<sha>` is the full 40-character lowercase commit SHA. It must name the head, or a commit after
+which no commit in the PR touches a UI path. The caption goes in the image's alt text, on the
+media line, or on the nearest line above it. Only GitHub attachments and
+`artifacts.aojdevstudio.me` links count as media. The `pr-media` skill records the proof with
+Cirro and posts it in this form. A PR that touches no UI path passes.
 
 The workflow runs on `pull_request_target` and `issue_comment`, so it always runs from `main`
 and a PR cannot edit its own gate. It runs on `ubuntu-latest`, never a self-hosted runner,
