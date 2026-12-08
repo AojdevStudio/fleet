@@ -20,7 +20,9 @@ jobs:
   pr-evidence:
     name: Post the pr-evidence status
     # A comment on a plain issue has no PR to check. The script skips one too.
-    if: github.event_name == 'pull_request_target' || (github.event_name == 'issue_comment' && github.event.issue.pull_request)
+    # A bot's comment starts no run. CodeRabbit edits its notice on every push, and each run it started joined the
+    # concurrency group below and cancelled the PR's own pull_request_target run. A skipped job never joins the group.
+    if: github.event_name == 'pull_request_target' || (github.event_name == 'issue_comment' && github.event.issue.pull_request && github.event.comment.user.type != 'Bot')
     # fleet is public, so anyone can start these events. A self-hosted runner must never take them, and hosted
     # minutes are free on a public repo.
     runs-on: ubuntu-latest
