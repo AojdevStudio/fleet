@@ -229,6 +229,7 @@ The helper is `scripts/desktop.sh`, beside `verify.sh`. Call it `D`:
 D=.agents/skills/verify-runner-dashboard/scripts/desktop.sh
 $D build                      # pnpm tauri build into this checkout's own folder on AgentStorage
 $D open                       # demo data, own HOME; refuses while any Runner Dashboard runs
+$D open '{"seeThrough": 0}'   # the same, with extra settings saved before launch
 $D shot "$EVIDENCE/desktop-1.png"
 $D click 452 495              # screen pixels, read off the last shot
 $D shot "$EVIDENCE/desktop-2.png"
@@ -287,9 +288,9 @@ everystate -config VerifyRunsPortRace.cfg VerifyRuns.tla   # exit 12, NoSharedPo
 | `VRD_RUN=<id> $V capture <feature> <label>` | Save screenshot, tree, text and origins |
 | `VRD_RUN=<id> $V cleanup` | Stop the run, keep the evidence |
 | `$V runs` | List runs with state on disk and whether their Vite still runs |
-| `$D build` / `open` / `shot <file>` / `click <x> <y>` / `quit` | Build this checkout's app, open it on demo data, take a voxl screenshot, click through voxl, quit it |
+| `$D build` / `open [settings json]` / `shot <file>` / `click <x> <y>` / `quit` | Build this checkout's app, open it on demo data, take a voxl screenshot, click through voxl, quit it |
 
-Needs `agent-browser` (with its Chrome, `agent-browser install`), Node, pnpm, `curl`, `lsof`,
-`perl` and `git`. `launch` stops with an install hint when agent-browser is missing.
+Needs `agent-browser` (with its Chrome, `agent-browser install`), Node, pnpm, `curl`, `jq`,
+`lsof`, `perl` and `git`. `launch` stops with an install hint when agent-browser is missing.
 
 Keep the feature map honest as the UI changes: `/maintain-verification-skill`.

@@ -233,7 +233,7 @@ type CalloutTone = "bad" | "warn";
 /** The tinted surface of a notice, for lists of notices built from rows. */
 export const calloutSurface: Record<CalloutTone, string> = {
   bad: "border-bad/30 bg-bad/5",
-  warn: "border-warn/30 bg-warn/5",
+  warn: "border-warn/30 bg-card-warn",
 };
 
 /** A notice on a page: something that went wrong or needs a look. */

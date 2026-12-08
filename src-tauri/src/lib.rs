@@ -179,6 +179,7 @@ pub fn run() {
             commands::set_desktop_notifications,
             commands::test_desktop_notification,
             commands::set_demo_mode,
+            commands::set_see_through,
             commands::open_github_url,
             commands::send_to_t3,
             commands::get_local_api_status,

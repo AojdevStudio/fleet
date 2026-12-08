@@ -5,12 +5,14 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Runner Dashboard</title>
     <script>
-      // The main desktop window is translucent over macOS vibrancy: frosted glass, so nothing paints behind it.
+      // The main window is frosted glass. On the desktop it is translucent over macOS vibrancy, so nothing paints behind it.
       // Elsewhere, paint the right background before anything renders (no white flash in dark mode).
       (function () {
         var root = document.documentElement;
-        if ("__TAURI_INTERNALS__" in window && location.hash !== "#settings") {
-          root.classList.add("glass");
+        var main = location.hash !== "#settings";
+        if (main) root.classList.add("glass");
+        if (main && "__TAURI_INTERNALS__" in window) {
+          root.classList.add("vibrancy");
           return;
         }
         var dark = matchMedia("(prefers-color-scheme: dark)").matches;

@@ -217,6 +217,10 @@ impl Engine {
     pub fn set_demo_mode(&self, on: bool) -> Result<(), EngineError> {
         self.update_config(|c| c.demo_mode = on)
     }
+
+    pub fn set_see_through(&self, level: SeeThrough) -> Result<(), EngineError> {
+        self.update_config(|c| c.see_through = level)
+    }
 }
 
 fn save_json(path: &Path, value: &impl serde::Serialize) -> Result<(), EngineError> {

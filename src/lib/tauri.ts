@@ -41,7 +41,7 @@ async function updateConfig(cmd: string, args?: Record<string, unknown>): Promis
 export const commands = {
   getFleet: (): Promise<FleetView> => (isTauri ? invoke("get_fleet") : Promise.resolve(previewFleet())),
   getConfig: (): Promise<AppConfig> =>
-    isTauri ? invoke("get_config") : Promise.resolve({ orgs: [], machinePreferences: {}, demoMode: true, localApi: false, desktopNotifications: false, inventoryPath: null }),
+    isTauri ? invoke("get_config") : Promise.resolve({ orgs: [], machinePreferences: {}, demoMode: true, localApi: false, desktopNotifications: false, seeThrough: 50, inventoryPath: null }),
   refreshNow: () => invoke<void>("refresh_now"),
   addOrg: (login: string, auth: OrgAuth, token: string | null, repoScope: RepoScope) =>
     updateConfig("add_org", { login, auth, token, repoScope }),
@@ -56,6 +56,7 @@ export const commands = {
   setMachinePreferences: (id: string, displayName: string, description: string) =>
     updateConfig("set_machine_preferences", { id, displayName, description }),
   setDemoMode: (on: boolean) => updateConfig("set_demo_mode", { on }),
+  setSeeThrough: (level: number) => updateConfig("set_see_through", { level }),
   // Fleet's only GitHub write: adds or removes fleet-priority on a job's pull request.
   setPullRequestPriority: (org: string, repo: string, number: number, prioritized: boolean) =>
     invoke<void>("set_pull_request_priority", { org, repo, number, prioritized }),

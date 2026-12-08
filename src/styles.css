@@ -3,7 +3,7 @@
 /*
  * Semantic tokens; light first, dark via prefers-color-scheme (follows macOS).
  * Surfaces are frosted glass: translucent fills over a backdrop. In the desktop app the backdrop
- * is macOS vibrancy (`html.glass`, set in index.html); in a browser it is a soft painted wash.
+ * is macOS vibrancy (`html.vibrancy`, set in index.html); in a browser it is a soft painted wash.
  */
 :root {
   --backdrop: oklch(0.955 0.008 250);
@@ -35,6 +35,9 @@
   --demo-text: #7a5207;
   --demo-border: #f0d9a6;
   --shadow: 0 1px 2px rgba(0, 0, 0, 0.04), 0 4px 16px -8px rgba(15, 23, 42, 0.12);
+  --card-border: var(--border);
+  --card-warn: color-mix(in oklab, var(--warn) 5%, transparent);
+  --head: transparent;
   color-scheme: light;
 }
 
@@ -72,17 +75,47 @@
   }
 }
 
-/* Desktop window: native vibrancy is the backdrop, so the sidebar shows it bare and the pane tints it. */
+/* Main window (`html.glass`, set in index.html): cards and the pane header are a brighter frosted layer. */
 html.glass {
-  --backdrop: transparent;
-  --wash-1: transparent;
-  --wash-2: transparent;
-  --sidebar: transparent;
-  --bg: oklch(0.99 0.002 260 / 0.5);
+  --card: rgb(255 255 255 / 0.5);
+  --card-warn: rgb(255 240 210 / 0.58);
+  --card-border: rgb(0 0 0 / 0.08);
+  --edge: rgb(255 255 255 / 0.85);
+  --head: rgb(255 255 255 / 0.3);
+  --blur: blur(20px) saturate(170%);
+  --text-3: oklch(0.5 0.014 262);
 }
 @media (prefers-color-scheme: dark) {
   html.glass {
-    --bg: rgba(26, 26, 29, 0.52);
+    --card: rgb(255 255 255 / 0.085);
+    --card-warn: rgb(224 160 58 / 0.11);
+    --card-border: rgb(255 255 255 / 0.12);
+    --edge: rgb(255 255 255 / 0.13);
+    --head: rgb(20 20 24 / 0.32);
+  }
+}
+
+/*
+ * Desktop main window (`html.vibrancy`): the native macOS material is the backdrop. One number,
+ * `--see-through` (0 solid to 100 clearest, set from settings), drives every tint over it, and a
+ * higher level never makes a layer more opaque. The sidebar shows the window tint bare.
+ * Each alpha is the larger of two falling lines: the first sets the look up to 50, the second
+ * is a floor that keeps primary text at 4.5:1 over a white window behind at 100 (dark mode).
+ */
+html.vibrancy {
+  --see-through: 50;
+  --s: calc(var(--see-through) / 100);
+  --backdrop: rgb(246 247 250 / max(1 - 1.3 * var(--s), 0.45 - 0.35 * var(--s)));
+  --wash-1: transparent;
+  --wash-2: transparent;
+  --sidebar: transparent;
+  --bg: rgb(255 255 255 / calc(0.68 * (1 - var(--s))));
+  background: transparent;
+}
+@media (prefers-color-scheme: dark) {
+  html.vibrancy {
+    --backdrop: rgb(34 34 40 / max(1 - 0.92 * var(--s), 0.63 - 0.18 * var(--s)));
+    --bg: rgb(14 14 18 / max(0.68 - 0.68 * var(--s), 0.5 - 0.32 * var(--s)));
   }
 }
 
@@ -90,6 +123,7 @@ html.glass {
   --color-bg: var(--bg);
   --color-sidebar: var(--sidebar);
   --color-card: var(--card);
+  --color-card-warn: var(--card-warn);
   --color-sunken: var(--card-sunken);
   --color-hover: var(--hover);
   --color-selected: var(--selected);
@@ -204,7 +238,7 @@ button:focus-visible {
 @layer components {
   .panel {
     position: relative;
-    border: 1px solid var(--border);
+    border: 1px solid var(--card-border);
     border-radius: 10px;
     background: var(--card);
     box-shadow: var(--shadow), inset 0 1px 0 var(--edge);
@@ -213,6 +247,7 @@ button:focus-visible {
   }
   /* Frosted bars and sheets that are not cards, such as the pane header. */
   .frost {
+    background: var(--head);
     -webkit-backdrop-filter: var(--blur);
     backdrop-filter: var(--blur);
   }
