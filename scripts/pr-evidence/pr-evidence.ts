@@ -319,7 +319,7 @@ const pages = async (request: Request, path: string): Promise<readonly unknown[]
 };
 
 const commitFilesOf = async (request: Request, repo: string, sha: string): Promise<CommitFiles> => {
-  const files: string[] = [];
+  const files: ChangedFile[] = [];
   for (let page = 1; ; page++) {
     // oxlint-disable-next-line eslint/no-await-in-loop
     const detail = objectOf(await request("GET", `/repos/${repo}/commits/${sha}?per_page=100&page=${page}`), `commit ${sha}`);
