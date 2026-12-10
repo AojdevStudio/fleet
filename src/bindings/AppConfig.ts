@@ -29,4 +29,8 @@ inventoryPath: string | null,
  * Slopalytics' base URL for the Recording rows. Overrides the inventory's `slopalytics_url`.
  * With demo data on, the app reads Slopalytics only when this is set.
  */
-slopalyticsUrl: string | null, };
+slopalyticsUrl: string | null, 
+/**
+ * The T3 Code project, as a folder or project ID, for findings with no repository checkout.
+ */
+t3Project: string | null, };

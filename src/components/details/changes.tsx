@@ -12,7 +12,7 @@ import type { Tone } from "../../lib/status";
 import { commands, errorText } from "../../lib/tauri";
 import { Button, Card, ErrorText, Pill, Section, StatusDot, TimeAgo } from "../ui";
 import { Icon } from "../icons";
-import { ClearButton } from "./Attention";
+import { IssueButtons } from "./Attention";
 
 /** Opens a review for a change: reads the host again and shows what would happen. */
 export function useChange() {
@@ -77,7 +77,7 @@ export function operationIssue(view: FleetView): FleetIssue | undefined {
 }
 
 /** A change in progress or finished. A failed change shows its `issue`: what to do, and Clear. */
-export function OperationCard({ op, issue }: { op: OperationView; issue?: FleetIssue }) {
+export function OperationCard({ view, op, issue }: { view: FleetView; op: OperationView; issue?: FleetIssue }) {
   const dismiss = useMutation({ mutationFn: commands.desiredDismissOperation });
   const status = OPERATION_STATUS[op.status];
   if (issue?.cleared) return null;
@@ -112,7 +112,7 @@ export function OperationCard({ op, issue }: { op: OperationView; issue?: FleetI
         {op.error && <div className="mt-2 text-bad selectable">{op.error}</div>}
         {op.error && issue && <div className="mt-1 flex items-start gap-3">
           <p className="min-w-0 flex-1 text-ink selectable">{issue.action}</p>
-          <ClearButton issue={issue} />
+          <IssueButtons view={view} issue={issue} />
         </div>}
         {dismiss.isError && <ErrorText error={dismiss.error} className="mt-2" />}
       </Card>

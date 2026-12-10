@@ -165,6 +165,43 @@ pub async fn send_to_t3(repo: String, title: String, brief: String) -> Result<fl
     Ok(fleet::t3::start_thread(&paths, &repo, &title, &brief).await?)
 }
 
+/// Starts a T3 Code thread that fixes a Fleet finding. A local action on this Mac only.
+#[tauri::command]
+pub async fn send_issue_to_t3(
+    engine: EngineState<'_>,
+    repo: Option<String>,
+    title: String,
+    brief: String,
+) -> Result<fleet::t3::T3Handoff> {
+    let paths = fleet::t3::T3Paths::find()?;
+    let project = engine.config().t3_project;
+    let org = engine.inventory_org();
+    Ok(fleet::t3::start_issue_thread(
+        &paths,
+        repo.as_deref(),
+        project.as_deref(),
+        org.as_deref(),
+        &title,
+        &brief,
+    )
+    .await?)
+}
+
+/// Opens a sent thread: its T3 Code link in the browser, or else its project in the T3 Code app.
+#[tauri::command]
+pub async fn open_t3_thread(thread_url: Option<String>, project_dir: String) -> Result<()> {
+    if let Some(url) = thread_url.as_deref().and_then(fleet::t3::thread_link) {
+        return tauri_plugin_opener::open_url(url, None::<&str>).map_err(|e| AppError::Invalid(e.to_string()));
+    }
+    let paths = fleet::t3::T3Paths::find()?;
+    Ok(fleet::t3::open_project(&paths, &project_dir).await?)
+}
+
+#[tauri::command]
+pub fn set_t3_project(engine: EngineState, project: Option<String>) -> Result<()> {
+    Ok(engine.set_t3_project(project)?)
+}
+
 #[tauri::command]
 pub fn get_local_api_status(status: State<'_, crate::local_api::SharedStatus>) -> crate::local_api::LocalApiStatus {
     status.locked().clone()

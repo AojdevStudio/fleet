@@ -41,7 +41,7 @@ async function updateConfig(cmd: string, args?: Record<string, unknown>): Promis
 export const commands = {
   getFleet: (): Promise<FleetView> => (isTauri ? invoke("get_fleet") : Promise.resolve(previewFleet())),
   getConfig: (): Promise<AppConfig> =>
-    isTauri ? invoke("get_config") : Promise.resolve({ orgs: [], machinePreferences: {}, demoMode: true, localApi: false, desktopNotifications: false, seeThrough: 50, inventoryPath: null, slopalyticsUrl: null }),
+    isTauri ? invoke("get_config") : Promise.resolve({ orgs: [], machinePreferences: {}, demoMode: true, localApi: false, desktopNotifications: false, seeThrough: 50, inventoryPath: null, slopalyticsUrl: null, t3Project: null }),
   refreshNow: () => invoke<void>("refresh_now"),
   addOrg: (login: string, auth: OrgAuth, token: string | null, repoScope: RepoScope) =>
     updateConfig("add_org", { login, auth, token, repoScope }),
@@ -57,6 +57,7 @@ export const commands = {
     updateConfig("set_machine_preferences", { id, displayName, description }),
   setDemoMode: (on: boolean) => updateConfig("set_demo_mode", { on }),
   setSeeThrough: (level: number) => updateConfig("set_see_through", { level }),
+  setT3Project: (project: string | null) => updateConfig("set_t3_project", { project }),
   // Fleet's only GitHub write: adds or removes fleet-priority on a job's pull request.
   setPullRequestPriority: (org: string, repo: string, number: number, prioritized: boolean) =>
     invoke<void>("set_pull_request_priority", { org, repo, number, prioritized }),
@@ -70,6 +71,8 @@ export const commands = {
   openGithubUrl: (url: string) => (isTauri ? invoke<void>("open_github_url", { url }) : Promise.resolve(void window.open(url))),
   /** Starts a T3 Code thread for a stuck job. A local action on this Mac only. */
   sendToT3: (repo: string, title: string, brief: string) => invoke<T3Handoff>("send_to_t3", { repo, title, brief }),
+  sendIssueToT3: (repo: string | null, title: string, brief: string) => invoke<T3Handoff>("send_issue_to_t3", { repo, title, brief }),
+  openT3Thread: (threadUrl: string | null, projectDir: string) => invoke<void>("open_t3_thread", { threadUrl, projectDir }),
 
   // Desired state (inventory/fleet.toml). Checks only read; changes run from a
   // review, and only if the host still matches it.

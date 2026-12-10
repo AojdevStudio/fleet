@@ -3,4 +3,4 @@
 /**
  * What happened when Fleet handed a stuck job to T3 Code.
  */
-export type T3Handoff = { "kind": "started", threadId: string, projectDir: string, } | { "kind": "unconfirmed", message: string, };
+export type T3Handoff = { "kind": "started", threadId: string, projectDir: string, threadUrl: string | null, } | { "kind": "unconfirmed", message: string, };

@@ -48,7 +48,7 @@ export function RunnerDetail({ runner: r, view }: { runner: RunnerView; view: Fl
         </Button>)}
       />
       {actions.some((a) => a.disabled) && <p className="mt-2 text-[12px] text-ink-2">{actions.find((a) => a.disabled)?.disabled}</p>}
-      {op && requestTargetsRunner(op.request, r) && <OperationCard op={op} issue={operationIssue(view)} />}
+      {op && requestTargetsRunner(op.request, r) && <OperationCard view={view} op={op} issue={operationIssue(view)} />}
       <ChangePanel change={change} busy={busy} />
 
       <div className="mt-8"><StatStrip cols={3}>

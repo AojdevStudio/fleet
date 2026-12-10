@@ -51,6 +51,7 @@ pub fn dataset(now: DateTime<Utc>) -> (AppConfig, Observations) {
         local_api: true,
         inventory_path: None,
         slopalytics_url: None,
+        t3_project: None,
         machine_preferences: Default::default(),
     };
 

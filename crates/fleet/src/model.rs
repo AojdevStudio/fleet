@@ -39,6 +39,9 @@ pub struct AppConfig {
     /// With demo data on, the app reads Slopalytics only when this is set.
     #[serde(default)]
     pub slopalytics_url: Option<String>,
+    /// The T3 Code project, as a folder or project ID, for findings with no repository checkout.
+    #[serde(default)]
+    pub t3_project: Option<String>,
 }
 
 impl AppConfig {
@@ -60,6 +63,7 @@ impl Default for AppConfig {
             local_api: true,
             inventory_path: None,
             slopalytics_url: None,
+            t3_project: None,
         }
     }
 }

@@ -1,7 +1,7 @@
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { useState } from "react";
 import type { AppConfig } from "../bindings/AppConfig";
-import { Card, ErrorText, Pill, Switch } from "../components/ui";
+import { Button, Card, ErrorText, Pill, Switch } from "../components/ui";
 import { CopyValue } from "../components/CopyValue";
 import { commands, isTauri } from "../lib/tauri";
 import { Notifications } from "./Notifications";
@@ -25,6 +25,8 @@ export function GeneralSettings({ config }: { config: AppConfig }) {
 
       <Notifications enabled={config.desktopNotifications} demo={config.demoMode} />
 
+      <T3Project saved={config.t3Project} />
+
       <h2 className="mt-5 text-[13px] font-semibold">Local API for agents</h2>
       <p className="mt-1 text-[12px] text-ink-2">
         A read-only JSON API on this Mac only (127.0.0.1) that agents and scripts can use to inspect machines,
@@ -39,6 +41,49 @@ export function GeneralSettings({ config }: { config: AppConfig }) {
         <li>Busy/idle state and current jobs come from GitHub.</li>
         <li>Monitoring is read-only. Runner changes require a reviewed plan and use your existing SSH access.</li>
       </ul>
+    </>
+  );
+}
+
+/** The T3 Code project that Fix in T3 Code uses when a finding has no repository checkout. */
+function T3Project({ saved }: { saved: string | null }) {
+  const [value, setValue] = useState(saved ?? "");
+  const save = useMutation({ mutationFn: commands.setT3Project });
+  const trimmed = value.trim();
+  const changed = trimmed !== (saved ?? "");
+  return (
+    <>
+      <h2 className="mt-5 text-[13px] font-semibold">T3 Code</h2>
+      <Card className="mt-2 px-4 py-3 text-[12.5px]">
+        <p className="text-ink-2">
+          Fix in T3 Code starts a thread for an alert. An alert about a repository uses its checkout under ~/projects.
+          Other alerts use this project. Without one, Fleet uses your fleet or homelab checkout, then ~/.t3/scratch.
+        </p>
+        <form
+          className="mt-2 flex items-center gap-2"
+          onSubmit={(e) => {
+            e.preventDefault();
+            save.mutate(trimmed || null);
+          }}
+        >
+          <input
+            type="text"
+            value={value}
+            onChange={(e) => setValue(e.currentTarget.value)}
+            placeholder="Folder or T3 project ID, such as ~/projects/ops"
+            aria-label="Default T3 project"
+            disabled={!isTauri}
+            className="input mono min-w-0 flex-1 text-[12px] disabled:opacity-50"
+          />
+          <Button small type="submit" disabled={!isTauri || !changed || save.isPending}>Save</Button>
+          {saved && (
+            <Button small variant="ghost" disabled={!isTauri || save.isPending} onClick={() => { setValue(""); save.mutate(null); }}>
+              Clear
+            </Button>
+          )}
+        </form>
+        {save.isError && <ErrorText error={save.error} className="mt-2" />}
+      </Card>
     </>
   );
 }

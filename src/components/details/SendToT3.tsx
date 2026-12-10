@@ -1,9 +1,11 @@
+import { useState } from "react";
+import type { FleetIssue } from "../../bindings/FleetIssue";
 import type { FleetView } from "../../bindings/FleetView";
 import type { QueuedJobView } from "../../bindings/QueuedJobView";
-import { commands } from "../../lib/tauri";
-import { sendKey, stuckJobBrief, t3Title, useT3Sends, type T3Send } from "../../lib/t3";
+import { commands, isLive } from "../../lib/tauri";
+import { issueBrief, issueRepo, issueSendKey, sendKey, stuckJobBrief, t3Title, useT3Sends, type T3Send } from "../../lib/t3";
 import { CopyValue } from "../CopyValue";
-import { Button } from "../ui";
+import { Button, ErrorText } from "../ui";
 
 /** Hands a stuck job to a T3 Code agent thread, once. */
 export function SendToT3({ view, q }: { view: FleetView; q: QueuedJobView }) {
@@ -17,13 +19,34 @@ export function SendToT3({ view, q }: { view: FleetView; q: QueuedJobView }) {
   return <T3SendControl state={state} onSend={start} />;
 }
 
+/** Hands a finding to a T3 Code agent thread, once per problem. Demo data never starts a thread. */
+export function FixInT3({ view, issue }: { view: FleetView; issue: FleetIssue }) {
+  const key = issueSendKey(issue);
+  const state = useT3Sends((s) => s.sends[key]);
+  const send = useT3Sends((s) => s.send);
+  const start = () => {
+    const brief = issueBrief(view, issue, Date.now());
+    void send(key, brief, () => isLive(view)
+      ? commands.sendIssueToT3(issueRepo(view, issue), issue.title, brief)
+      : Promise.reject(new Error("Fleet starts T3 Code threads only from live data in the desktop app. Copy the brief instead.")));
+  };
+  return <T3SendControl state={state} onSend={start} label="Fix in T3 Code"
+    title="Start a T3 Code thread that finds the cause of this item and fixes it" />;
+}
+
 /** The button, or what happened to the send. */
-export function T3SendControl({ state, onSend: start }: { state: T3Send | undefined; onSend: () => void }) {
+export function T3SendControl({ state, onSend: start, label = "Send to T3", title = "Start a T3 Code thread that finds why this job is stuck and fixes it" }: {
+  state: T3Send | undefined;
+  onSend: () => void;
+  label?: string;
+  title?: string;
+}) {
   if (state?.kind === "sent") {
-    return <div className="flex min-w-0 items-center gap-1.5 text-[12px] text-ink-2" role="status">
+    return <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-[12px] text-ink-2" role="status">
       <span className="text-ok">Sent to T3.</span>
       <span>Thread</span>
       <CopyValue value={state.threadId} label="Thread id" className="font-mono" truncate />
+      <OpenInT3 threadUrl={state.threadUrl} projectDir={state.projectDir} />
     </div>;
   }
   if (state?.kind === "failed" || state?.kind === "unconfirmed") {
@@ -37,8 +60,19 @@ export function T3SendControl({ state, onSend: start }: { state: T3Send | undefi
     </div>;
   }
   const sending = state?.kind === "sending";
-  return <Button small disabled={sending} onClick={start}
-    title="Start a T3 Code thread that finds why this job is stuck and fixes it">
-    {sending ? "Sending…" : "Send to T3"}
+  return <Button small disabled={sending} onClick={start} title={title}>
+    {sending ? "Sending…" : label}
   </Button>;
+}
+
+function OpenInT3({ threadUrl, projectDir }: { threadUrl: string | null; projectDir: string }) {
+  const [error, setError] = useState<unknown>(null);
+  const open = () => {
+    setError(null);
+    commands.openT3Thread(threadUrl, projectDir).catch(setError);
+  };
+  return <>
+    <Button small variant="ghost" onClick={open} title={threadUrl ? "Open the thread in T3 Code" : "Open the thread's project in the T3 Code app"}>Open in T3</Button>
+    {error !== null && <ErrorText error={error} className="basis-full" />}
+  </>;
 }

@@ -12,7 +12,7 @@
 //! - `local_api`: the read-only loopback HTTP API
 //! - `add_machine`: inventory entries for tailnet devices outside the inventory
 //! - `recording`: the Recording row, from Cirro on each machine and the Slopalytics API
-//! - `t3`: hands a stuck job to a T3 Code thread through the local `t3` CLI
+//! - `t3`: hands a stuck job or a finding to a T3 Code thread through the local `t3` CLI
 //! - `demo`, `demo_desired`: a fictional dataset run through the same `derive`
 
 pub mod add_machine;

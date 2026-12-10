@@ -2,7 +2,8 @@ import { describe, expect, it } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
 import { T3SendControl } from "./SendToT3";
 
-const render = (state: Parameters<typeof T3SendControl>[0]["state"]) => renderToStaticMarkup(<T3SendControl state={state} onSend={() => {}} />);
+const render = (state: Parameters<typeof T3SendControl>[0]["state"], label?: string) =>
+  renderToStaticMarkup(<T3SendControl state={state} onSend={() => {}} label={label} />);
 
 describe("Send to T3", () => {
   it("can't be pressed again while a send is in flight", () => {
@@ -10,10 +11,15 @@ describe("Send to T3", () => {
     expect(render({ kind: "sending" })).toMatch(/<button[^>]*disabled=""[^>]*>Sending…<\/button>/);
   });
 
-  it("shows the thread id once sent, with no button", () => {
-    const html = render({ kind: "sent", threadId: "thread-42" });
+  it("says Fix in T3 Code on alerts", () => {
+    expect(render(undefined, "Fix in T3 Code")).toMatch(/<button[^>]*>Fix in T3 Code<\/button>/);
+  });
+
+  it("shows the thread id once sent, with Open in T3 and no send button", () => {
+    const html = render({ kind: "sent", threadId: "thread-42", threadUrl: null, projectDir: "/work/ops" });
     expect(html).toContain("Sent to T3.");
     expect(html).toContain("thread-42");
+    expect(html).toMatch(/<button[^>]*>Open in T3<\/button>/);
     expect(html).not.toContain("Send to T3</button>");
   });
 
