@@ -7,14 +7,16 @@ import { issueBrief, issueRepo, issueSendKey, sendKey, stuckJobBrief, t3Title, u
 import { CopyValue } from "../CopyValue";
 import { Button, ErrorText } from "../ui";
 
-/** Hands a stuck job to a T3 Code agent thread, once. */
+/** Hands a stuck job to a T3 Code agent thread, once. Demo data never starts a thread. */
 export function SendToT3({ view, q }: { view: FleetView; q: QueuedJobView }) {
   const key = sendKey(q);
   const state = useT3Sends((s) => s.sends[key]);
   const send = useT3Sends((s) => s.send);
   const start = () => {
     const brief = stuckJobBrief(view, q, Date.now());
-    void send(key, brief, () => commands.sendToT3(q.job.repo, t3Title(q), brief));
+    void send(key, brief, () => isLive(view)
+      ? commands.sendToT3(q.job.repo, t3Title(q), brief)
+      : Promise.reject(new Error("Fleet starts T3 Code threads only from live data in the desktop app. Copy the brief instead.")));
   };
   return <T3SendControl state={state} onSend={start} />;
 }

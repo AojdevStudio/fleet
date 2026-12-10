@@ -52,7 +52,8 @@ function tailnetText(m: MachineView): string {
     case "peer": {
       const t = m.tailnet;
       const where = t ? `${t.dnsName ?? t.hostname}, ${t.online ? "online" : `offline${t.lastSeen ? ` since ${t.lastSeen}` : ""}`}` : "matched";
-      return `${where}${s.sshOverTailnet ? ", SSH over the tailnet" : ", SSH over another network"}`;
+      const cached = s.stale ? " (cached tailnet state)" : "";
+      return `${where}${cached}${s.sshOverTailnet ? ", SSH over the tailnet" : ", SSH over another network"}`;
     }
     case "thisMac": return `this Mac, ${s.online === true ? "online" : s.online === false ? "offline" : "state unknown"}`;
     case "notInstalled": return "no Tailscale on the machine, SSH over the LAN";

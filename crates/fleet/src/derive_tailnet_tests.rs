@@ -128,7 +128,13 @@ proptest! {
             match node {
                 Node::Peer(p) => {
                     prop_assert_eq!(&m.id, &format!("ts:{}", Node::Peer(p).id()));
-                    prop_assert_eq!(m.tailnet_status, MachineTailnetStatus::Peer { ssh_over_tailnet: false });
+                    prop_assert_eq!(
+                        m.tailnet_status,
+                        MachineTailnetStatus::Peer {
+                            ssh_over_tailnet: false,
+                            stale: false,
+                        }
+                    );
                     prop_assert_eq!(m.tailnet.as_ref().map(|t| t.node_id.clone()), Some(Node::Peer(p).id()));
                 }
                 Node::ThisMac => {
@@ -190,4 +196,82 @@ fn this_mac_by_reported_node_follows_the_current_tailnet_read() {
         .record(Err(Timed::new(ago(1), "Tailscale CLI failed".into())));
     let m = &f.view().machines[0];
     assert_eq!(m.tailnet_status, MachineTailnetStatus::ThisMac { online: None });
+}
+
+#[test]
+fn lan_ssh_stays_connected_when_its_matched_tailnet_peer_is_offline_or_cached() {
+    let mut f = fixture(
+        1,
+        &[LanHost {
+            reported: Node::Peer(0),
+            explicit: None,
+        }],
+    );
+    // Tailscale peer goes offline, but LAN SSH read is fresh: machine must remain Connected.
+    let mut snapshot = f.obs.tailscale.last_good().unwrap().value.clone();
+    snapshot.peers[0].online = false;
+    f.obs.tailscale = Polled::read(Timed::new(ago(1), snapshot));
+    let m = &f.view().machines[0];
+    assert!(matches!(m.connection, MachineConnection::Connected { .. }), "{m:?}");
+    assert_eq!(
+        m.tailnet_status,
+        MachineTailnetStatus::Peer {
+            ssh_over_tailnet: false,
+            stale: false,
+        }
+    );
+
+    // Latest tailnet poll fails: cached peer is marked stale and never hides LAN SSH.
+    f.obs
+        .tailscale
+        .record(Err(Timed::new(ago(0), "Tailscale CLI failed".into())));
+    let m = &f.view().machines[0];
+    assert!(matches!(m.connection, MachineConnection::Connected { .. }), "{m:?}");
+    assert_eq!(
+        m.tailnet_status,
+        MachineTailnetStatus::Peer {
+            ssh_over_tailnet: false,
+            stale: true,
+        }
+    );
+}
+
+#[test]
+fn explicit_tailnet_override_cannot_bypass_ssh_duplicate_machine_guard() {
+    let mut f = fixture(
+        2,
+        &[
+            LanHost {
+                reported: Node::Missing,
+                explicit: None,
+            },
+            LanHost {
+                reported: Node::Missing,
+                explicit: Some(Node::Peer(1)),
+            },
+        ],
+    );
+    // Both inventory hosts reach the same remote peer over SSH (one by MagicDNS, one by its
+    // Tailscale IP), while host h1 sets a different explicit `tailnet` override. Both must still conflict.
+    let mut snapshot = f.obs.tailscale.last_good().unwrap().value.clone();
+    let self_id = snapshot.self_node_id.clone();
+    let remote = snapshot
+        .peers
+        .iter_mut()
+        .find(|p| Some(p.node_id.as_str()) != self_id.as_deref())
+        .unwrap();
+    remote.ips = vec!["100.64.0.10".into()];
+    let remote_dns = remote.dns_name.clone();
+    f.obs.tailscale = Polled::read(Timed::new(ago(1), snapshot));
+    let inv = f.plan.inventory.as_mut().unwrap().as_mut().unwrap();
+    inv.hosts[0].ssh_target = remote_dns;
+    inv.hosts[1].ssh_target = Some("100.64.0.10".into());
+    f.plan.ssh_hosts.clear();
+    let view = f.view();
+    for m in &view.machines {
+        assert!(
+            matches!(m.connection, MachineConnection::Error { ref detail } if detail.contains("share the same machine")),
+            "{m:?}"
+        );
+    }
 }

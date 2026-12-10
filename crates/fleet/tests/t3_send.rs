@@ -330,6 +330,12 @@ async fn opening_a_thread_without_a_link_focuses_its_project_in_the_t3_app() {
         "app\n/work/acme web\n"
     );
     assert!(open_project(&paths, " ").await.is_err());
+    assert!(open_project(&paths, "--help").await.is_err());
+    assert!(
+        issue_project(&paths, None, Some("--base-dir=/tmp"), None)
+            .await
+            .is_err()
+    );
     let failing = self::paths(
         fake(
             bin.path(),
@@ -348,14 +354,28 @@ async fn opening_a_thread_without_a_link_focuses_its_project_in_the_t3_app() {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(300))]
 
-    /// Fleet opens only T3 Code thread links made of plain ID characters.
+    /// Fleet opens only two-segment T3 Code thread links: `https://app.t3.codes/threads/<env>/<thread>`.
     #[test]
-    fn only_plain_t3_thread_links_open(rest in "[A-Za-z0-9_/-]{1,40}", other in "\\PC{0,60}") {
-        let link = format!("https://app.t3.codes/threads/{rest}");
+    fn only_plain_t3_thread_links_open(
+        env in "[A-Za-z0-9_%-]{1,20}",
+        thread in "[A-Za-z0-9_%-]{1,20}",
+        other in "\\PC{0,60}",
+    ) {
+        let link = format!("https://app.t3.codes/threads/{env}/{thread}");
         prop_assert_eq!(thread_link(&link), Some(link.as_str()));
-        let plain = other.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '/'));
+        prop_assert_eq!(thread_link("https://app.t3.codes/threads//thread-1"), None);
+        prop_assert_eq!(thread_link("https://app.t3.codes/threads/env-a/"), None);
+        prop_assert_eq!(thread_link("https://app.t3.codes/threads/env-a/thread-1/extra"), None);
+        let mut parts = other.split('/');
+        let valid_other = match (parts.next(), parts.next(), parts.next()) {
+            (Some(a), Some(b), None) => {
+                let ok = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '%'));
+                ok(a) && ok(b)
+            }
+            _ => false,
+        };
         let candidate = format!("https://app.t3.codes/threads/{other}");
-        prop_assert_eq!(thread_link(&candidate).is_some(), plain && !other.is_empty());
+        prop_assert_eq!(thread_link(&candidate).is_some(), valid_other);
         if !other.starts_with("https://app.t3.codes/threads/") {
             prop_assert_eq!(thread_link(&other), None);
         }

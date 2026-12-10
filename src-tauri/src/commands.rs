@@ -160,7 +160,15 @@ pub fn open_github_url(url: String) -> Result<()> {
 
 /// Starts a T3 Code thread with a stuck job's brief. A local action on this Mac only.
 #[tauri::command]
-pub async fn send_to_t3(repo: String, title: String, brief: String) -> Result<fleet::t3::T3Handoff> {
+pub async fn send_to_t3(
+    engine: EngineState<'_>,
+    repo: String,
+    title: String,
+    brief: String,
+) -> Result<fleet::t3::T3Handoff> {
+    if engine.config().demo_mode {
+        return Err(AppError::Invalid("Turn off demo data to send items to T3 Code.".into()));
+    }
     let paths = fleet::t3::T3Paths::find()?;
     Ok(fleet::t3::start_thread(&paths, &repo, &title, &brief).await?)
 }
@@ -173,8 +181,12 @@ pub async fn send_issue_to_t3(
     title: String,
     brief: String,
 ) -> Result<fleet::t3::T3Handoff> {
+    let config = engine.config();
+    if config.demo_mode {
+        return Err(AppError::Invalid("Turn off demo data to send items to T3 Code.".into()));
+    }
     let paths = fleet::t3::T3Paths::find()?;
-    let project = engine.config().t3_project;
+    let project = config.t3_project;
     let org = engine.inventory_org();
     Ok(fleet::t3::start_issue_thread(
         &paths,

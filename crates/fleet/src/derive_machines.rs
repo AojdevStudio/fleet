@@ -196,8 +196,18 @@ fn slots<'a>(nodes: &NodeMatch<'a>, inventory: &'a Inventory, plan: &FleetPlanIn
 
 fn machine_view(slot: &Slot<'_>, ctx: &DeriveCtx<'_>, matched: &mut HashSet<String>) -> MachineView {
     let observation = observation(slot, ctx.obs);
-    let observed_connection = connection(slot.peer, observation, ctx.now);
     let report = observation.and_then(|o| o.report.last_good());
+    let tailnet_status = tailnet_status(slot, &ctx.plan.ssh_hosts, report.map(|r| &r.value), ctx.obs);
+    // Only a fresh tailnet read for a host reached over the tailnet marks SSH offline.
+    // LAN SSH hosts keep their SSH result during a tailnet outage, and failed tailnet polls stay cached.
+    let connection_peer = match tailnet_status {
+        MachineTailnetStatus::Peer {
+            ssh_over_tailnet: true,
+            stale: false,
+        } => slot.peer,
+        _ => None,
+    };
+    let observed_connection = connection(connection_peer, observation, ctx.now);
     let observed = Observed {
         report,
         connected: matches!(observed_connection, MachineConnection::Connected { .. }),
@@ -282,7 +292,7 @@ fn machine_view(slot: &Slot<'_>, ctx: &DeriveCtx<'_>, matched: &mut HashSet<Stri
         ),
         os_version: report.and_then(|r| r.value.os_version.clone()),
         tailnet: slot.peer.cloned(),
-        tailnet_status: tailnet_status(slot, &ctx.plan.ssh_hosts, report.map(|r| &r.value), ctx.obs),
+        tailnet_status,
         this_mac: slot.this_mac,
         connection,
         health,
@@ -320,6 +330,7 @@ fn tailnet_status(
             ssh_over_tailnet: slot.host.ssh_transport == SshTransport::Tailscale
                 || short_magic_dns
                 || crate::add_machine::ssh_reaches_peer(slot.host, ssh_hosts, peer),
+            stale: obs.tailscale.current().is_none(),
         };
     }
     if slot.self_node {

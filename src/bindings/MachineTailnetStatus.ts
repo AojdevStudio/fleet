@@ -3,4 +3,4 @@
 /**
  * Which tailnet node a machine is, for its Tailnet status.
  */
-export type MachineTailnetStatus = { "kind": "peer", sshOverTailnet: boolean, } | { "kind": "thisMac", online: boolean | null, } | { "kind": "notInstalled" } | { "kind": "notFound" };
+export type MachineTailnetStatus = { "kind": "peer", sshOverTailnet: boolean, stale: boolean, } | { "kind": "thisMac", online: boolean | null, } | { "kind": "notInstalled" } | { "kind": "notFound" };

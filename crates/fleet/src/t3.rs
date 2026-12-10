@@ -150,6 +150,9 @@ pub async fn issue_project(
         return Ok(dir.display().to_string());
     }
     if let Some(project) = configured_project.map(str::trim).filter(|p| !p.is_empty()) {
+        if project.starts_with('-') {
+            return Err(T3Error::Failed("The default T3 project can't start with '-'.".into()));
+        }
         if !(project.starts_with('/') || project.starts_with('~') || project.starts_with('.')) {
             return Ok(project.to_string());
         }
@@ -191,9 +194,15 @@ pub async fn start_issue_thread(
 
 /// Focuses `project_dir` in the running T3 Code desktop app.
 pub async fn open_project(paths: &T3Paths, project_dir: &str) -> Result<(), T3Error> {
-    if project_dir.trim().is_empty() {
+    let project_dir = project_dir.trim();
+    if project_dir.is_empty() {
         return Err(T3Error::OpenFailed(
             "Fleet doesn't know which project the thread is in.".into(),
+        ));
+    }
+    if project_dir.starts_with('-') {
+        return Err(T3Error::OpenFailed(
+            "The T3 project path or ID can't start with '-'.".into(),
         ));
     }
     let mut command = Command::new(&paths.t3);
@@ -211,18 +220,28 @@ pub async fn open_project(paths: &T3Paths, project_dir: &str) -> Result<(), T3Er
     Err(T3Error::OpenFailed(failure_detail(&out)))
 }
 
-/// `url` when it is a T3 Code thread link: the T3 site's threads path with only plain ID characters.
+/// `url` when it is a T3 Code thread link: `https://app.t3.codes/threads/<env>/<thread>` with
+/// two non-empty ID segments.
 pub fn thread_link(url: &str) -> Option<&str> {
     let rest = url.strip_prefix(THREAD_LINK_PREFIX)?;
-    let plain = !rest.is_empty()
-        && rest
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '/'));
-    plain.then_some(url)
+    let mut segments = rest.split('/');
+    let (Some(env), Some(thread), None) = (segments.next(), segments.next(), segments.next()) else {
+        return None;
+    };
+    let valid = |segment: &str| {
+        !segment.is_empty()
+            && segment
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '%'))
+    };
+    (valid(env) && valid(thread)).then_some(url)
 }
 
 /// The thread's link from `t3 thread show`, or one built from T3 Code's environment ID.
 async fn thread_url(paths: &T3Paths, thread_id: &str) -> Option<String> {
+    if thread_id.is_empty() || thread_id.starts_with('-') {
+        return None;
+    }
     #[derive(Deserialize)]
     struct Shown {
         thread: Thread,
@@ -262,6 +281,9 @@ fn failure_detail(out: &std::process::Output) -> String {
 
 /// Runs `t3 thread start` with the brief on stdin and the title as one argument, never a shell.
 async fn run_start(paths: &T3Paths, project: &str, title: &str, brief: &str) -> Result<T3Handoff, T3Error> {
+    if project.starts_with('-') {
+        return Err(T3Error::Failed("The T3 Code project can't start with '-'.".into()));
+    }
     let mut command = Command::new(&paths.t3);
     command
         .args(["thread", "start", "--json", "--title"])

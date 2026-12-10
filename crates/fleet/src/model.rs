@@ -597,9 +597,11 @@ impl MachineView {
 #[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum MachineTailnetStatus {
     /// The remote peer in `MachineView::tailnet`. `ssh_over_tailnet` is false when SSH reaches it
-    /// by another name, such as a LAN address.
+    /// by another name, such as a LAN address. `stale` is true when the latest tailnet read failed
+    /// and the peer comes from cached data.
     Peer {
         ssh_over_tailnet: bool,
+        stale: bool,
     },
     /// The node this app runs on. `online` is from the current tailnet read.
     ThisMac {

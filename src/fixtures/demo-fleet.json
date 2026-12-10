@@ -165,7 +165,8 @@
       },
       "tailnetStatus": {
         "kind": "peer",
-        "sshOverTailnet": true
+        "sshOverTailnet": true,
+        "stale": false
       },
       "thisMac": false,
       "connection": {
@@ -761,7 +762,8 @@
       },
       "tailnetStatus": {
         "kind": "peer",
-        "sshOverTailnet": true
+        "sshOverTailnet": true,
+        "stale": false
       },
       "thisMac": false,
       "connection": {
@@ -1119,7 +1121,8 @@
       },
       "tailnetStatus": {
         "kind": "peer",
-        "sshOverTailnet": true
+        "sshOverTailnet": true,
+        "stale": false
       },
       "thisMac": false,
       "connection": {
@@ -1277,7 +1280,8 @@
       },
       "tailnetStatus": {
         "kind": "peer",
-        "sshOverTailnet": true
+        "sshOverTailnet": true,
+        "stale": false
       },
       "thisMac": false,
       "connection": {
@@ -1812,7 +1816,8 @@
       },
       "tailnetStatus": {
         "kind": "peer",
-        "sshOverTailnet": true
+        "sshOverTailnet": true,
+        "stale": false
       },
       "thisMac": false,
       "connection": {

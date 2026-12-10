@@ -340,17 +340,29 @@ pub fn host_identity_conflicts(
                     .to_ascii_lowercase()
             })
             .collect();
-        let owner = if this_mac_hosts.contains(&host.id) {
-            Some("this-mac".to_string())
-        } else {
-            match nodes.host_node(host, resolved.map(String::as_str)) {
+        if this_mac_hosts.contains(&host.id) {
+            owners
+                .entry("this-mac".to_string())
+                .or_default()
+                .insert(host.id.clone());
+        }
+        let resolved_str = resolved.map(String::as_str);
+        for node in [
+            nodes.host_node(host, resolved_str),
+            if is_self_destination(host, resolved_str, nodes.self_names) {
+                HostNode::ThisMac
+            } else {
+                peer_for_host(host, resolved_str, nodes.peers).map_or(HostNode::Unmatched, HostNode::Peer)
+            },
+        ] {
+            let owner = match node {
                 HostNode::ThisMac => Some("this-mac".to_string()),
                 HostNode::Peer(peer) => Some(format!("peer:{}", peer.node_id)),
                 HostNode::Unmatched => None,
+            };
+            if let Some(owner) = owner {
+                owners.entry(owner).or_default().insert(host.id.clone());
             }
-        };
-        if let Some(owner) = owner {
-            owners.entry(owner).or_default().insert(host.id.clone());
         }
         for hostname in hostnames {
             owners

@@ -58,7 +58,7 @@ export function MachineDetail({ machine: m, view }: { machine: MachineView; view
         <p className="text-[12px] text-ink-2">Personal name and description, saved only on this Mac.</p>
         <MachinePreferencesForm machine={m} close={() => setEditing(false)} />
       </Card> : m.description && <p className="mt-3 whitespace-pre-wrap break-words text-[12.5px] text-ink-2 selectable">{m.description}</p>}
-      <div className="mt-8 space-y-3"><MachineGlance m={m} />
+      <div className="mt-8 space-y-3"><MachineGlance m={m} tailnetAsOf={view.tailnet.asOf} />
         {m.health && <HealthMeters h={m.health} os={m.os} />}
       </div>
 
@@ -75,7 +75,7 @@ export function MachineDetail({ machine: m, view }: { machine: MachineView; view
         <RunnerTable m={m} />
       </Section>
 
-      <MachineFacts m={m} inFleet={view.machines.some((x) => x.id === m.id)} />
+      <MachineFacts m={m} inFleet={view.machines.some((x) => x.id === m.id)} tailnetAsOf={view.tailnet.asOf} />
       {d && (
         <RunnerChecks
           host={d.host.id}
