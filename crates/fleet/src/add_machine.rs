@@ -86,6 +86,12 @@ fn unmatched_host_names_device(hosts: &[&Host], ssh_hosts: &BTreeMap<String, Str
 /// Whether some host's written or `ssh -G` SSH name is exactly `peer`'s MagicDNS name or one of
 /// its tailnet IPs. Its entry's `ssh` value is always one of those, whether MagicDNS is on or off.
 fn ssh_target_reaches_device(hosts: &[Host], ssh_hosts: &BTreeMap<String, String>, peer: &TailnetPeer) -> bool {
+    hosts.iter().any(|host| ssh_reaches_peer(host, ssh_hosts, peer))
+}
+
+/// Whether the host's written or `ssh -G` SSH name is exactly `peer`'s MagicDNS name or one of its
+/// tailnet IPs, so SSH travels over the tailnet. A LAN name that only shares a label doesn't.
+pub(crate) fn ssh_reaches_peer(host: &Host, ssh_hosts: &BTreeMap<String, String>, peer: &TailnetPeer) -> bool {
     let device: HashSet<String> = peer
         .dns_name
         .as_deref()
@@ -93,14 +99,12 @@ fn ssh_target_reaches_device(hosts: &[Host], ssh_hosts: &BTreeMap<String, String
         .chain(peer.ips.iter().map(String::as_str))
         .map(normalized)
         .collect();
-    hosts.iter().any(|host| {
-        let written = host.ssh_target.as_deref();
-        let resolved = written.and_then(|t| ssh_hosts.get(t)).map(String::as_str);
-        [written, resolved]
-            .into_iter()
-            .flatten()
-            .any(|name| device.contains(&normalized(name)))
-    })
+    let written = host.ssh_target.as_deref();
+    let resolved = written.and_then(|t| ssh_hosts.get(t)).map(String::as_str);
+    [written, resolved]
+        .into_iter()
+        .flatten()
+        .any(|name| device.contains(&normalized(name)))
 }
 
 /// A DNS name's first label. An IP address has none, so it stays whole.

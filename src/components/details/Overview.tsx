@@ -36,8 +36,8 @@ export function Overview({ view }: { view: FleetView }) {
 
       {/* 1. Fix: what blocks the fleet right now. Each part is absent while it has nothing to say. */}
       <InventoryProblem view={view} />
-      {view.plan.operation && <OperationCard op={view.plan.operation} issue={operationIssue(view)} />}
-      <Attention issues={view.issues.filter((i) => i.id !== "inventory")} />
+      {view.plan.operation && <OperationCard view={view} op={view.plan.operation} issue={operationIssue(view)} />}
+      <Attention view={view} issues={view.issues.filter((i) => i.id !== "inventory")} />
       <MonitoringError view={view} />
       {alerts.length > 0 && <Section title="Active alerts" count={alerts.length} icon={<span className="text-warn"><Icon name="pulse" /></span>}>
         <ActiveAlerts alerts={alerts} view={view} showMachine />

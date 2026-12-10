@@ -272,6 +272,20 @@ impl Engine {
     pub fn set_see_through(&self, level: SeeThrough) -> Result<(), EngineError> {
         self.update_config(|c| c.see_through = level)
     }
+
+    /// Trimmed. `None`, or only spaces, clears it.
+    pub fn set_t3_project(&self, project: Option<String>) -> Result<(), EngineError> {
+        let project = project.map(|p| p.trim().to_string()).filter(|p| !p.is_empty());
+        self.update_config(|c| c.t3_project = project)
+    }
+
+    /// The inventory's organization, when the inventory loads.
+    pub fn inventory_org(&self) -> Option<String> {
+        self.plan_inputs()
+            .inventory
+            .and_then(Result::ok)
+            .map(|inventory| inventory.organization.name)
+    }
 }
 
 fn save_json(path: &Path, value: &impl serde::Serialize) -> Result<(), EngineError> {

@@ -1,21 +1,123 @@
 import { create } from "zustand";
+import type { FleetIssue } from "../bindings/FleetIssue";
 import type { FleetView } from "../bindings/FleetView";
+import type { MachineView } from "../bindings/MachineView";
 import type { QueuedJobView } from "../bindings/QueuedJobView";
 import type { RunnerView } from "../bindings/RunnerView";
 import type { T3Handoff } from "../bindings/T3Handoff";
 import { shortDuration } from "./format";
 import { findMachine, findRunner } from "./nav";
 
-/** One send per stuck job, shared by every place that shows the job. */
+/** One send per stuck job or finding, shared by every place that shows it. */
 export type T3Send =
   | { kind: "sending" }
-  | { kind: "sent"; threadId: string }
+  | { kind: "sent"; threadId: string; threadUrl: string | null; projectDir: string }
   /** T3 Code may have started a thread. A second send could start another, so none is offered. */
   | { kind: "unconfirmed"; message: string; brief: string }
   | { kind: "failed"; message: string; brief: string };
 
 export function sendKey(q: QueuedJobView): string {
   return `${q.org}:${q.job.id}`;
+}
+
+/** A finding's send. A changed fingerprint is a new problem, so it gets its own send. IDs hold
+ * colons, so the pair is JSON-encoded to keep two findings from sharing a key. */
+export function issueSendKey(issue: FleetIssue): string {
+  return `issue:${JSON.stringify([issue.id, issue.fingerprint])}`;
+}
+
+/** The repository the finding is about: a runner's current job, or the stuck job. */
+export function issueRepo(view: FleetView, issue: FleetIssue): string | null {
+  const job = issue.runnerKey ? findRunner(view, issue.runnerKey)?.currentJob : null;
+  if (job) return job.repo;
+  if (issue.category !== "queue") return null;
+  return view.queue.jobs.find((q) => `queue:${q.org}:${q.job.id}` === issue.id)?.job.repo ?? null;
+}
+
+function connectionText(m: MachineView): string {
+  const c = m.connection;
+  switch (c.kind) {
+    case "connected": return `connected, read at ${c.checkedAt}`;
+    case "stale": return `last read at ${c.checkedAt}. ${c.reason}`;
+    case "offline": return `offline on the tailnet${c.lastSeen ? `, last seen at ${c.lastSeen}` : ""}`;
+    case "error": return `error: ${c.detail}`;
+    case "disabled": return "disabled in the inventory";
+    case "pending": return "not read yet";
+  }
+}
+
+function tailnetText(m: MachineView): string {
+  const s = m.tailnetStatus;
+  switch (s.kind) {
+    case "peer": {
+      const t = m.tailnet;
+      const where = t ? `${t.dnsName ?? t.hostname}, ${t.online ? "online" : `offline${t.lastSeen ? ` since ${t.lastSeen}` : ""}`}` : "matched";
+      const cached = s.stale ? " (cached tailnet state)" : "";
+      return `${where}${cached}${s.sshOverTailnet ? ", SSH over the tailnet" : ", SSH over another network"}`;
+    }
+    case "thisMac": return `this Mac, ${s.online === true ? "online" : s.online === false ? "offline" : "state unknown"}`;
+    case "notInstalled": return "no Tailscale on the machine, SSH over the LAN";
+    case "notFound": return "no tailnet node matches";
+  }
+}
+
+function machineLines(m: MachineView): string[] {
+  const warnings = (m.diagnostics?.checks ?? []).filter((c) => c.status === "warn").map((c) => `${c.title}: ${c.value}`);
+  return [
+    "## Machine",
+    `- Name: ${m.displayName}${m.thisMac ? " (the Mac that runs Fleet)" : ""}`,
+    `- SSH target: ${m.desired?.host.sshTarget ?? (m.host || "none")}`,
+    `- Connection: ${connectionText(m)}`,
+    `- Tailnet: ${tailnetText(m)}`,
+    `- Warnings from its checks: ${warnings.length ? warnings.join("; ") : "none"}`,
+    "",
+  ];
+}
+
+function runnerLines(view: FleetView, key: string): string[] {
+  const r = findRunner(view, key);
+  if (!r) return ["## Runner", `- ${key}: Fleet no longer lists it.`, ""];
+  const job = r.currentJob;
+  return [
+    "## Runner",
+    `- Name: ${r.name}`,
+    `- Activity: ${r.activity.kind}`,
+    `- GitHub: ${r.github ? `${r.github.status}${r.github.busy ? ", busy" : ""} at ${r.github.asOf}${r.github.stale ? " (old data)" : ""}` : "not listed"}`,
+    `- Labels: ${r.github?.labels.length ? r.github.labels.join(", ") : "none known"}`,
+    `- Current job: ${job ? `${job.name} in ${job.repo}${job.htmlUrl ? ` (${job.htmlUrl})` : ""}` : "none"}`,
+    "",
+  ];
+}
+
+/** A self-contained brief for an agent that has never seen Fleet, about one finding. */
+export function issueBrief(view: FleetView, issue: FleetIssue, now: number): string {
+  const machine = findMachine(view, issue.machineId);
+  const flags = [
+    issue.stale && "Fleet's data for this is old, so check the current state first.",
+    issue.muted && "Notifications for this are paused.",
+  ].filter((f) => typeof f === "string");
+  return [
+    `Fleet, the runner dashboard, flagged this: ${issue.title}`,
+    "Find the cause and fix it. Then report back what you found and what you changed.",
+    "",
+    "## Finding",
+    `- Title: ${issue.title}`,
+    `- Category: ${issue.category}`,
+    `- Detail: ${issue.detail}`,
+    "",
+    "## What Fleet says to do",
+    issue.action,
+    ...flags,
+    "",
+    ...(machine ? machineLines(machine) : issue.machineId ? ["## Machine", `- ${issue.machineId}: Fleet no longer lists it.`, ""] : []),
+    ...(issue.runnerKey ? runnerLines(view, issue.runnerKey) : []),
+    "## Where this comes from",
+    `- Inventory: ${view.plan.inventoryPath || "not set"}`,
+    `- Fleet's view is from ${view.generatedAt}. Fleet sent this brief at ${new Date(now).toISOString()}.`,
+    "",
+    "## Safety",
+    "Diagnose with read-only commands first. Keep secrets and tokens out of logs and replies. Review a plan before you change a runner or a machine.",
+  ].join("\n");
 }
 
 export function t3Title(q: QueuedJobView): string {
@@ -80,7 +182,9 @@ export const useT3Sends = create<T3Sends>((set, get) => ({
     put({ kind: "sending" });
     try {
       const handoff = await start();
-      put(handoff.kind === "started" ? { kind: "sent", threadId: handoff.threadId } : { kind: "unconfirmed", message: handoff.message, brief });
+      put(handoff.kind === "started"
+        ? { kind: "sent", threadId: handoff.threadId, threadUrl: handoff.threadUrl, projectDir: handoff.projectDir }
+        : { kind: "unconfirmed", message: handoff.message, brief });
     } catch (error) {
       put({ kind: "failed", message: error instanceof Error ? error.message : String(error), brief });
     }

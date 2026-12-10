@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::desired::model::{DoctorCheck, FleetSnapshot, Host, Inventory, Organization, PlanItem, StatusRow};
-use crate::model::TailnetPeer;
+use crate::machine::MachineReport;
+use crate::model::{MachineObservation, TailnetPeer, inventory_machine_key};
 
 /// A change the user can review and run.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS, schemars::JsonSchema)]
@@ -158,6 +159,134 @@ pub struct FleetPlanInputs {
     pub operation: Option<OperationView>,
 }
 
+/// The tailnet node a machine reported for itself in its last complete read.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReportedNode {
+    pub node_id: Option<String>,
+    /// MagicDNS name without the final dot.
+    pub dns_name: Option<String>,
+}
+
+impl ReportedNode {
+    fn from_report(report: &MachineReport) -> Option<Self> {
+        let fact = |key: &str| {
+            report
+                .diagnostics
+                .get(key)
+                .map(|v| v.trim().trim_end_matches('.'))
+                .filter(|v| !v.is_empty())
+                .map(str::to_string)
+        };
+        let node = Self {
+            node_id: fact("tailscale_node_id"),
+            dns_name: fact("tailscale_dns_name"),
+        };
+        (node != Self::default()).then_some(node)
+    }
+}
+
+/// Each inventory host's [`ReportedNode`] from its last good read of the same host configuration.
+///
+/// This is a cached-identity guard (see `Polled<T>` in AGENTS.md): it only says which node a host
+/// is. Whether that node is online, and when it was last seen, still comes from the tailnet read.
+pub fn reported_nodes(
+    inventory: &Inventory,
+    machines: &BTreeMap<String, MachineObservation>,
+) -> BTreeMap<String, ReportedNode> {
+    inventory
+        .hosts
+        .iter()
+        .filter_map(|host| {
+            let observation = machines
+                .get(&inventory_machine_key(&host.id))
+                .filter(|o| o.target == *host)?;
+            let node = ReportedNode::from_report(&observation.report.last_good()?.value)?;
+            Some((host.id.clone(), node))
+        })
+        .collect()
+}
+
+/// Everything that decides which tailnet node an inventory host is.
+#[derive(Debug, Clone, Copy)]
+pub struct NodeMatch<'a> {
+    /// Remote peers, never this Mac's own node.
+    pub peers: &'a [TailnetPeer],
+    pub self_node_id: Option<&'a str>,
+    /// [`crate::model::TailnetSnapshot::self_names`].
+    pub self_names: &'a BTreeSet<String>,
+    /// Host ID → the node it reported ([`reported_nodes`]).
+    pub reported: &'a BTreeMap<String, ReportedNode>,
+}
+
+/// Which tailnet node an inventory host is.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum HostNode<'a> {
+    Peer(&'a TailnetPeer),
+    /// The node this app runs on.
+    ThisMac,
+    Unmatched,
+}
+
+impl<'a> NodeMatch<'a> {
+    /// The host's node, by the first rule that names one:
+    /// 1. The inventory's `tailnet` value. When set, it alone decides.
+    /// 2. The SSH destination: this Mac's tailnet name or IP, then [`peer_for_host`].
+    /// 3. The node the machine reported for itself, by node ID, then by MagicDNS name.
+    pub fn host_node(&self, host: &Host, ssh_hostname: Option<&str>) -> HostNode<'a> {
+        let is_self_id = |id: &str| self.self_node_id == Some(id);
+        let is_self_name = |name: &str| {
+            self.self_names
+                .contains(&name.trim_end_matches('.').to_ascii_lowercase())
+        };
+        let found = |peer: Option<&'a TailnetPeer>| peer.map_or(HostNode::Unmatched, HostNode::Peer);
+        if let Some(name) = host.tailnet.as_deref() {
+            if is_self_id(name) || is_self_name(name) {
+                return HostNode::ThisMac;
+            }
+            let by_id = self.peers.iter().find(|p| p.node_id == name);
+            return found(by_id.or_else(|| peer_named(&name.trim_end_matches('.').to_ascii_lowercase(), self.peers)));
+        }
+        if is_self_destination(host, ssh_hostname, self.self_names) {
+            return HostNode::ThisMac;
+        }
+        if let Some(peer) = peer_for_host(host, ssh_hostname, self.peers) {
+            return HostNode::Peer(peer);
+        }
+        self.reported_node(host)
+    }
+
+    /// The tailnet node the machine reported for itself in its last good SSH check,
+    /// matched by exact node ID first, then by exact MagicDNS name.
+    pub fn reported_node(&self, host: &Host) -> HostNode<'a> {
+        let is_self_id = |id: &str| self.self_node_id == Some(id);
+        let is_self_name = |name: &str| {
+            self.self_names
+                .contains(&name.trim_end_matches('.').to_ascii_lowercase())
+        };
+        let Some(reported) = self.reported.get(&host.id) else {
+            return HostNode::Unmatched;
+        };
+        if let Some(id) = reported.node_id.as_deref() {
+            if is_self_id(id) {
+                return HostNode::ThisMac;
+            }
+            if let Some(peer) = self.peers.iter().find(|p| p.node_id == id) {
+                return HostNode::Peer(peer);
+            }
+        }
+        let Some(dns) = reported.dns_name.as_deref() else {
+            return HostNode::Unmatched;
+        };
+        if is_self_name(dns) {
+            return HostNode::ThisMac;
+        }
+        self.peers
+            .iter()
+            .find(|p| p.dns_name.as_deref().is_some_and(|d| d.eq_ignore_ascii_case(dns)))
+            .map_or(HostNode::Unmatched, HostNode::Peer)
+    }
+}
+
 /// The tailnet machine an inventory host's SSH target names. `ssh_hostname`
 /// is what SSH resolves the target to (`ssh -G`), which matters for aliases
 /// like `mini` → `mac-mini.<tailnet>.ts.net`.
@@ -195,15 +324,14 @@ pub fn is_self_destination(host: &Host, ssh_hostname: Option<&str>, self_names: 
         .is_some_and(|name| self_names.contains(&name.trim_end_matches('.').to_ascii_lowercase()))
 }
 
-/// Hosts that share a tailnet peer or SSH destination must not own independent execution targets.
+/// Hosts that share a tailnet node or SSH destination must not own independent execution targets.
 /// Two hosts that are both this Mac conflict too: a host in `this_mac_hosts`, and a host
-/// whose destination [`is_self_destination`].
+/// whose [`NodeMatch::host_node`] is this Mac.
 pub fn host_identity_conflicts(
     inventory: &Inventory,
     ssh_hosts: &BTreeMap<String, String>,
-    peers: &[TailnetPeer],
+    nodes: &NodeMatch<'_>,
     this_mac_hosts: &BTreeSet<String>,
-    self_names: &BTreeSet<String>,
 ) -> BTreeMap<String, String> {
     let mut owners: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for host in &inventory.hosts {
@@ -222,15 +350,51 @@ pub fn host_identity_conflicts(
                     .to_ascii_lowercase()
             })
             .collect();
-        let owner = if this_mac_hosts.contains(&host.id)
-            || is_self_destination(host, resolved.map(String::as_str), self_names)
-        {
-            Some("this-mac".to_string())
-        } else {
-            peer_for_host(host, resolved.map(String::as_str), peers).map(|p| format!("peer:{}", p.node_id))
-        };
-        if let Some(owner) = owner {
-            owners.entry(owner).or_default().insert(host.id.clone());
+        if this_mac_hosts.contains(&host.id) {
+            owners
+                .entry("this-mac".to_string())
+                .or_default()
+                .insert(host.id.clone());
+        }
+        let resolved_str = resolved.map(String::as_str);
+        for node in [
+            nodes.host_node(host, resolved_str),
+            if is_self_destination(host, resolved_str, nodes.self_names) {
+                HostNode::ThisMac
+            } else {
+                peer_for_host(host, resolved_str, nodes.peers).map_or(HostNode::Unmatched, HostNode::Peer)
+            },
+            nodes.reported_node(host),
+        ] {
+            let owner = match node {
+                HostNode::ThisMac => Some("this-mac".to_string()),
+                HostNode::Peer(peer) => Some(format!("peer:{}", peer.node_id)),
+                HostNode::Unmatched => None,
+            };
+            if let Some(owner) = owner {
+                owners.entry(owner).or_default().insert(host.id.clone());
+            }
+        }
+        if let Some(reported) = nodes.reported.get(&host.id) {
+            if let Some(id) = reported.node_id.as_deref() {
+                let key = if nodes.self_node_id == Some(id) {
+                    "this-mac".to_string()
+                } else {
+                    format!("peer:{id}")
+                };
+                owners.entry(key).or_default().insert(host.id.clone());
+            }
+            if let Some(dns) = reported.dns_name.as_deref() {
+                let norm = dns.trim_end_matches('.').to_ascii_lowercase();
+                if !norm.is_empty() {
+                    let key = if nodes.self_names.contains(&norm) {
+                        "this-mac".to_string()
+                    } else {
+                        format!("reported-dns:{norm}")
+                    };
+                    owners.entry(key).or_default().insert(host.id.clone());
+                }
+            }
         }
         for hostname in hostnames {
             owners

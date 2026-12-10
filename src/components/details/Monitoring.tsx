@@ -11,7 +11,7 @@ import { commands, isLive } from "../../lib/tauri";
 import { useUi } from "../../store";
 import { Button, Callout, Card, calloutSurface, EmptyLine, ErrorText, Pill, Section, StatusDot } from "../ui";
 import { Icon } from "../icons";
-import { ActionText, ClearButton } from "./Attention";
+import { ActionText, IssueButtons } from "./Attention";
 
 export function MonitoringError({ view }: { view: FleetView }) {
   const issue = view.issues.find((i) => i.id === "monitoring-storage");
@@ -23,7 +23,7 @@ export function MonitoringError({ view }: { view: FleetView }) {
         <p className="mt-1">Desktop alerts wait until history can be saved.</p>
         {issue && <ActionText action={issue.action} />}
       </div>
-      {issue && <ClearButton issue={issue} />}
+      {issue && <IssueButtons view={view} issue={issue} />}
     </div>
   </Callout>;
 }
@@ -51,7 +51,7 @@ export function ActiveAlerts({ alerts, view, showMachine = false, embedded = fal
           {issue && <ActionText action={issue.action} />}
           <p className="mt-1 text-[11px] text-ink-3" title={new Date(alert.since).toLocaleString()}>First observed {timeAgo(alert.since, now)}</p>
         </div>
-        {issue && <ClearButton issue={issue} />}
+        {issue && <IssueButtons view={view} issue={issue} />}
       </div>;
     })}
   </Container>;

@@ -27,6 +27,8 @@ if ($ts) {
     if ($LASTEXITCODE -eq 0) {
       Fact tailscale_version $status.Version
       Fact tailscale_backend $status.BackendState
+      Fact tailscale_node_id $status.Self.ID
+      if ($status.Self.DNSName) { Fact tailscale_dns_name ([string]$status.Self.DNSName).TrimEnd('.') }
     }
   } catch { }
 }

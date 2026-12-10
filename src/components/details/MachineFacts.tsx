@@ -7,13 +7,15 @@ import { CopyValue } from "../CopyValue";
 import { List } from "./shared";
 
 /** How the inventory declares the machine, and what the tailnet knows about it. */
-export function MachineFacts({ m, inFleet }: { m: MachineView; inFleet: boolean }) {
+export function MachineFacts({ m, inFleet, tailnetAsOf = null }: { m: MachineView; inFleet: boolean; tailnetAsOf?: string | null }) {
   const now = useNow();
   const h = m.desired?.host;
   const t = m.tailnet;
+  const stale = m.tailnetStatus.kind === "peer" && m.tailnetStatus.stale;
+  const staleSuffix = stale ? ` (cached${tailnetAsOf ? `, last checked ${timeAgo(tailnetAsOf, now)}` : ""})` : "";
 
   const tailnet: KeyValueRow[] = [
-    ["Status", t ? (t.online ? "Online" : `Offline${t.lastSeen ? `, last seen ${timeAgo(t.lastSeen, now)}` : ""}`) : "Not found"],
+    ["Status", t ? `${t.online ? "Online" : `Offline${t.lastSeen ? `, last seen ${timeAgo(t.lastSeen, now)}` : ""}`}${staleSuffix}` : tailnetStatusText(m)],
   ];
   if (t) {
     tailnet.push(
@@ -70,5 +72,24 @@ function serviceModeLabel(mode: FleetServiceMode): string {
       return "Windows services";
     case "windows-logon":
       return "logon tasks (desktop session)";
+  }
+}
+
+function tailnetStatusText(m: MachineView): string {
+  const status = m.tailnetStatus;
+  switch (status.kind) {
+    case "thisMac":
+      return status.online === true
+        ? "Online, this Mac"
+        : status.online === false
+          ? m.thisMac
+            ? "Not used"
+            : "Offline, this Mac"
+          : "Unknown, this Mac";
+    case "notInstalled":
+      return "Not on tailnet";
+    case "peer":
+    case "notFound":
+      return "Not found";
   }
 }

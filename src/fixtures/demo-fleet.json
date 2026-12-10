@@ -163,6 +163,11 @@
           "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDemoHostKeyForPreviewOnly"
         ]
       },
+      "tailnetStatus": {
+        "kind": "peer",
+        "sshOverTailnet": true,
+        "stale": false
+      },
       "thisMac": false,
       "connection": {
         "kind": "stale",
@@ -510,7 +515,8 @@
           "serviceAccount": null,
           "enabled": true,
           "sshTransport": "tailscale",
-          "slopalytics": "aojdevlinux"
+          "slopalytics": "aojdevlinux",
+          "tailnet": null
         },
         "plan": [
           {
@@ -547,6 +553,10 @@
       "os": "macos",
       "osVersion": "macOS 15.6",
       "tailnet": null,
+      "tailnetStatus": {
+        "kind": "thisMac",
+        "online": true
+      },
       "thisMac": true,
       "connection": {
         "kind": "connected",
@@ -719,7 +729,8 @@
           "serviceAccount": null,
           "enabled": true,
           "sshTransport": "openssh",
-          "slopalytics": "macbook"
+          "slopalytics": "macbook",
+          "tailnet": null
         },
         "plan": [],
         "pendingChanges": 0,
@@ -748,6 +759,11 @@
         "lastSeen": null,
         "tags": [],
         "sshHostKeys": []
+      },
+      "tailnetStatus": {
+        "kind": "peer",
+        "sshOverTailnet": true,
+        "stale": false
       },
       "thisMac": false,
       "connection": {
@@ -1062,7 +1078,8 @@
           "serviceAccount": null,
           "enabled": true,
           "sshTransport": "openssh",
-          "slopalytics": "aojdevmac-m5"
+          "slopalytics": "aojdevmac-m5",
+          "tailnet": null
         },
         "plan": [
           {
@@ -1101,6 +1118,11 @@
         "lastSeen": null,
         "tags": [],
         "sshHostKeys": []
+      },
+      "tailnetStatus": {
+        "kind": "peer",
+        "sshOverTailnet": true,
+        "stale": false
       },
       "thisMac": false,
       "connection": {
@@ -1215,7 +1237,8 @@
           "serviceAccount": null,
           "enabled": true,
           "sshTransport": "openssh",
-          "slopalytics": null
+          "slopalytics": null,
+          "tailnet": null
         },
         "plan": [
           {
@@ -1254,6 +1277,11 @@
         "lastSeen": null,
         "tags": [],
         "sshHostKeys": []
+      },
+      "tailnetStatus": {
+        "kind": "peer",
+        "sshOverTailnet": true,
+        "stale": false
       },
       "thisMac": false,
       "connection": {
@@ -1727,7 +1755,8 @@
           "serviceAccount": null,
           "enabled": true,
           "sshTransport": "openssh",
-          "slopalytics": "macmini"
+          "slopalytics": "macmini",
+          "tailnet": null
         },
         "plan": [
           {
@@ -1784,6 +1813,11 @@
         "lastSeen": "2026-10-03T09:00:00Z",
         "tags": [],
         "sshHostKeys": []
+      },
+      "tailnetStatus": {
+        "kind": "peer",
+        "sshOverTailnet": true,
+        "stale": false
       },
       "thisMac": false,
       "connection": {
@@ -2059,7 +2093,8 @@
           "serviceAccount": ".\\builder",
           "enabled": true,
           "sshTransport": "openssh",
-          "slopalytics": null
+          "slopalytics": null,
+          "tailnet": null
         },
         "plan": [
           {

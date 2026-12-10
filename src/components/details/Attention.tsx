@@ -1,10 +1,12 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import type { FleetIssue } from "../../bindings/FleetIssue";
 import type { FleetIssueCategory } from "../../bindings/FleetIssueCategory";
+import type { FleetView } from "../../bindings/FleetView";
 import { commands, emitEvent } from "../../lib/tauri";
 import { useUi } from "../../store";
 import { Button, calloutSurface, Card, ErrorText, Section } from "../ui";
 import { Icon } from "../icons";
+import { FixInT3 } from "./SendToT3";
 
 /** Findings shown elsewhere on the overview: alerts, stuck jobs, history storage and the running change. */
 const SHOWN_ELSEWHERE: FleetIssueCategory[] = ["alert", "queue", "storage", "operation"];
@@ -29,13 +31,21 @@ export function ClearButton({ issue }: { issue: FleetIssue }) {
   </div>;
 }
 
+/** Fix in T3 Code and Clear, side by side. A cleared item only offers Bring back. */
+export function IssueButtons({ view, issue }: { view: FleetView; issue: FleetIssue }) {
+  return <div className="flex max-w-[280px] shrink-0 flex-wrap items-start justify-end gap-1.5">
+    {!issue.cleared && <div className="min-w-0"><FixInT3 view={view} issue={issue} /></div>}
+    <ClearButton issue={issue} />
+  </div>;
+}
+
 /** What to do, under the title and detail. A grouped item has one line per problem. */
 export function ActionText({ action }: { action: string }) {
   return <p className="mt-1 whitespace-pre-line break-words text-[12.5px] text-ink selectable">{action}</p>;
 }
 
 /** The overview's uncleared findings, or one machine's with `machineId`. */
-export function Attention({ issues, machineId }: { issues: FleetIssue[]; machineId?: string }) {
+export function Attention({ view, issues, machineId }: { view: FleetView; issues: FleetIssue[]; machineId?: string }) {
   const select = useUi((s) => s.select);
   const items = issues.filter((i) => !i.cleared && !SHOWN_ELSEWHERE.includes(i.category));
   if (items.length === 0) return null;
@@ -64,7 +74,7 @@ export function Attention({ issues, machineId }: { issues: FleetIssue[]; machine
             {open
               ? <button type="button" onClick={open} className={`${className} rounded-md hover:bg-warn/5`}>{content}</button>
               : <div className={className}>{content}</div>}
-            <ClearButton issue={issue} />
+            <IssueButtons view={view} issue={issue} />
           </div>;
         })}
       </Card>

@@ -237,6 +237,11 @@ fn parse_host(raw: &Value, environ: &HashMap<String, String>) -> Result<Host> {
     };
     let enabled = optional_bool(data, "enabled", true, "enabled must be true or false")?;
     let id = required_string(data, "id")?;
+    let tailnet = match data.get("tailnet") {
+        None => None,
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        Some(_) => return err(format!("{id}: tailnet must be a non-empty string")),
+    };
     let platform = required_string(data, "platform")?;
     let root = required_string(data, "root")?;
     let service_mode = required_string(data, "service_mode")?;
@@ -275,6 +280,7 @@ fn parse_host(raw: &Value, environ: &HashMap<String, String>) -> Result<Host> {
         enabled,
         ssh_transport,
         slopalytics,
+        tailnet,
     })
 }
 

@@ -5,7 +5,10 @@ import type { ReactNode } from "react";
 import type { FleetIssue } from "../../bindings/FleetIssue";
 import type { FleetIssueCategory } from "../../bindings/FleetIssueCategory";
 import type { FleetIssueFix } from "../../bindings/FleetIssueFix";
+import { previewFleet } from "../../lib/preview";
 import { Attention, ClearedList } from "./Attention";
+
+const view = previewFleet();
 
 function issue(id: string, detail: string, fix: FleetIssueFix | null = null, category: FleetIssueCategory = "inventory", cleared = false): FleetIssue {
   return { id, detail, title: id, action: `Do something about ${id}.`, fingerprint: detail, category, machineId: null, runnerKey: null,
@@ -17,24 +20,25 @@ function render(node: ReactNode): string {
 }
 
 describe("attention rows", () => {
-  it("say what to do, and offer Clear but no link when there is nowhere to go", () => {
-    const html = render(<Attention issues={[issue("inventory", "Inventory is invalid"), issue("tailnet", "Tailscale unavailable")]} />);
+  it("say what to do, and offer Fix in T3 Code and Clear but no link when there is nowhere to go", () => {
+    const html = render(<Attention view={view} issues={[issue("inventory", "Inventory is invalid"), issue("tailnet", "Tailscale unavailable")]} />);
     expect(html).toContain("Inventory is invalid");
     expect(html).toContain("Do something about tailnet.");
     expect(html.match(/>Clear</g)).toHaveLength(2);
-    expect(html.match(/<button/g)).toHaveLength(2);
+    expect(html.match(/>Fix in T3 Code</g)).toHaveLength(2);
+    expect(html.match(/<button/g)).toHaveLength(4);
   });
 
-  it("keep actionable findings as keyboard accessible buttons beside Clear", () => {
-    const html = render(<Attention issues={[issue("github", "Missing auth", "organizationSignIn"), issue("org", "No organization", "addOrganization")]} />);
-    expect(html.match(/<button type="button"/g)).toHaveLength(4);
+  it("keep actionable findings as keyboard accessible buttons beside Fix in T3 Code and Clear", () => {
+    const html = render(<Attention view={view} issues={[issue("github", "Missing auth", "organizationSignIn"), issue("org", "No organization", "addOrganization")]} />);
+    expect(html.match(/<button type="button"/g)).toHaveLength(6);
     expect(html).toContain("Add organization");
   });
 
   it("leave alerts, stuck jobs, history storage, the running change and cleared items to their own sections", () => {
     const issues = [issue("alert", "Offline", null, "alert"), issue("queue", "No runner", null, "queue"), issue("storage", "Can't save", null, "storage"),
       issue("operation", "Failed", null, "operation"), issue("gone", "Cleared", null, "inventory", true)];
-    expect(render(<Attention issues={issues} />)).toBe("");
+    expect(render(<Attention view={view} issues={issues} />)).toBe("");
   });
 });
 

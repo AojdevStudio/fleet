@@ -32,7 +32,9 @@ use crate::desired::model::{FleetSnapshot, Host, Inventory, PlanItem, SshTranspo
 use crate::desired::operations::{self, Ops, Secrets};
 use crate::desired::remote::{FleetRemote, Transient};
 use crate::desired::state::collect_snapshot;
-use crate::fleet_plan::{ChangeRequest, DoctorView, OperationStatus, OperationView, host_identity_conflicts};
+use crate::fleet_plan::{
+    ChangeRequest, DoctorView, NodeMatch, OperationStatus, OperationView, host_identity_conflicts, reported_nodes,
+};
 use crate::sync::{MutexExt, RwLockExt};
 use review::{build_review, request_host};
 use store::{Review, runner_identities};
@@ -243,13 +245,16 @@ impl Engine {
         if !self_known && !ssh.this_mac.is_empty() {
             return Some(TAILNET_PENDING.into());
         }
-        let (peers, self_names) = obs
-            .tailscale
-            .last_good()
-            .map(|snapshot| (snapshot.value.peers.clone(), snapshot.value.self_names.clone()))
-            .unwrap_or_default();
-        drop(obs);
-        host_identity_conflicts(inventory, &ssh.hostnames(), &peers, &ssh.this_mac, &self_names).remove(host_id)
+        let snapshot = obs.tailscale.last_good().map(|t| &t.value);
+        let reported = reported_nodes(inventory, &obs.machines);
+        let unnamed = BTreeSet::new();
+        let nodes = NodeMatch {
+            peers: snapshot.map_or(&[], |s| s.peers.as_slice()),
+            self_node_id: snapshot.and_then(|s| s.self_node_id.as_deref()),
+            self_names: snapshot.map_or(&unnamed, |s| &s.self_names),
+            reported: &reported,
+        };
+        host_identity_conflicts(inventory, &ssh.hostnames(), &nodes, &ssh.this_mac).remove(host_id)
     }
 
     fn ensure_live_desired(&self) -> Result<(), EngineError> {

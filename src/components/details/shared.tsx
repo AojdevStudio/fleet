@@ -15,7 +15,7 @@ import { useUi } from "../../store";
 import { Callout, Card, Elapsed, ErrorText, Meter, Stat, StatStrip, StatusDot, toneVar } from "../ui";
 import { Icon } from "../icons";
 import { CopyValue } from "../CopyValue";
-import { ClearButton } from "./Attention";
+import { ClearButton, IssueButtons } from "./Attention";
 
 /** Machines come only from the inventory, so a failed load explains the empty fleet on the first screen. */
 export function InventoryProblem({ view }: { view: FleetView }) {
@@ -38,7 +38,7 @@ export function InventoryProblem({ view }: { view: FleetView }) {
           </div>
           {issue && <div className="mt-1">{issue.action}</div>}
         </div>
-        {issue && <ClearButton issue={issue} />}
+        {issue && <IssueButtons view={view} issue={issue} />}
       </div>
     </Callout>
   );

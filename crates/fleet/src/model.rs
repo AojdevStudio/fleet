@@ -39,6 +39,9 @@ pub struct AppConfig {
     /// With demo data on, the app reads Slopalytics only when this is set.
     #[serde(default)]
     pub slopalytics_url: Option<String>,
+    /// The T3 Code project, as a folder or project ID, for findings with no repository checkout.
+    #[serde(default)]
+    pub t3_project: Option<String>,
 }
 
 impl AppConfig {
@@ -60,6 +63,7 @@ impl Default for AppConfig {
             local_api: true,
             inventory_path: None,
             slopalytics_url: None,
+            t3_project: None,
         }
     }
 }
@@ -563,6 +567,7 @@ pub struct MachineView {
     pub os: Option<OsFamily>,
     pub os_version: Option<String>,
     pub tailnet: Option<TailnetPeer>,
+    pub tailnet_status: MachineTailnetStatus,
     /// The Mac this app runs on. It is read locally, never over SSH.
     pub this_mac: bool,
     pub connection: MachineConnection,
@@ -584,6 +589,27 @@ impl MachineView {
             .as_ref()
             .map_or_else(|| self.id.clone(), |d| inventory_machine_key(&d.host.id))
     }
+}
+
+/// Which tailnet node a machine is, for its Tailnet status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, schemars::JsonSchema)]
+#[ts(export)]
+#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum MachineTailnetStatus {
+    /// The remote peer in `MachineView::tailnet`. `ssh_over_tailnet` is false when SSH reaches it
+    /// by another name, such as a LAN address. `stale` is true when the latest tailnet read failed
+    /// and the peer comes from cached data.
+    Peer {
+        ssh_over_tailnet: bool,
+        stale: bool,
+    },
+    /// The node this app runs on. `online` is from the current tailnet read.
+    ThisMac {
+        online: Option<bool>,
+    },
+    /// The machine's last complete read found no Tailscale CLI, so SSH reaches it another way.
+    NotInstalled,
+    NotFound,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS, schemars::JsonSchema)]

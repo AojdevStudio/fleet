@@ -141,7 +141,7 @@ case "${0##*/}" in
   tailscale) if [ "$1" = debug ]; then
     printf '{\n  "RunSSH": true,\n  "Persist": {"PrivateNodeKey": "DO_NOT_EXPORT"}\n}\n'
   else
-    printf '{\n  "Version": "1.90.0",\n  "BackendState": "Running"\n}\n'
+    cat "$TEST_STATUS"
   fi ;;
 esac
 "#;
@@ -159,12 +159,56 @@ esac
         std::fs::write(&path, fake).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
+    // `tailscale status --json` layout: two-space indent, Self before Peer, and peers that share
+    // a hostname. Only Self's own top-level ID and DNSName may be read.
+    let status = dir.path().join("status.json");
+    std::fs::write(
+        &status,
+        r#"{
+  "Version": "1.90.0",
+  "BackendState": "Running",
+  "TailscaleIPs": [
+    "100.64.0.7"
+  ],
+  "Self": {
+    "PublicKey": "nodekey:self",
+    "HostName": "box (4)",
+    "CapMap": {
+      "https://tailscale.com/cap/x": [
+        {
+          "ID": "nNested",
+          "DNSName": "nested.example.ts.net."
+        }
+      ]
+    },
+    "ID": "nSelfBox4",
+    "DNSName": "box-4.example.ts.net.",
+    "Online": true
+  },
+  "MagicDNSSuffix": "example.ts.net",
+  "Peer": {
+    "nodekey:a": {
+      "ID": "nOldBox",
+      "HostName": "box",
+      "DNSName": "box.example.ts.net."
+    },
+    "nodekey:b": {
+      "ID": "nBoxRex",
+      "HostName": "box-rex",
+      "DNSName": "box-rex.example.ts.net."
+    }
+  }
+}
+"#,
+    )
+    .unwrap();
     for os in ["Darwin", "Linux"] {
         let output = std::process::Command::new("/bin/sh")
             .arg("-c")
             .arg(include_str!("../scripts/machine-diagnostics.sh"))
             .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
             .env("TEST_OS", os)
+            .env("TEST_STATUS", &status)
             .output()
             .unwrap();
         assert!(output.status.success());
@@ -178,6 +222,8 @@ esac
         .unwrap();
         assert_eq!(report.diagnostics["tailscale_ssh"], "true");
         assert_eq!(report.diagnostics["tailscale_version"], "1.90.0");
+        assert_eq!(report.diagnostics["tailscale_node_id"], "nSelfBox4");
+        assert_eq!(report.diagnostics["tailscale_dns_name"], "box-4.example.ts.net");
         assert_eq!(report.diagnostics["identity"], "builder");
         if os == "Darwin" {
             assert_eq!(report.diagnostics["ac_sleep"], "0");

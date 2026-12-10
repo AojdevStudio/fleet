@@ -114,8 +114,14 @@ fn two_hosts_that_are_both_this_mac_conflict() {
         ("mini", "darwin-arm64", "mini"),
     ]);
     let this_mac = hosts(&inventory, &plain_resolution(&inventory), Some("ci"));
-    let conflicts =
-        crate::fleet_plan::host_identity_conflicts(&inventory, &BTreeMap::new(), &[], &this_mac, &BTreeSet::new());
+    let unnamed = BTreeSet::new();
+    let nodes = crate::fleet_plan::NodeMatch {
+        peers: &[],
+        self_node_id: None,
+        self_names: &unnamed,
+        reported: &BTreeMap::new(),
+    };
+    let conflicts = crate::fleet_plan::host_identity_conflicts(&inventory, &BTreeMap::new(), &nodes, &this_mac);
     assert_eq!(conflicts.into_keys().collect::<Vec<_>>(), ["a", "b"]);
 }
 
@@ -140,8 +146,13 @@ fn the_ssh_hostname_decides_whether_an_entry_is_this_macs_tailnet_name() {
         ssh_host_keys: vec![],
     }];
     let self_names = BTreeSet::from(["100.64.0.1".to_string()]);
-    let conflicts =
-        crate::fleet_plan::host_identity_conflicts(&inventory, &ssh_hosts, &peers, &BTreeSet::new(), &self_names);
+    let nodes = crate::fleet_plan::NodeMatch {
+        peers: &peers,
+        self_node_id: None,
+        self_names: &self_names,
+        reported: &BTreeMap::new(),
+    };
+    let conflicts = crate::fleet_plan::host_identity_conflicts(&inventory, &ssh_hosts, &nodes, &BTreeSet::new());
     assert_eq!(conflicts.into_keys().collect::<Vec<_>>(), ["alias", "box"]);
 }
 

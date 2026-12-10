@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
+import type { FleetIssue } from "../../bindings/FleetIssue";
 import type { FleetView } from "../../bindings/FleetView";
 import type { MachineView } from "../../bindings/MachineView";
 import { useNow } from "../../hooks";
@@ -20,7 +21,7 @@ import { MachinePreferencesForm } from "../MachinePreferencesForm";
 import { MachineMonitoring } from "./Monitoring";
 import { RunnerChecks } from "./RunnerChecks";
 import { RunnerTable } from "./RunnerTable";
-import { ActionText, Attention } from "./Attention";
+import { ActionText, Attention, IssueButtons } from "./Attention";
 import { CopyValue } from "../CopyValue";
 
 const OS_NAME = { macos: "macOS", linux: "Linux", windows: "Windows", other: "Other" } as const;
@@ -57,15 +58,15 @@ export function MachineDetail({ machine: m, view }: { machine: MachineView; view
         <p className="text-[12px] text-ink-2">Personal name and description, saved only on this Mac.</p>
         <MachinePreferencesForm machine={m} close={() => setEditing(false)} />
       </Card> : m.description && <p className="mt-3 whitespace-pre-wrap break-words text-[12.5px] text-ink-2 selectable">{m.description}</p>}
-      <div className="mt-8 space-y-3"><MachineGlance m={m} />
+      <div className="mt-8 space-y-3"><MachineGlance m={m} tailnetAsOf={view.tailnet.asOf} />
         {m.health && <HealthMeters h={m.health} os={m.os} />}
       </div>
 
-      {op && requestTargetsMachine(op.request, m) && <OperationCard op={op} issue={operationIssue(view)} />}
+      {op && requestTargetsMachine(op.request, m) && <OperationCard view={view} op={op} issue={operationIssue(view)} />}
       {d && <MachineChanges d={d} change={change} live={live && !busy} />}
       <ChangePanel change={change} busy={busy} />
-      <Attention machineId={m.id} issues={view.issues.filter((i) => i.machineId === m.id && i.category !== "connection")} />
-      <ConnectionNotice m={m} action={view.issues.find((i) => i.id === `${m.id}:connection` && !i.cleared)?.action} />
+      <Attention view={view} machineId={m.id} issues={view.issues.filter((i) => i.machineId === m.id && i.category !== "connection")} />
+      <ConnectionNotice view={view} m={m} issue={view.issues.find((i) => i.id === `${m.id}:connection` && !i.cleared)} />
       <MachineMonitoring key={`${view.source}:${m.id}`} machine={m} view={view} />
       <MachineRecording machine={m} />
       <MachineDiagnostics machine={m} />
@@ -74,7 +75,7 @@ export function MachineDetail({ machine: m, view }: { machine: MachineView; view
         <RunnerTable m={m} />
       </Section>
 
-      <MachineFacts m={m} inFleet={view.machines.some((x) => x.id === m.id)} />
+      <MachineFacts m={m} inFleet={view.machines.some((x) => x.id === m.id)} tailnetAsOf={view.tailnet.asOf} />
       {d && (
         <RunnerChecks
           host={d.host.id}
@@ -107,28 +108,33 @@ function runnerSummary(m: MachineView): string {
 }
 
 /** The connection state, with what to do from its attention item. */
-function ConnectionNotice({ m, action }: { m: MachineView; action?: string }) {
+function ConnectionNotice({ view, m, issue }: { view: FleetView; m: MachineView; issue?: FleetIssue }) {
   const now = useNow();
   const c = m.connection;
+  const body = (text: ReactNode) => <div className="flex items-start gap-3">
+    <div className="min-w-0 flex-1">
+      {text}
+      {issue && <ActionText action={issue.action} />}
+    </div>
+    {issue && <IssueButtons view={view} issue={issue} />}
+  </div>;
   switch (c.kind) {
     case "stale":
       return (
         <Callout tone="warn" title={`Showing the last ${m.thisMac ? "local" : "SSH"} read, from ${timeAgo(c.checkedAt, now)}`}>
-          {c.reason} Health below is not current.
-          {action && <ActionText action={action} />}
+          {body(`${c.reason} Health below is not current.`)}
         </Callout>
       );
     case "offline":
       return (
         <Callout tone="warn" title="Offline on the tailnet">
-          {c.lastSeen ? `Last seen ${timeAgo(c.lastSeen, now)}.` : "Not seen recently."} Runners show their last known state.
-          {action && <ActionText action={action} />}
+          {body(`${c.lastSeen ? `Last seen ${timeAgo(c.lastSeen, now)}.` : "Not seen recently."} Runners show their last known state.`)}
         </Callout>
       );
     case "error":
       // The inventory check reports the same failure above.
       if (m.desired?.error === c.detail) return null;
-      return <Callout tone="bad" title={m.thisMac ? "Couldn't read this Mac" : "Couldn't read this machine over SSH"}>{c.detail}{action && <ActionText action={action} />}</Callout>;
+      return <Callout tone="bad" title={m.thisMac ? "Couldn't read this Mac" : "Couldn't read this machine over SSH"}>{body(c.detail)}</Callout>;
     default:
       return null;
   }

@@ -17,4 +17,9 @@ sshSetting: string, root: string, serviceMode: FleetServiceMode, labels: Array<s
 /**
  * The machine's name in Slopalytics, which links its Recording row to the PR evidence.
  */
-slopalytics: SlopalyticsMachine | null, };
+slopalytics: SlopalyticsMachine | null, 
+/**
+ * The machine's tailnet node: its node ID, MagicDNS name, tailnet IP or short name. Set it
+ * when SSH reaches the machine by a name the tailnet doesn't know, such as a LAN address.
+ */
+tailnet: string | null, };

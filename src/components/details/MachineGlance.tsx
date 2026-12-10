@@ -15,17 +15,9 @@ interface Fact {
 }
 
 /** Tailnet reachability, the last SSH read (a local read on this Mac), and inventory drift. */
-export function MachineGlance({ m }: { m: MachineView }) {
+export function MachineGlance({ m, tailnetAsOf = null }: { m: MachineView; tailnetAsOf?: string | null }) {
   const now = useNow();
-  const t = m.tailnet;
-  const sshTarget = m.desired?.host.sshTarget;
-  const tailnet: Fact = m.thisMac
-    ? { tone: "muted", value: "Not used", sub: THIS_MAC, hollow: true }
-    : !t
-    ? { tone: "bad", value: "Not found", sub: sshTarget ? <CopyValue value={sshTarget} label="SSH target" truncate /> : "no tailnet match" }
-    : t.online
-      ? { tone: "ok", value: "Online", sub: hasTailscaleSsh(m) ? "Tailscale SSH on" : "SSH over the tailnet" }
-      : { tone: "muted", value: "Offline", sub: t.lastSeen ? `last seen ${timeAgo(t.lastSeen, now)}` : "not seen recently" };
+  const tailnet = tailnetFact(m, tailnetAsOf, now);
 
   const c = m.connection;
   const ssh: Fact =
@@ -62,4 +54,33 @@ export function MachineGlance({ m }: { m: MachineView }) {
       <Stat label="Inventory" {...inventory} />
     </StatStrip>
   );
+}
+
+function tailnetFact(m: MachineView, tailnetAsOf: string | null, now: number): Fact {
+  const t = m.tailnet;
+  const status = m.tailnetStatus;
+  if (t && status.kind === "peer") {
+    if (status.stale) {
+      const age = tailnetAsOf ? `last checked ${timeAgo(tailnetAsOf, now)}` : "cached tailnet state";
+      return t.online
+        ? { tone: "warn", value: "Online", sub: age, hollow: true }
+        : { tone: "muted", value: "Offline", sub: age, hollow: true };
+    }
+    if (!t.online) return { tone: "muted", value: "Offline", sub: t.lastSeen ? `last seen ${timeAgo(t.lastSeen, now)}` : "not seen recently" };
+    const sub = hasTailscaleSsh(m) ? "Tailscale SSH on" : status.sshOverTailnet ? "SSH over the tailnet" : (t.dnsName ?? "Online on tailnet");
+    return { tone: "ok", value: "Online", sub };
+  }
+  if (status.kind === "thisMac") {
+    if (status.online === true) return { tone: "ok", value: "Online", sub: "This Mac" };
+    if (status.online === false) {
+      return m.thisMac
+        ? { tone: "muted", value: "Not used", sub: THIS_MAC, hollow: true }
+        : { tone: "muted", value: "Offline", sub: "This Mac", hollow: true };
+    }
+    return { tone: "muted", value: "Unknown", sub: m.thisMac ? THIS_MAC : "This Mac", hollow: true };
+  }
+  if (m.thisMac) return { tone: "muted", value: "Not used", sub: THIS_MAC, hollow: true };
+  if (status.kind === "notInstalled") return { tone: "muted", value: "Not on tailnet", sub: "SSH over LAN", hollow: true };
+  const sshTarget = m.desired?.host.sshTarget;
+  return { tone: "bad", value: "Not found", sub: sshTarget ? <CopyValue value={sshTarget} label="SSH target" truncate /> : "no tailnet match" };
 }

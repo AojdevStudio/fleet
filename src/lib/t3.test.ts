@@ -1,12 +1,73 @@
+import fc from "fast-check";
 import { beforeEach, describe, expect, it } from "vitest";
+import type { FleetIssue } from "../bindings/FleetIssue";
+import type { FleetIssueCategory } from "../bindings/FleetIssueCategory";
 import type { T3Handoff } from "../bindings/T3Handoff";
 import { jobBoard } from "./board";
-import { findRunner } from "./nav";
+import { allRunners, findRunner } from "./nav";
 import { previewFleet } from "./preview";
-import { sendKey, stuckJobBrief, t3Title, useT3Sends } from "./t3";
+import { issueBrief, issueRepo, issueSendKey, sendKey, stuckJobBrief, t3Title, useT3Sends, type T3Send } from "./t3";
 
-const started: T3Handoff = { kind: "started", threadId: "thread-1", projectDir: "/projects/web" };
-const sent = { kind: "sent", threadId: "thread-1" };
+const started: T3Handoff = { kind: "started", threadId: "thread-1", projectDir: "/projects/web", threadUrl: "https://app.t3.codes/threads/env/thread-1" };
+const sent = { kind: "sent", threadId: "thread-1", projectDir: "/projects/web", threadUrl: "https://app.t3.codes/threads/env/thread-1" };
+
+const CATEGORIES: FleetIssueCategory[] = ["alert", "diagnostic", "inventory", "connection", "runner", "queue", "github", "tailnet", "storage", "operation"];
+
+/** Any finding, pointing at a machine or runner the preview fleet has, one it doesn't, or none. */
+function arbitraryIssue(machineIds: string[], runnerKeys: string[]): fc.Arbitrary<FleetIssue> {
+  return fc.record({
+    id: fc.string({ minLength: 1 }),
+    category: fc.constantFrom(...CATEGORIES),
+    title: fc.string({ minLength: 1 }),
+    detail: fc.string({ minLength: 1 }),
+    action: fc.string({ minLength: 1 }),
+    machineId: fc.option(fc.oneof(fc.constantFrom(...machineIds), fc.constant("inv:gone"))),
+    runnerKey: fc.option(fc.oneof(fc.constantFrom(...runnerKeys), fc.constant("gh:gone:1"))),
+    stale: fc.boolean(),
+    muted: fc.boolean(),
+    fix: fc.constant(null),
+    cleared: fc.boolean(),
+    fingerprint: fc.string(),
+  });
+}
+
+describe("finding brief and key", () => {
+  const view = previewFleet();
+  const issues = arbitraryIssue(view.machines.map((m) => m.id), allRunners(view).map((r) => r.key));
+
+  it("keys a send by finding and fingerprint, so a changed problem gets a fresh send", () => {
+    // IDs and fingerprints hold colons, so a tiny alphabet makes near-collisions common.
+    const part = fc.string({ unit: fc.constantFrom("a", ":"), maxLength: 4 });
+    const keyed = fc.tuple(issues, part, part).map(([issue, id, fingerprint]) => ({ ...issue, id, fingerprint }));
+    fc.assert(fc.property(keyed, keyed, (a, b) => {
+      const same = a.id === b.id && a.fingerprint === b.fingerprint;
+      expect(issueSendKey(a) === issueSendKey(b)).toBe(same);
+    }), { numRuns: 300 });
+  });
+
+  it("always names the finding, what to do and when, and never prints a missing value", () => {
+    fc.assert(fc.property(issues, fc.integer({ min: 0, max: 4_000_000_000_000 }), (issue, now) => {
+      const brief = issueBrief(view, issue, now);
+      for (const text of [issue.title, issue.detail, issue.action, new Date(now).toISOString(), view.generatedAt, "## Safety"]) {
+        expect(brief).toContain(text);
+      }
+      const generated = brief.replaceAll(issue.title, "").replaceAll(issue.detail, "").replaceAll(issue.action, "");
+      expect(generated).not.toMatch(/\bundefined\b|\bnull\b|\[object /);
+      if (issue.machineId) expect(brief).toContain("## Machine");
+      if (issue.runnerKey) expect(brief).toContain("## Runner");
+    }), { numRuns: 300 });
+  });
+
+  it("finds the repository from a runner's current job or the stuck job, and none otherwise", () => {
+    const busy = allRunners(view).find((r) => r.currentJob)!;
+    const stuck = jobBoard(view).stuck[0];
+    const base: FleetIssue = { id: "x", category: "runner", title: "t", detail: "d", action: "a", machineId: null, runnerKey: null,
+      stale: false, muted: false, fix: null, cleared: false, fingerprint: "f" };
+    expect(issueRepo(view, { ...base, runnerKey: busy.key })).toBe(busy.currentJob!.repo);
+    expect(issueRepo(view, { ...base, category: "queue", id: `queue:${stuck.org}:${stuck.job.id}` })).toBe(stuck.job.repo);
+    expect(issueRepo(view, { ...base, category: "alert", machineId: view.machines[0].id })).toBeNull();
+  });
+});
 
 describe("stuck job brief", () => {
   it("names the job, its wait, its labels, the stuck reason, the matching runners and the ask", () => {
@@ -82,6 +143,34 @@ describe("sending to T3", () => {
     await useT3Sends.getState().send("org:1", "the brief", unconfirmed);
     expect(starts).toBe(1);
     expect(useT3Sends.getState().sends["org:1"]).toEqual({ kind: "unconfirmed", message: "Check T3 Code.", brief: "the brief" });
+  });
+
+  it("starts a thread only when nothing was sent or the last send failed, per key", async () => {
+    type Outcome = "started" | "unconfirmed" | "failed";
+    const op = fc.record({ key: fc.constantFrom("a", "b", "c"), outcome: fc.constantFrom<Outcome>("started", "unconfirmed", "failed"), twice: fc.boolean() });
+    await fc.assert(fc.asyncProperty(fc.array(op, { maxLength: 20 }), async (ops) => {
+      useT3Sends.setState({ sends: {} });
+      const model: Record<string, Outcome> = {};
+      let starts = 0;
+      let expected = 0;
+      for (const { key, outcome, twice } of ops) {
+        const start = (): Promise<T3Handoff> => {
+          starts += 1;
+          return outcome === "failed" ? Promise.reject(new Error("no")) : Promise.resolve(outcome === "started" ? started : { kind: "unconfirmed", message: "maybe" });
+        };
+        const first = useT3Sends.getState().send(key, "brief", start);
+        // A second press while the first is in flight never starts another thread.
+        const second = twice ? useT3Sends.getState().send(key, "brief", start) : Promise.resolve();
+        await Promise.all([first, second]);
+        if (model[key] === undefined || model[key] === "failed") {
+          expected += 1;
+          model[key] = outcome;
+        }
+        const state: T3Send | undefined = useT3Sends.getState().sends[key];
+        expect(state?.kind).toBe({ started: "sent", unconfirmed: "unconfirmed", failed: "failed" }[model[key]]);
+      }
+      expect(starts).toBe(expected);
+    }), { numRuns: 200 });
   });
 
   it("keys a send by organization and job", () => {
