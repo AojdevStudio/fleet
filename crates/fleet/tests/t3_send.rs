@@ -357,21 +357,29 @@ proptest! {
     /// Fleet opens only two-segment T3 Code thread links: `https://app.t3.codes/threads/<env>/<thread>`.
     #[test]
     fn only_plain_t3_thread_links_open(
-        env in "[A-Za-z0-9_%-]{1,20}",
-        thread in "[A-Za-z0-9_%-]{1,20}",
+        env in "[A-Za-z0-9_-]{1,20}",
+        thread in "[A-Za-z0-9_-]{1,20}",
         other in "\\PC{0,60}",
     ) {
         let link = format!("https://app.t3.codes/threads/{env}/{thread}");
         prop_assert_eq!(thread_link(&link), Some(link.as_str()));
+        let encoded_colon = format!("https://app.t3.codes/threads/{env}/mcp%3Alaunch%3A{thread}");
+        prop_assert_eq!(thread_link(&encoded_colon), Some(encoded_colon.as_str()));
+        prop_assert_eq!(thread_link("https://app.t3.codes/threads/%2e%2e/example"), None);
+        prop_assert_eq!(thread_link("https://app.t3.codes/threads/%2E%2E/example"), None);
+        prop_assert_eq!(thread_link("https://app.t3.codes/threads/env-a/%2fother"), None);
         prop_assert_eq!(thread_link("https://app.t3.codes/threads//thread-1"), None);
         prop_assert_eq!(thread_link("https://app.t3.codes/threads/env-a/"), None);
         prop_assert_eq!(thread_link("https://app.t3.codes/threads/env-a/thread-1/extra"), None);
+        let ok_seg = |s: &str| {
+            !s.is_empty()
+                && s.split("%3A")
+                    .flat_map(|p| p.split("%3a"))
+                    .all(|p| p.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')))
+        };
         let mut parts = other.split('/');
         let valid_other = match (parts.next(), parts.next(), parts.next()) {
-            (Some(a), Some(b), None) => {
-                let ok = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '%'));
-                ok(a) && ok(b)
-            }
+            (Some(a), Some(b), None) => ok_seg(a) && ok_seg(b),
             _ => false,
         };
         let candidate = format!("https://app.t3.codes/threads/{other}");

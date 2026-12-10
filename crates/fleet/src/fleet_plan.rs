@@ -252,6 +252,17 @@ impl<'a> NodeMatch<'a> {
         if let Some(peer) = peer_for_host(host, ssh_hostname, self.peers) {
             return HostNode::Peer(peer);
         }
+        self.reported_node(host)
+    }
+
+    /// The tailnet node the machine reported for itself in its last good SSH check,
+    /// matched by exact node ID first, then by exact MagicDNS name.
+    pub fn reported_node(&self, host: &Host) -> HostNode<'a> {
+        let is_self_id = |id: &str| self.self_node_id == Some(id);
+        let is_self_name = |name: &str| {
+            self.self_names
+                .contains(&name.trim_end_matches('.').to_ascii_lowercase())
+        };
         let Some(reported) = self.reported.get(&host.id) else {
             return HostNode::Unmatched;
         };
@@ -269,11 +280,10 @@ impl<'a> NodeMatch<'a> {
         if is_self_name(dns) {
             return HostNode::ThisMac;
         }
-        found(
-            self.peers
-                .iter()
-                .find(|p| p.dns_name.as_deref().is_some_and(|d| d.eq_ignore_ascii_case(dns))),
-        )
+        self.peers
+            .iter()
+            .find(|p| p.dns_name.as_deref().is_some_and(|d| d.eq_ignore_ascii_case(dns)))
+            .map_or(HostNode::Unmatched, HostNode::Peer)
     }
 }
 
@@ -354,6 +364,7 @@ pub fn host_identity_conflicts(
             } else {
                 peer_for_host(host, resolved_str, nodes.peers).map_or(HostNode::Unmatched, HostNode::Peer)
             },
+            nodes.reported_node(host),
         ] {
             let owner = match node {
                 HostNode::ThisMac => Some("this-mac".to_string()),

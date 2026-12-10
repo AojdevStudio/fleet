@@ -116,11 +116,16 @@ proptest! {
     #[test]
     fn lan_hosts_match_the_node_they_name_and_add_machine_never_repeats_one((peers, hosts) in lan_hosts()) {
         let view = fixture(peers, &hosts).view();
-        let sharing = |node: Node| hosts.iter().filter(|h| h.node() == node).count();
+        let display_sharing = |node: Node| hosts.iter().filter(|h| h.node() == node).count();
+        let claims = |h: &LanHost, node: Node| node != Node::Missing && (h.node() == node || h.reported == node);
+        let owner_sharing = |node: Node| hosts.iter().filter(|h| claims(h, node)).count();
         for (i, host) in hosts.iter().enumerate() {
             let m = view.machines.iter().find(|m| m.display_name == format!("h{i}")).unwrap();
             let node = host.node();
-            if node != Node::Missing && sharing(node) > 1 {
+            let conflicted = [node, host.reported]
+                .into_iter()
+                .any(|n| n != Node::Missing && owner_sharing(n) > 1);
+            if conflicted {
                 prop_assert!(matches!(m.connection, MachineConnection::Error { .. }), "{m:?}");
                 prop_assert_eq!(m.tailnet.as_ref(), None);
                 continue;
@@ -149,7 +154,7 @@ proptest! {
         }
         let offered: Vec<String> = view.tailnet_devices.iter().map(|d| d.node_id.clone()).collect();
         let mut expected: Vec<(String, String)> = (0..peers)
-            .filter(|p| sharing(Node::Peer(*p)) == 0)
+            .filter(|p| display_sharing(Node::Peer(*p)) == 0)
             .map(|p| (HOSTNAMES[p % HOSTNAMES.len()].to_lowercase(), Node::Peer(p).id()))
             .collect();
         expected.sort();
@@ -274,4 +279,73 @@ fn explicit_tailnet_override_cannot_bypass_ssh_duplicate_machine_guard() {
             "{m:?}"
         );
     }
+}
+
+#[test]
+fn explicit_tailnet_override_cannot_bypass_reported_node_duplicate_guard() {
+    let f = fixture(
+        2,
+        &[
+            LanHost {
+                reported: Node::Peer(0),
+                explicit: None,
+            },
+            LanHost {
+                reported: Node::Peer(0),
+                explicit: Some(Node::Peer(1)),
+            },
+        ],
+    );
+    let view = f.view();
+    for m in &view.machines {
+        assert!(
+            matches!(m.connection, MachineConnection::Error { ref detail } if detail.contains("share the same machine")),
+            "{m:?}"
+        );
+    }
+}
+
+#[test]
+fn short_lan_hostname_stays_connected_when_magic_dns_is_off_and_peer_is_offline() {
+    let mut f = fixture(
+        1,
+        &[LanHost {
+            reported: Node::Peer(0),
+            explicit: None,
+        }],
+    );
+    let mut snapshot = f.obs.tailscale.last_good().unwrap().value.clone();
+    let self_id = snapshot.self_node_id.clone();
+    let remote = snapshot
+        .peers
+        .iter_mut()
+        .find(|p| Some(p.node_id.as_str()) != self_id.as_deref())
+        .unwrap();
+    remote.online = false;
+    let short_label = remote
+        .dns_name
+        .as_deref()
+        .unwrap()
+        .split('.')
+        .next()
+        .unwrap()
+        .to_string();
+    snapshot.magic_dns = false;
+    f.obs.tailscale = Polled::read(Timed::new(ago(1), snapshot));
+    let inv = f.plan.inventory.as_mut().unwrap().as_mut().unwrap();
+    inv.hosts[0].ssh_target = Some(short_label.clone());
+    f.plan.ssh_hosts.clear();
+    // Update the observation target so it matches the mutated host.
+    let key = inventory_machine_key(&inv.hosts[0].id);
+    f.obs.machines.get_mut(&key).unwrap().target = inv.hosts[0].clone();
+
+    let m = &f.view().machines[0];
+    assert!(matches!(m.connection, MachineConnection::Connected { .. }), "{m:?}");
+    assert_eq!(
+        m.tailnet_status,
+        MachineTailnetStatus::Peer {
+            ssh_over_tailnet: false,
+            stale: false,
+        }
+    );
 }

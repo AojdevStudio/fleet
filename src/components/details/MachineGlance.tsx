@@ -70,11 +70,16 @@ function tailnetFact(m: MachineView, tailnetAsOf: string | null, now: number): F
     const sub = hasTailscaleSsh(m) ? "Tailscale SSH on" : status.sshOverTailnet ? "SSH over the tailnet" : (t.dnsName ?? "Online on tailnet");
     return { tone: "ok", value: "Online", sub };
   }
-  if (status.kind === "thisMac" && status.online === true) return { tone: "ok", value: "Online", sub: "This Mac" };
-  if (m.thisMac) return { tone: "muted", value: "Not used", sub: THIS_MAC, hollow: true };
   if (status.kind === "thisMac") {
-    return { tone: "muted", value: status.online === false ? "Offline" : "Unknown", sub: "This Mac", hollow: true };
+    if (status.online === true) return { tone: "ok", value: "Online", sub: "This Mac" };
+    if (status.online === false) {
+      return m.thisMac
+        ? { tone: "muted", value: "Not used", sub: THIS_MAC, hollow: true }
+        : { tone: "muted", value: "Offline", sub: "This Mac", hollow: true };
+    }
+    return { tone: "muted", value: "Unknown", sub: m.thisMac ? THIS_MAC : "This Mac", hollow: true };
   }
+  if (m.thisMac) return { tone: "muted", value: "Not used", sub: THIS_MAC, hollow: true };
   if (status.kind === "notInstalled") return { tone: "muted", value: "Not on tailnet", sub: "SSH over LAN", hollow: true };
   const sshTarget = m.desired?.host.sshTarget;
   return { tone: "bad", value: "Not found", sub: sshTarget ? <CopyValue value={sshTarget} label="SSH target" truncate /> : "no tailnet match" };

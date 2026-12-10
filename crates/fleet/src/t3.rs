@@ -221,20 +221,38 @@ pub async fn open_project(paths: &T3Paths, project_dir: &str) -> Result<(), T3Er
 }
 
 /// `url` when it is a T3 Code thread link: `https://app.t3.codes/threads/<env>/<thread>` with
-/// two non-empty ID segments.
+/// two non-empty ID segments (plain ID characters plus `%3A`/`%3a` for colon-prefixed IDs,
+/// never encoded dots or slashes that could normalize the path).
 pub fn thread_link(url: &str) -> Option<&str> {
     let rest = url.strip_prefix(THREAD_LINK_PREFIX)?;
     let mut segments = rest.split('/');
     let (Some(env), Some(thread), None) = (segments.next(), segments.next(), segments.next()) else {
         return None;
     };
-    let valid = |segment: &str| {
-        !segment.is_empty()
-            && segment
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '%'))
-    };
-    (valid(env) && valid(thread)).then_some(url)
+    (is_plain_link_segment(env) && is_plain_link_segment(thread)).then_some(url)
+}
+
+fn is_plain_link_segment(segment: &str) -> bool {
+    if segment.is_empty() {
+        return false;
+    }
+    let bytes = segment.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if bytes.get(i + 1) == Some(&b'3') && matches!(bytes.get(i + 2), Some(b'a' | b'A')) {
+                i += 3;
+                continue;
+            }
+            return false;
+        }
+        if bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'-' | b'_') {
+            i += 1;
+            continue;
+        }
+        return false;
+    }
+    true
 }
 
 /// The thread's link from `t3 thread show`, or one built from T3 Code's environment ID.

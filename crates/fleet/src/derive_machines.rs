@@ -317,15 +317,17 @@ fn tailnet_status(
     obs: &Observations,
 ) -> MachineTailnetStatus {
     if let Some(peer) = slot.peer {
-        // A dotless name resolves through the MagicDNS search domain.
+        // A dotless name resolves through the MagicDNS search domain only while MagicDNS is on.
+        let magic_dns = obs.tailscale.last_good().is_some_and(|t| t.value.magic_dns);
         let label = peer.dns_name.as_deref().and_then(|d| d.split('.').next());
-        let short_magic_dns = slot
-            .host
-            .ssh_target
-            .as_deref()
-            .map(|t| ssh_hosts.get(t).map_or(t, String::as_str))
-            .and_then(|t| t.rsplit('@').next())
-            .is_some_and(|name| !name.contains('.') && label.is_some_and(|l| l.eq_ignore_ascii_case(name)));
+        let short_magic_dns = magic_dns
+            && slot
+                .host
+                .ssh_target
+                .as_deref()
+                .map(|t| ssh_hosts.get(t).map_or(t, String::as_str))
+                .and_then(|t| t.rsplit('@').next())
+                .is_some_and(|name| !name.contains('.') && label.is_some_and(|l| l.eq_ignore_ascii_case(name)));
         return MachineTailnetStatus::Peer {
             ssh_over_tailnet: slot.host.ssh_transport == SshTransport::Tailscale
                 || short_magic_dns

@@ -81,11 +81,11 @@ function tailnetStatusText(m: MachineView): string {
     case "thisMac":
       return status.online === true
         ? "Online, this Mac"
-        : m.thisMac
-          ? "Not used"
-          : status.online === false
-            ? "Offline, this Mac"
-            : "Unknown, this Mac";
+        : status.online === false
+          ? m.thisMac
+            ? "Not used"
+            : "Offline, this Mac"
+          : "Unknown, this Mac";
     case "notInstalled":
       return "Not on tailnet";
     case "peer":
