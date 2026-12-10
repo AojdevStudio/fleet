@@ -117,14 +117,20 @@ proptest! {
     fn lan_hosts_match_the_node_they_name_and_add_machine_never_repeats_one((peers, hosts) in lan_hosts()) {
         let view = fixture(peers, &hosts).view();
         let display_sharing = |node: Node| hosts.iter().filter(|h| h.node() == node).count();
-        let claims = |h: &LanHost, node: Node| node != Node::Missing && (h.node() == node || h.reported == node);
-        let owner_sharing = |node: Node| hosts.iter().filter(|h| claims(h, node)).count();
+        // A host claims its resolved display node (when known in the tailnet) and ALWAYS claims
+        // the node ID it reported for itself (even `Node::Missing`, which is absent from `peers`).
+        let claimed = |h: &LanHost| -> Vec<Node> {
+            let mut ids = vec![h.reported];
+            if h.node() != Node::Missing && h.node() != h.reported {
+                ids.push(h.node());
+            }
+            ids
+        };
+        let owner_sharing = |node: Node| hosts.iter().filter(|h| claimed(h).contains(&node)).count();
         for (i, host) in hosts.iter().enumerate() {
             let m = view.machines.iter().find(|m| m.display_name == format!("h{i}")).unwrap();
             let node = host.node();
-            let conflicted = [node, host.reported]
-                .into_iter()
-                .any(|n| n != Node::Missing && owner_sharing(n) > 1);
+            let conflicted = claimed(host).into_iter().any(|n| owner_sharing(n) > 1);
             if conflicted {
                 prop_assert!(matches!(m.connection, MachineConnection::Error { .. }), "{m:?}");
                 prop_assert_eq!(m.tailnet.as_ref(), None);
@@ -296,6 +302,32 @@ fn explicit_tailnet_override_cannot_bypass_reported_node_duplicate_guard() {
             },
         ],
     );
+    let view = f.view();
+    for m in &view.machines {
+        assert!(
+            matches!(m.connection, MachineConnection::Error { ref detail } if detail.contains("share the same machine")),
+            "{m:?}"
+        );
+    }
+}
+
+#[test]
+fn duplicate_reported_node_ids_conflict_even_when_tailnet_peers_are_unavailable() {
+    let mut f = fixture(
+        1,
+        &[
+            LanHost {
+                reported: Node::Peer(0),
+                explicit: None,
+            },
+            LanHost {
+                reported: Node::Peer(0),
+                explicit: None,
+            },
+        ],
+    );
+    // Tailscale peer list is empty/unavailable on this Mac, yet both LAN hosts reported the same node ID.
+    f.obs.tailscale = Polled::default();
     let view = f.view();
     for m in &view.machines {
         assert!(

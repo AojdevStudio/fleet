@@ -375,6 +375,27 @@ pub fn host_identity_conflicts(
                 owners.entry(owner).or_default().insert(host.id.clone());
             }
         }
+        if let Some(reported) = nodes.reported.get(&host.id) {
+            if let Some(id) = reported.node_id.as_deref() {
+                let key = if nodes.self_node_id == Some(id) {
+                    "this-mac".to_string()
+                } else {
+                    format!("peer:{id}")
+                };
+                owners.entry(key).or_default().insert(host.id.clone());
+            }
+            if let Some(dns) = reported.dns_name.as_deref() {
+                let norm = dns.trim_end_matches('.').to_ascii_lowercase();
+                if !norm.is_empty() {
+                    let key = if nodes.self_names.contains(&norm) {
+                        "this-mac".to_string()
+                    } else {
+                        format!("reported-dns:{norm}")
+                    };
+                    owners.entry(key).or_default().insert(host.id.clone());
+                }
+            }
+        }
         for hostname in hostnames {
             owners
                 .entry(format!("ssh:{hostname}"))
