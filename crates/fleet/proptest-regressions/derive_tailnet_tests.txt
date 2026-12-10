@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc c5ef4563c70e4d35975ec9485c708dca44a70abe059d6011585ce592ee975b57 # shrinks to (peers, hosts) = (1, [LanHost { reported: Peer(0), explicit: None }])
+cc fb2d0b2c50ee271e598e3eab354894f1e7de0272dd20fbcaf4cecf2d056863c7 # shrinks to (peers, hosts) = (1, [LanHost { reported: Peer(0), explicit: None }, LanHost { reported: Peer(0), explicit: None }])

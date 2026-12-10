@@ -1117,3 +1117,6 @@ mod pools;
 
 #[path = "derive_add_machine_tests.rs"]
 mod add_machine;
+
+#[path = "derive_tailnet_tests.rs"]
+mod tailnet;

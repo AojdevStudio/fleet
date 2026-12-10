@@ -1,0 +1,193 @@
+//! Which tailnet node each inventory host is when SSH reaches it over the LAN.
+
+use proptest::prelude::*;
+
+use super::{Fixture, ago, peer};
+use crate::machine::parse_inspection;
+use crate::model::*;
+
+const ORGANIZATION: &str =
+    "[organization]\nname = \"acme\"\nurl = \"https://github.com/acme\"\nrunner_group = \"trusted\"\n";
+
+/// Tailscale keeps each hostname a machine reports, so peers can share one or differ by a suffix.
+const HOSTNAMES: [&str; 4] = ["box", "box (4)", "box-rex", "box"];
+
+/// A node a host can name: one of the peers, this Mac, or a node the tailnet doesn't list.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Node {
+    Peer(usize),
+    ThisMac,
+    Missing,
+}
+
+impl Node {
+    fn id(self) -> String {
+        match self {
+            Node::Peer(i) => format!("nPeer{i}"),
+            Node::ThisMac => "nSelf".into(),
+            Node::Missing => "nMissing".into(),
+        }
+    }
+}
+
+fn node(peers: usize) -> impl Strategy<Value = Node> {
+    prop_oneof![
+        4 => (0..peers).prop_map(Node::Peer),
+        1 => Just(Node::ThisMac),
+        1 => Just(Node::Missing),
+    ]
+}
+
+/// A host on a LAN address that reported `reported` in its last read, maybe with a `tailnet` value.
+#[derive(Debug, Clone)]
+struct LanHost {
+    reported: Node,
+    explicit: Option<Node>,
+}
+
+impl LanHost {
+    /// The inventory's `tailnet` value decides when set. Otherwise the reported node does.
+    fn node(&self) -> Node {
+        self.explicit.unwrap_or(self.reported)
+    }
+}
+
+fn fixture(peer_count: usize, hosts: &[LanHost]) -> Fixture {
+    let entries: Vec<String> = hosts
+        .iter()
+        .enumerate()
+        .map(|(i, h)| {
+            // Peers are named by MagicDNS name, this Mac and missing nodes by node ID.
+            let explicit = h.explicit.map_or_else(String::new, |n| match n {
+                Node::Peer(p) => format!("tailnet = \"node{p}.example.ts.net\"\n"),
+                other => format!("tailnet = \"{}\"\n", other.id()),
+            });
+            format!(
+                "[[hosts]]\nid = \"h{i}\"\nplatform = \"linux-x64\"\nssh = \"10.0.0.{i}\"\n{explicit}\
+                 root = \"~/gh-runners/acme\"\nservice_mode = \"systemd\"\nlabels = [\"fleet\", \"linux-build\"]\n"
+            )
+        })
+        .collect();
+    let text = format!("{ORGANIZATION}\n{}", entries.join("\n"));
+    let inventory = crate::desired::inventory::parse_inventory(&text, &Default::default()).unwrap();
+    let mut f = Fixture::new();
+    f.obs
+        .tailscale
+        .last_good_mut()
+        .unwrap()
+        .value
+        .peers
+        .extend((0..peer_count).map(|i| TailnetPeer {
+            dns_name: Some(format!("node{i}.example.ts.net")),
+            ips: vec![format!("100.64.1.{i}")],
+            ..peer(&Node::Peer(i).id(), HOSTNAMES[i % HOSTNAMES.len()], "linux", true)
+        }));
+    for (host, lan) in inventory.hosts.iter().zip(hosts) {
+        let facts = format!(
+            "RFM\tos\tlinux\nRFM_END\nRFM\tdiag:tailscale_cli\t/usr/bin/tailscale\n\
+             RFM\tdiag:tailscale_node_id\t{}\nRFM\tdiag:complete\t1\nRFM_RUNNERS\n",
+            lan.reported.id()
+        );
+        f.obs.machines.insert(
+            inventory_machine_key(&host.id),
+            MachineObservation {
+                target: host.clone(),
+                report: Polled::read(Timed::new(ago(5), parse_inspection(host, &facts).unwrap())),
+            },
+        );
+    }
+    f.plan.inventory = Some(Ok(inventory));
+    f
+}
+
+fn lan_hosts() -> impl Strategy<Value = (usize, Vec<LanHost>)> {
+    (1usize..6).prop_flat_map(|peers| {
+        let host = (node(peers), proptest::option::weighted(0.3, node(peers)))
+            .prop_map(|(reported, explicit)| LanHost { reported, explicit });
+        (Just(peers), proptest::collection::vec(host, 1..6))
+    })
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(300))]
+
+    /// Each host gets the node it names, two hosts naming one node conflict, and Add machine offers
+    /// exactly the peers no host names.
+    #[test]
+    fn lan_hosts_match_the_node_they_name_and_add_machine_never_repeats_one((peers, hosts) in lan_hosts()) {
+        let view = fixture(peers, &hosts).view();
+        let sharing = |node: Node| hosts.iter().filter(|h| h.node() == node).count();
+        for (i, host) in hosts.iter().enumerate() {
+            let m = view.machines.iter().find(|m| m.display_name == format!("h{i}")).unwrap();
+            let node = host.node();
+            if node != Node::Missing && sharing(node) > 1 {
+                prop_assert!(matches!(m.connection, MachineConnection::Error { .. }), "{m:?}");
+                prop_assert_eq!(m.tailnet.as_ref(), None);
+                continue;
+            }
+            match node {
+                Node::Peer(p) => {
+                    prop_assert_eq!(&m.id, &format!("ts:{}", Node::Peer(p).id()));
+                    prop_assert_eq!(m.tailnet_status, MachineTailnetStatus::Peer { ssh_over_tailnet: false });
+                    prop_assert_eq!(m.tailnet.as_ref().map(|t| t.node_id.clone()), Some(Node::Peer(p).id()));
+                }
+                Node::ThisMac => {
+                    prop_assert_eq!(m.tailnet_status, MachineTailnetStatus::ThisMac { online: Some(true) });
+                    prop_assert_eq!(&m.id, &format!("inv:h{i}"));
+                }
+                Node::Missing => {
+                    prop_assert_eq!(m.tailnet_status, MachineTailnetStatus::NotFound);
+                    prop_assert_eq!(&m.id, &format!("inv:h{i}"));
+                }
+            }
+        }
+        let offered: Vec<String> = view.tailnet_devices.iter().map(|d| d.node_id.clone()).collect();
+        let mut expected: Vec<(String, String)> = (0..peers)
+            .filter(|p| sharing(Node::Peer(*p)) == 0)
+            .map(|p| (HOSTNAMES[p % HOSTNAMES.len()].to_lowercase(), Node::Peer(p).id()))
+            .collect();
+        expected.sort();
+        prop_assert_eq!(offered, expected.into_iter().map(|(_, id)| id).collect::<Vec<_>>());
+    }
+}
+
+#[test]
+fn a_complete_read_without_tailscale_is_not_on_the_tailnet_and_an_incomplete_one_is_not_found() {
+    let mut f = fixture(
+        1,
+        &[LanHost {
+            reported: Node::Missing,
+            explicit: None,
+        }],
+    );
+    let host = f.plan.inventory.as_ref().unwrap().as_ref().unwrap().hosts[0].clone();
+    for (facts, expected) in [
+        (
+            "RFM\tdiag:tailscale_cli\t\nRFM\tdiag:complete\t1\n",
+            MachineTailnetStatus::NotInstalled,
+        ),
+        ("RFM\tdiag:tailscale_cli\t\n", MachineTailnetStatus::NotFound),
+    ] {
+        let report = parse_inspection(&host, &format!("RFM\tos\tlinux\nRFM_END\n{facts}RFM_RUNNERS\n")).unwrap();
+        f.obs.machines.get_mut(&inventory_machine_key(&host.id)).unwrap().report =
+            Polled::read(Timed::new(ago(5), report));
+        let view = f.view();
+        assert_eq!(view.machines[0].tailnet_status, expected);
+    }
+}
+
+#[test]
+fn this_mac_by_reported_node_follows_the_current_tailnet_read() {
+    let mut f = fixture(
+        1,
+        &[LanHost {
+            reported: Node::ThisMac,
+            explicit: None,
+        }],
+    );
+    f.obs
+        .tailscale
+        .record(Err(Timed::new(ago(1), "Tailscale CLI failed".into())));
+    let m = &f.view().machines[0];
+    assert_eq!(m.tailnet_status, MachineTailnetStatus::ThisMac { online: None });
+}

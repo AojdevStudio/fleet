@@ -109,6 +109,7 @@ report that there is nothing to read rather than show an empty fleet. Apply stil
 | `labels` | Labels on every runner of the host: `fleet`, one platform capability label (`macos-build`, `windows-build`, `linux-build` or `linux-experimental`) and, by convention, `host-<id>`. |
 | `enabled` | `false` leaves the host out of checks and changes. Defaults to `true`. |
 | `slopalytics` | Optional. The machine's name in Slopalytics, which links its Recording row to its PR evidence: `macmini`, `aojdevmac-m5`, `aojdevlinux`, `aojdevlinux2`, `dev-substrate` or `macbook`. Each name links one host. Without it, the row says the machine is not linked. |
+| `tailnet` | Optional. The machine's tailnet node, when SSH reaches it by a name the tailnet doesn't know, such as a LAN address: its node ID, MagicDNS name (`build-box.example.ts.net`), tailnet IP or short name. Without it, the app matches the SSH target, then the node the machine itself reports. |
 | `runners` | The host's runners. Leave it out for a machine watched only for SSH health, such as a central pool's VM or its coordinator. A host without runners needs no labels. |
 
 A runner takes `name`, unique across the inventory, and `directory`, one path component below

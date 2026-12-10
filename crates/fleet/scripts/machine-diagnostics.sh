@@ -18,6 +18,17 @@ if [ -n "$ts" ]; then
   status="$(TAILSCALE_BE_CLI=1 "$ts" status --json 2>/dev/null)"
   fact tailscale_version "$(printf '%s\n' "$status" | sed -n 's/^  "Version": "\([^"]*\)".*/\1/p')"
   fact tailscale_backend "$(printf '%s\n' "$status" | sed -n 's/^  "BackendState": "\([^"]*\)".*/\1/p')"
+  # Only the top-level fields of the Self block, never a peer's: Self's fields sit at four spaces.
+  self_field() {
+    printf '%s\n' "$status" | awk -v key="$1" '
+      /^  "Self": \{/ {inself=1; next}
+      inself && /^  [^ ]/ {exit}
+      inself && index($0, "    \"" key "\": \"") == 1 {
+        value=substr($0, length(key) + 10); sub(/".*/, "", value); print value; exit
+      }'
+  }
+  fact tailscale_node_id "$(self_field ID)"
+  fact tailscale_dns_name "$(self_field DNSName | sed 's/\.$//')"
 fi
 case "$os" in
   Darwin)

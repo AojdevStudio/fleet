@@ -13,7 +13,7 @@ export function MachineFacts({ m, inFleet }: { m: MachineView; inFleet: boolean 
   const t = m.tailnet;
 
   const tailnet: KeyValueRow[] = [
-    ["Status", t ? (t.online ? "Online" : `Offline${t.lastSeen ? `, last seen ${timeAgo(t.lastSeen, now)}` : ""}`) : "Not found"],
+    ["Status", t ? (t.online ? "Online" : `Offline${t.lastSeen ? `, last seen ${timeAgo(t.lastSeen, now)}` : ""}`) : tailnetStatusText(m)],
   ];
   if (t) {
     tailnet.push(
@@ -70,5 +70,18 @@ function serviceModeLabel(mode: FleetServiceMode): string {
       return "Windows services";
     case "windows-logon":
       return "logon tasks (desktop session)";
+  }
+}
+
+function tailnetStatusText(m: MachineView): string {
+  const status = m.tailnetStatus;
+  switch (status.kind) {
+    case "thisMac":
+      return status.online ? "Online, this Mac" : m.thisMac ? "Not used" : "Offline, this Mac";
+    case "notInstalled":
+      return "Not on tailnet";
+    case "peer":
+    case "notFound":
+      return "Not found";
   }
 }

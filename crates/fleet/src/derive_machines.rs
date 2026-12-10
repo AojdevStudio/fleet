@@ -2,7 +2,7 @@
 //! its tailnet peer, SSH observations and GitHub runners. A tailnet peer no
 //! host claims is only offered to Add machine, never observed.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::add_machine::TailnetDeviceView;
 
@@ -10,12 +10,12 @@ use crate::machine::{MachineReport, OsFamily};
 use chrono::{DateTime, Utc};
 
 use super::{GhEntry, GithubIndex, connection, runner_view};
-use crate::desired::model::{FleetPlanAction, Host, Inventory, PlanItem, Platform, StatusRow};
+use crate::desired::model::{FleetPlanAction, Host, Inventory, PlanItem, Platform, SshTransport, StatusRow};
 use crate::desired::plan::generate_plan;
 use crate::desired::state::build_status_rows;
 use crate::fleet_plan::{
-    DesiredRunnerRole, FleetPlanInputs, MachineDesired, RunnerDesired, host_identity_conflicts, is_self_destination,
-    peer_for_host,
+    DesiredRunnerRole, FleetPlanInputs, HostNode, MachineDesired, NodeMatch, RunnerDesired, host_identity_conflicts,
+    reported_nodes,
 };
 use crate::model::*;
 
@@ -28,9 +28,13 @@ pub(super) struct Machines {
 struct Slot<'a> {
     id: String,
     peer: Option<&'a TailnetPeer>,
+    /// The peer the host names, kept through an identity conflict so Add machine never offers it.
+    named: Option<&'a TailnetPeer>,
     host: &'a Host,
     identity_error: Option<String>,
     this_mac: bool,
+    /// The host's node is the one this app runs on, though it isn't read locally.
+    self_node: bool,
 }
 
 /// The last check's status rows and plan items, by runner and by host.
@@ -109,8 +113,15 @@ pub(super) fn assemble(
     };
 
     let self_names = snapshot.map(|s| s.self_names.clone()).unwrap_or_default();
-    let slots = slots(&peers, &self_names, inventory, plan);
-    let rows: Vec<_> = slots.iter().map(|s| (s.host, s.peer)).collect();
+    let reported = reported_nodes(inventory, &obs.machines);
+    let nodes = NodeMatch {
+        peers: &peers,
+        self_node_id: self_node,
+        self_names: &self_names,
+        reported: &reported,
+    };
+    let slots = slots(&nodes, inventory, plan);
+    let rows: Vec<_> = slots.iter().map(|s| (s.host, s.named)).collect();
     // Machine rows keep the last good peer data, but a failed poll lists no device as current.
     // Without MagicDNS an entry has no target that both transports can reach, so none is offered.
     let devices = if obs.tailscale.current().is_some_and(|t| t.value.magic_dns) {
@@ -139,13 +150,8 @@ pub(super) fn assemble(
 }
 
 /// One slot per inventory host, matched to its tailnet peer.
-/// A host that is this Mac is read locally and gets no tailnet peer.
-fn slots<'a>(
-    peers: &'a [TailnetPeer],
-    self_names: &BTreeSet<String>,
-    inventory: &'a Inventory,
-    plan: &FleetPlanInputs,
-) -> Vec<Slot<'a>> {
+/// A host that is this Mac gets no tailnet peer.
+fn slots<'a>(nodes: &NodeMatch<'a>, inventory: &'a Inventory, plan: &FleetPlanInputs) -> Vec<Slot<'a>> {
     let mut slots: Vec<Slot<'a>> = Vec::new();
 
     for host in &inventory.hosts {
@@ -155,22 +161,28 @@ fn slots<'a>(
             .and_then(|t| plan.ssh_hosts.get(t))
             .map(String::as_str);
         let this_mac = plan.this_mac_hosts.contains(&host.id);
-        // An entry at this Mac's tailnet name is no remote peer, even one that shares its short name.
-        let peer = if this_mac || is_self_destination(host, resolved, self_names) {
-            None
+        // An entry at this Mac's tailnet node is no remote peer, even one that shares its short name.
+        let node = if this_mac {
+            HostNode::ThisMac
         } else {
-            peer_for_host(host, resolved, peers)
+            nodes.host_node(host, resolved)
+        };
+        let peer = match node {
+            HostNode::Peer(peer) => Some(peer),
+            HostNode::ThisMac | HostNode::Unmatched => None,
         };
         slots.push(Slot {
             id: peer.map_or_else(|| inventory_machine_key(&host.id), |p| tailnet_machine_key(&p.node_id)),
             peer,
+            named: peer,
             host,
             identity_error: None,
             this_mac,
+            self_node: node == HostNode::ThisMac,
         });
     }
 
-    let conflicts = host_identity_conflicts(inventory, &plan.ssh_hosts, peers, &plan.this_mac_hosts, self_names);
+    let conflicts = host_identity_conflicts(inventory, &plan.ssh_hosts, nodes, &plan.this_mac_hosts);
     for slot in &mut slots {
         if let Some(error) = conflicts.get(&slot.host.id) {
             slot.identity_error = Some(error.clone());
@@ -270,6 +282,7 @@ fn machine_view(slot: &Slot<'_>, ctx: &DeriveCtx<'_>, matched: &mut HashSet<Stri
         ),
         os_version: report.and_then(|r| r.value.os_version.clone()),
         tailnet: slot.peer.cloned(),
+        tailnet_status: tailnet_status(slot, &ctx.plan.ssh_hosts, report.map(|r| &r.value), ctx.obs),
         this_mac: slot.this_mac,
         connection,
         health,
@@ -283,6 +296,48 @@ fn machine_view(slot: &Slot<'_>, ctx: &DeriveCtx<'_>, matched: &mut HashSet<Stri
         runners,
         warnings: report.map(|r| r.value.warnings.clone()).unwrap_or_default(),
         desired: Some(desired),
+    }
+}
+
+/// How the machine shows on the tailnet. Live state comes only from the current tailnet read.
+fn tailnet_status(
+    slot: &Slot<'_>,
+    ssh_hosts: &BTreeMap<String, String>,
+    report: Option<&MachineReport>,
+    obs: &Observations,
+) -> MachineTailnetStatus {
+    if let Some(peer) = slot.peer {
+        // A dotless name resolves through the MagicDNS search domain.
+        let label = peer.dns_name.as_deref().and_then(|d| d.split('.').next());
+        let short_magic_dns = slot
+            .host
+            .ssh_target
+            .as_deref()
+            .map(|t| ssh_hosts.get(t).map_or(t, String::as_str))
+            .and_then(|t| t.rsplit('@').next())
+            .is_some_and(|name| !name.contains('.') && label.is_some_and(|l| l.eq_ignore_ascii_case(name)));
+        return MachineTailnetStatus::Peer {
+            ssh_over_tailnet: slot.host.ssh_transport == SshTransport::Tailscale
+                || short_magic_dns
+                || crate::add_machine::ssh_reaches_peer(slot.host, ssh_hosts, peer),
+        };
+    }
+    if slot.self_node {
+        return MachineTailnetStatus::ThisMac {
+            online: obs.tailscale.current().and_then(|t| t.value.local_online),
+        };
+    }
+    // A complete read fills `diagnostics`. Like a reported node, the install is a cached fact.
+    let without_tailscale = report.is_some_and(|r| {
+        !r.diagnostics.is_empty()
+            && r.diagnostics
+                .get("tailscale_cli")
+                .is_none_or(|cli| cli.trim().is_empty())
+    });
+    if without_tailscale {
+        MachineTailnetStatus::NotInstalled
+    } else {
+        MachineTailnetStatus::NotFound
     }
 }
 
