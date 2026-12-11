@@ -11,7 +11,8 @@ import { readFileSync } from "node:fs";
 
 /** [major, minor, patch, prerelease] of a release number, or an error for anything else. */
 function parse(pkg, version) {
-  const m = /^(\d+)\.(\d+)\.(\d+)(-[^+]+)?/.exec(version);
+  // The whole string must be SemVer, so 7.3.8.1 or 7.3.8beta is unreadable, never 7.3.8.
+  const m = /^(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$/.exec(version);
   if (!m) throw new Error(`unreadable ${pkg} version "${version}"`);
   return [Number(m[1]), Number(m[2]), Number(m[3]), m[4] ?? ""];
 }
