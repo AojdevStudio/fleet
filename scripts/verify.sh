@@ -4,6 +4,7 @@
 set -eu
 CDPATH='' cd -- "$(dirname "$0")/.."
 
+node scripts/check-vite-advisory.mjs
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
