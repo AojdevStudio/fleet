@@ -321,27 +321,48 @@ run_swap_cmd() {
   ( trap '' INT TERM HUP; exec </dev/null 8<&- 9<&-; exec "$@" )
 }
 
-# A github.com repository's public HTTPS URL, from any remote form git takes: https (any user part
-# and port dropped, so no credential reaches the build), git@host:owner/repo, or ssh://. An SSH host
-# alias counts only when `ssh -G` resolves it to github.com or ssh.github.com, so another host,
-# or an alias for one, gets no URL rather than a wrong one.
+# A github.com repository's public HTTPS URL, from the remote forms git takes: https://, ssh:// and
+# [user@]host:owner/repo. An https user part and port are dropped, so no credential reaches the
+# build. An SSH remote counts only when `ssh -G`, run for its user and port, resolves its host to
+# github.com or ssh.github.com. Anything else gets no URL rather than a wrong one.
 github_url() {
   case "$1" in
-    https://*) gh_rest=${1#https://}; gh_host=${gh_rest%%/*}; gh_path=${gh_rest#*/}; gh_ssh_form="" ;;
-    ssh://*) gh_rest=${1#ssh://}; gh_host=${gh_rest%%/*}; gh_path=${gh_rest#*/}; gh_ssh_form=1 ;;
-    *@*:*) gh_rest=${1#*@}; gh_host=${gh_rest%%:*}; gh_path=${gh_rest#*:}; gh_ssh_form=1 ;;
+    *[!A-Za-z0-9@:/._-]*) return 0 ;;
+    https://*) gh_rest=${1#https://}; gh_ssh="" ;;
+    ssh://*) gh_rest=${1#ssh://}; gh_ssh=1 ;;
+    *://*) return 0 ;;
+    *:*)
+      # scp form: no slash may come before the first colon.
+      case "${1%%:*}" in */*) return 0 ;; esac
+      gh_rest="${1%%:*}/${1#*:}"; gh_ssh=1 ;;
     *) return 0 ;;
   esac
-  gh_host=${gh_host##*@}
-  gh_host=${gh_host%%:*}
-  case "$gh_host" in ''|-*|*[!A-Za-z0-9._-]*) return 0 ;; esac
-  if [ "$gh_host" != github.com ] && [ -n "$gh_ssh_form" ]; then
-    gh_host=$(ssh -G "$gh_host" 2>/dev/null | awk '$1 == "hostname" { print $2; exit }')
+  gh_auth=${gh_rest%%/*}
+  gh_path=${gh_rest#*/}
+  case "$gh_auth" in
+    *@*) gh_user=${gh_auth%@*}; gh_hostport=${gh_auth##*@} ;;
+    *) gh_user=""; gh_hostport=$gh_auth ;;
+  esac
+  gh_host=${gh_hostport%%:*}
+  gh_port=""
+  case "$gh_hostport" in *:*) gh_port=${gh_hostport#*:} ;; esac
+  case "$gh_port" in *[!0-9]*) return 0 ;; esac
+  case "$gh_host" in ''|-*) return 0 ;; esac
+  if [ -n "$gh_ssh" ]; then
+    case "$gh_user" in -*|*[!A-Za-z0-9._-]*) return 0 ;; esac
+    gh_conf=$(ssh -G ${gh_user:+-l "$gh_user"} ${gh_port:+-p "$gh_port"} "$gh_host" 2>/dev/null) || return 0
+    gh_host=$(printf '%s\n' "$gh_conf" | awk '$1 == "hostname" { print $2; exit }')
+    case "$gh_host" in github.com|ssh.github.com) ;; *) return 0 ;; esac
+  else
+    [ "$gh_host" = github.com ] || return 0
   fi
-  case "$gh_host" in github.com|ssh.github.com) ;; *) return 0 ;; esac
   gh_path=${gh_path%/}
   gh_path=${gh_path%.git}
-  printf '%s\n' "$gh_path" | sed -nE 's#^([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)$#https://github.com/\1#p'
+  gh_owner=${gh_path%%/*}
+  gh_repo=${gh_path#*/}
+  case "$gh_owner" in ''|.|..|*[@:]*) return 0 ;; esac
+  case "$gh_repo" in ''|.|..|*[/@:]*|"$gh_path") return 0 ;; esac
+  printf 'https://github.com/%s/%s\n' "$gh_owner" "$gh_repo"
 }
 
 is_app_running() {
