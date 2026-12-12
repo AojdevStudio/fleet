@@ -14,10 +14,10 @@ use axum::routing::get;
 use chrono::Utc;
 use fleet::desired::model::Host;
 use fleet::desired::remote::RemoteError;
-use fleet::engine::desired::DesiredIo;
+use fleet::engine::desired::{DesiredIo, SshTransportIdentity};
 use fleet::engine::{Engine, MemorySecrets, SecretStore};
 use fleet::machine::{MachineReport, MachineSource};
-use fleet::model::{AppConfig, MachineConnection, OrgAuth, OrgConfig, RepoScope, TailnetSnapshot};
+use fleet::model::{AppConfig, MachineConnection, OrgAuth, OrgConfig, RepoScope, TailnetPeer, TailnetSnapshot};
 use fleet::runner_up::{PoolSource, fixture};
 use serde_json::json;
 
@@ -199,4 +199,91 @@ async fn a_slow_source_times_out_and_a_failing_one_never_holds_up_the_others() {
     );
     let error = org.error.as_deref().expect("the slow scan reports an error");
     assert!(error.contains("didn't finish"), "{error}");
+}
+
+const MINI: &str = r#"
+[organization]
+name = "test"
+url = "https://github.com/test"
+runner_group = "test"
+
+[[hosts]]
+id = "mini"
+platform = "darwin-arm64"
+ssh = "mini-alias"
+root = "~/gh-runners"
+service_mode = "launchagent"
+"#;
+
+/// Counts SSH reads. Each one fails, which is enough to show it happened.
+#[derive(Default)]
+struct CountingMachines(AtomicUsize);
+
+impl MachineSource for CountingMachines {
+    fn inspect(&self, host: &Host) -> Result<MachineReport, RemoteError> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Err(RemoteError(format!("{}: ssh: connection refused", host.id)))
+    }
+}
+
+#[tokio::test]
+async fn a_machine_last_seen_offline_is_still_read_while_tailscale_is_down() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("fleet.toml"), MINI).unwrap();
+    let ssh = Arc::new(CountingMachines::default());
+    let tailscale_up = Arc::new(AtomicBool::new(true));
+    let up = tailscale_up.clone();
+    let engine = Engine::load(dir.path().join("config.json"), Arc::new(MemorySecrets::default()))
+        .unwrap()
+        .with_machine_source(ssh.clone())
+        .with_tailscale_source(move || {
+            let up = up.load(Ordering::SeqCst);
+            async move {
+                if !up {
+                    return Err("The Tailscale CLI didn't respond within 15 seconds.".into());
+                }
+                Ok(TailnetSnapshot {
+                    magic_dns: true,
+                    peers: vec![TailnetPeer {
+                        node_id: "nMini".into(),
+                        hostname: "mini".into(),
+                        dns_name: Some("mini.example.ts.net".into()),
+                        os: "macOS".into(),
+                        ips: vec![],
+                        online: false,
+                        last_seen: None,
+                        tags: vec![],
+                        ssh_host_keys: vec![],
+                    }],
+                    ..Default::default()
+                })
+            }
+        })
+        .with_desired_io(DesiredIo {
+            boundaries: Arc::new(|_, _| panic!("telemetry reads never use runner operations")),
+            sleep: |_| panic!("no operation waits"),
+            resolve_ssh_transport: Arc::new(|target| {
+                (target == "mini-alias")
+                    .then(|| SshTransportIdentity::from_config("hostname mini.example.ts.net\nport 22\nuser ci\n"))
+                    .flatten()
+            }),
+        });
+    engine
+        .set_inventory_path(Some(dir.path().join("fleet.toml").display().to_string()))
+        .unwrap();
+
+    // A current read says the machine is offline, so no SSH read starts.
+    engine.poll_tailscale().await;
+    engine.poll_machines().await;
+    assert_eq!(ssh.0.load(Ordering::SeqCst), 0);
+
+    // Tailscale goes down. Its old "offline" can't keep the machine from being read.
+    tailscale_up.store(false, Ordering::SeqCst);
+    engine.poll_tailscale().await;
+    engine.poll_machines().await;
+    assert_eq!(
+        ssh.0.load(Ordering::SeqCst),
+        1,
+        "a stale Tailscale read stopped the machine check"
+    );
 }
