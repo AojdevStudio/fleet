@@ -97,6 +97,14 @@ impl SshResolution {
             .map(|(target, identity)| (target.clone(), identity.hostname().to_string()))
             .collect()
     }
+
+    /// SSH target → the first jump host SSH goes through, as the SSH configuration names it.
+    fn jumps(&self) -> BTreeMap<String, String> {
+        self.transports
+            .iter()
+            .filter_map(|(target, identity)| Some((target.clone(), identity.first_jump()?.to_string())))
+            .collect()
+    }
 }
 
 /// Refuses every runner change on this Mac, and on a loopback host while the app's account is unknown.

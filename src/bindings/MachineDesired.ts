@@ -22,4 +22,8 @@ error: string | null, checkedAt: string | null,
 /**
  * This host's rows from the last host checks.
  */
-checks: Array<FleetDoctorCheck>, checksAt: string | null, };
+checks: Array<FleetDoctorCheck>, checksAt: string | null, 
+/**
+ * The jump host SSH goes through to reach this machine, as the SSH configuration names it.
+ */
+sshJump: string | null, };

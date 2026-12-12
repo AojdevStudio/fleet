@@ -232,6 +232,7 @@ fn machine_issues(view: &FleetView) -> Vec<FleetIssue> {
 
 fn issues_for_machine(machine: &MachineView) -> Vec<FleetIssue> {
     let mut issues = Vec::new();
+    let jump = machine.desired.as_ref().and_then(|d| d.ssh_jump.as_deref());
     let has_alert = |kind| machine.monitoring.alerts.iter().any(|a| a.kind == kind);
     let offline_alert = has_alert(FleetAlertKind::Offline);
     let disk_alert = has_alert(FleetAlertKind::LowDisk);
@@ -291,7 +292,7 @@ fn issues_for_machine(machine: &MachineView) -> Vec<FleetIssue> {
                     if machine.this_mac {
                         rules::local()
                     } else {
-                        rules::ssh(error)
+                        rules::ssh(error, jump)
                     },
                 ));
             }
@@ -327,10 +328,10 @@ fn issues_for_machine(machine: &MachineView) -> Vec<FleetIssue> {
                 format!("{}:doctor:{}", machine.id, check.check),
                 Inventory,
                 format!("{}: {}", machine.display_name, check.check),
-                &check.detail,
+                rules::without_retired_command(&check.detail),
                 match check.check.split(':').next() {
                     Some("ssh" | "runner-probe") if machine.this_mac => rules::local(),
-                    _ => rules::doctor(check),
+                    _ => rules::doctor(check, jump),
                 },
             ));
         }
@@ -355,7 +356,7 @@ fn issues_for_machine(machine: &MachineView) -> Vec<FleetIssue> {
                     MachineConnection::Error { .. } | MachineConnection::Stale { .. } if machine.this_mac => {
                         rules::local()
                     }
-                    connection => rules::connection(connection),
+                    connection => rules::connection(connection, jump),
                 },
             );
             issue.stale = matches!(machine.connection, MachineConnection::Stale { .. });
@@ -460,8 +461,8 @@ fn control_check_issues(view: &FleetView) -> Vec<FleetIssue> {
                 format!("doctor:{}:{}", check.host, check.check),
                 Inventory,
                 &check.check,
-                &check.detail,
-                rules::doctor(check),
+                rules::without_retired_command(&check.detail),
+                rules::doctor(check, None),
             )
         })
         .collect()
@@ -568,7 +569,7 @@ pub(crate) mod rules {
         }
     }
 
-    pub(super) fn connection(connection: &MachineConnection) -> Advice {
+    pub(super) fn connection(connection: &MachineConnection, jump: Option<&str>) -> Advice {
         match connection {
             MachineConnection::Stale { .. } => advice(
                 "Check that the machine is awake and reachable over SSH. The app keeps trying.",
@@ -578,7 +579,7 @@ pub(crate) mod rules {
                 advice("Check that the machine is powered on and on the tailnet.", "offline")
             }
             MachineConnection::Error { detail } => {
-                let ssh = ssh(detail);
+                let ssh = ssh(detail, jump);
                 advice(ssh.action, format!("error:{}", ssh.fingerprint))
             }
             MachineConnection::Connected { .. } | MachineConnection::Pending | MachineConnection::Disabled => {
@@ -596,10 +597,37 @@ pub(crate) mod rules {
     }
 
     /// An SSH failure, by kind. The fingerprint is the kind, so a new timeout or
-    /// address in the same failure keeps it cleared.
-    pub(super) fn ssh(detail: &str) -> Advice {
+    /// address in the same failure keeps it cleared. `jump` is the jump host SSH goes
+    /// through, whose machines may admit only their own keys, never this Mac's.
+    pub(super) fn ssh(detail: &str, jump: Option<&str>) -> Advice {
         let detail = detail.to_ascii_lowercase();
         let has = |needles: &[&str]| needles.iter().any(|n| detail.contains(n));
+        if let Some(jump) = jump {
+            if has(&["permission denied"]) {
+                return advice(
+                    format!(
+                        "SSH goes through the jump host {jump}, and a login refused the key. The detail names the login \
+                         that refused it, on {jump} or on the machine behind it. Check which keys that login admits."
+                    ),
+                    "key",
+                );
+            }
+            if has(&[
+                "timed out",
+                "connection refused",
+                "no route",
+                "could not resolve",
+                "unreachable",
+            ]) {
+                return advice(
+                    format!(
+                        "SSH goes through the jump host {jump}. The detail names the connection that failed. Check that \
+                         {jump} and the machine are on, their SSH servers are running, and {jump} can reach the machine."
+                    ),
+                    "unreachable",
+                );
+            }
+        }
         let (kind, action) = if has(&["permission denied"]) {
             (
                 "key",
@@ -693,32 +721,26 @@ pub(crate) mod rules {
         advice(lines.join("\n"), print.join(","))
     }
 
-    /// Apply, Retire and Decommission are turned off in this app, so those steps name
-    /// the Runner Fleet command line the plan gives for them.
+    /// Apply, Retire and Decommission are turned off in this app, and Runner Fleet, whose
+    /// command line the plan carries, is retired. Their steps say so, as the machine pane does,
+    /// and name the goal and its inventory rules, never a hand-made procedure.
     fn plan_action(step: &PlanItem) -> String {
         use FleetPlanAction::*;
-        let run = |purpose: &str, without: &str| match &step.command {
-            Some(command) => format!("Run `{command}` from Runner Fleet {purpose}."),
-            None => without.into(),
-        };
+        let off = |action: &str, goal: &str| format!("{} {goal}", crate::engine::desired::disabled_message(action));
         match step.action {
-            Install => run("to install it", "Install it with Runner Fleet."),
-            ReconcileLabels => match &step.command {
-                Some(command) => format!(
-                    "Run `{command}` from Runner Fleet to add and remove the listed labels, or change the labels in the inventory."
-                ),
-                None => "Change the runner's labels to match the inventory, or change the inventory.".into(),
-            },
-            AssignGroup => run(
-                "to move it into the runner group",
-                "Move it into the runner group in GitHub.",
+            Install => off("Apply", "Install it by hand, registered directly into the inventory's runner group."),
+            ReconcileLabels => {
+                "Add and remove the listed labels on the runner in GitHub's runner settings, or change the labels in the inventory."
+                    .into()
+            }
+            AssignGroup => "Move it into the runner group in GitHub.".into(),
+            StartService => "Start its service on the machine.".into(),
+            // Retire refuses while the replacement still has a step of its own, such as its group.
+            RetireLegacy => off(
+                "Retire",
+                "Retire the legacy runner by hand once its replacement has no steps left.",
             ),
-            StartService => run("to start its service", "Start its service on the machine."),
-            RetireLegacy => run(
-                "to retire the legacy runner",
-                "Retire the legacy runner with Runner Fleet.",
-            ),
-            Decommission => run("to stop and deregister it", "Decommission it with Runner Fleet."),
+            Decommission => off("Decommission", "Decommission it by hand once it runs no job."),
             Restart => "Restart it from its runner pane.".into(),
             Inspect => "Read the reason, then check the runner on the machine and in GitHub.".into(),
             InspectOffline => "Read its logs on the runner pane to see why GitHub reports it offline.".into(),
@@ -743,11 +765,19 @@ pub(crate) mod rules {
         }
     }
 
+    /// A Runner checks detail without the retired Runner Fleet command the port adds to some.
+    pub(super) fn without_retired_command(detail: &str) -> &str {
+        ["; run: bin/fleet", "; use bin/fleet"]
+            .iter()
+            .find_map(|tail| detail.find(tail))
+            .map_or(detail, |at| &detail[..at])
+    }
+
     /// A Runner checks result. The fingerprint is the check ID and status.
-    pub(super) fn doctor(check: &DoctorCheck) -> Advice {
+    pub(super) fn doctor(check: &DoctorCheck, jump: Option<&str>) -> Advice {
         let (base, name) = check.check.split_once(':').unwrap_or((&check.check, ""));
         let action = match base {
-            "ssh" => ssh(&check.detail).action,
+            "ssh" => ssh(&check.detail, jump).action,
             "prerequisite" => format!("Install {name} on the machine, then run Runner checks again."),
             "disk" => "Free space on the machine's home volume.".into(),
             "power" => match name {
@@ -770,7 +800,10 @@ pub(crate) mod rules {
             }
             "runner" => format!("Start {name}'s service, or restart it from its runner pane."),
             "legacy" => format!("Check {name}'s service. It stays until its replacement is online."),
-            "decommission" => format!("Run the decommission command in the detail to remove {name}."),
+            "decommission" => format!(
+                "{} Decommission {name} by hand once it runs no job.",
+                crate::engine::desired::disabled_message("Decommission")
+            ),
             "runner-probe" => {
                 "Check that the runner folders can be read over SSH, then run Runner checks again.".into()
             }

@@ -440,7 +440,7 @@ fn every_finding_says_what_to_do() {
         "set the environment variable referenced by X",
         "anything",
     ] {
-        actions.push((detail.into(), rules::ssh(detail).action));
+        actions.push((detail.into(), rules::ssh(detail, None).action));
     }
     for check in [
         "ssh",
@@ -466,29 +466,11 @@ fn every_finding_says_what_to_do() {
         "unknown",
     ] {
         for status in [CheckStatus::Warn, CheckStatus::Fail] {
-            let advice = rules::doctor(&DoctorCheck::new("host", check, status, "detail"));
+            let advice = rules::doctor(&DoctorCheck::new("host", check, status, "detail"), None);
             actions.push((check.into(), advice.action));
         }
     }
-    use FleetPlanAction::*;
-    for action in [
-        Install,
-        ReconcileLabels,
-        AssignGroup,
-        StartService,
-        RetireLegacy,
-        Decommission,
-        Restart,
-        Inspect,
-        InspectOffline,
-        InspectGroup,
-        PreserveLegacy,
-        PreserveService,
-        PreserveDecommission,
-        RepairRegistration,
-        RecoverLocal,
-        HardenGroup,
-    ] {
+    for action in all_plan_actions() {
         let item = PlanItem::new(action, "host", "runner", "reason");
         actions.push((action.as_str().into(), rules::plan_steps(&[&item]).action));
     }
@@ -666,5 +648,128 @@ fn a_runner_row_from_another_read_never_hides_the_diagnostic_warning() {
         diagnostics.detail.contains("studio-1: Not configured"),
         "{}",
         diagnostics.detail
+    );
+}
+
+fn all_plan_actions() -> Vec<FleetPlanAction> {
+    use FleetPlanAction::*;
+    vec![
+        Install,
+        ReconcileLabels,
+        AssignGroup,
+        StartService,
+        RetireLegacy,
+        Decommission,
+        Restart,
+        Inspect,
+        InspectOffline,
+        InspectGroup,
+        PreserveLegacy,
+        PreserveService,
+        PreserveDecommission,
+        RepairRegistration,
+        RecoverLocal,
+        HardenGroup,
+        NoChange,
+    ]
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(256))]
+
+    /// Runner Fleet is retired and this app's Apply, Retire and Decommission are off, so no
+    /// action names either, whatever command the plan carries.
+    #[test]
+    fn plan_and_check_actions_never_send_the_user_to_the_retired_runner_fleet(
+        action in proptest::sample::select(all_plan_actions()),
+        command in proptest::option::of(proptest::sample::select(vec![
+            "bin/fleet apply fake-host --runner fake-runner",
+            "bin/fleet retire fake-host --runner fake-runner",
+            "bin/fleet decommission fake-host --runner fake-runner",
+            "bin/fleet logs fake-runner",
+        ])),
+    ) {
+        let mut step = PlanItem::new(action, "fake-host", "fake-runner", "reason");
+        if let Some(command) = command {
+            step = step.command(command.into());
+        }
+        let action = rules::plan_steps(&[&step]).action;
+        proptest::prop_assert!(!action.contains("bin/fleet") && !action.contains("Runner Fleet"), "{}", action);
+        let check = DoctorCheck::new(
+            "fake-host",
+            "decommission:fake-runner",
+            crate::desired::model::CheckStatus::Fail,
+            "still configured at /runners/fake; run: bin/fleet decommission fake-host --runner fake-runner",
+        );
+        let action = rules::doctor(&check, None).action;
+        proptest::prop_assert!(!action.contains("command in the detail"), "{}", action);
+        let detail = rules::without_retired_command(&check.detail);
+        proptest::prop_assert_eq!(detail, "still configured at /runners/fake");
+        // Decommission refuses a busy runner, so the hand-made path waits for its job too.
+        proptest::prop_assert!(action.contains("no job"), "{}", action);
+        // Retire refuses while the replacement has a step left, so the hand-made path waits too.
+        let retire = rules::plan_steps(&[&PlanItem::new(FleetPlanAction::RetireLegacy, "fake-host", "fake-old", "reason")]);
+        proptest::prop_assert!(retire.action.contains("no steps left"), "{}", retire.action);
+    }
+}
+
+#[test]
+fn a_key_refused_through_a_jump_host_never_asks_for_this_macs_key() {
+    let refused = "fake-agent@192.0.2.10: Permission denied (publickey).";
+    let now = Utc::now();
+    let (config, observations) = crate::demo::dataset(now);
+    let demo = crate::derive::derive(
+        &config,
+        &observations,
+        &crate::demo_desired::plan_inputs(now),
+        now,
+        DataSource::Live,
+    );
+    for jump in [None, Some("fake-bastion")] {
+        let mut view = one_machine();
+        view.machines[0].desired.clone_from(&demo.machines[0].desired);
+        let desired = view.machines[0].desired.as_mut().unwrap();
+        desired.plan.clear();
+        desired.checks.clear();
+        desired.ssh_jump = jump.map(String::from);
+        desired.error = Some(refused.into());
+        attach(&mut view, |_| false);
+        let check = issue(&view, &format!("{}:check", view.machines[0].id)).clone();
+        view.machines[0].desired.as_mut().unwrap().error = None;
+        view.machines[0].connection = MachineConnection::Error { detail: refused.into() };
+        attach(&mut view, |_| false);
+        let connection = issue(&view, &format!("{}:connection", view.machines[0].id)).clone();
+        for row in [check, connection] {
+            match jump {
+                Some(jump) => {
+                    assert!(!row.action.contains("this Mac's SSH key"), "{}", row.action);
+                    assert!(row.action.contains(jump), "{}", row.action);
+                }
+                None => assert!(row.action.contains("this Mac's SSH key"), "{}", row.action),
+            }
+        }
+    }
+}
+
+#[test]
+fn only_an_openssh_target_takes_its_jump_host_from_the_ssh_configuration() {
+    let now = Utc::now();
+    let (config, observations) = crate::demo::dataset(now);
+    let mut plan = crate::demo_desired::plan_inputs(now);
+    let inventory = crate::demo_desired::inventory();
+    let target = |id: &str| inventory.find_host(id).unwrap().ssh_target.clone().unwrap();
+    for id in ["studio", "build-linux-01"] {
+        plan.ssh_jumps.insert(target(id), "fake-bastion".into());
+    }
+    let view = crate::derive::derive(&config, &observations, &plan, now, DataSource::Live);
+    let jump = |name: &str| {
+        let machine = view.machines.iter().find(|m| m.display_name == name).unwrap();
+        machine.desired.as_ref().unwrap().ssh_jump.clone()
+    };
+    assert_eq!(jump("studio").as_deref(), Some("fake-bastion"));
+    assert_eq!(
+        jump("build-linux-01"),
+        None,
+        "build-linux-01 connects with tailscale ssh"
     );
 }

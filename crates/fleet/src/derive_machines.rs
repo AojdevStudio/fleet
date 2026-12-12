@@ -631,5 +631,9 @@ fn machine_desired(host: &Host, plan: &FleetPlanInputs, checked: Option<&Checked
         checks_at: doctor
             .filter(|d| d.checks.iter().any(|c| c.host == host.id))
             .map(|d| d.checked_at),
+        // `tailscale ssh` never reads the OpenSSH configuration that names the jump.
+        ssh_jump: (host.ssh_transport == SshTransport::Openssh)
+            .then(|| host.ssh_target.as_ref().and_then(|t| plan.ssh_jumps.get(t)).cloned())
+            .flatten(),
     }
 }
