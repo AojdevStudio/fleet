@@ -202,6 +202,7 @@ impl Engine {
                 .map(|s| s.host_checked_at.clone())
                 .unwrap_or_default(),
             ssh_hosts: store.ssh.hostnames(),
+            ssh_jumps: store.ssh.jumps(),
             this_mac_hosts,
             doctor: store.doctor.clone(),
             refreshing: store.refreshing,

@@ -52,6 +52,15 @@ impl SshTransportIdentity {
         &self.hostname
     }
 
+    /// The first `ProxyJump` host, as the configuration names it.
+    pub(crate) fn first_jump(&self) -> Option<&str> {
+        self.configuration
+            .iter()
+            .find_map(|line| line.strip_prefix("proxyjump "))
+            .filter(|value| *value != "none")
+            .and_then(|value| value.split(',').next())
+    }
+
     /// The account SSH logs in as.
     pub(crate) fn user(&self) -> Option<&str> {
         self.configuration.iter().find_map(|line| line.strip_prefix("user "))

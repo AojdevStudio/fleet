@@ -46,7 +46,7 @@
       "category": "inventory",
       "title": "mac-mini-02: runner plan needs attention",
       "detail": "mini-02: add macos-build; remove old-label",
-      "action": "mini-02: Run `bin/fleet apply mac-mini-02 --runner mini-02` from Runner Fleet to add and remove the listed labels, or change the labels in the inventory.",
+      "action": "mini-02: Add and remove the listed labels on the runner in GitHub's runner settings, or change the labels in the inventory.",
       "machineId": "ts:nMini",
       "runnerKey": null,
       "stale": false,
@@ -74,7 +74,7 @@
       "category": "inventory",
       "title": "studio: runner plan needs attention",
       "detail": "Studio-Old-2: replacement studio-2 is healthy; exact directory ~/actions-runner-2 will be preserved",
-      "action": "Studio-Old-2: Run `bin/fleet retire studio --runner studio-2` from Runner Fleet to retire the legacy runner.",
+      "action": "Studio-Old-2: Retire is turned off until the desired-state rewrite. The dashboard only reads runners for now. Retire the legacy runner by hand once its replacement has no steps left and the legacy runner's own inventory directory is configured.",
       "machineId": "ts:nStudio",
       "runnerKey": null,
       "stale": false,
@@ -542,7 +542,8 @@
         "error": "SSH connection timed out.",
         "checkedAt": "2026-10-03T11:56:00Z",
         "checks": [],
-        "checksAt": null
+        "checksAt": null,
+        "sshJump": null
       }
     },
     {
@@ -737,7 +738,8 @@
         "error": null,
         "checkedAt": "2026-10-03T11:59:57Z",
         "checks": [],
-        "checksAt": null
+        "checksAt": null,
+        "sshJump": null
       }
     },
     {
@@ -1096,7 +1098,8 @@
         "error": null,
         "checkedAt": "2026-10-03T11:59:56Z",
         "checks": [],
-        "checksAt": null
+        "checksAt": null,
+        "sshJump": null
       }
     },
     {
@@ -1255,7 +1258,8 @@
         "error": "SSH permission denied. Check the host's SSH login and tailnet access.",
         "checkedAt": "2026-10-03T11:56:00Z",
         "checks": [],
-        "checksAt": null
+        "checksAt": null,
+        "sshJump": null
       }
     },
     {
@@ -1791,7 +1795,8 @@
         "error": null,
         "checkedAt": "2026-10-03T11:59:54Z",
         "checks": [],
-        "checksAt": null
+        "checksAt": null,
+        "sshJump": null
       }
     },
     {
@@ -2111,7 +2116,8 @@
         "error": "Host unreachable.",
         "checkedAt": "2026-10-03T11:56:00Z",
         "checks": [],
-        "checksAt": null
+        "checksAt": null,
+        "sshJump": null
       }
     }
   ],

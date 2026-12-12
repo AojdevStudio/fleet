@@ -85,6 +85,8 @@ pub struct MachineDesired {
     /// This host's rows from the last host checks.
     pub checks: Vec<DoctorCheck>,
     pub checks_at: Option<DateTime<Utc>>,
+    /// The jump host SSH goes through to reach this machine, as the SSH configuration names it.
+    pub ssh_jump: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS, schemars::JsonSchema)]
@@ -151,6 +153,8 @@ pub struct FleetPlanInputs {
     pub host_checked_at: BTreeMap<String, DateTime<Utc>>,
     /// SSH target → the hostname SSH resolves it to.
     pub ssh_hosts: BTreeMap<String, String>,
+    /// SSH target → the first jump host SSH goes through to reach it.
+    pub ssh_jumps: BTreeMap<String, String>,
     /// Inventory hosts that are this Mac ([`crate::this_mac::hosts`]).
     pub this_mac_hosts: BTreeSet<String>,
     pub doctor: Option<DoctorView>,
