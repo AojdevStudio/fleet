@@ -1,8 +1,16 @@
 #!/bin/sh
-# Runs the checked-in TLA+ model of the runner dashboard with the pinned everystate, so a change
-# that breaks the port-reservation invariant fails the verify loop (no PR description involved).
-#   VerifyRuns.cfg          must pass          (exit 0)
-#   VerifyRunsPortRace.cfg  must be violated   (exit 12, NoSharedPort): the race is still reachable
+# Runs the checked-in TLA+ models with the pinned everystate, so a change that breaks a modelled
+# property fails the verify loop (no PR description involved). Each model also has a config that
+# plants a known bug and must keep failing on its named property, so a model that lost the
+# ability to fail fails here too.
+#   VerifyRuns.cfg                     must pass                      (exit 0)
+#   VerifyRunsPortRace.cfg             must violate NoSharedPort      (exit 12)
+#   AlertLifecycleOffline.cfg          must pass, safety and liveness (exit 0)
+#   AlertLifecycleDisk.cfg             must pass, safety and liveness (exit 0)
+#   AlertLifecycleRenotify.cfg         must violate OneNotificationPerIncident (exit 12)
+#   AlertLifecycleStaleResolve.cfg     must violate StaleNeverResolves         (exit 12)
+#   AlertLifecycleForgetAnnounced.cfg  must violate NoDuplicateAfterRestart    (exit 12)
+#   AlertLifecyclePauseDrop.cfg        must violate KeepsFailingIsAnnounced    (exit 13, liveness)
 # Any tool or config error fails the script.
 set -eu
 CDPATH='' cd -- "$(dirname "$0")/.."
@@ -32,18 +40,37 @@ cd .agents/skills/verify-runner-dashboard/model
 fail() { echo "verify-models: $*" >&2; exit 1; }
 
 # The search must pass: exit 0, status ok, at least one state, nothing left on the queue.
-status=0
-"$bin" -json -config VerifyRuns.cfg VerifyRuns.tla >"$dir/out.json" || status=$?
-out=$(tail -n 1 "$dir/out.json")
-[ "$status" -eq 0 ] || fail "VerifyRuns.cfg exited $status, expected 0"
-printf '%s' "$out" | grep -q '"status":"ok"' || fail "VerifyRuns.cfg did not finish ok: $out"
-printf '%s' "$out" | grep -Eq '"distinct":[1-9][0-9]*,' || fail "VerifyRuns.cfg searched no states: $out"
-printf '%s' "$out" | grep -q '"queue":0,' || fail "VerifyRuns.cfg left states on the queue: $out"
+pass() {
+  status=0
+  "$bin" -json -config "$1" "$2" >"$dir/out.json" || status=$?
+  out=$(tail -n 1 "$dir/out.json")
+  [ "$status" -eq 0 ] || fail "$1 exited $status, expected 0"
+  printf '%s' "$out" | grep -q '"status":"ok"' || fail "$1 did not finish ok: $out"
+  printf '%s' "$out" | grep -Eq '"distinct":[1-9][0-9]*,' || fail "$1 searched no states: $out"
+  printf '%s' "$out" | grep -q '"queue":0,' || fail "$1 left states on the queue: $out"
+  echo "verify-models: $1 ok, $(printf '%s' "$out" | sed -E 's/.*"distinct":([0-9]+).*/\1/') states"
+}
 
-# The race must still be reachable: exit 12 and the NoSharedPort invariant (not TypeOK or anything else).
-status=0
-"$bin" -json -config VerifyRunsPortRace.cfg VerifyRuns.tla >"$dir/out.json" || status=$?
-out=$(tail -n 1 "$dir/out.json")
-[ "$status" -eq 12 ] || fail "VerifyRunsPortRace.cfg exited $status, expected 12"
-printf '%s' "$out" | grep -q '"status":"invariant","name":"NoSharedPort"' || fail "VerifyRunsPortRace.cfg violated something other than NoSharedPort: $(printf '%s' "$out" | cut -c1-200)"
+# The planted bug must still be found: the exact exit code and property (not TypeOK or another).
+# $3 is 12 for an invariant, 13 for a temporal property.
+fails() {
+  kind=invariant
+  [ "$3" -eq 13 ] && kind=liveness
+  status=0
+  "$bin" -json -config "$1" "$2" >"$dir/out.json" || status=$?
+  out=$(tail -n 1 "$dir/out.json")
+  [ "$status" -eq "$3" ] || fail "$1 exited $status, expected $3"
+  printf '%s' "$out" | grep -q "\"status\":\"$kind\",\"name\":\"$4\"" ||
+    fail "$1 violated something other than $4: $(printf '%s' "$out" | cut -c1-200)"
+  echo "verify-models: $1 violates $4, as planted"
+}
+
+pass VerifyRuns.cfg VerifyRuns.tla
+fails VerifyRunsPortRace.cfg VerifyRuns.tla 12 NoSharedPort
+pass AlertLifecycleOffline.cfg AlertLifecycle.tla
+pass AlertLifecycleDisk.cfg AlertLifecycle.tla
+fails AlertLifecycleRenotify.cfg AlertLifecycle.tla 12 OneNotificationPerIncident
+fails AlertLifecycleStaleResolve.cfg AlertLifecycle.tla 12 StaleNeverResolves
+fails AlertLifecycleForgetAnnounced.cfg AlertLifecycle.tla 12 NoDuplicateAfterRestart
+fails AlertLifecyclePauseDrop.cfg AlertLifecycle.tla 13 KeepsFailingIsAnnounced
 echo "verify-models: ok"

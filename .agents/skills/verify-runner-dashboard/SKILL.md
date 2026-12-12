@@ -266,17 +266,74 @@ Rules:
 
 ## Model
 
+`scripts/verify-models.sh` checks both models with the pinned everystate 0.4.3, in the verify loop
+and in CI. Each model has a config that must pass and a config that plants a bug and must fail on
+its named property, so a model that lost the ability to fail also fails the loop. Run one config
+by hand from `model/` with `everystate -config <cfg> <spec>.tla`: exit 0 passes, 12 is a broken
+invariant, 13 a broken liveness property.
+
+### VerifyRuns
+
 `model/VerifyRuns.tla` models concurrent launches picking ports, and their cleanup.
 It includes reclaiming a stale reservation, which is one atomic step because of the port lock.
 `VerifyRuns.cfg` must hold: every ready run is the only listener on its port.
 `VerifyRunsPortRace.cfg` must fail: without the reservation and the owner check, two runs report
-ready on one port. Check both with everystate 0.4.3, the pinned version:
+ready on one port (exit 12, `NoSharedPort`).
 
-```sh
-cd .agents/skills/verify-runner-dashboard/model
-everystate -config VerifyRuns.cfg VerifyRuns.tla           # exit 0
-everystate -config VerifyRunsPortRace.cfg VerifyRuns.tla   # exit 12, NoSharedPort violated
-```
+### AlertLifecycle
+
+`model/AlertLifecycle.tla` models one machine's alert from raise to resolve: the offline and
+low-disk clocks, fresh, stale and missing reads, the maintenance pause, the saved notification
+queue, native delivery and acknowledgement, failed saves and app restarts. Fleet's alerts become
+desktop and phone notifications, so a duplicate or a missed one costs the user. Covered code, as
+of the pause fix (#48): `crates/fleet/src/monitoring/state.rs` (`observe_network`,
+`observe_disks`), `crates/fleet/src/monitoring/store.rs` (`record`,
+`acknowledge_notifications`, `maintenance`, `load`), `src-tauri/src/poller.rs` (record, then
+send, then acknowledge, in order) and `src-tauri/src/notifications.rs`. Change any of them and
+rerun the model.
+
+One config per alert kind, because the kinds share only the pause and the queue:
+`AlertLifecycleOffline.cfg` and `AlertLifecycleDisk.cfg` must pass, about 100,000 and 133,000
+states. They check:
+
+| Property | Meaning |
+| --- | --- |
+| `OneNotificationPerIncident` | The OS never shows two different alert notifications for one failure. |
+| `NoRenotifyWithoutNewFailure` | After an alert resolves, nothing raises it again until the condition fails again. |
+| `StaleNeverResolves` | Only a fresh "online" or "12% or more free" read clears an alert. |
+| `MaintenanceSuppressesDelivery` | Nothing is queued or sent while the machine is paused. |
+| `MaintenanceKeepsAlert` | A pause never stops an alert from being raised. |
+| `NoDuplicateAfterRestart` | A restart never queues a second announcement for a failure whose announcement was saved. |
+| `ReplayOnlyAfterLostAck` | The OS is asked again for a notification only when the app lost its acknowledgement. |
+| `KeepsFailingRaises` (liveness) | A condition that keeps failing, read fresh, raises its alert and keeps it raised. |
+| `KeepsFailingIsAnnounced` (liveness) | ... and the user is told, once the machine is not paused. |
+
+The planted configs must fail on exactly their property:
+
+| Config | Planted bug | Must break |
+| --- | --- | --- |
+| `AlertLifecycleRenotify.cfg` | "Still offline" queued again every round | `OneNotificationPerIncident` (12) |
+| `AlertLifecycleStaleResolve.cfg` | A round with no fresh read clears the disk alert | `StaleNeverResolves` (12) |
+| `AlertLifecycleForgetAnnounced.cfg` | The saved journal drops `announced` | `NoDuplicateAfterRestart` (12) |
+| `AlertLifecyclePauseDrop.cfg` | The code before #48: Pause dropped an open alert's unsent announcement | `KeepsFailingIsAnnounced` (13) |
+
+Two behaviours are deliberate, and each has a property that bounds it:
+
+- **At least once, not exactly once.** The app removes a notification from its queue only after
+  the OS accepted it and the removal was saved. A crash or a failed save in between shows that
+  notification again later. The other order would lose notifications instead.
+  `ReplayOnlyAfterLostAck` proves a repeat happens only that way, and
+  `OneNotificationPerIncident` still counts it as one notification, because it has the same id.
+- **A notification already on its way can show just after Pause.** The native call runs outside
+  the store's lock, so a batch the poller took a moment before the click still shows.
+  `MaintenanceSuppressesDelivery` proves nothing is queued or sent from a paused machine. The
+  held request is acknowledged by id, so it never shows twice.
+
+Bounds: failure delay 2 ticks, 2 failures, 1 restart, 1 failed save, 1 pause, per kind. Not
+modelled: the desktop-notification preference (turning it off empties the queue on purpose),
+SSH-unavailable events (history only, they never notify), target changes (they reset every
+baseline), 30-day retention, the 256-request queue cap, and grouping a batch into one native
+notification.
 
 ## Helpers
 
