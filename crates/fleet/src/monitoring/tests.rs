@@ -758,7 +758,7 @@ fn ssh_history(baseline: bool, steps: &[SshObservation]) -> SshHistory {
 
 /// Whether observation `end` closes three minutes without a working read: a run of failed
 /// observations with no gap over a minute, counted from its first observation or the last
-/// working read, whichever is later.
+/// working read, whichever is later. With no working read yet there is no outage to report.
 fn three_minute_outage_ends_at(history: &SshHistory, steps: &[SshObservation], end: usize) -> bool {
     let failed = |i: usize| steps[i].0 != SshRead::Worked;
     let times = &history.times;
@@ -767,7 +767,7 @@ fn three_minute_outage_ends_at(history: &SshHistory, steps: &[SshObservation], e
         start -= 1;
     }
     let since = history.worked[end].map_or(times[start], |worked| times[start].max(worked));
-    failed(end) && times[end] - since >= Duration::minutes(3)
+    failed(end) && history.worked[end].is_some() && times[end] - since >= Duration::minutes(3)
 }
 
 proptest::proptest! {

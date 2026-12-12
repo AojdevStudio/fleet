@@ -170,8 +170,13 @@ impl MachineState {
         let (available, last_worked) = match connection {
             MachineConnection::Connected { .. } => (true, None),
             MachineConnection::Stale { checked_at, .. } => (false, Some(*checked_at)),
-            MachineConnection::Error { .. } => (false, None),
-            MachineConnection::Offline { .. } | MachineConnection::Disabled | MachineConnection::Pending => {
+            // An outage needs a working read before it. Without one, an error may come from the
+            // inventory, such as an identity conflict, and no SSH read was ever tried.
+            MachineConnection::Error { .. } if self.ssh_available.is_some() => (false, None),
+            MachineConnection::Error { .. }
+            | MachineConnection::Offline { .. }
+            | MachineConnection::Disabled
+            | MachineConnection::Pending => {
                 self.ssh_failing_since = None;
                 self.ssh_failing_at = None;
                 return;
@@ -201,7 +206,6 @@ impl MachineState {
         if now - since < SSH_DELAY {
             return;
         }
-        // Without a baseline this is still the first report, so a later recovery has its outage.
         if self.ssh_available != Some(false) {
             changes.push(change(
                 Kind::SshUnavailable,
