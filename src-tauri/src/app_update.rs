@@ -175,9 +175,86 @@ pub async fn install(lock: ChangeLock, cache_dir: PathBuf, log_dir: PathBuf) -> 
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use proptest::prelude::*;
+
     use super::*;
 
     const MAIN: &str = "ad93dbb0d054c074089e1664f52afa9a7096eae5";
+
+    /// `install-app.sh`'s `github_url`, run by `sh` with a fake `ssh` on `PATH`. The fake resolves
+    /// `github.com-*`, `gh-*` and `ssh.github.com` aliases to GitHub and any other name to itself.
+    #[cfg(unix)]
+    fn github_url(remote: &str) -> String {
+        use std::os::unix::fs::PermissionsExt;
+
+        let script = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/install-app.sh"))
+            .expect("read install-app.sh");
+        let start = script.find("github_url() {").expect("github_url is defined");
+        let end = start + script[start..].find("\n}\n").expect("github_url ends") + 3;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ssh = dir.path().join("ssh");
+        std::fs::write(
+            &ssh,
+            "#!/bin/sh\n[ \"$1\" = -G ] || exit 2\ncase \"$2\" in\n  github.com-*|gh-*) echo \"hostname github.com\" ;;\n  *) echo \"hostname $2\" ;;\nesac\n",
+        )
+        .expect("write fake ssh");
+        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).expect("chmod fake ssh");
+        let path = format!("{}:{}", dir.path().display(), std::env::var("PATH").unwrap_or_default());
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("{}\ngithub_url \"$1\"", &script[start..end]))
+            .arg("sh")
+            .arg(remote)
+            .env("PATH", path)
+            .output()
+            .expect("run github_url");
+        String::from_utf8(out.stdout).expect("utf-8").trim().to_string()
+    }
+
+    #[cfg(unix)]
+    proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+
+        /// Every remote form that names a github.com repository gives its public HTTPS URL.
+        #[test]
+        fn every_github_remote_form_gives_the_public_url(
+            owner in "[A-Za-z0-9][A-Za-z0-9-]{0,15}",
+            repo in "[A-Za-z0-9_][A-Za-z0-9_.-]{0,15}".prop_filter("a repo name never ends in .git", |r| !r.ends_with(".git") && !r.ends_with('.')),
+            git in proptest::bool::ANY,
+            form in 0usize..9,
+        ) {
+            let suffix = if git { ".git" } else { "" };
+            let remote = match form {
+                0 => format!("https://github.com/{owner}/{repo}{suffix}"),
+                1 => format!("https://github.com/{owner}/{repo}/"),
+                2 => format!("https://{owner}@github.com/{owner}/{repo}{suffix}"),
+                3 => format!("git@github.com:{owner}/{repo}{suffix}"),
+                4 => format!("ssh://git@github.com/{owner}/{repo}{suffix}"),
+                5 => format!("git@github.com-work:{owner}/{repo}{suffix}"),
+                6 => format!("git@gh-{owner}:{owner}/{repo}{suffix}"),
+                7 => format!("ssh://git@github.com-work/{owner}/{repo}{suffix}"),
+                _ => format!("ssh://git@ssh.github.com:443/{owner}/{repo}{suffix}"),
+            };
+            prop_assert_eq!(github_url(&remote), format!("https://github.com/{owner}/{repo}"), "remote {}", remote);
+        }
+
+        /// A remote on any other host, or an alias that resolves to one, gives no URL.
+        #[test]
+        fn other_hosts_give_no_url(
+            owner in "[A-Za-z0-9][A-Za-z0-9-]{0,15}",
+            repo in "[A-Za-z0-9_][A-Za-z0-9_.-]{0,15}",
+            host in proptest::sample::select(vec!["gitlab.com", "example.org", "github.com.example.org", "gitlab-work"]),
+            form in 0usize..3,
+        ) {
+            let remote = match form {
+                0 => format!("https://{host}/{owner}/{repo}"),
+                1 => format!("git@{host}:{owner}/{repo}.git"),
+                _ => format!("ssh://git@{host}/{owner}/{repo}.git"),
+            };
+            prop_assert_eq!(github_url(&remote), "", "remote {}", remote);
+        }
+    }
 
     #[test]
     fn the_same_commit_is_up_to_date() {

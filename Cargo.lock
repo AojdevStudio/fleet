@@ -3287,6 +3287,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "fleet",
+ "proptest",
  "security-framework",
  "serde",
  "serde_json",
