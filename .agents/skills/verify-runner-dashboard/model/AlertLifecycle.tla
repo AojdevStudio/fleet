@@ -103,7 +103,7 @@ VARIABLES
     \* history, read only by the properties
     accepted,   \* every request the native API accepted
     lostAcks,   \* ids the OS accepted whose acknowledgement was not saved
-    badReplay,  \* the OS was asked again for a request whose acceptance was saved
+    badReplay,  \* the API accepted again a request whose acceptance was saved
     durable,    \* every raise-type request that reached monitoring.json
     renotified, \* a raise-type request was queued for an incident that had already resolved
     mutedQueue, \* a request was queued or dispatched while the machine was paused
@@ -295,7 +295,7 @@ GoodRound == Round("fresh", FALSE, mem.muted, mem.retry, TRUE, TRUE)
 
 Ghosts == <<truth, epoch, renotified, mutedQueue, staleClear, resolvedAt, lastFresh>>
 
-\* send_alerts: the native API accepts the batch, and the OS shows it.
+\* send_alerts: the native API accepts the batch. The OS may or may not display it.
 SendAccepted ==
     /\ phase = "sending"
     /\ accepted' = accepted \cup Range(inflight)
@@ -421,8 +421,9 @@ MaintenanceKeepsAlert == mem.since = Due => mem.active
 NoDuplicateAfterRestart ==
     \A e \in 1..MaxEpoch : Cardinality({r \in durable : r.epoch = e}) <= 1
 
-\* Delivery is at least once: the API is asked again for a request it accepted only once per
-\* lost acknowledgement (a restart, or a failed save, after it accepted the request).
+\* Delivery is at least once: the API accepts a request it already accepted again only once per
+\* lost acknowledgement (a restart, or a failed save, after it accepted the request). Calls the
+\* API refuses in between are not counted: the app keeps asking until one is accepted.
 ReplayOnlyAfterLostAck == ~badReplay
 
 \* ---------------------------------------------------------------------------------------------

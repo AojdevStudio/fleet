@@ -306,7 +306,7 @@ states. They check:
 | `MaintenanceSuppressesDelivery` | Nothing is queued or sent while the machine is paused. |
 | `MaintenanceKeepsAlert` | A pause never stops an alert from being raised. |
 | `NoDuplicateAfterRestart` | A restart never queues a second announcement for a failure whose announcement was saved. |
-| `ReplayOnlyAfterLostAck` | The API is asked again for an accepted notification only once per lost acknowledgement. |
+| `ReplayOnlyAfterLostAck` | The API accepts an already accepted notification again only once per lost acknowledgement. Refused retries in between are not limited. |
 | `KeepsFailingRaises` (liveness) | A condition that keeps failing, read fresh, raises its alert and keeps it raised. Rounds that find no newer read in between count as fresh. |
 | `KeepsFailingIsAnnounced` (liveness) | ... and from some point on, the API has accepted a notification for that open alert, once the machine is not paused. |
 
@@ -318,6 +318,11 @@ The planted configs must fail on exactly their property:
 | `AlertLifecycleStaleResolve.cfg` | A round with no fresh read clears the disk alert | `StaleNeverResolves` (12) |
 | `AlertLifecycleForgetAnnounced.cfg` | The saved journal drops `announced` | `NoDuplicateAfterRestart` (12) |
 | `AlertLifecyclePauseDrop.cfg` | The code before #48: Pause dropped an open alert's unsent announcement | `KeepsFailingIsAnnounced` (13) |
+
+The liveness properties assume fairness: rounds with fresh reads, a working disk and a due retry
+keep coming (strong fairness), the API eventually accepts a request the app keeps retrying
+(strong fairness), and an acknowledgement in progress finishes (weak fairness). A notification
+API that refuses forever is outside them.
 
 Two behaviours are deliberate, and each has a property that bounds it:
 
