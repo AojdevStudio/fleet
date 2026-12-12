@@ -321,10 +321,27 @@ run_swap_cmd() {
   ( trap '' INT TERM HUP; exec </dev/null 8<&- 9<&-; exec "$@" )
 }
 
-# Only a plain github.com repository, as its public HTTPS URL. Anything else (another host,
-# a port, credentials, an SSH alias) gets no URL rather than a wrong or secret one.
+# A github.com repository's public HTTPS URL, from any remote form git takes: https (any user part
+# and port dropped, so no credential reaches the build), git@host:owner/repo, or ssh://. An SSH host
+# alias counts only when `ssh -G` resolves it to github.com or ssh.github.com, so another host,
+# or an alias for one, gets no URL rather than a wrong one.
 github_url() {
-  printf '%s\n' "$1" | sed -nE 's#^(https://github\.com/|git@github\.com:|ssh://git@github\.com/)([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)$#https://github.com/\2#p'
+  case "$1" in
+    https://*) gh_rest=${1#https://}; gh_host=${gh_rest%%/*}; gh_path=${gh_rest#*/}; gh_ssh_form="" ;;
+    ssh://*) gh_rest=${1#ssh://}; gh_host=${gh_rest%%/*}; gh_path=${gh_rest#*/}; gh_ssh_form=1 ;;
+    *@*:*) gh_rest=${1#*@}; gh_host=${gh_rest%%:*}; gh_path=${gh_rest#*:}; gh_ssh_form=1 ;;
+    *) return 0 ;;
+  esac
+  gh_host=${gh_host##*@}
+  gh_host=${gh_host%%:*}
+  case "$gh_host" in ''|-*|*[!A-Za-z0-9._-]*) return 0 ;; esac
+  if [ "$gh_host" != github.com ] && [ -n "$gh_ssh_form" ]; then
+    gh_host=$(ssh -G "$gh_host" 2>/dev/null | awk '$1 == "hostname" { print $2; exit }')
+  fi
+  case "$gh_host" in github.com|ssh.github.com) ;; *) return 0 ;; esac
+  gh_path=${gh_path%/}
+  gh_path=${gh_path%.git}
+  printf '%s\n' "$gh_path" | sed -nE 's#^([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)$#https://github.com/\1#p'
 }
 
 is_app_running() {
