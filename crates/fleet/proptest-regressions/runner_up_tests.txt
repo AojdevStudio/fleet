@@ -6,3 +6,4 @@
 # everyone who runs the test benefits from these saved cases.
 cc 7dfe5b9712343ad1c4b549c52003688cf0a4fefca17609e4c9f2f6d1647f5d5a # shrinks to hosts = [[(2, 0)]], coordinator = 0, destination = Some((2, 0, true))
 cc 6e63b3825bc4b514c93e3e1cd054539da05b14acbaf9e803c1e56490cb537fc9 # shrinks to hosts = [[(2, 1)]], coordinator = 0, destination = Some((2, 0, false))
+cc c0792fd4f934e62ad91c0ff8bf920d581c00e5d4edf8f36a27b23e8aec9393fb # shrinks to hosts = [[(1, 0)]], coordinator = 0, destination = Some((1, 0, 1))

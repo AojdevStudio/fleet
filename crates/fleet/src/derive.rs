@@ -126,7 +126,8 @@ fn link_places(
     plan: &FleetPlanInputs,
     fleet: &[MachineView],
 ) {
-    let Some(report) = obs.pools.as_ref().and_then(|p| p.report.last_good()) else {
+    // Which machine a place runs on is current state, so a failed read links nothing.
+    let Some(report) = obs.pools.as_ref().and_then(|p| p.report.current()) else {
         return;
     };
     let hosts: Vec<crate::runner_up::PlaceHost<'_>> = fleet

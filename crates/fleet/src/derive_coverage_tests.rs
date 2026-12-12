@@ -675,6 +675,24 @@ fn each_pool_place_links_to_the_machine_it_runs_on() {
             ("mac-2".to_string(), coordinator),
         ])
     );
+    // Which machine a place runs on is current state: after a failed coordinator read, no place
+    // keeps a link from the read before.
+    f.obs
+        .pools
+        .as_mut()
+        .unwrap()
+        .report
+        .record(Err(Timed::new(ago(1), "SSH connection timed out.".to_string())));
+    let stale = f.view();
+    assert!(
+        stale
+            .pools
+            .as_ref()
+            .unwrap()
+            .places
+            .iter()
+            .all(|p| { serde_json::to_value(p).unwrap()["machineId"].is_null() })
+    );
     // A host watched only for SSH health, with no runners, is still one machine.
     let nas = view.machines.iter().find(|m| m.display_name == "nas").unwrap();
     assert!(nas.runners.is_empty());

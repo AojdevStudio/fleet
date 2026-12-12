@@ -180,16 +180,25 @@ mod place_links {
 
         /// A place links to the one host that is its runner-up machine: the coordinator when
         /// runner-up names no destination, otherwise the host with that destination. No match,
-        /// or two, leaves it unlinked. A jump host before the destination never matches.
+        /// or two, leaves it unlinked. SSH options can change where SSH goes, so an `ssh` value
+        /// with options links nothing.
         #[test]
         fn a_place_links_to_exactly_the_host_its_destination_names(
             hosts in proptest::collection::vec(proptest::collection::vec((0..3usize, 0..3u8), 0..3), 1..4),
             coordinator in 0..4usize,
-            destination in proptest::option::of((0..3usize, 0..3u8, any::<bool>())),
+            destination in proptest::option::of((0..3usize, 0..3u8, 0..4u8)),
         ) {
-            let ssh: Vec<String> = destination.map_or_else(Vec::new, |(address, style, jump)| {
-                let jump = jump.then(|| ["-J".to_string(), spelled((address + 1) % 3, 0)]);
-                jump.into_iter().flatten().chain([spelled(address, style)]).collect()
+            // 0: the destination alone. 1: a jump host before it. 2: a port after it.
+            // 3: an option that sends SSH to another address.
+            let ssh: Vec<String> = destination.map_or_else(Vec::new, |(address, style, options)| {
+                let target = spelled(address, style);
+                let other = spelled((address + 1) % 3, 0);
+                match options {
+                    0 => vec![target],
+                    1 => vec!["-J".into(), other, target],
+                    2 => vec![target, "-p".into(), "2222".into()],
+                    _ => vec!["-o".into(), format!("HostName={other}"), target],
+                }
             });
             let ids: Vec<String> = (0..hosts.len()).map(|i| format!("h{i}")).collect();
             let machine_ids: Vec<String> = (0..hosts.len()).map(|i| format!("inv:h{i}")).collect();
@@ -215,9 +224,10 @@ mod place_links {
 
             let named: Vec<usize> = match destination {
                 None => (0..hosts.len()).filter(|&i| i == coordinator).collect(),
-                Some((address, _, _)) => (0..hosts.len())
+                Some((address, _, 0)) => (0..hosts.len())
                     .filter(|&i| hosts[i].iter().any(|&(a, _)| a == address))
                     .collect(),
+                Some(_) => Vec::new(),
             };
             let expected = match named[..] {
                 [i] => Some(format!("inv:h{i}")),

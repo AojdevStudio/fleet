@@ -116,7 +116,13 @@ pub struct GithubClient {
     token: String,
     cache: Mutex<EtagCache>,
     rate: Mutex<Option<RateLimit>>,
+    /// `owner/repo` → whether GitHub reported it archived, and when. See [`ARCHIVED_FOR`].
+    archived: Mutex<HashMap<String, (bool, std::time::Instant)>>,
 }
+
+/// How long a repository's archived answer is reused. A repository is archived rarely, and reading
+/// it on every poll would double the requests and crowd runner pages out of the ETag cache.
+const ARCHIVED_FOR: Duration = Duration::from_secs(60 * 60);
 
 /// The token is never shown.
 impl std::fmt::Debug for GithubClient {
@@ -138,6 +144,7 @@ impl GithubClient {
             token: token.to_string(),
             cache: Mutex::new(EtagCache::default()),
             rate: Mutex::new(None),
+            archived: Mutex::new(HashMap::new()),
         }
     }
 
@@ -477,12 +484,23 @@ impl GithubClient {
     }
 
     /// Whether GitHub reports `owner/repo` as archived. A listed repository can be archived after
-    /// it was listed. A read that fails says nothing, so the repository is read as before and that
-    /// read reports its own error. The ETag cache makes repeat reads cheap.
+    /// it was listed. An answer is reused for [`ARCHIVED_FOR`]. A read that fails says nothing and
+    /// is not kept, so the repository is read as before and that read reports its own error.
     async fn archived(&self, owner: &str, repo: &str) -> bool {
-        self.get(&format!("/repos/{owner}/{repo}"))
-            .await
-            .is_ok_and(|page| page.body["archived"].as_bool() == Some(true))
+        let key = format!("{owner}/{repo}").to_lowercase();
+        if let Some((archived, at)) = self.archived.locked().get(&key)
+            && at.elapsed() < ARCHIVED_FOR
+        {
+            return *archived;
+        }
+        let Ok(page) = self.get(&format!("/repos/{owner}/{repo}")).await else {
+            return false;
+        };
+        let archived = page.body["archived"].as_bool() == Some(true);
+        self.archived
+            .locked()
+            .insert(key, (archived, std::time::Instant::now()));
+        archived
     }
 
     async fn repo_runners(&self, owner: &str, repo: &str) -> Result<Vec<GhRunner>, GithubError> {
@@ -531,12 +549,9 @@ impl GithubClient {
         let repos = unique_repos(repos);
         let results: Vec<(String, Result<Vec<GhRunner>, GithubError>)> = stream::iter(repos.iter().cloned())
             .map(|repo| async move {
-                let result = if self.archived(owner, &repo).await {
-                    Ok(Vec::new())
-                } else {
-                    self.repo_runners(owner, &repo).await
-                };
-                (repo, result)
+                // Side by side, so the archived read adds no time to the poll.
+                let (archived, result) = futures::join!(self.archived(owner, &repo), self.repo_runners(owner, &repo));
+                (repo, if archived { Ok(Vec::new()) } else { result })
             })
             .buffer_unordered(CONCURRENCY)
             .collect()
@@ -642,14 +657,19 @@ impl GithubClient {
 
         let results: Vec<Result<Collection<GhJob>, GithubError>> = stream::iter(repos.iter().cloned())
             .map(|repo| async move {
-                // An archived repository runs no workflows. It still counts as read.
-                if listed && self.archived(org, &repo).await {
+                // An archived repository runs no workflows. It still counts as read. The archived
+                // read runs beside the first runs read, so it adds no time to the scan.
+                let (archived, active) = futures::join!(
+                    async { listed && self.archived(org, &repo).await },
+                    self.runs(org, &repo, "in_progress")
+                );
+                if archived {
                     return Ok(Collection {
                         items: Vec::new(),
                         truncated: false,
                     });
                 }
-                let active = self.runs(org, &repo, "in_progress").await?;
+                let active = active?;
                 let queued = self.runs(org, &repo, "queued").await?;
                 let mut truncated = active.truncated || queued.truncated;
                 let mut runs = active.items;
@@ -1189,11 +1209,14 @@ mod tests {
 
     #[tokio::test]
     async fn a_listed_archived_repository_is_skipped() {
+        let metadata_reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = metadata_reads.clone();
         let router = Router::new()
             .route(
                 "/repos/{owner}/{repo}",
-                get(|Path((_owner, repo)): Path<(String, String)>| async move {
-                    Json(json!({"name": repo, "archived": repo == "old"}))
+                get(move |Path((_owner, repo)): Path<(String, String)>| {
+                    counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    async move { Json(json!({"name": repo, "archived": repo == "old"})) }
                 }),
             )
             .route(
@@ -1240,6 +1263,16 @@ mod tests {
             scan.repos_scanned,
             vec!["app", "old"],
             "a checked archived repository counts as read"
+        );
+        // The answer is reused, so polls don't read each repository's metadata again.
+        client
+            .listed_repo_runners("solo", &["app".to_string(), "old".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(
+            metadata_reads.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "one metadata read per repository"
         );
     }
 

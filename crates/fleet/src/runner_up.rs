@@ -89,8 +89,8 @@ pub struct ConfigFacts {
     pub pools: Vec<String>,
     /// Place id → (machine, provider, pools).
     pub places: BTreeMap<String, (String, String, Vec<String>)>,
-    /// runner-up machine name → the words of its `ssh` value, the destination last. A machine with
-    /// none is the coordinator itself.
+    /// runner-up machine name → the words of its `ssh` value. A machine with none is the
+    /// coordinator itself.
     pub machine_ssh: BTreeMap<String, Vec<String>>,
 }
 
@@ -455,22 +455,21 @@ pub struct PlaceHost<'a> {
     pub machine_id: &'a str,
 }
 
-/// Links each place to the fleet machine it runs on. runner-up reaches a machine through its `ssh`
-/// value, whose last word is the destination (earlier words are options such as a jump host), and
-/// runs a machine without one on the coordinator. A place links when exactly one fleet machine is
-/// that machine: its host ID is the coordinator, or one of its SSH destinations is that
-/// destination. Comparisons ignore case, the user part and a final dot. A place that names no
-/// machine, or two, stays unlinked.
+/// Links each place to the fleet machine it runs on. runner-up runs a machine without an `ssh`
+/// value on the coordinator, and reaches one whose `ssh` value is a single word at that
+/// destination. Options can change where SSH goes (`-o HostName=…`, `-J`, `-p`), so a value with
+/// more than one word links nothing. A place links when exactly one fleet machine is that machine:
+/// its host ID is the coordinator, or one of its SSH destinations is that destination. Comparisons
+/// ignore case, the user part and a final dot. A place that names no machine, or two, stays
+/// unlinked.
 pub fn link_places(pools: &mut PoolsView, machine_ssh: &BTreeMap<String, Vec<String>>, hosts: &[PlaceHost<'_>]) {
     let host_part = |word: &str| crate::add_machine::normalized(word);
     for place in &mut pools.places {
-        let destination = machine_ssh
-            .get(&place.machine)
-            .and_then(|ssh| ssh.last())
-            .map(|w| host_part(w));
-        let mut matches = hosts.iter().filter(|h| match &destination {
-            None => h.host_id == pools.coordinator,
-            Some(destination) => h.destinations.iter().any(|d| host_part(d) == *destination),
+        let ssh = machine_ssh.get(&place.machine).map_or(&[][..], Vec::as_slice);
+        let mut matches = hosts.iter().filter(|h| match ssh {
+            [] => h.host_id == pools.coordinator,
+            [destination] => h.destinations.iter().any(|d| host_part(d) == host_part(destination)),
+            _ => false,
         });
         place.machine_id = match (matches.next(), matches.next()) {
             (Some(host), None) => Some(host.machine_id.to_string()),
