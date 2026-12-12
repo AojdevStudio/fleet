@@ -124,6 +124,10 @@ pub struct GithubClient {
 /// it on every poll would double the requests and crowd runner pages out of the ETag cache.
 const ARCHIVED_FOR: Duration = Duration::from_secs(60 * 60);
 
+/// How long a poll waits for a repository's archived answer. A slower answer counts as not
+/// archived, so it never holds up the runner or job read beside it.
+const ARCHIVED_WAIT: Duration = Duration::from_secs(3);
+
 /// The token is never shown.
 impl std::fmt::Debug for GithubClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -484,8 +488,9 @@ impl GithubClient {
     }
 
     /// Whether GitHub reports `owner/repo` as archived. A listed repository can be archived after
-    /// it was listed. An answer is reused for [`ARCHIVED_FOR`]. A read that fails says nothing and
-    /// is not kept, so the repository is read as before and that read reports its own error.
+    /// it was listed. An answer is reused for [`ARCHIVED_FOR`]. A read that fails or takes longer
+    /// than [`ARCHIVED_WAIT`] says nothing and is not kept, so the repository is read as before and
+    /// that read reports its own error.
     async fn archived(&self, owner: &str, repo: &str) -> bool {
         let key = format!("{owner}/{repo}").to_lowercase();
         if let Some((archived, at)) = self.archived.locked().get(&key)
@@ -493,7 +498,8 @@ impl GithubClient {
         {
             return *archived;
         }
-        let Ok(page) = self.get(&format!("/repos/{owner}/{repo}")).await else {
+        let Ok(Ok(page)) = tokio::time::timeout(ARCHIVED_WAIT, self.get(&format!("/repos/{owner}/{repo}"))).await
+        else {
             return false;
         };
         let archived = page.body["archived"].as_bool() == Some(true);
@@ -1205,6 +1211,36 @@ mod tests {
             .unwrap();
         assert_eq!(scan.repos_scanned, vec!["app", "site"]);
         assert_eq!(scan.jobs.len(), 2, "one in-progress job per repository, read once");
+    }
+
+    #[tokio::test]
+    async fn slow_repository_metadata_never_holds_up_a_runner_read() {
+        let router = Router::new()
+            .route(
+                "/repos/{owner}/{repo}",
+                get(|| async {
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    Json(json!({"archived": false}))
+                }),
+            )
+            .route(
+                "/repos/{owner}/{repo}/actions/runners",
+                get(|Path((_owner, repo)): Path<(String, String)>| async move {
+                    Json(json!({"total_count": 1, "runners": [runner(7, &format!("{repo}-7"), false)]}))
+                }),
+            );
+        let base = serve(router).await;
+        let started = std::time::Instant::now();
+        let runners = GithubClient::new(&base, "t")
+            .listed_repo_runners("solo", &["app".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(runners.len(), 1);
+        assert!(
+            started.elapsed() < REQUEST_TIMEOUT / 2,
+            "the runner read waited {:?} on metadata",
+            started.elapsed()
+        );
     }
 
     #[tokio::test]

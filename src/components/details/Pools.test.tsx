@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { FleetView } from "../../bindings/FleetView";
 import demo from "../../fixtures/demo-fleet.json";
-import { Pools } from "./Pools";
+import { PoolPlace, Pools } from "./Pools";
 
 describe("central pools", () => {
   it("shows each pool's place counts from the demo coordinator", () => {
@@ -31,6 +31,16 @@ describe("central pools", () => {
     expect(html.indexOf("acme-demo/web · runner-up-ci-linux-1-1795573483")).toBeGreaterThan(place);
     expect(html).toContain(">ci-kvm-1<");
     expect(html).not.toContain(">ci-linux-2<");
+  });
+
+  it("names a pool runner's machine only while its place is linked", () => {
+    const view = demo as unknown as FleetView;
+    const place = view.pools!.places[0];
+    const line = (machineId: string | null) =>
+      renderToStaticMarkup(<PoolPlace place={{ ...place, machineId }} view={view} open={() => {}} />);
+    expect(line(view.machines[0].id)).toContain(`Pool place ${place.id} on `);
+    // Unlinked, as after a failed coordinator read: no machine name from an older read.
+    expect(line(null)).toBe(`Pool place ${place.id}`);
   });
 
   it("links a place to the machine it runs on, and leaves an unlinked place as text", () => {

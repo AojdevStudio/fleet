@@ -1,5 +1,6 @@
 import type { FleetView } from "../../bindings/FleetView";
 import type { MachineView } from "../../bindings/MachineView";
+import type { RunnerUpPlaceView } from "../../bindings/RunnerUpPlaceView";
 import type { RunnerUpPoolsView } from "../../bindings/RunnerUpPoolsView";
 import { plural } from "../../lib/format";
 import { findMachine } from "../../lib/nav";
@@ -75,6 +76,14 @@ function PlaceRunners({ pools, view }: { pools: RunnerUpPoolsView; view: FleetVi
       ))}
     </div>
   );
+}
+
+/** A pool runner's place, and the machine it runs on while the place is linked. An unlinked
+ * place, as after a failed coordinator read, names no machine. */
+export function PoolPlace({ place, view, open }: { place: RunnerUpPlaceView; view: FleetView; open: (id: string) => void }) {
+  const machine = findMachine(view, place.machineId);
+  if (!machine) return <>{`Pool place ${place.id}`}</>;
+  return <>{`Pool place ${place.id} on `}<PlaceMachine name={place.machine} machine={machine} open={open} /></>;
 }
 
 /** The runner-up machine a place runs on, as a link to its fleet machine when one is linked. */

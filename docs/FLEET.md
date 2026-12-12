@@ -87,7 +87,8 @@ An optional top-level `repositories = ["owner/repo", ...]` key, written before
 there, the app reads runners and jobs from exactly those repositories. It never lists the
 account's repositories to find them, and there is no cap on how many you list. The dashboard's
 runner and job reads skip a listed repository that GitHub reports as archived: its runners take
-no jobs, so they don't count as fleet runners. The answer is reused for an hour. The fleet checks
+no jobs, so they don't count as fleet runners. The answer is reused for an hour, and one that
+takes longer than 3 seconds counts as not archived, so it never holds up a read. The fleet checks
 (**Check now**) still read it, so drop an archived repository from the list. Runners are
 read one repository at a time, for an organization too, so the organization runner list is
 not called. Without a `runner_group`, the fleet checks read these repositories the same way.
@@ -462,12 +463,13 @@ unlinked. Before the coordinator's first read there are no places, and these run
 unlinked.
 
 Each place links to the fleet machine it runs on, from the coordinator's latest read. runner-up
-runs a machine without an `ssh` value on the coordinator, and reaches one whose `ssh` value is a
-single destination there. A place links when exactly one inventory host is that machine: the
+runs a machine without an `ssh` value, or with a loopback one such as `localhost`, on the
+coordinator, and reaches one whose `ssh` value is a single destination there. A place links when exactly one inventory host is that machine: the
 coordinator host, or a host whose `ssh` target, or the hostname `ssh -G` resolves it to, is that
 destination. An `ssh` value with options (`-J`, `-p`, `-o`) links nothing, because options can
 change where SSH goes. The place's machine name in the pools section and on a pool runner's pane
-then opens that machine. While the coordinator can't be read, no place is linked. A pool
+then opens that machine. While the coordinator can't be read, no place is linked, and a pool
+runner's pane names no machine. A pool
 runner still counts in the runner totals and shows under **Running now** while it works.
 `GET /v1/runners` gives each one a `place`.
 

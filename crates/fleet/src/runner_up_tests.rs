@@ -163,7 +163,8 @@ mod place_links {
     use super::*;
     use proptest::prelude::*;
 
-    const ADDRESSES: [&str; 3] = ["10.0.0.1", "10.0.0.2", "vm-a.example.ts.net"];
+    /// The last is a loopback name: runner-up running a machine on the coordinator itself.
+    const ADDRESSES: [&str; 4] = ["10.0.0.1", "10.0.0.2", "vm-a.example.ts.net", "localhost"];
 
     /// How a host or runner-up writes an address: as is, with a user, or in capitals.
     fn spelled(address: usize, style: u8) -> String {
@@ -179,20 +180,21 @@ mod place_links {
         #![proptest_config(ProptestConfig::with_cases(300))]
 
         /// A place links to the one host that is its runner-up machine: the coordinator when
-        /// runner-up names no destination, otherwise the host with that destination. No match,
+        /// runner-up names no destination or a loopback one, otherwise the host with that
+        /// destination. No match,
         /// or two, leaves it unlinked. SSH options can change where SSH goes, so an `ssh` value
         /// with options links nothing.
         #[test]
         fn a_place_links_to_exactly_the_host_its_destination_names(
-            hosts in proptest::collection::vec(proptest::collection::vec((0..3usize, 0..3u8), 0..3), 1..4),
+            hosts in proptest::collection::vec(proptest::collection::vec((0..4usize, 0..3u8), 0..3), 1..4),
             coordinator in 0..4usize,
-            destination in proptest::option::of((0..3usize, 0..3u8, 0..4u8)),
+            destination in proptest::option::of((0..4usize, 0..3u8, 0..4u8)),
         ) {
             // 0: the destination alone. 1: a jump host before it. 2: a port after it.
             // 3: an option that sends SSH to another address.
             let ssh: Vec<String> = destination.map_or_else(Vec::new, |(address, style, options)| {
                 let target = spelled(address, style);
-                let other = spelled((address + 1) % 3, 0);
+                let other = spelled((address + 1) % 4, 0);
                 match options {
                     0 => vec![target],
                     1 => vec!["-J".into(), other, target],
@@ -222,8 +224,10 @@ mod place_links {
             let machine_ssh = BTreeMap::from([(pools.places[0].machine.clone(), ssh)]);
             link_places(&mut pools, &machine_ssh, &place_hosts);
 
+            // A loopback destination is the coordinator, like no destination: from Fleet's Mac it
+            // would name this Mac instead.
             let named: Vec<usize> = match destination {
-                None => (0..hosts.len()).filter(|&i| i == coordinator).collect(),
+                None | Some((3, _, 0)) => (0..hosts.len()).filter(|&i| i == coordinator).collect(),
                 Some((address, _, 0)) => (0..hosts.len())
                     .filter(|&i| hosts[i].iter().any(|&(a, _)| a == address))
                     .collect(),

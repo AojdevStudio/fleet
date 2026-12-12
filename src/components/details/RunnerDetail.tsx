@@ -16,7 +16,7 @@ import { LogsPanel } from "./LogsPanel";
 import { ChangePanel } from "./ReviewCard";
 import { JobCard, PageHeader } from "./shared";
 import { CopyValue } from "../CopyValue";
-import { PlaceMachine } from "./Pools";
+import { PoolPlace } from "./Pools";
 
 export function RunnerDetail({ runner: r, view }: { runner: RunnerView; view: FleetView }) {
   const now = useNow();
@@ -43,7 +43,7 @@ export function RunnerDetail({ runner: r, view }: { runner: RunnerView; view: Fl
         title={<CopyValue value={r.name} label="Runner name" className="font-mono text-[18px]" />}
         status={<Pill tone={st.tone} hollow={st.hollow}>{st.label}</Pill>}
         subtitle={<>
-          {machine ? <button className="underline-offset-2 hover:text-ink hover:underline" onClick={() => select({ kind: "machine", id: machine.id })}>{machine.displayName}</button> : place ? <>{`Pool place ${place.id} on `}<PlaceMachine name={place.machine} machine={placeMachine} open={(id) => select({ kind: "machine", id })} /></> : r.place ? `Pool place ${r.place}` : "Not linked to a machine"}
+          {machine ? <button className="underline-offset-2 hover:text-ink hover:underline" onClick={() => select({ kind: "machine", id: machine.id })}>{machine.displayName}</button> : place ? <PoolPlace place={place} view={view} open={(id) => select({ kind: "machine", id })} /> : r.place ? `Pool place ${r.place}` : "Not linked to a machine"}
           {r.org && <> · <CopyValue value={r.org} label="Organization" /></>}{gh && ` · ${gh.os}`}
         </>}
         actions={actions.length > 0 && actions.map((a) => <Button key={a.label} small variant={a.danger ? "danger" : "default"} disabled={busy || change.preparing || !!a.disabled} title={a.disabled} onClick={() => change.open(a.request)}>

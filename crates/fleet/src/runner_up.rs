@@ -456,8 +456,8 @@ pub struct PlaceHost<'a> {
 }
 
 /// Links each place to the fleet machine it runs on. runner-up runs a machine without an `ssh`
-/// value on the coordinator, and reaches one whose `ssh` value is a single word at that
-/// destination. Options can change where SSH goes (`-o HostName=…`, `-J`, `-p`), so a value with
+/// value, or with a loopback one, on the coordinator, and reaches one whose `ssh` value is a
+/// single word at that destination. Options can change where SSH goes (`-o HostName=…`, `-J`, `-p`), so a value with
 /// more than one word links nothing. A place links when exactly one fleet machine is that machine:
 /// its host ID is the coordinator, or one of its SSH destinations is that destination. Comparisons
 /// ignore case, the user part and a final dot. A place that names no machine, or two, stays
@@ -466,8 +466,14 @@ pub fn link_places(pools: &mut PoolsView, machine_ssh: &BTreeMap<String, Vec<Str
     let host_part = |word: &str| crate::add_machine::normalized(word);
     for place in &mut pools.places {
         let ssh = machine_ssh.get(&place.machine).map_or(&[][..], Vec::as_slice);
+        // From Fleet's Mac a loopback name would mean that Mac, but runner-up means its own.
+        let loopback = |word: &str| {
+            let host = host_part(word);
+            host == "localhost" || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+        };
         let mut matches = hosts.iter().filter(|h| match ssh {
             [] => h.host_id == pools.coordinator,
+            [destination] if loopback(destination) => h.host_id == pools.coordinator,
             [destination] => h.destinations.iter().any(|d| host_part(d) == host_part(destination)),
             _ => false,
         });
