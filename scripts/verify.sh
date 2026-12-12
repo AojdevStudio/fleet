@@ -10,4 +10,6 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 pnpm typecheck
 pnpm test
+pnpm exec vite build --logLevel warn
+node scripts/bundle-size.mjs --check
 sh scripts/verify-models.sh
