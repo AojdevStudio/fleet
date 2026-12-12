@@ -54,6 +54,8 @@ struct Worker {
     running: Mutex<BTreeMap<AttemptId, watch::Sender<bool>>>,
     /// Every attempt this worker has taken, so a repeated order does not run it twice.
     seen: Mutex<BTreeSet<AttemptId>>,
+    /// Serializes changes to the source caches.
+    cache: tokio::sync::Mutex<()>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -127,6 +129,7 @@ pub async fn run(options: WorkerOptions) -> anyhow::Result<()> {
         observing: tokio::sync::Mutex::default(),
         running: Mutex::default(),
         seen: Mutex::default(),
+        cache: tokio::sync::Mutex::default(),
     });
     tracing::info!(machine = %worker.machine, server = worker.api.base(), "fleet worker started");
     tokio::spawn(observe_loop(Arc::clone(&worker)));

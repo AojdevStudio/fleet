@@ -1,0 +1,355 @@
+//! Source state against real Git repositories in temporary folders.
+//!
+//! - The snapshot leaves the submitter's index, branch and object store unchanged, and the
+//!   worker's checkout has exactly the submitter's bytes.
+//! - Each refusal names its path.
+//! - Two names that differ only by case fail the round-trip check on a case-insensitive volume.
+
+#![expect(clippy::unwrap_used, reason = "a test fails loudly on a broken fixture")]
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use fleet_sched::core::{AttemptId, Bytes, CommitHash, Fence, JobId, RepoUrl, SourceRef, TreeHash};
+use fleet_sched::source::{BundleKind, CheckoutError, SnapshotError, checkout, snapshot};
+
+/// Runs Git with a fixed identity and no hooks or signing from the user's own config.
+fn git(folder: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .current_dir(folder)
+        .args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "protocol.file.allow=always",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+fn write(path: &Path, content: &[u8]) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, content).unwrap();
+}
+
+/// A repository with one pushed commit on `main` and its bare remote.
+fn repository(folder: &Path) -> PathBuf {
+    std::fs::create_dir_all(folder).unwrap();
+    let remote = folder.join("remote.git");
+    git(
+        folder,
+        &["init", "-q", "--bare", "-b", "main", remote.to_str().unwrap()],
+    );
+    let work = folder.join("work");
+    git(folder, &["init", "-q", "-b", "main", work.to_str().unwrap()]);
+    write(&work.join("tracked.txt"), b"committed\n");
+    write(&work.join(".gitignore"), b"ignored.txt\nbuild/\n");
+    git(&work, &["add", "-A"]);
+    git(&work, &["commit", "-q", "-m", "first"]);
+    git(&work, &["remote", "add", "origin", remote.to_str().unwrap()]);
+    git(&work, &["push", "-q", "origin", "main"]);
+    work
+}
+
+/// Every file under a folder with its bytes.
+fn files(folder: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut found = BTreeMap::new();
+    let mut pending = vec![folder.to_owned()];
+    while let Some(next) = pending.pop() {
+        for entry in std::fs::read_dir(&next).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                found.insert(
+                    path.strip_prefix(folder).unwrap().to_owned(),
+                    std::fs::read(&path).unwrap(),
+                );
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn the_snapshot_leaves_the_repository_unchanged_and_round_trips_exact_bytes() {
+    let folder = tempfile::tempdir().unwrap();
+    let work = repository(folder.path());
+    // A line-ending filter that would change bytes if Git applied it.
+    write(&work.join(".gitattributes"), b"*.txt text=auto eol=lf\n");
+    git(&work, &["add", ".gitattributes"]);
+    git(&work, &["commit", "-q", "-m", "attributes"]);
+    // A commit the remote does not have, so the bundle must carry it.
+    write(&work.join("local.txt"), b"not pushed\n");
+    git(&work, &["add", "local.txt"]);
+    git(&work, &["commit", "-q", "-m", "local"]);
+    // A staged change, then an unstaged change on top, an untracked file, a file with Windows
+    // line endings, and ignored files.
+    write(&work.join("tracked.txt"), b"staged\n");
+    git(&work, &["add", "tracked.txt"]);
+    write(&work.join("tracked.txt"), b"on disk\n");
+    write(&work.join("untracked.txt"), b"untracked\n");
+    write(&work.join("windows.txt"), b"line\r\n");
+    write(&work.join("ignored.txt"), b"secret\n");
+    write(&work.join("build/output.bin"), b"build output\n");
+
+    let git_dir = work.join(".git");
+    let before = (
+        files(&git_dir),
+        git(&work, &["symbolic-ref", "HEAD"]),
+        git(&work, &["rev-parse", "HEAD"]),
+        git(&work, &["status", "--porcelain"]),
+    );
+    let snapshot = snapshot(&work, "origin", &[PathBuf::from("build/output.bin")], BundleKind::Thin).unwrap();
+    let after = (
+        files(&git_dir),
+        git(&work, &["symbolic-ref", "HEAD"]),
+        git(&work, &["rev-parse", "HEAD"]),
+        git(&work, &["status", "--porcelain"]),
+    );
+    assert!(before == after, "the snapshot changed the repository");
+
+    let caches = folder.path().join("worker-cache");
+    let checkout_folder = folder.path().join("job");
+    let source = SourceRef {
+        repo: snapshot.remote.clone(),
+        commit: snapshot.commit.clone(),
+        tree: snapshot.tree.clone(),
+        bundle: Bytes(snapshot.bundle_size),
+    };
+    let attempt = AttemptId {
+        job: JobId(1),
+        fence: Fence(1),
+    };
+    checkout(&caches, &source, &snapshot.bundle, &checkout_folder, attempt).unwrap();
+    let mut expected = files(&work);
+    expected.retain(|path, _| {
+        !path.starts_with(".git") || path == Path::new(".gitattributes") || path == Path::new(".gitignore")
+    });
+    expected.remove(Path::new("ignored.txt"));
+    let mut received = files(&checkout_folder);
+    received.remove(Path::new(".git"));
+    assert_eq!(received, expected);
+}
+
+#[test]
+fn a_complete_bundle_carries_what_a_thin_one_leaves_out() {
+    let folder = tempfile::tempdir().unwrap();
+    let work = repository(folder.path());
+    write(&work.join("tracked.txt"), b"changed\n");
+    let source = |snapshot: &fleet_sched::source::Snapshot| SourceRef {
+        repo: RepoUrl(folder.path().join("no-such-remote").display().to_string()),
+        commit: snapshot.commit.clone(),
+        tree: snapshot.tree.clone(),
+        bundle: Bytes(snapshot.bundle_size),
+    };
+    let attempt = AttemptId {
+        job: JobId(2),
+        fence: Fence(1),
+    };
+    // The worker cannot reach a remote, so the thin bundle's base is missing.
+    let thin = snapshot(&work, "origin", &[], BundleKind::Thin).unwrap();
+    let error = checkout(
+        &folder.path().join("cache"),
+        &source(&thin),
+        &thin.bundle,
+        &folder.path().join("a"),
+        attempt,
+    )
+    .unwrap_err();
+    assert!(matches!(error, CheckoutError::Unavailable(_)), "{error}");
+    let complete = snapshot(&work, "origin", &[], BundleKind::Complete).unwrap();
+    checkout(
+        &folder.path().join("cache"),
+        &source(&complete),
+        &complete.bundle,
+        &folder.path().join("b"),
+        attempt,
+    )
+    .unwrap();
+}
+
+#[test]
+fn each_refusal_names_its_path() {
+    let folder = tempfile::tempdir().unwrap();
+    let refusal = |work: &Path| snapshot(work, "origin", &[], BundleKind::Thin).unwrap_err().to_string();
+
+    // A nested repository that is not a submodule.
+    let work = repository(&folder.path().join("nested"));
+    git(&work, &["init", "-q", "inner/repo"]);
+    write(&work.join("inner/repo/file.txt"), b"x\n");
+    let message = refusal(&work);
+    assert!(
+        message.starts_with("inner/repo is a Git repository inside this one."),
+        "{message}"
+    );
+
+    // A changed Git LFS file. Git LFS itself is not needed: the attribute is what counts.
+    let work = repository(&folder.path().join("lfs"));
+    write(
+        &work.join(".gitattributes"),
+        b"*.bin filter=lfs diff=lfs merge=lfs -text\n",
+    );
+    write(
+        &work.join("assets/model.bin"),
+        b"version https://git-lfs.github.com/spec/v1\noid sha256:0000000000000000000000000000000000000000000000000000000000000000\nsize 4\n",
+    );
+    git(&work, &["add", "-A"]);
+    git(&work, &["commit", "-q", "-m", "lfs"]);
+    assert!(
+        snapshot(&work, "origin", &[], BundleKind::Thin).is_ok(),
+        "an unchanged LFS pointer is fine"
+    );
+    write(&work.join("assets/model.bin"), b"real content\n");
+    let message = refusal(&work);
+    assert!(
+        message.starts_with("assets/model.bin is a Git LFS file with changes."),
+        "{message}"
+    );
+
+    // A submodule with uncommitted changes, then with a commit its remote lacks.
+    let base = folder.path().join("submodule");
+    let child_remote = base.join("child.git");
+    std::fs::create_dir_all(&base).unwrap();
+    git(
+        &base,
+        &["init", "-q", "--bare", "-b", "main", child_remote.to_str().unwrap()],
+    );
+    let seed = base.join("seed");
+    git(&base, &["init", "-q", "-b", "main", seed.to_str().unwrap()]);
+    write(&seed.join("lib.txt"), b"v1\n");
+    git(&seed, &["add", "-A"]);
+    git(&seed, &["commit", "-q", "-m", "v1"]);
+    git(&seed, &["push", "-q", child_remote.to_str().unwrap(), "main"]);
+    let work = repository(&base);
+    git(
+        &work,
+        &["submodule", "add", "-q", child_remote.to_str().unwrap(), "vendor/child"],
+    );
+    git(&work, &["commit", "-q", "-m", "submodule"]);
+    assert!(
+        snapshot(&work, "origin", &[], BundleKind::Thin).is_ok(),
+        "a clean, pushed submodule is fine"
+    );
+    write(&work.join("vendor/child/lib.txt"), b"v2\n");
+    let message = refusal(&work);
+    assert!(
+        message.starts_with("The submodule vendor/child has uncommitted changes."),
+        "{message}"
+    );
+    git(&work.join("vendor/child"), &["commit", "-q", "-am", "v2"]);
+    let message = refusal(&work);
+    assert!(
+        message.starts_with("The submodule vendor/child has commits that are not on its remote."),
+        "{message}"
+    );
+
+    // An included path that does not exist, in an otherwise clean repository.
+    let work = repository(&folder.path().join("include"));
+    let error = snapshot(&work, "origin", &[PathBuf::from("missing.bin")], BundleKind::Thin).unwrap_err();
+    assert!(
+        matches!(&error, SnapshotError::MissingInclude(path) if path == Path::new("missing.bin")),
+        "{error}"
+    );
+}
+
+#[test]
+fn names_that_differ_only_by_case_fail_the_round_trip_check() {
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(folder.path().join("Probe"), b"").unwrap();
+    if !folder.path().join("probe").exists() {
+        eprintln!(
+            "skipped: {} is on a case-sensitive volume, where two names that differ only by case are two files",
+            folder.path().display()
+        );
+        return;
+    }
+    // Build the tree with Git's plumbing, as a Linux machine would have committed it.
+    let source = folder.path().join("source.git");
+    git(folder.path(), &["init", "-q", "--bare", source.to_str().unwrap()]);
+    let blob = |content: &str| {
+        let file = folder.path().join("blob");
+        std::fs::write(&file, content).unwrap();
+        git(&source, &["hash-object", "-w", file.to_str().unwrap()])
+    };
+    let (upper, lower) = (blob("uppercase\n"), blob("lowercase\n"));
+    let index = folder.path().join("index");
+    let with_index = |args: &[&str]| {
+        let output = Command::new("git")
+            .current_dir(&source)
+            .env("GIT_INDEX_FILE", &index)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    };
+    with_index(&["update-index", "--add", "--cacheinfo", &format!("100644,{upper},Input")]);
+    with_index(&["update-index", "--add", "--cacheinfo", &format!("100644,{lower},input")]);
+    let tree = with_index(&["write-tree"]);
+    let commit = git(
+        &source,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=t@e.invalid",
+            "commit-tree",
+            &tree,
+            "-m",
+            "case",
+        ],
+    );
+    git(&source, &["update-ref", "refs/fleet/snapshot", &commit]);
+    let bundle = folder.path().join("case.bundle");
+    git(
+        &source,
+        &[
+            "bundle",
+            "create",
+            "-q",
+            bundle.to_str().unwrap(),
+            "refs/fleet/snapshot",
+        ],
+    );
+
+    let error = checkout(
+        &folder.path().join("cache"),
+        &SourceRef {
+            repo: RepoUrl(source.display().to_string()),
+            commit: CommitHash(commit),
+            tree: TreeHash(tree),
+            bundle: Bytes(0),
+        },
+        &bundle,
+        &folder.path().join("job"),
+        AttemptId {
+            job: JobId(3),
+            fence: Fence(1),
+        },
+    )
+    .unwrap_err();
+    let CheckoutError::Mismatch(paths) = error else {
+        panic!("expected a mismatch, got {error}");
+    };
+    assert!(
+        paths
+            .iter()
+            .any(|line| line.starts_with("Input ") || line.starts_with("input ")),
+        "{paths:?}"
+    );
+}

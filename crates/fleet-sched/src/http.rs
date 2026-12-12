@@ -164,6 +164,38 @@ impl Api {
     }
 }
 
+impl Api {
+    /// Streams `GET /v1{path}` into `file`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the request fails or the file cannot be written.
+    pub async fn download(&self, path: &str, file: &Path) -> Result<reqwest::header::HeaderMap, CallError> {
+        use futures::StreamExt;
+        use tokio::io::AsyncWriteExt;
+
+        let response = self
+            .send(self.request(Method::GET, path, Duration::from_secs(3600)))
+            .await?;
+        let headers = response.headers().clone();
+        let local = |error: std::io::Error| CallError::Service {
+            status: 0,
+            message: format!("Fleet could not write {}: {error}.", file.display()),
+        };
+        let mut output = tokio::fs::File::create(file).await.map_err(local)?;
+        let mut stream = response.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|source| CallError::Network {
+                url: self.base.clone(),
+                source,
+            })?;
+            output.write_all(&chunk).await.map_err(local)?;
+        }
+        output.flush().await.map_err(local)?;
+        Ok(headers)
+    }
+}
+
 /// Where the service is and the token for it.
 #[derive(Debug, Clone)]
 pub struct Connection {

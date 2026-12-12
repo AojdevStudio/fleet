@@ -1,15 +1,16 @@
 //! One attempt, from its order to the removal of its folder.
 //!
-//! 1. Prepare the job's folder.
+//! 1. Prepare the job's folder: fetch the bundle, check the snapshot out, and check the files on
+//!    disk against the snapshot's tree.
 //! 2. Run the class probe once, so later readings can tell what the attempt started.
 //! 3. List the attempt in `live`, then ask the service to start it. Run only on `Run`.
 //! 4. Start the command in its own process group with the tag, stream its output, heartbeat.
 //! 5. Report how it ended. Keep it in `live` until no tagged process is left and the probe finds
 //!    nothing the attempt started.
-//! 6. Return the artifacts and remove the folder.
+//! 6. Return the named artifacts with a SHA-256 each, and remove the worktree.
 
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,9 +21,10 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 
 use super::{Scan, TAG, Worker, lock};
-use crate::api::{AssignOrder, AttemptAnswer, FinishedRequest};
+use crate::api::{ArtifactFile, ArtifactManifest, AssignOrder, AttemptAnswer, FinishedRequest};
 use crate::core::{AttemptId, ExitStatus, ProbeCommand, Refusal, RetryClass, Timestamp};
 use crate::http::{Api, is_transient};
+use crate::source::CheckoutError;
 
 /// How long the worker keeps asking to start an attempt while the service is unreachable.
 const START_PATIENCE: Duration = Duration::from_secs(60);
@@ -38,6 +40,17 @@ pub(super) async fn run(worker: Arc<Worker>, order: AssignOrder) {
     run_attempt(&worker, &order, &folder, stop).await;
     lock(&worker.running).remove(&attempt);
     worker.release(attempt);
+    if let Some(source) = order.spec.source.clone() {
+        let _cache = worker.cache.lock().await;
+        let caches = worker.data.join("cache");
+        let worktree = folder.clone();
+        let removed =
+            tokio::task::spawn_blocking(move || crate::source::remove_worktree(&caches, &source, &worktree, attempt))
+                .await;
+        if let Ok(Err(error)) = removed {
+            tracing::warn!(%attempt, error = %format!("{error:#}"), "could not remove the worktree");
+        }
+    }
     if let Err(error) = tokio::fs::remove_dir_all(&folder).await
         && error.kind() != std::io::ErrorKind::NotFound
     {
@@ -105,21 +118,174 @@ async fn run_attempt(worker: &Arc<Worker>, order: &AssignOrder, folder: &Path, m
     drain(worker, order, &baseline).await;
     if accepted {
         tracing::info!(%attempt, ?exit, "attempt finished and its result was accepted");
+        if !order.spec.artifacts.is_empty() {
+            return_artifacts(worker, order, folder).await;
+        }
     }
 }
 
-/// Prepares the job's folder.
-async fn prepare(_worker: &Worker, order: &AssignOrder, folder: &Path, log: &LogSink) -> Result<(), ExitStatus> {
-    if order.spec.source.is_some() {
-        log.write(b"This worker cannot check out source yet.\n".to_vec()).await;
-        return Err(ExitStatus::SourceUnavailable);
-    }
-    if let Err(error) = tokio::fs::create_dir_all(folder).await {
-        log.write(format!("Fleet could not create {}: {error}.\n", folder.display()).into_bytes())
+/// Prepares the job's folder: an empty folder, or a checkout of the job's source that matches
+/// the snapshot. Returns the exit status to report when the command cannot run.
+async fn prepare(worker: &Worker, order: &AssignOrder, folder: &Path, log: &LogSink) -> Result<(), ExitStatus> {
+    let attempt = order.attempt;
+    let Some(source) = order.spec.source.clone() else {
+        if let Err(error) = tokio::fs::create_dir_all(folder).await {
+            log.write(format!("Fleet could not create {}: {error}.\n", folder.display()).into_bytes())
+                .await;
+            return Err(ExitStatus::NotStarted);
+        }
+        return Ok(());
+    };
+    let bundles = worker.data.join("bundles");
+    let bundle = bundles.join(format!("{attempt}.bundle"));
+    let downloaded = match tokio::fs::create_dir_all(&bundles).await {
+        Ok(()) => worker
+            .api
+            .download(&format!("/bundles/{}", source.commit), &bundle)
+            .await
+            .map(drop),
+        Err(error) => Err(crate::http::CallError::Service {
+            status: 0,
+            message: format!("Fleet could not create {}: {error}.", bundles.display()),
+        }),
+    };
+    if let Err(error) = downloaded {
+        let _ = tokio::fs::remove_file(&bundle).await;
+        log.write(format!("The worker could not get the bundle: {error}\n").into_bytes())
             .await;
-        return Err(ExitStatus::NotStarted);
+        return Err(if error.is_not_found() {
+            ExitStatus::SourceUnavailable
+        } else {
+            ExitStatus::NotStarted
+        });
     }
-    Ok(())
+    let result = {
+        let _cache = worker.cache.lock().await;
+        let caches = worker.data.join("cache");
+        let target = folder.to_owned();
+        let bundle = bundle.clone();
+        tokio::task::spawn_blocking(move || crate::source::checkout(&caches, &source, &bundle, &target, attempt)).await
+    };
+    // The bundle is applied or useless now, so the copy goes either way.
+    let _ = tokio::fs::remove_file(&bundle).await;
+    let error = match result {
+        Ok(Ok(())) => return Ok(()),
+        Ok(Err(error)) => error,
+        Err(error) => CheckoutError::Failed(error.to_string()),
+    };
+    log.write(format!("{error}\n").into_bytes()).await;
+    Err(match error {
+        CheckoutError::Unavailable(_) => ExitStatus::SourceUnavailable,
+        CheckoutError::Mismatch(_) => ExitStatus::SourceMismatch,
+        CheckoutError::Failed(_) => ExitStatus::NotStarted,
+    })
+}
+
+/// Hashes and uploads the named artifact paths, then the manifest. It runs only after nothing of
+/// the attempt is left, so no late child can change a file after its hash is taken.
+async fn return_artifacts(worker: &Worker, order: &AssignOrder, folder: &Path) {
+    let attempt = order.attempt;
+    let named = order.spec.artifacts.clone();
+    let root = folder.to_owned();
+    let Ok((files, missing)) = tokio::task::spawn_blocking(move || collect_artifacts(&root, &named)).await else {
+        return;
+    };
+    let mut manifest = ArtifactManifest {
+        files: Vec::new(),
+        missing,
+    };
+    for (index, (artifact, path)) in files.into_iter().enumerate() {
+        let target = format!("/attempts/{attempt}/artifacts/{index}?sha256={}", artifact.sha256);
+        let mut sent = false;
+        for _ in 0..3 {
+            match worker.api.put_file(&target, &path).await {
+                Ok(()) => {
+                    sent = true;
+                    break;
+                }
+                Err(error) => {
+                    tracing::warn!(%attempt, %error, "could not upload an artifact");
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            }
+        }
+        if !sent {
+            manifest
+                .missing
+                .push(format!("The worker could not upload {}.", artifact.path));
+            break;
+        }
+        manifest.files.push(artifact);
+    }
+    if let Err(error) = worker
+        .api
+        .post_quiet(&format!("/attempts/{attempt}/artifacts"), &manifest)
+        .await
+    {
+        tracing::warn!(%attempt, %error, "could not send the artifact list");
+    }
+}
+
+/// Lists the files under each named path with their size and SHA-256.
+fn collect_artifacts(root: &Path, named: &[String]) -> (Vec<(ArtifactFile, PathBuf)>, Vec<String>) {
+    let mut files = Vec::new();
+    let mut missing = Vec::new();
+    let mut pending: Vec<String> = named.to_vec();
+    pending.reverse();
+    while let Some(relative) = pending.pop() {
+        if !crate::api::is_relative_path(&relative) {
+            missing.push(format!("{relative} is not inside the job's folder."));
+            continue;
+        }
+        let path = root.join(&relative);
+        let Ok(metadata) = path.symlink_metadata() else {
+            missing.push(format!("{relative} does not exist."));
+            continue;
+        };
+        if metadata.is_dir() {
+            let Ok(entries) = std::fs::read_dir(&path) else {
+                missing.push(format!("Fleet could not read the folder {relative}."));
+                continue;
+            };
+            let mut names: Vec<String> = entries
+                .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+                .map(|name| format!("{}/{name}", relative.trim_end_matches('/')))
+                .collect();
+            names.sort_unstable_by(|a, b| b.cmp(a));
+            pending.extend(names);
+        } else if metadata.is_file() {
+            match sha256_file(&path) {
+                Ok(sha256) => files.push((
+                    ArtifactFile {
+                        path: relative,
+                        size: metadata.len(),
+                        sha256,
+                    },
+                    path,
+                )),
+                Err(error) => missing.push(format!("Fleet could not read {relative}: {error}.")),
+            }
+        } else {
+            missing.push(format!("{relative} is not a regular file."));
+        }
+    }
+    (files, missing)
+}
+
+fn sha256_file(path: &Path) -> std::io::Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0_u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            return Ok(hex::encode(hasher.finalize()));
+        }
+        hasher.update(&buffer[..read]);
+    }
 }
 
 /// Asks the service to start the attempt. Returns the local lease deadline when the answer is
