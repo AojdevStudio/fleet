@@ -110,7 +110,7 @@ impl MonitorStore {
         let network_at = fresh_network(view, now);
         let mut changed = false;
         let pending_before = self.journal.pending_notifications.len();
-        let eligible: BTreeSet<_> = view
+        let mut eligible: BTreeSet<_> = view
             .machines
             .iter()
             .filter(|m| !matches!(m.connection, MachineConnection::Disabled))
@@ -170,9 +170,19 @@ impl MonitorStore {
             for change in state.observe(machine, network_at, now) {
                 let event = self.event(&key, &machine.display_name, now, change.kind, change.detail);
                 if change.notify && view.monitoring.desktop_notifications {
+                    if let Some(alert) = &change.announces {
+                        state.record_announcement(alert, &event.id);
+                    }
                     self.journal.pending_notifications.push_back(event);
                 }
                 changed = true;
+            }
+            if state.muted(now) {
+                // A paused machine's queue holds only the announcement of an alert still open,
+                // so an alert that cleared during the pause is never announced after it.
+                self.journal
+                    .pending_notifications
+                    .retain(|e| e.machine_key != key || state.announces_open_alert(&e.id));
             }
             self.journal.machines.insert(key, state);
         }
@@ -193,6 +203,8 @@ impl MonitorStore {
         self.journal
             .machines
             .retain(|_, m| m.last_seen.is_none_or(|at| at >= cutoff));
+        // A paused machine's requests wait for the pause to end.
+        eligible.retain(|key| !self.journal.machines.get(key).is_some_and(|m| m.muted(now)));
         let dispatch = self
             .journal
             .pending_notifications
@@ -341,12 +353,21 @@ impl MonitorStore {
         let original = self.journal.clone();
         let key = machine.preferences_key();
         let state = self.journal.machines.entry(key.clone()).or_default();
-        state.target = target(machine);
+        // A changed target is left for record() to see, so it resets the old machine's alerts and
+        // queue instead of handing them to the new target.
+        if state.target.is_empty() {
+            state.target = target(machine);
+        }
         state.name.clone_from(&machine.display_name);
         state.last_seen = Some(now);
         state.maintenance_until = until;
         if until.is_some() {
-            self.journal.pending_notifications.retain(|e| e.machine_key != key);
+            // Keep the announcement of an open alert that wasn't shown yet: it is shown once when
+            // the pause ends. Everything else queued for this machine is dropped.
+            let state = &self.journal.machines[&key];
+            self.journal
+                .pending_notifications
+                .retain(|e| e.machine_key != key || state.announces_open_alert(&e.id));
             if self.journal.pending_notifications.is_empty() {
                 self.journal.notification_retry_at = None;
             }

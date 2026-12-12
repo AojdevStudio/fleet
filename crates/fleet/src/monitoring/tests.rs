@@ -163,6 +163,154 @@ fn maintenance_keeps_history_and_notifies_still_active_alert_once_when_resumed()
     assert!(store.deliver(&v, v.generated_at).is_empty());
 }
 
+/// The native API refused an alert's announcement, so it was still queued when the user paused
+/// the machine. It is shown once after the pause while the alert is open, and never once the
+/// alert cleared during the pause. Found by AlertLifecycle.tla (KeepsFailingIsAnnounced).
+#[test]
+fn a_queued_announcement_waits_out_a_pause_only_while_its_alert_is_open() {
+    fn low_disk(v: &mut FleetView, free: u64) {
+        let disk = &mut v.machines[0].health.as_mut().unwrap().disks[0];
+        disk.total_bytes = 1000;
+        disk.available_bytes = free;
+    }
+    for (disk, clears) in [(false, false), (false, true), (true, false), (true, true)] {
+        let case = format!("disk {disk}, clears during the pause {clears}");
+        let (_dir, mut store) = store();
+        let mut v = view(now());
+        assert!(store.deliver(&v, now()).is_empty());
+        if disk {
+            low_disk(&mut v, 90)
+        } else {
+            offline(&mut v)
+        }
+        let mut refused = Vec::new();
+        for tick in 1..=16 {
+            sample(&mut v, now() + Duration::seconds(tick * 15));
+            refused.extend(store.record(&v, v.generated_at));
+        }
+        let raise = if disk {
+            FleetEventKind::LowDisk
+        } else {
+            FleetEventKind::OfflineAlert
+        };
+        assert!(refused.iter().any(|e| e.kind == raise), "{case}: {refused:?}");
+
+        let paused = now() + Duration::minutes(5);
+        store
+            .maintenance(&v.machines[0], Some(paused + Duration::hours(1)), paused)
+            .unwrap();
+        if clears {
+            if disk {
+                low_disk(&mut v, 500);
+            } else {
+                v.machines[0].tailnet.as_mut().unwrap().online = true;
+            }
+        }
+        for tick in 1..=8 {
+            sample(&mut v, paused + Duration::seconds(tick * 15));
+            assert!(
+                store.deliver(&v, v.generated_at).is_empty(),
+                "{case}: shown while paused"
+            );
+        }
+        let resumed = paused + Duration::minutes(3);
+        store.maintenance(&v.machines[0], None, resumed).unwrap();
+        let mut shown = Vec::new();
+        for tick in 1..=40 {
+            sample(&mut v, resumed + Duration::seconds(tick * 15));
+            shown.extend(store.deliver(&v, v.generated_at));
+        }
+        let kinds: Vec<_> = shown.iter().map(|e| e.kind.clone()).collect();
+        let expected = if clears { vec![] } else { vec![raise] };
+        assert_eq!(kinds, expected, "{case}");
+    }
+}
+
+/// A pause holds only the announcement of an alert still open: a new SSH target starts over with
+/// nothing queued, and a disk that recovers during the pause takes its unsent alert with it while
+/// a disk that went low during the pause is announced once after it.
+#[test]
+fn a_pause_holds_only_the_announcement_of_an_alert_still_open() {
+    fn disks(v: &mut FleetView, free: [(&str, u64); 2]) {
+        v.machines[0].health.as_mut().unwrap().disks = free
+            .into_iter()
+            .map(|(mount, free)| crate::machine::DiskStats {
+                mount_point: mount.into(),
+                total_bytes: 1000,
+                available_bytes: free,
+            })
+            .collect();
+    }
+    let mut results = Vec::new();
+    for target_changed in [true, false] {
+        let (_dir, mut store) = store();
+        let mut v = view(now());
+        assert!(store.deliver(&v, now()).is_empty());
+        if target_changed {
+            offline(&mut v)
+        } else {
+            disks(&mut v, [("/", 90), ("/Volumes/Builds", 500)])
+        }
+        let mut refused = Vec::new();
+        for tick in 1..=16 {
+            sample(&mut v, now() + Duration::seconds(tick * 15));
+            refused.extend(store.record(&v, v.generated_at));
+        }
+        assert!(!refused.is_empty());
+        if target_changed {
+            // The same inventory host now reaches another machine, which is online. Pause comes
+            // before the next round sees the change.
+            v.machines[0].desired.as_mut().unwrap().host.ssh_target = Some("different-host".into());
+            v.machines[0].tailnet.as_mut().unwrap().online = true;
+        }
+        let paused = now() + Duration::minutes(5);
+        store
+            .maintenance(&v.machines[0], Some(paused + Duration::hours(1)), paused)
+            .unwrap();
+        if !target_changed {
+            // During the pause "/Volumes/Builds" goes low and raises its alert, then "/" recovers.
+            disks(&mut v, [("/", 90), ("/Volumes/Builds", 40)]);
+            for tick in 1..=8 {
+                sample(&mut v, paused + Duration::seconds(tick * 15));
+                assert!(store.deliver(&v, v.generated_at).is_empty(), "shown while paused");
+            }
+            disks(&mut v, [("/", 500), ("/Volumes/Builds", 40)]);
+            for tick in 9..=12 {
+                sample(&mut v, paused + Duration::seconds(tick * 15));
+                assert!(store.deliver(&v, v.generated_at).is_empty(), "shown while paused");
+            }
+        }
+        let resumed = paused + Duration::minutes(3);
+        store.maintenance(&v.machines[0], None, resumed).unwrap();
+        let mut shown = Vec::new();
+        for tick in 1..=40 {
+            sample(&mut v, resumed + Duration::seconds(tick * 15));
+            shown.extend(store.deliver(&v, v.generated_at));
+        }
+        results.push((
+            target_changed,
+            shown
+                .iter()
+                .map(|e| (e.kind.clone(), e.detail.clone()))
+                .collect::<Vec<_>>(),
+        ));
+    }
+    assert_eq!(
+        results,
+        [
+            (true, vec![]),
+            (
+                false,
+                vec![(
+                    FleetEventKind::AlertsResumed,
+                    "Disk space is still low after maintenance. /Volumes/Builds: 4.0% free (0.0 GB of 0.0 GB).".into()
+                )]
+            ),
+        ],
+        "(target changed, notifications shown after the pause)"
+    );
+}
+
 #[test]
 fn boots_and_services_use_observed_changes_not_uptime_jitter_or_missing_data() {
     let (_dir, mut store) = store();

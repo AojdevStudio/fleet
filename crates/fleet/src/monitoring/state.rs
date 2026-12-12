@@ -22,6 +22,15 @@ pub(super) struct Change {
     pub kind: Kind,
     pub detail: String,
     pub notify: bool,
+    /// The alert this change announces, for an alert or "still … after maintenance" change.
+    pub announces: Option<AlertRef>,
+}
+
+/// One alert of a machine: its offline alert, or the low-disk state of one mount.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum AlertRef {
+    Offline,
+    Disk(String),
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -34,6 +43,9 @@ pub(super) struct MachineState {
     pub offline_since: Option<DateTime<Utc>>,
     pub offline_alert: Option<DateTime<Utc>>,
     pub offline_announced: bool,
+    /// The queued notification that announces the open offline alert.
+    #[serde(default)]
+    pub offline_announcement: Option<String>,
     pub health_at: Option<DateTime<Utc>>,
     pub boot_id: Option<String>,
     pub ssh_available: Option<bool>,
@@ -54,6 +66,9 @@ pub(super) struct DiskState {
     pub pending_since: Option<DateTime<Utc>>,
     pub active_since: Option<DateTime<Utc>>,
     pub announced: bool,
+    /// The queued notification that announces this mount's open alert.
+    #[serde(default)]
+    pub announcement: Option<String>,
     pub at: Option<DateTime<Utc>>,
     pub free: u64,
     pub total: u64,
@@ -71,10 +86,44 @@ fn change(kind: Kind, detail: impl Into<String>, notify: bool) -> Change {
         kind,
         detail: detail.into(),
         notify,
+        announces: None,
+    }
+}
+
+fn announce(kind: Kind, detail: impl Into<String>, notify: bool, alert: AlertRef) -> Change {
+    Change {
+        announces: Some(alert),
+        ..change(kind, detail, notify)
     }
 }
 
 impl MachineState {
+    pub fn muted(&self, now: DateTime<Utc>) -> bool {
+        self.maintenance_until.is_some_and(|t| t > now)
+    }
+
+    /// Remember the queued notification `id` that announces `alert`.
+    pub fn record_announcement(&mut self, alert: &AlertRef, id: &str) {
+        match alert {
+            AlertRef::Offline => self.offline_announcement = Some(id.into()),
+            AlertRef::Disk(mount) => {
+                if let Some(disk) = self.disks.get_mut(mount) {
+                    disk.announcement = Some(id.into());
+                }
+            }
+        }
+    }
+
+    /// Whether the queued notification `id` announces an alert that is still open. A paused
+    /// machine keeps only those, so each is shown once the pause ends.
+    pub fn announces_open_alert(&self, id: &str) -> bool {
+        (self.offline_alert.is_some() && self.offline_announcement.as_deref() == Some(id))
+            || self
+                .disks
+                .values()
+                .any(|d| d.active_since.is_some() && d.announcement.as_deref() == Some(id))
+    }
+
     pub fn observe(&mut self, m: &MachineView, network_at: Option<DateTime<Utc>>, now: DateTime<Utc>) -> Vec<Change> {
         let mut changes = Vec::new();
         self.name.clone_from(&m.display_name);
@@ -87,7 +136,7 @@ impl MachineState {
                 false,
             ));
         }
-        let muted = self.maintenance_until.is_some_and(|t| t > now);
+        let muted = self.muted(now);
         self.observe_network(m, network_at, muted, &mut changes);
         // This Mac is read locally, so it has no SSH to lose or recover.
         if !m.this_mac {
@@ -136,6 +185,7 @@ impl MachineState {
                 self.offline_since = None;
                 self.offline_alert = None;
                 self.offline_announced = false;
+                self.offline_announcement = None;
             } else {
                 if gap && self.offline_alert.is_none() {
                     self.offline_since = None;
@@ -144,17 +194,19 @@ impl MachineState {
                 if at - since >= OFFLINE_DELAY && self.offline_alert.is_none() {
                     self.offline_alert = Some(since);
                     self.offline_announced = !muted;
-                    changes.push(change(
+                    changes.push(announce(
                         Kind::OfflineAlert,
                         "Offline for at least three minutes across fresh tailnet checks.",
                         !muted,
+                        AlertRef::Offline,
                     ));
                 } else if self.offline_alert.is_some() && !self.offline_announced && !muted {
                     self.offline_announced = true;
-                    changes.push(change(
+                    changes.push(announce(
                         Kind::AlertsResumed,
                         "The machine is still offline after maintenance.",
                         true,
+                        AlertRef::Offline,
                     ));
                 }
             }
@@ -271,7 +323,12 @@ impl MachineState {
                 if health.as_of - since >= DISK_DELAY && state.active_since.is_none() {
                     state.active_since = Some(since);
                     state.announced = !muted;
-                    changes.push(change(Kind::LowDisk, disk_detail(&disk.mount_point, state), !muted));
+                    changes.push(announce(
+                        Kind::LowDisk,
+                        disk_detail(&disk.mount_point, state),
+                        !muted,
+                        AlertRef::Disk(disk.mount_point.clone()),
+                    ));
                 }
             } else {
                 state.pending_since = None;
@@ -284,17 +341,19 @@ impl MachineState {
                         state.announced && !muted,
                     ));
                     state.announced = false;
+                    state.announcement = None;
                 }
             }
             if state.active_since.is_some() && !state.announced && !muted {
                 state.announced = true;
-                changes.push(change(
+                changes.push(announce(
                     Kind::AlertsResumed,
                     format!(
                         "Disk space is still low after maintenance. {}",
                         disk_detail(&disk.mount_point, state)
                     ),
                     true,
+                    AlertRef::Disk(disk.mount_point.clone()),
                 ));
             }
         }
@@ -307,7 +366,7 @@ impl MachineState {
         network_fresh: bool,
         now: DateTime<Utc>,
     ) -> Vec<FleetMachineAlert> {
-        let muted = self.maintenance_until.is_some_and(|t| t > now);
+        let muted = self.muted(now);
         let mut alerts = Vec::new();
         if let Some(since) = self.offline_alert {
             alerts.push(FleetMachineAlert {
