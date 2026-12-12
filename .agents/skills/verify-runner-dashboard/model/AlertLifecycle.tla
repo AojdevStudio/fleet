@@ -28,7 +28,16 @@
 \* "offline", because only offline reads raise it and an online read clears it, so the Online
 \* event's "was offline" test always holds when an alert is open.
 \*
-\* Not modelled: the desktop-notification preference (turning it off discards the outbox on
+\* The model checks the design the code implements. It does not read the Rust: a change to
+\* covered code must be mirrored here by hand (see SKILL.md, Model), and the Rust tests in
+\* crates/fleet/src/monitoring/tests.rs pin the implementation.
+\*
+\* "Accepted" means the native notification API took the request (send_alerts returned Ok). The OS
+\* may still not display it. Every delivery property here is about acceptance.
+\*
+\* Not modelled: journals written before the pause fix (#48), whose open alerts carry no
+\* announcement id. A request such a journal still holds is dropped by a pause, as before #48.
+\* Also not modelled: the desktop-notification preference (turning it off discards the outbox on
 \* purpose), SSH-unavailable events (history only, they never notify), target changes (they
 \* reset every baseline), 30-day retention, the 256-request outbox cap, and grouping a batch
 \* into one native notification (notifications.rs), which changes no count here.
@@ -40,7 +49,7 @@
 \*   "forget-announced" the journal does not keep `announced` (as if it were #[serde(skip)]), so
 \*                      a restart announces again an alert the user was already told about
 \*   "drop-on-pause"    the code before the fix: Pause drops every queued request of the machine,
-\*                      including the one announcement of an open alert that was not shown yet
+\*                      including the one announcement of an open alert that was not accepted yet
 
 EXTENDS Naturals, Sequences, FiniteSets
 
@@ -92,7 +101,7 @@ VARIABLES
     inflight,   \* the batch the last record returned for delivery
     restarts, faults, pauses,   \* bounds on the environment
     \* history, read only by the properties
-    shown,      \* every request the native API accepted
+    accepted,   \* every request the native API accepted
     lostAcks,   \* ids the OS accepted whose acknowledgement was not saved
     badReplay,  \* the OS was asked again for a request whose acceptance was saved
     durable,    \* every raise-type request that reached monitoring.json
@@ -103,7 +112,7 @@ VARIABLES
     savedResolvedAt, \* resolvedAt as of the last save. A restart undoes a clear never saved.
     lastFresh   \* the last round read the condition fresh, with no gap
 
-vars == <<truth, epoch, mem, disk, storageErr, phase, inflight, restarts, faults, pauses, shown,
+vars == <<truth, epoch, mem, disk, storageErr, phase, inflight, restarts, faults, pauses, accepted,
           lostAcks, badReplay, durable, renotified, mutedQueue, staleClear, resolvedAt,
           savedResolvedAt, lastFresh>>
 
@@ -120,7 +129,7 @@ TypeOK ==
     /\ phase \in {"idle", "sending", "accepted"}
     /\ inflight \in Seq(Req)
     /\ restarts \in 0..MaxRestarts /\ faults \in 0..MaxFaults /\ pauses \in 0..MaxPauses
-    /\ shown \subseteq Req
+    /\ accepted \subseteq Req
     /\ lostAcks \subseteq Nat
     /\ durable \subseteq Req
     /\ badReplay \in BOOLEAN /\ renotified \in BOOLEAN /\ mutedQueue \in BOOLEAN
@@ -137,7 +146,7 @@ Init ==
     /\ phase = "idle"
     /\ inflight = << >>
     /\ restarts = 0 /\ faults = 0 /\ pauses = 0
-    /\ shown = {} /\ lostAcks = {} /\ badReplay = FALSE /\ durable = {}
+    /\ accepted = {} /\ lostAcks = {} /\ badReplay = FALSE /\ durable = {}
     /\ renotified = FALSE /\ mutedQueue = FALSE /\ staleClear = FALSE
     /\ resolvedAt = NotYet /\ savedResolvedAt = NotYet
     /\ lastFresh = FALSE
@@ -147,7 +156,8 @@ Tick(c) == IF c = 0 THEN 1 ELSE IF c = Due THEN Due ELSE c + 1
 \* ---------------------------------------------------------------------------------------------
 \* One alert step. `read` is "none" for a round with no fresh read (offline: fresh_network is
 \* None, from stale data, a Tailscale error or this Mac offline; disk: no new non-stale health
-\* read), else the truth. `gap`: the previous fresh read is too old (offline: OBSERVATION_GAP
+\* read), "same" for a round whose data is still current but not newer than the last round's
+\* (the 5 s poller runs between 15 s Tailscale and 60 s machine reads), else the truth. `gap`: the previous fresh read is too old (offline: OBSERVATION_GAP
 \* 60 s; disk: 3 minutes) or missing. Returns the alert fields, the notifications, and whether
 \* this step cleared the alert ("fresh" or "stale").
 
@@ -155,7 +165,10 @@ Alert(j) == [since |-> j.since, active |-> j.active, announced |-> j.announced]
 
 \* observe_network
 NetStep(a, read, gap, muted) ==
-    IF read = "none"
+    IF read = "same"
+    THEN \* fresh_network is Some, but not newer than network_at: observe_network does nothing
+         [a |-> a, notes |-> << >>, cleared |-> "none"]
+    ELSE IF read = "none"
     THEN \* `else if network_at.is_none() { offline_since = None }`
          IF Bug = "stale-resolve" /\ a.active
          THEN [a |-> [since |-> 0, active |-> FALSE, announced |-> FALSE], notes |-> << >>,
@@ -179,7 +192,10 @@ NetStep(a, read, gap, muted) ==
 
 \* observe_disks for one mount
 DiskStep(a, read, gap, muted) ==
-    IF read = "none"
+    IF read = "same"
+    THEN \* no newer health read: observe_disks is skipped
+         [a |-> a, notes |-> << >>, cleared |-> "none"]
+    ELSE IF read = "none"
     THEN IF Bug = "stale-resolve" /\ a.active
          THEN [a |-> [since |-> 0, active |-> FALSE, announced |-> FALSE], notes |-> << >>,
                cleared |-> "stale"]
@@ -216,12 +232,14 @@ Persist(j, resolved) ==
 
 \* ---------------------------------------------------------------------------------------------
 \* One MonitorStore::record. The poller runs it only after the previous delivery finished.
-\*   fresh, gap: what this round read. expire: maintenance_until has passed.
+\*   src: "fresh" (a newer read), "same" (current data, no newer read) or "none" (no current
+\*   data). gap: the newer read comes after a gap. expire: maintenance_until has passed.
 \*   due: notification_retry_at has passed. saveOk: the atomic write works.
 \*   checkpoint: the once-a-minute save is due.
-Round(fresh, gap, expire, due, saveOk, checkpoint) ==
+Round(src, gap, expire, due, saveOk, checkpoint) ==
     LET muted == mem.muted /\ ~expire
-        s == Step(Alert(mem), IF fresh THEN truth ELSE "none", gap, muted)
+        read == IF src = "fresh" THEN truth ELSE src
+        s == Step(Alert(mem), read, gap, muted)
         new == [i \in 1..Len(s.notes) |->
                   [id |-> mem.nextId + i - 1, type |-> s.notes[i], epoch |-> epoch]]
         \* record_announcement: a new raise-type request becomes the open alert's announcement
@@ -242,15 +260,16 @@ Round(fresh, gap, expire, due, saveOk, checkpoint) ==
         resolved == IF s.cleared = "none" THEN resolvedAt ELSE epoch
     IN
     /\ phase = "idle"
-    /\ gap => fresh
+    /\ gap => src = "fresh"
     /\ expire => mem.muted
     /\ due => mem.retry
     /\ ~saveOk => faults < MaxFaults
     /\ renotified' = (renotified \/ (Raises(new) # {} /\ resolvedAt = epoch))
     /\ mutedQueue' = (mutedQueue \/ (muted /\ (new # << >> \/ dispatch)))
-    /\ staleClear' = (staleClear \/ s.cleared = "stale")
+    \* only a fresh "ok" read may clear an alert
+    /\ staleClear' = (staleClear \/ (s.cleared # "none" /\ read # "ok"))
     /\ resolvedAt' = resolved
-    /\ lastFresh' = (fresh /\ ~gap)
+    /\ lastFresh' = IF src = "same" THEN lastFresh ELSE src = "fresh" /\ ~gap
     /\ IF events \/ dispatch \/ storageErr \/ checkpoint
        THEN IF saveOk
             THEN /\ mem' = j
@@ -266,24 +285,26 @@ Round(fresh, gap, expire, due, saveOk, checkpoint) ==
                  /\ UNCHANGED <<disk, durable, savedResolvedAt, phase, inflight>>
        ELSE /\ mem' = j
             /\ UNCHANGED <<disk, durable, savedResolvedAt, storageErr, faults, phase, inflight>>
-    /\ UNCHANGED <<truth, epoch, restarts, pauses, shown, lostAcks, badReplay>>
+    /\ UNCHANGED <<truth, epoch, restarts, pauses, accepted, lostAcks, badReplay>>
 
-Observe == \E fresh, gap, expire, due, saveOk, checkpoint \in BOOLEAN :
-               Round(fresh, gap, expire, due, saveOk, checkpoint)
+Observe == \E src \in {"fresh", "same", "none"}, gap, expire, due, saveOk, checkpoint \in BOOLEAN :
+               Round(src, gap, expire, due, saveOk, checkpoint)
 
 \* A round with a fresh read and no gap, a working disk, an ended pause and a due retry.
-GoodRound == Round(TRUE, FALSE, mem.muted, mem.retry, TRUE, TRUE)
+GoodRound == Round("fresh", FALSE, mem.muted, mem.retry, TRUE, TRUE)
 
 Ghosts == <<truth, epoch, renotified, mutedQueue, staleClear, resolvedAt, lastFresh>>
 
 \* send_alerts: the native API accepts the batch, and the OS shows it.
 SendAccepted ==
     /\ phase = "sending"
-    /\ shown' = shown \cup Range(inflight)
-    /\ badReplay' = (badReplay \/ \E r \in Range(inflight) : r \in shown /\ r.id \notin lostAcks)
+    /\ accepted' = accepted \cup Range(inflight)
+    /\ badReplay' = (badReplay \/ \E r \in Range(inflight) : r \in accepted /\ r.id \notin lostAcks)
+    \* each lost acknowledgement allows one replay
+    /\ lostAcks' = lostAcks \ Ids(inflight)
     /\ phase' = "accepted"
     /\ UNCHANGED <<mem, disk, durable, savedResolvedAt, storageErr, inflight, restarts, faults,
-                   pauses, lostAcks>>
+                   pauses>>
     /\ UNCHANGED Ghosts
 
 \* send_alerts fails and nothing shows. The requests stay queued, and the retry throttle set
@@ -293,7 +314,7 @@ SendRejected ==
     /\ phase' = "idle"
     /\ inflight' = << >>
     /\ UNCHANGED <<mem, disk, durable, savedResolvedAt, storageErr, restarts, faults, pauses,
-                   shown, lostAcks, badReplay>>
+                   accepted, lostAcks, badReplay>>
     /\ UNCHANGED Ghosts
 
 \* acknowledge_notifications: drop the accepted requests and save. A failed save restores the
@@ -314,7 +335,7 @@ Ack ==
              /\ UNCHANGED <<mem, disk, durable, savedResolvedAt>>
     /\ phase' = "idle"
     /\ inflight' = << >>
-    /\ UNCHANGED <<restarts, pauses, shown, badReplay>>
+    /\ UNCHANGED <<restarts, pauses, accepted, badReplay>>
     /\ UNCHANGED Ghosts
 
 \* The app quits or crashes at any point and starts again: MonitorStore::load reads the saved
@@ -328,7 +349,7 @@ Restart ==
     /\ inflight' = << >>
     /\ lostAcks' = IF phase = "accepted" THEN lostAcks \cup Ids(inflight) ELSE lostAcks
     /\ resolvedAt' = savedResolvedAt
-    /\ UNCHANGED <<disk, durable, savedResolvedAt, faults, pauses, shown, badReplay>>
+    /\ UNCHANGED <<disk, durable, savedResolvedAt, faults, pauses, accepted, badReplay>>
     /\ UNCHANGED <<truth, epoch, renotified, mutedQueue, staleClear, lastFresh>>
 
 \* MonitorStore::maintenance from the user's Pause or Resume, while the poller may be anywhere
@@ -349,7 +370,7 @@ SetMaintenance(on) ==
              /\ faults' = faults + 1
              /\ storageErr' = TRUE
              /\ UNCHANGED <<mem, disk, durable, savedResolvedAt>>
-    /\ UNCHANGED <<phase, inflight, restarts, shown, lostAcks, badReplay>>
+    /\ UNCHANGED <<phase, inflight, restarts, accepted, lostAcks, badReplay>>
     /\ UNCHANGED Ghosts
 
 \* The world changes. Entering "fail" starts a new incident.
@@ -358,7 +379,7 @@ Flip ==
         /\ v = "fail" => epoch < MaxEpoch
         /\ truth' = v
         /\ epoch' = IF v = "fail" THEN epoch + 1 ELSE epoch
-        /\ UNCHANGED <<mem, disk, storageErr, phase, inflight, restarts, faults, pauses, shown,
+        /\ UNCHANGED <<mem, disk, storageErr, phase, inflight, restarts, faults, pauses, accepted,
                        lostAcks, badReplay, durable, renotified, mutedQueue, staleClear,
                        resolvedAt, savedResolvedAt, lastFresh>>
 
@@ -377,16 +398,16 @@ FairSpec == Spec /\ SF_vars(GoodRound) /\ SF_vars(SendAccepted) /\ WF_vars(Ack)
 \* ---------------------------------------------------------------------------------------------
 \* Safety
 
-\* One incident, one notification: the OS never shows two different "this is wrong" requests for
-\* one incident. A raise outside maintenance or one "still ... after maintenance", never both.
+\* One incident, one notification: the notification API never accepts two different "this is
+\* wrong" requests for one incident. A raise outside maintenance or one "still ... after maintenance", never both.
 OneNotificationPerIncident ==
-    \A e \in 1..MaxEpoch : Cardinality({r.id : r \in {x \in shown : x.epoch = e /\ x.type \in RaiseTypes}}) <= 1
+    \A e \in 1..MaxEpoch : Cardinality({r.id : r \in {x \in accepted : x.epoch = e /\ x.type \in RaiseTypes}}) <= 1
 
 \* After an alert resolves, nothing raises it again until the condition fails again.
 NoRenotifyWithoutNewFailure == ~renotified
 
 \* Only a fresh "online" or fresh "12% or more free" read clears an alert. A stale or missing
-\* read, a gap, or a reading between 10 and 12% never does.
+\* read, a round with no newer read, or a reading between 10 and 12% never does.
 StaleNeverResolves == ~staleClear
 
 \* Maintenance silences delivery: nothing is queued or dispatched while the machine is paused ...
@@ -400,21 +421,22 @@ MaintenanceKeepsAlert == mem.since = Due => mem.active
 NoDuplicateAfterRestart ==
     \A e \in 1..MaxEpoch : Cardinality({r \in durable : r.epoch = e}) <= 1
 
-\* Delivery is at least once: the OS is asked again for a request only when the app lost its
-\* acknowledgement (a restart, or a failed save, after the OS accepted it).
+\* Delivery is at least once: the API is asked again for a request it accepted only once per
+\* lost acknowledgement (a restart, or a failed save, after it accepted the request).
 ReplayOnlyAfterLostAck == ~badReplay
 
 \* ---------------------------------------------------------------------------------------------
 \* Liveness
 
-\* A condition that keeps failing, read fresh with no gaps, raises its alert and keeps it raised.
+\* A condition that keeps failing, read fresh with no gaps (rounds that find no newer read in
+\* between keep the reads fresh), raises its alert and keeps it raised.
 KeepsFailingRaises == (<>[](truth = "fail" /\ lastFresh)) => <>[](mem.active)
 
-\* ... and the user hears about it, once the machine is not paused: the OS shows a raise-type
-\* request made after the alert last cleared. (One open alert can span several failures when no
+\* ... and the user is told about it, once the machine is not paused: from some point on, the API
+\* has accepted a raise-type request made after the alert last cleared. (One open alert can span several failures when no
 \* fresh read saw the recovery between them, so the epoch alone does not name it.)
 KeepsFailingIsAnnounced ==
     (<>[](truth = "fail" /\ lastFresh /\ ~mem.muted))
-        => <>(\E r \in shown : r.type \in RaiseTypes /\ (resolvedAt = NotYet \/ r.epoch > resolvedAt))
+        => <>[](\E r \in accepted : r.type \in RaiseTypes /\ (resolvedAt = NotYet \/ r.epoch > resolvedAt))
 
 ====

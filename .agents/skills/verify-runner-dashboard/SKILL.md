@@ -289,24 +289,26 @@ desktop and phone notifications, so a duplicate or a missed one costs the user. 
 of the pause fix (#48): `crates/fleet/src/monitoring/state.rs` (`observe_network`,
 `observe_disks`), `crates/fleet/src/monitoring/store.rs` (`record`,
 `acknowledge_notifications`, `maintenance`, `load`), `src-tauri/src/poller.rs` (record, then
-send, then acknowledge, in order) and `src-tauri/src/notifications.rs`. Change any of them and
-rerun the model.
+send, then acknowledge, in order) and `src-tauri/src/notifications.rs`. The model checks the
+design, not the Rust itself: when you change any of these, change the model to match and rerun
+it. The Rust tests in `crates/fleet/src/monitoring/tests.rs` pin the implementation. "Accepted"
+below means the native notification API took the request. The OS may still not display it.
 
 One config per alert kind, because the kinds share only the pause and the queue:
-`AlertLifecycleOffline.cfg` and `AlertLifecycleDisk.cfg` must pass, about 100,000 and 133,000
+`AlertLifecycleOffline.cfg` and `AlertLifecycleDisk.cfg` must pass, about 73,000 and 98,000
 states. They check:
 
 | Property | Meaning |
 | --- | --- |
-| `OneNotificationPerIncident` | The OS never shows two different alert notifications for one failure. |
+| `OneNotificationPerIncident` | The API never accepts two different alert notifications for one failure. |
 | `NoRenotifyWithoutNewFailure` | After an alert resolves, nothing raises it again until the condition fails again. |
-| `StaleNeverResolves` | Only a fresh "online" or "12% or more free" read clears an alert. |
+| `StaleNeverResolves` | Only a fresh "online" or "12% or more free" read clears an alert, never a stale read or a 10 to 12% one. |
 | `MaintenanceSuppressesDelivery` | Nothing is queued or sent while the machine is paused. |
 | `MaintenanceKeepsAlert` | A pause never stops an alert from being raised. |
 | `NoDuplicateAfterRestart` | A restart never queues a second announcement for a failure whose announcement was saved. |
-| `ReplayOnlyAfterLostAck` | The OS is asked again for a notification only when the app lost its acknowledgement. |
-| `KeepsFailingRaises` (liveness) | A condition that keeps failing, read fresh, raises its alert and keeps it raised. |
-| `KeepsFailingIsAnnounced` (liveness) | ... and the user is told, once the machine is not paused. |
+| `ReplayOnlyAfterLostAck` | The API is asked again for an accepted notification only once per lost acknowledgement. |
+| `KeepsFailingRaises` (liveness) | A condition that keeps failing, read fresh, raises its alert and keeps it raised. Rounds that find no newer read in between count as fresh. |
+| `KeepsFailingIsAnnounced` (liveness) | ... and from some point on, the API has accepted a notification for that open alert, once the machine is not paused. |
 
 The planted configs must fail on exactly their property:
 
@@ -320,17 +322,20 @@ The planted configs must fail on exactly their property:
 Two behaviours are deliberate, and each has a property that bounds it:
 
 - **At least once, not exactly once.** The app removes a notification from its queue only after
-  the OS accepted it and the removal was saved. A crash or a failed save in between shows that
+  the API accepted it and the removal was saved. A crash or a failed save in between sends that
   notification again later. The other order would lose notifications instead.
-  `ReplayOnlyAfterLostAck` proves a repeat happens only that way, and
-  `OneNotificationPerIncident` still counts it as one notification, because it has the same id.
-- **A notification already on its way can show just after Pause.** The native call runs outside
-  the store's lock, so a batch the poller took a moment before the click still shows.
-  `MaintenanceSuppressesDelivery` proves nothing is queued or sent from a paused machine. The
-  held request is acknowledged by id, so it never shows twice.
+  `ReplayOnlyAfterLostAck` proves each repeat needs its own lost acknowledgement, and
+  `OneNotificationPerIncident` still counts a repeat as one notification, because it has the
+  same id.
+- **A notification already on its way can be accepted just after Pause.** The native call runs
+  outside the store's lock, so a batch the poller took a moment before the click still goes out.
+  `MaintenanceSuppressesDelivery` proves nothing is queued or dispatched from a paused machine.
+  The batch is acknowledged by id, so it goes out again only if that acknowledgement is lost, as
+  in the case above.
 
 Bounds: failure delay 2 ticks, 2 failures, 1 restart, 1 failed save, 1 pause, per kind. Not
-modelled: the desktop-notification preference (turning it off empties the queue on purpose),
+modelled: journals written before #48, whose open alerts have no announcement id (a request such
+a journal still holds is dropped by a pause, as before #48), the desktop-notification preference (turning it off empties the queue on purpose),
 SSH-unavailable events (history only, they never notify), target changes (they reset every
 baseline), 30-day retention, the 256-request queue cap, and grouping a batch into one native
 notification.
