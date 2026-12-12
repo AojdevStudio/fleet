@@ -9,9 +9,12 @@ A folded section shows a one-line summary beside its heading, and choosing the h
 ## Sub-features
 
 - `overview-open` reaches the overview from each entry point.
-- `overview-header` shows the title and the fleet's machine, runner and organization counts.
+- `overview-header` shows the title, the fleet's machine, runner and organization counts, and
+  the source line (see [source health](./source-health.md)).
 - `overview-jobs` shows the job board columns `Running now`, `Up next` and `Stuck`.
-- `overview-attention` lists findings under `Needs attention`, each with a `Clear` button.
+- `overview-attention` lists findings under `Needs attention`, each with its action text,
+  `Fix in T3 Code` and `Clear`, and the open alerts under `Active alerts` (see
+  [alerts and Needs attention](./alerts-and-attention.md)).
 - `overview-machines` lists every machine in the `Machines` table, and a row opens its machine.
 - `overview-fold` opens a folded reference section from its heading and remembers it.
 - `overview-notes` folds the job board's notes under `About these jobs`, and cleared findings
@@ -49,9 +52,11 @@ Preconditions:
   `migrate-check`, `train-small` and `package (windows)`.
 - **Needs attention.** The pane has `heading "Needs attention"` with count `4` and rows for
   `build-linux-01 couldn't be checked`, `mac-mini-02: runner plan needs attention`,
-  `mac-mini-03 couldn't be checked` and `studio: runner plan needs attention`, each with a
-  `Clear` button. Below it, `Active alerts` `1` shows `mac-mini-02` `Low disk space`, and a
-  folded `Cleared 1` holds `win-builder couldn't be checked` with `Bring back`.
+  `mac-mini-03 couldn't be checked` and `studio: runner plan needs attention`, each with its
+  action text, `Fix in T3 Code` and `Clear`. Below it, `Active alerts` `1` shows `mac-mini-02`
+  `Low disk space` with `Free space on /, or grow the disk.`, and a folded `Cleared 1` holds
+  `win-builder couldn't be checked` with `Bring back`. The recipes for these rows are in
+  [alerts and Needs attention](./alerts-and-attention.md).
 - **About these jobs.** Under the job board, run
   `$V browser click '[aria-label="Jobs"] details > summary'`. The text then has
   `1 queued job matches no self-hosted runner and is not shown.` and the note that starts
@@ -67,7 +72,8 @@ Preconditions:
   one with `$V browser click '[data-section="Central pools"] button[aria-expanded]'`. Use this
   handle, because the sidebar has its own `Central pools` row. The pool table and the
   `ci-kvm-1` and `ci-linux-1` place rows show, and the button has `aria-expanded="true"`. Open a
-  machine, then come back to the overview: `Central pools` is still open.
+  machine, then come back to the overview: `Central pools` is still open. The place headings
+  read `ci-kvm-1 · kvm on ci-linux · central-linux-kvm` (see [pool places](./pool-places.md)).
 - **Proof.** Go back to the overview, then capture it. Run
   `$V browser click '[data-nav="overview"]'` and `$V capture fleet-overview overview`. The tree
   and text show the heading, the counts and the three job board columns.

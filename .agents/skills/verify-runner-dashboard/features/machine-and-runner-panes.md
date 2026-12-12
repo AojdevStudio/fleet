@@ -1,7 +1,7 @@
 # Machine and runner panes
 
-A machine's pane shows its changes, findings, monitoring, event history, diagnostics, runners,
-inventory details and runner checks. A runner's pane shows whether it is installed, connected
+A machine's pane shows its changes, findings, monitoring, event history, recording, diagnostics,
+runners, inventory details and runner checks. A runner's pane shows whether it is installed, connected
 to GitHub and doing work, its current job, how it compares with the inventory, and its labels.
 The breadcrumb links a runner back to its machine and the fleet.
 
@@ -9,13 +9,18 @@ The breadcrumb links a runner back to its machine and the fleet.
 
 - `machine-open` opens a machine's pane with its name as the heading.
 - `machine-sections` shows the sections `Changes`, `Needs attention`, `Monitoring`,
-  `Event history`, `Machine diagnostics`, `Runners`, `Details` and `Runner checks`.
+  `Event history`, `Recording`, `Machine diagnostics`, `Runners`, `Details` and `Runner checks`.
+  `Recording`, the `Tailnet` tile and the alerts have their own files:
+  [machine recording](./machine-recording.md), [tailnet matching](./tailnet-matching.md) and
+  [alerts and Needs attention](./alerts-and-attention.md).
 - `machine-history` lists observed events in `Event history`.
 - `runner-open` opens a runner's pane with the machine in the breadcrumb.
 - `runner-state` shows installed, connected and doing-work facts, and the current job.
 - `runner-inventory` shows the inventory role, host and sync state under `State`, and the
   `Labels` section.
 - `pane-breadcrumb` returns from a runner to its machine.
+- `pool-runner` shows a pool runner's place instead of a machine (see
+  [pool places](./pool-places.md)).
 
 ## How to get to it (user POV)
 
@@ -35,7 +40,7 @@ Preconditions:
 
 - **Open a machine.** Run `$V browser click '[data-nav="machine:ts:nStudio"]'`. The breadcrumb
   reads `Fleet` › `studio`, and `$V browser snapshot -c -s main` has `heading "studio"` and the
-  eight section headings in the order listed above.
+  nine section headings in the order listed above.
 - **Event history.** Run `$V browser get text main`. The `Event history` section lists
   `Runner service changed` with `studio-1: inactive → running.` and `Reboot observed`.
 - **Open a runner.** Machines start folded, so unfold `studio` first. Run
@@ -58,8 +63,8 @@ Preconditions:
 
 ## Gotchas
 
-- `Check now`, `Run checks`, `Rename…` and every change review are disabled or fail in the
-  preview. Prove them with tests, or report them unproven.
+- `Check now`, `Run checks` and every change review are disabled or fail in the preview, and
+  `Edit…` does not show there. Prove them with tests, or report them unproven.
 - The runner pane has an `Open on GitHub` button. It opens github.com. Never choose it.
 - Two sidebar rows read `win-builder`: the machine and its runner. Select by `data-nav`, not by
   text.

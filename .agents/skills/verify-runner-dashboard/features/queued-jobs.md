@@ -43,12 +43,12 @@ Preconditions:
 - **Proof.** Run `$V capture queued-jobs queue`. The text file holds all four reason sentences.
 - **Send to T3.** The same text has `Send to T3` four times, once per stuck job, and the waiting
   jobs have none. Run `$V browser find text "Send to T3" click`. The preview can't start a
-  thread, so the first stuck job shows `"send_to_t3" is only available in the desktop app`
-  with `Try again` and `Copy brief`. Run `$V capture queued-jobs send-to-t3`.
+  thread, so the first stuck job shows `Fleet starts T3 Code threads only from live data in the
+  desktop app. Copy the brief instead.` with `Try again` and `Copy brief`. Run `$V capture queued-jobs send-to-t3`.
 - **Prioritize.** Run `$V browser snapshot -c -s main`. `integration` has `button "Prioritized"`
   and `ui-tests` has `button "Prioritize"`, both disabled in the preview. No other job has one.
   The text has the note that starts `Prioritize adds the fleet-priority label` and the line
-  `1 queued job matches no self-hosted runner`. Both always show on this page. Run
+  `1 queued job matches no self-hosted runner`. Both show with this fixture. Run
   `$V capture queued-jobs prioritize`.
 
 ## Gotchas

@@ -55,7 +55,8 @@ Preconditions:
 - **Unfold a machine.** Run `$V browser click '[aria-label="Expand studio"]'`.
   `$V browser get count '[data-nav^="runner:gh:acme-demo:10"]'` prints `2` (`studio-1`,
   `studio-2`). Run `$V browser click '[aria-label="Collapse studio"]'` and the count is `0` again.
-- **Open a group.** Run `$V browser find text "Central pools" click`.
+- **Open a group.** Run `$V browser click '[aria-label="Other runners"] button[aria-expanded]'`
+  (the first one is `Central pools`; the overview has a section of the same name).
   `$V browser snapshot -c -s '[aria-label="Machines and runners"]'` shows the `ci-kvm-1` and
   `ci-linux-1` rows (`data-nav` `runner:gh:acme-demo:602` and `runner:gh:acme-demo:601`).
 - **Fold with the keys.** Choose `build-linux-01` and press `ArrowRight`. Run
@@ -72,7 +73,8 @@ Preconditions:
 
 ## Gotchas
 
-- Arrow keys and `Home` do nothing while the filter or another text field has focus.
+- Arrow keys and `Home` do nothing while the filter or another text field has focus, or while a
+  job board column has focus.
 - While the filter has text, every machine and group shows expanded, whatever its collapsed
   state. Collapse and group toggles do nothing until the filter is empty.
 - Group headings are uppercase only by CSS. `find text` matches the DOM text (`Machines`),
