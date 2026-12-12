@@ -107,8 +107,11 @@ describe("Cirro version", () => {
     const version = fc.stringMatching(/^[0-9]{1,2}\.[0-9]{1,2}\.[0-9]{1,2}$/);
     fc.assert(
       fc.property(version, hex, fc.boolean(), (v, sha, thisMac) => {
-        const shown = cirroFact({ kind: "installed", version: `${v} (${sha})` }, thisMac).value;
-        expect(shown).toBe(`${v} (${sha.slice(0, 12)})`);
+        // The tile is narrow, so the version is the value and the SHA goes on the line under it.
+        const shown = cirroFact({ kind: "installed", version: `${v} (${sha})` }, thisMac);
+        expect(shown.value).toBe(v);
+        expect(shown.sub).toContain(sha.slice(0, 12));
+        expect(shown.sub).not.toContain(sha.slice(0, 13));
         expect(cirroFact({ kind: "installed", version: v }, thisMac).value).toBe(v);
       }),
       { numRuns: NUM_RUNS },

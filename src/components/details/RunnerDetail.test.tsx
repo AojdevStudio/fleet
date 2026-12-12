@@ -5,12 +5,14 @@ import { previewFleet } from "../../lib/preview";
 import { RunnerDetail } from "./RunnerDetail";
 
 /** A runner-up pool runner on a linked place, as GitHub lists it: no labels and no ephemeral flag. */
-function poolRunner(linked: boolean) {
+function poolRunner(linked: boolean, githubLabels: string[] = [], poolsError: string | null = null) {
   const view = previewFleet();
   const place = view.pools!.places.find((p) => p.machineId !== null)!;
   if (!linked) place.machineId = null;
+  place.pools = [...place.pools, "central-extra"];
+  view.pools!.error = poolsError;
   const runner = { ...view.poolRunners[0]!, place: place.id, machineId: null, local: null, desired: null };
-  runner.github = { ...runner.github!, labels: [], ephemeral: null };
+  runner.github = { ...runner.github!, labels: githubLabels, ephemeral: null };
   const machine = view.machines.find((m) => m.id === place.machineId);
   const html = renderToStaticMarkup(
     <QueryClientProvider client={new QueryClient()}><RunnerDetail runner={runner} view={view} /></QueryClientProvider>,
@@ -31,6 +33,22 @@ describe("pool runner pane", () => {
   it("says plainly why a place has no machine link", () => {
     const { html, place } = poolRunner(false);
     const installed = html.slice(html.indexOf(">Installed<"), html.indexOf(">Connected to GitHub<"));
-    expect(installed).toContain(`Place ${place.id} isn&#x27;t linked to a fleet machine`);
+    expect(installed).toContain(`Place ${place.id}: no fleet machine`);
+  });
+
+  it("never marks a place's other pools missing when GitHub lists the one pool the runner took", () => {
+    const { html, place } = poolRunner(true, ["self-hosted", place0Pool()]);
+    expect(html).not.toContain(">missing<");
+    expect(html).toContain(`>${place.pools[0]}<`);
+  });
+
+  it("shows the place pools' age and that the latest pools read failed", () => {
+    const { html } = poolRunner(true, [], "ssh: connect timed out");
+    expect(html).toMatch(/pools as of (just now|\d+\w ago) · latest read failed/);
   });
 });
+
+/** The first pool of the demo's linked place. */
+function place0Pool() {
+  return previewFleet().pools!.places.find((p) => p.machineId !== null)!.pools[0]!;
+}
