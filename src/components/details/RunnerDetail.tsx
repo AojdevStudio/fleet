@@ -16,12 +16,15 @@ import { LogsPanel } from "./LogsPanel";
 import { ChangePanel } from "./ReviewCard";
 import { JobCard, PageHeader } from "./shared";
 import { CopyValue } from "../CopyValue";
+import { PoolPlace } from "./Pools";
 
 export function RunnerDetail({ runner: r, view }: { runner: RunnerView; view: FleetView }) {
   const now = useNow();
   const select = useUi((s) => s.select);
   const st = runnerStatus(r);
   const machine = findMachine(view, r.machineId);
+  const place = view.pools?.places.find((p) => p.id === r.place);
+  const placeMachine = findMachine(view, place?.machineId ?? null);
   const since = busySince(r);
   const gh = r.github;
   const local = r.local;
@@ -40,7 +43,7 @@ export function RunnerDetail({ runner: r, view }: { runner: RunnerView; view: Fl
         title={<CopyValue value={r.name} label="Runner name" className="font-mono text-[18px]" />}
         status={<Pill tone={st.tone} hollow={st.hollow}>{st.label}</Pill>}
         subtitle={<>
-          {machine ? <button className="underline-offset-2 hover:text-ink hover:underline" onClick={() => select({ kind: "machine", id: machine.id })}>{machine.displayName}</button> : r.place ? `Pool place ${r.place}` : "Not linked to a machine"}
+          {machine ? <button className="underline-offset-2 hover:text-ink hover:underline" onClick={() => select({ kind: "machine", id: machine.id })}>{machine.displayName}</button> : place ? <PoolPlace place={place} view={view} open={(id) => select({ kind: "machine", id })} /> : r.place ? `Pool place ${r.place}` : "Not linked to a machine"}
           {r.org && <> · <CopyValue value={r.org} label="Organization" /></>}{gh && ` · ${gh.os}`}
         </>}
         actions={actions.length > 0 && actions.map((a) => <Button key={a.label} small variant={a.danger ? "danger" : "default"} disabled={busy || change.preparing || !!a.disabled} title={a.disabled} onClick={() => change.open(a.request)}>
@@ -89,7 +92,7 @@ export function RunnerDetail({ runner: r, view }: { runner: RunnerView; view: Fl
             ["Install directory", <span className="font-mono text-[12px]">{local.installDir}</span>, local.installDir],
           ] : []} footer={local ? `As of ${timeAgo(local.asOf, now)}${local.stale ? " (stale)" : ""}`
             : r.desired?.status?.serviceState != null ? `Last check: service ${r.desired.status.serviceState}${r.desired.status.version != null ? `, runner ${r.desired.status.version}` : ""}.`
-            : `No SSH read yet. Check ${machine?.displayName ?? "its machine"} to see local details.`} />
+            : `No SSH read yet. Check ${(machine ?? placeMachine)?.displayName ?? "its machine"} to see local details.`} />
         </div>
       </Section>
 

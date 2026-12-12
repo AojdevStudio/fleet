@@ -129,7 +129,7 @@ pub(super) fn assemble(
     // Machine rows keep the last good peer data, but a failed poll lists no device as current.
     // Without MagicDNS an entry has no target that both transports can reach, so none is offered.
     let devices = if obs.tailscale.current().is_some_and(|t| t.value.magic_dns) {
-        crate::add_machine::tailnet_devices(&peers, inventory, &plan.ssh_hosts, &rows)
+        crate::add_machine::tailnet_devices(&peers, inventory, &plan.ssh_hosts, &rows, now)
     } else {
         Vec::new()
     };

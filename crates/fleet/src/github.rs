@@ -116,7 +116,17 @@ pub struct GithubClient {
     token: String,
     cache: Mutex<EtagCache>,
     rate: Mutex<Option<RateLimit>>,
+    /// `owner/repo` → whether GitHub reported it archived, and when. See [`ARCHIVED_FOR`].
+    archived: Mutex<HashMap<String, (bool, std::time::Instant)>>,
 }
+
+/// How long a repository's archived answer is reused. A repository is archived rarely, and reading
+/// it on every poll would double the requests and crowd runner pages out of the ETag cache.
+const ARCHIVED_FOR: Duration = Duration::from_secs(60 * 60);
+
+/// How long a poll waits for a repository's archived answer. A slower answer counts as not
+/// archived, so it never holds up the runner or job read beside it.
+const ARCHIVED_WAIT: Duration = Duration::from_secs(3);
 
 /// The token is never shown.
 impl std::fmt::Debug for GithubClient {
@@ -138,6 +148,7 @@ impl GithubClient {
             token: token.to_string(),
             cache: Mutex::new(EtagCache::default()),
             rate: Mutex::new(None),
+            archived: Mutex::new(HashMap::new()),
         }
     }
 
@@ -476,6 +487,37 @@ impl GithubClient {
         }
     }
 
+    /// Whether GitHub reports `owner/repo` as archived. A listed repository can be archived after
+    /// it was listed. An answer is reused for [`ARCHIVED_FOR`]. A read that fails or takes longer
+    /// than [`ARCHIVED_WAIT`] says nothing and is not kept, so the repository is read as before and
+    /// that read reports its own error.
+    async fn archived(&self, owner: &str, repo: &str) -> bool {
+        let key = format!("{owner}/{repo}").to_lowercase();
+        if let Some((archived, at)) = self.archived.locked().get(&key)
+            && at.elapsed() < ARCHIVED_FOR
+        {
+            return *archived;
+        }
+        let Ok(Ok(page)) = tokio::time::timeout(ARCHIVED_WAIT, self.get(&format!("/repos/{owner}/{repo}"))).await
+        else {
+            return false;
+        };
+        let archived = page.body["archived"].as_bool() == Some(true);
+        self.archived
+            .locked()
+            .insert(key, (archived, std::time::Instant::now()));
+        archived
+    }
+
+    /// The archived answer the job scan last read for `owner/repo`, whatever its age. A repository
+    /// the scan hasn't read yet counts as not archived.
+    fn known_archived(&self, owner: &str, repo: &str) -> bool {
+        self.archived
+            .locked()
+            .get(&format!("{owner}/{repo}").to_lowercase())
+            .is_some_and(|(archived, _)| *archived)
+    }
+
     async fn repo_runners(&self, owner: &str, repo: &str) -> Result<Vec<GhRunner>, GithubError> {
         let runners = self
             .collection::<RawRunner>(
@@ -514,6 +556,8 @@ impl GithubClient {
 
     /// The runners registered to each of `owner`'s `repos`, read one repository at a
     /// time. This works for an organization too, and never calls an `/orgs` endpoint.
+    /// A repository the job scan found archived is skipped: its runners take no jobs, so they are
+    /// not fleet runners.
     /// A repository that can't be read fails the whole refresh, so a partial list
     /// never looks complete. The error names each repository that failed. A
     /// repository listed twice (names are case-insensitive) is read once.
@@ -521,7 +565,13 @@ impl GithubClient {
         let repos = unique_repos(repos);
         let results: Vec<(String, Result<Vec<GhRunner>, GithubError>)> = stream::iter(repos.iter().cloned())
             .map(|repo| async move {
-                let result = self.repo_runners(owner, &repo).await;
+                // The job scan reads whether a repository is archived. The runner read only uses
+                // that answer, so it never waits on a metadata request.
+                let result = if self.known_archived(owner, &repo) {
+                    Ok(Vec::new())
+                } else {
+                    self.repo_runners(owner, &repo).await
+                };
                 (repo, result)
             })
             .buffer_unordered(CONCURRENCY)
@@ -618,6 +668,8 @@ impl GithubClient {
     ) -> Result<JobScan, GithubError> {
         let started_at = chrono::Utc::now();
         let mut truncated = false;
+        // A listed repository can be archived. Account lists leave archived ones out already.
+        let listed = matches!(scope, RepoScope::Selected { .. });
         let repos = match scope {
             RepoScope::None => return Ok(JobScan::default()),
             RepoScope::Selected { repos } => unique_repos(repos),
@@ -626,7 +678,19 @@ impl GithubClient {
 
         let results: Vec<Result<Collection<GhJob>, GithubError>> = stream::iter(repos.iter().cloned())
             .map(|repo| async move {
-                let active = self.runs(org, &repo, "in_progress").await?;
+                // An archived repository runs no workflows. It still counts as read. The archived
+                // read runs beside the first runs read, so it adds no time to the scan.
+                let (archived, active) = futures::join!(
+                    async { listed && self.archived(org, &repo).await },
+                    self.runs(org, &repo, "in_progress")
+                );
+                if archived {
+                    return Ok(Collection {
+                        items: Vec::new(),
+                        truncated: false,
+                    });
+                }
+                let active = active?;
                 let queued = self.runs(org, &repo, "queued").await?;
                 let mut truncated = active.truncated || queued.truncated;
                 let mut runs = active.items;
@@ -1162,6 +1226,118 @@ mod tests {
             .unwrap();
         assert_eq!(scan.repos_scanned, vec!["app", "site"]);
         assert_eq!(scan.jobs.len(), 2, "one in-progress job per repository, read once");
+    }
+
+    #[tokio::test]
+    async fn slow_repository_metadata_never_holds_up_a_runner_read() {
+        let router = Router::new()
+            .route(
+                "/repos/{owner}/{repo}/actions/runs",
+                get(|| async { Json(json!({"total_count": 0, "workflow_runs": []})) }),
+            )
+            .route(
+                "/repos/{owner}/{repo}",
+                get(|| async {
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    Json(json!({"archived": false}))
+                }),
+            )
+            .route(
+                "/repos/{owner}/{repo}/actions/runners",
+                get(|Path((_owner, repo)): Path<(String, String)>| async move {
+                    Json(json!({"total_count": 1, "runners": [runner(7, &format!("{repo}-7"), false)]}))
+                }),
+            );
+        let base = serve(router).await;
+        let client = GithubClient::new(&base, "t");
+        let started = std::time::Instant::now();
+        let runners = client.listed_repo_runners("solo", &["app".to_string()]).await.unwrap();
+        assert_eq!(runners.len(), 1);
+        client
+            .scan_account_jobs(
+                "solo",
+                AccountKind::User,
+                &RepoScope::Selected {
+                    repos: vec!["app".into()],
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            started.elapsed() < REQUEST_TIMEOUT / 2,
+            "the runner read and job scan waited {:?} on metadata",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_listed_archived_repository_is_skipped() {
+        let metadata_reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = metadata_reads.clone();
+        let router = Router::new()
+            .route(
+                "/repos/{owner}/{repo}",
+                get(move |Path((_owner, repo)): Path<(String, String)>| {
+                    counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    async move { Json(json!({"name": repo, "archived": repo == "old"})) }
+                }),
+            )
+            .route(
+                "/repos/{owner}/{repo}/actions/runners",
+                get(|Path((_owner, repo)): Path<(String, String)>| async move {
+                    Json(json!({"total_count": 1, "runners": [runner(7, &format!("{repo}-7"), false)]}))
+                }),
+            )
+            .route(
+                "/repos/{owner}/{repo}/actions/runs",
+                get(|Query(q): Query<HashMap<String, String>>| async move {
+                    let runs = if q["status"] == "in_progress" {
+                        json!([{"id": 1}])
+                    } else {
+                        json!([])
+                    };
+                    Json(json!({"total_count": 0, "workflow_runs": runs}))
+                }),
+            )
+            .route(
+                "/repos/{owner}/{repo}/actions/runs/{run}/jobs",
+                get(|| async {
+                    Json(
+                        json!({"total_count": 1, "jobs": [{"id": 1, "run_id": 1, "name": "build",
+                        "status": "in_progress", "labels": ["self-hosted"], "runner_id": 7}]}),
+                    )
+                }),
+            );
+        let base = serve(router).await;
+        let client = GithubClient::new(&base, "t");
+        let repos = vec!["app".to_string(), "old".to_string()];
+        let reads = || metadata_reads.load(std::sync::atomic::Ordering::SeqCst);
+        // The runner read never asks for metadata itself.
+        client.listed_repo_runners("solo", &repos).await.unwrap();
+        assert_eq!(reads(), 0, "the runner read made a metadata request");
+        let scan = client
+            .scan_account_jobs("solo", AccountKind::User, &RepoScope::Selected { repos: repos.clone() })
+            .await
+            .unwrap();
+        assert_eq!(scan.jobs.len(), 1, "an archived repository is not scanned for jobs");
+        assert_eq!(
+            scan.repos_scanned,
+            vec!["app", "old"],
+            "a checked archived repository counts as read"
+        );
+        // Once the scan has read it, the runner read leaves the archived repository out.
+        let runners = client.listed_repo_runners("solo", &repos).await.unwrap();
+        assert_eq!(
+            runners.iter().map(|r| r.repository.as_deref()).collect::<Vec<_>>(),
+            vec![Some("solo/app")],
+            "an archived repository's runners are not live fleet runners"
+        );
+        // The answer is reused, so the next scan reads no metadata again.
+        client
+            .scan_account_jobs("solo", AccountKind::User, &RepoScope::Selected { repos })
+            .await
+            .unwrap();
+        assert_eq!(reads(), 2, "one metadata read per repository");
     }
 
     #[tokio::test]

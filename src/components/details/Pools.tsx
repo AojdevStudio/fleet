@@ -1,6 +1,10 @@
 import type { FleetView } from "../../bindings/FleetView";
+import type { MachineView } from "../../bindings/MachineView";
+import type { RunnerUpPlaceView } from "../../bindings/RunnerUpPlaceView";
 import type { RunnerUpPoolsView } from "../../bindings/RunnerUpPoolsView";
 import { plural } from "../../lib/format";
+import { findMachine } from "../../lib/nav";
+import { useUi } from "../../store";
 import { Card, Section, TimeAgo } from "../ui";
 import { Icon } from "../icons";
 import { List, RunnerLine } from "./shared";
@@ -52,6 +56,7 @@ export function Pools({ pools, view, fold }: { pools: RunnerUpPoolsView; view: F
 
 /** Pool runners under the place their name names. Places render in place id order. */
 function PlaceRunners({ pools, view }: { pools: RunnerUpPoolsView; view: FleetView }) {
+  const select = useUi((s) => s.select);
   const places = pools.places
     .map((place) => ({ place, runners: view.poolRunners.filter((r) => r.place === place.id) }))
     .filter((p) => p.runners.length > 0);
@@ -62,11 +67,27 @@ function PlaceRunners({ pools, view }: { pools: RunnerUpPoolsView; view: FleetVi
         <div key={place.id}>
           <h3 className="mb-1.5 px-0.5 text-[12px] text-ink-2">
             <span className="font-mono font-medium text-ink">{place.id}</span>
-            {` · ${place.provider} on ${place.machine} · ${place.pools.join(", ")}`}
+            {` · ${place.provider} on `}
+            <PlaceMachine name={place.machine} machine={findMachine(view, place.machineId)} open={(id) => select({ kind: "machine", id })} />
+            {` · ${place.pools.join(", ")}`}
           </h3>
           <List>{runners.map((r) => <RunnerLine key={r.key} r={r} view={view} />)}</List>
         </div>
       ))}
     </div>
   );
+}
+
+/** A pool runner's place, and the machine it runs on while the place is linked. An unlinked
+ * place, as after a failed coordinator read, names no machine. */
+export function PoolPlace({ place, view, open }: { place: RunnerUpPlaceView; view: FleetView; open: (id: string) => void }) {
+  const machine = findMachine(view, place.machineId);
+  if (!machine) return <>{`Pool place ${place.id}`}</>;
+  return <>{`Pool place ${place.id} on `}<PlaceMachine name={place.machine} machine={machine} open={open} /></>;
+}
+
+/** The runner-up machine a place runs on, as a link to its fleet machine when one is linked. */
+export function PlaceMachine({ name, machine, open }: { name: string; machine: MachineView | undefined; open: (id: string) => void }) {
+  if (!machine) return <>{name}</>;
+  return <button className="underline-offset-2 hover:text-ink hover:underline" title={`Open ${machine.displayName}`} onClick={() => open(machine.id)}>{name}</button>;
 }

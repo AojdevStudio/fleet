@@ -85,7 +85,13 @@ not in the app. `slopalyticsUrl` in the app's `config.json` overrides it.
 An optional top-level `repositories = ["owner/repo", ...]` key, written before
 `[organization]`, lists the repositories to watch. When an added GitHub account owns entries
 there, the app reads runners and jobs from exactly those repositories. It never lists the
-account's repositories to find them, and there is no cap on how many you list. Runners are
+account's repositories to find them, and there is no cap on how many you list. The dashboard's
+runner and job reads skip a listed repository that GitHub reports as archived: its runners take
+no jobs, so they don't count as fleet runners. The job scan reads whether a repository is
+archived, beside the reads it already makes, and reuses the answer for an hour. One that takes
+longer than 3 seconds counts as not archived. The runner read uses the scan's answer and never
+waits on it, so an archived repository's runners leave the view after the first job scan. The fleet checks
+(**Check now**) still read it, so drop an archived repository from the list. Runners are
 read one repository at a time, for an organization too, so the organization runner list is
 not called. Without a `runner_group`, the fleet checks read these repositories the same way.
 
@@ -161,7 +167,9 @@ uses the device's MagicDNS name, and Tailscale SSH when the device offers it. A 
 MagicDNS name gets no entry. With MagicDNS off,
 the pane offers no entry and says to turn MagicDNS on or add the machine by hand, because no
 target works for both OpenSSH and `tailscale ssh` without it. If the latest Tailscale read failed,
-the pane lists no devices and says why.
+the pane lists no devices and says why. A device that is offline and that Tailscale last saw more
+than 30 days ago is not offered: that is longer than the app keeps event history. A spare that
+stays off longer can still be added by hand.
 
 Add machine leaves out this Mac, the device each machine row shows, and a device whose MagicDNS
 name or tailnet IP is already a host's SSH target. For a host whose machine row shows no device,
@@ -454,7 +462,16 @@ machine**. The place id is the text between `runner-up-` and the last dash, and 
 place the pools section shows, so `ci-linux-1` never claims `runner-up-ci-linux-10-…`. With a
 `pools` list, places that serve only other pools are not shown, and their runners stay
 unlinked. Before the coordinator's first read there are no places, and these runners stay
-unlinked. A pool
+unlinked.
+
+Each place links to the fleet machine it runs on, from the coordinator's latest read. runner-up
+runs a machine without an `ssh` value, or with a loopback one such as `localhost`, on the
+coordinator, and reaches one whose `ssh` value is a single destination there. A place links when exactly one inventory host is that machine: the
+coordinator host, or a host whose `ssh` target, or the hostname `ssh -G` resolves it to, is that
+destination. An `ssh` value with options (`-J`, `-p`, `-o`) links nothing, because options can
+change where SSH goes. The place's machine name in the pools section and on a pool runner's pane
+then opens that machine. While the coordinator can't be read, no place is linked, and a pool
+runner's pane names no machine. A pool
 runner still counts in the runner totals and shows under **Running now** while it works.
 `GET /v1/runners` gives each one a `place`.
 

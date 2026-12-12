@@ -137,6 +137,7 @@ fn place(id: &str) -> PlaceView {
         pools: vec!["central-linux".into()],
         state: PlaceState::Busy,
         detail: None,
+        machine_id: None,
     }
 }
 
@@ -156,4 +157,87 @@ fn a_pool_runner_links_to_the_place_its_name_names() {
         None,
         "no coordinator read"
     );
+}
+
+mod place_links {
+    use super::*;
+    use proptest::prelude::*;
+
+    /// The last is a loopback name: runner-up running a machine on the coordinator itself.
+    const ADDRESSES: [&str; 4] = ["10.0.0.1", "10.0.0.2", "vm-a.example.ts.net", "localhost"];
+
+    /// How a host or runner-up writes an address: as is, with a user, or in capitals.
+    fn spelled(address: usize, style: u8) -> String {
+        let address = ADDRESSES[address];
+        match style {
+            0 => address.to_string(),
+            1 => format!("agent@{address}"),
+            _ => address.to_uppercase(),
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(300))]
+
+        /// A place links to the one host that is its runner-up machine: the coordinator when
+        /// runner-up names no destination or a loopback one, otherwise the host with that
+        /// destination. No match,
+        /// or two, leaves it unlinked. SSH options can change where SSH goes, so an `ssh` value
+        /// with options links nothing.
+        #[test]
+        fn a_place_links_to_exactly_the_host_its_destination_names(
+            hosts in proptest::collection::vec(proptest::collection::vec((0..4usize, 0..3u8), 0..3), 1..4),
+            coordinator in 0..4usize,
+            destination in proptest::option::of((0..4usize, 0..3u8, 0..4u8)),
+        ) {
+            // 0: the destination alone. 1: a jump host before it. 2: a port after it.
+            // 3: an option that sends SSH to another address.
+            let ssh: Vec<String> = destination.map_or_else(Vec::new, |(address, style, options)| {
+                let target = spelled(address, style);
+                let other = spelled((address + 1) % 4, 0);
+                match options {
+                    0 => vec![target],
+                    1 => vec!["-J".into(), other, target],
+                    2 => vec![target, "-p".into(), "2222".into()],
+                    _ => vec!["-o".into(), format!("HostName={other}"), target],
+                }
+            });
+            let ids: Vec<String> = (0..hosts.len()).map(|i| format!("h{i}")).collect();
+            let machine_ids: Vec<String> = (0..hosts.len()).map(|i| format!("inv:h{i}")).collect();
+            let place_hosts: Vec<PlaceHost<'_>> = hosts
+                .iter()
+                .enumerate()
+                .map(|(i, dests)| PlaceHost {
+                    host_id: &ids[i],
+                    destinations: dests.iter().map(|&(a, s)| spelled(a, s)).collect(),
+                    machine_id: &machine_ids[i],
+                })
+                .collect();
+            let mut pools = PoolsView {
+                coordinator: format!("h{coordinator}"),
+                checked_at: None,
+                error: None,
+                pools: Vec::new(),
+                places: vec![place("p1")],
+                tart_vms: None,
+            };
+            let machine_ssh = BTreeMap::from([(pools.places[0].machine.clone(), ssh)]);
+            link_places(&mut pools, &machine_ssh, &place_hosts);
+
+            // A loopback destination is the coordinator, like no destination: from Fleet's Mac it
+            // would name this Mac instead.
+            let named: Vec<usize> = match destination {
+                None | Some((3, _, 0)) => (0..hosts.len()).filter(|&i| i == coordinator).collect(),
+                Some((address, _, 0)) => (0..hosts.len())
+                    .filter(|&i| hosts[i].iter().any(|&(a, _)| a == address))
+                    .collect(),
+                Some(_) => Vec::new(),
+            };
+            let expected = match named[..] {
+                [i] => Some(format!("inv:h{i}")),
+                _ => None,
+            };
+            prop_assert_eq!(pools.places[0].machine_id.clone(), expected);
+        }
+    }
 }

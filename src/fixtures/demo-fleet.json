@@ -2620,7 +2620,8 @@
           "central-linux-kvm"
         ],
         "state": "free",
-        "detail": "free"
+        "detail": "free",
+        "machineId": null
       },
       {
         "id": "ci-linux-1",
@@ -2630,7 +2631,8 @@
           "central-linux"
         ],
         "state": "busy",
-        "detail": "busy (job): example/app \"test / linux\" running"
+        "detail": "busy (job): example/app \"test / linux\" running",
+        "machineId": null
       },
       {
         "id": "ci-linux-2",
@@ -2640,7 +2642,8 @@
           "central-linux"
         ],
         "state": "free",
-        "detail": "free"
+        "detail": "free",
+        "machineId": null
       },
       {
         "id": "mac-1",
@@ -2650,7 +2653,8 @@
           "central-macos"
         ],
         "state": "busy",
-        "detail": "busy (job): example/ios \"build\" running"
+        "detail": "busy (job): example/ios \"build\" running",
+        "machineId": "ts:nNew"
       },
       {
         "id": "mac-2",
@@ -2660,7 +2664,8 @@
           "central-macos"
         ],
         "state": "resting",
-        "detail": "resting (agent unreachable since 2026-11-01T10:00:00Z)"
+        "detail": "resting (agent unreachable since 2026-11-01T10:00:00Z)",
+        "machineId": "ts:nNew"
       }
     ],
     "tartVms": [
