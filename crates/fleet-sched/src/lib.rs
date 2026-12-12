@@ -5,3 +5,4 @@
 //! `docs/SCHEDULER.md`.
 
 pub mod core;
+pub mod sim;
