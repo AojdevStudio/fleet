@@ -226,33 +226,40 @@ fn a_queued_announcement_waits_out_a_pause_only_while_its_alert_is_open() {
     }
 }
 
-/// A pause keeps the right announcement when the machine changed under it: a new SSH target
-/// starts over with nothing queued, and an alert saved before announcements were tracked still
-/// keeps its queued notification.
+/// A pause holds only the announcement of an alert still open: a new SSH target starts over with
+/// nothing queued, and a disk that recovers during the pause takes its unsent alert with it while
+/// a disk that went low during the pause is announced once after it.
 #[test]
-fn a_pause_after_a_target_change_or_an_upgrade_holds_only_the_open_alert() {
+fn a_pause_holds_only_the_announcement_of_an_alert_still_open() {
+    fn disks(v: &mut FleetView, free: [(&str, u64); 2]) {
+        v.machines[0].health.as_mut().unwrap().disks = free
+            .into_iter()
+            .map(|(mount, free)| crate::machine::DiskStats {
+                mount_point: mount.into(),
+                total_bytes: 1000,
+                available_bytes: free,
+            })
+            .collect();
+    }
     let mut results = Vec::new();
-    for upgraded in [false, true] {
-        let (dir, mut store) = store();
+    for target_changed in [true, false] {
+        let (_dir, mut store) = store();
         let mut v = view(now());
         assert!(store.deliver(&v, now()).is_empty());
-        offline(&mut v);
+        if target_changed {
+            offline(&mut v)
+        } else {
+            disks(&mut v, [("/", 90), ("/Volumes/Builds", 500)])
+        }
         let mut refused = Vec::new();
         for tick in 1..=16 {
             sample(&mut v, now() + Duration::seconds(tick * 15));
             refused.extend(store.record(&v, v.generated_at));
         }
-        assert!(refused.iter().any(|e| e.kind == FleetEventKind::OfflineAlert));
-        if upgraded {
-            let path = dir.path().join("monitoring.json");
-            let mut journal: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-            for machine in journal["machines"].as_object_mut().unwrap().values_mut() {
-                machine.as_object_mut().unwrap().remove("offline_announcement");
-            }
-            std::fs::write(&path, serde_json::to_vec(&journal).unwrap()).unwrap();
-            store = MonitorStore::load(path);
-        } else {
-            // The same inventory host now reaches another machine, which is online.
+        assert!(!refused.is_empty());
+        if target_changed {
+            // The same inventory host now reaches another machine, which is online. Pause comes
+            // before the next round sees the change.
             v.machines[0].desired.as_mut().unwrap().host.ssh_target = Some("different-host".into());
             v.machines[0].tailnet.as_mut().unwrap().online = true;
         }
@@ -260,19 +267,47 @@ fn a_pause_after_a_target_change_or_an_upgrade_holds_only_the_open_alert() {
         store
             .maintenance(&v.machines[0], Some(paused + Duration::hours(1)), paused)
             .unwrap();
-        store.maintenance(&v.machines[0], None, paused).unwrap();
+        if !target_changed {
+            // During the pause "/Volumes/Builds" goes low and raises its alert, then "/" recovers.
+            disks(&mut v, [("/", 90), ("/Volumes/Builds", 40)]);
+            for tick in 1..=8 {
+                sample(&mut v, paused + Duration::seconds(tick * 15));
+                assert!(store.deliver(&v, v.generated_at).is_empty(), "shown while paused");
+            }
+            disks(&mut v, [("/", 500), ("/Volumes/Builds", 40)]);
+            for tick in 9..=12 {
+                sample(&mut v, paused + Duration::seconds(tick * 15));
+                assert!(store.deliver(&v, v.generated_at).is_empty(), "shown while paused");
+            }
+        }
+        let resumed = paused + Duration::minutes(3);
+        store.maintenance(&v.machines[0], None, resumed).unwrap();
         let mut shown = Vec::new();
         for tick in 1..=40 {
-            sample(&mut v, paused + Duration::seconds(tick * 15));
+            sample(&mut v, resumed + Duration::seconds(tick * 15));
             shown.extend(store.deliver(&v, v.generated_at));
         }
-        let kinds: Vec<_> = shown.iter().map(|e| e.kind.clone()).collect();
-        results.push((upgraded, kinds));
+        results.push((
+            target_changed,
+            shown
+                .iter()
+                .map(|e| (e.kind.clone(), e.detail.clone()))
+                .collect::<Vec<_>>(),
+        ));
     }
     assert_eq!(
         results,
-        [(false, vec![]), (true, vec![FleetEventKind::OfflineAlert])],
-        "(upgraded, notifications shown after the pause)"
+        [
+            (true, vec![]),
+            (
+                false,
+                vec![(
+                    FleetEventKind::AlertsResumed,
+                    "Disk space is still low after maintenance. /Volumes/Builds: 4.0% free (0.0 GB of 0.0 GB).".into()
+                )]
+            ),
+        ],
+        "(target changed, notifications shown after the pause)"
     );
 }
 
