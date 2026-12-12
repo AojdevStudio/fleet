@@ -93,21 +93,24 @@ impl Engine {
         };
         let this_mac = self.resolve_ssh_hosts(&inventory).await.this_mac;
         let view = self.view();
-        let targets = view
+        let mut targets = view
             .machines
             .into_iter()
             .filter(|m| machine.is_none_or(|id| m.id == id || m.preferences_key() == id))
-            // Only a current tailnet read can say a peer is offline. A failed one leaves it read.
             .filter_map(|m| {
                 let stale = matches!(m.tailnet_status, MachineTailnetStatus::Peer { stale: true, .. });
-                m.desired.map(|d| (d.host, m.tailnet.filter(|_| !stale)))
+                let offline = m.tailnet.as_ref().is_some_and(|p| !p.online);
+                m.desired.map(|d| (d.host, offline, stale))
             })
-            .filter(|(host, tailnet)| this_mac.contains(&host.id) || tailnet.as_ref().is_none_or(|p| p.online))
-            .filter(|(host, _)| host.enabled)
-            .filter(|(host, _)| inventory.hosts.contains(host))
-            .map(|(host, _)| (inventory_machine_key(&host.id), host))
+            // Only a current tailnet read can say a peer is offline. A failed one leaves it read.
+            .filter(|(host, offline, stale)| this_mac.contains(&host.id) || !offline || *stale)
+            .filter(|(host, ..)| host.enabled)
+            .filter(|(host, ..)| inventory.hosts.contains(host))
+            .map(|(host, offline, _)| (offline, inventory_machine_key(&host.id), host))
             .collect::<Vec<_>>();
-        let mut reads = stream::iter(targets.into_iter().map(|(id, target)| {
+        // Machines last seen offline go last, so their likely timeouts never hold every SSH slot.
+        targets.sort_by_key(|(offline, ..)| *offline);
+        let mut reads = stream::iter(targets.into_iter().map(|(_, id, target)| {
             let source: Arc<dyn MachineSource> = if this_mac.contains(&target.id) {
                 self.this_mac.clone()
             } else {

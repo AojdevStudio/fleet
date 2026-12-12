@@ -124,7 +124,8 @@ export function sourceHealth(view: FleetView): SourceHealth[] {
     { name: "Tailscale", checkedAt: view.tailnet.asOf, error: view.tailnet.error },
     ...view.orgs.flatMap((o) => [
       { name: `GitHub ${o.login} runners`, checkedAt: o.runnersAsOf, error: o.runnersError },
-      { name: `GitHub ${o.login} jobs`, checkedAt: o.jobsAsOf, error: o.jobsError },
+      // "Runner status only" scans no jobs.
+      ...(o.repoScope.kind === "none" ? [] : [{ name: `GitHub ${o.login} jobs`, checkedAt: o.jobsAsOf, error: o.jobsError }]),
     ]),
     ...(view.pools ? [{ name: "Pools", checkedAt: view.pools.checkedAt, error: view.pools.error }] : []),
   ];
