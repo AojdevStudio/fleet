@@ -12,7 +12,7 @@ Checks the TLA+ model of Runner Dashboard's `change.lock` and per-folder `.Runne
 
 ## Coverage record
 
-**Synced commit:** `2d0bfa7eb43bc1da626f6ed4ab4604e4095d7f94`
+**Synced commit:** `ca700636ef7215ba206ab2573164a4363cdcf886`
 
 Check whether your change touches any of these files or symbols:
 
@@ -32,7 +32,7 @@ Check whether your change touches any of these files or symbols:
 Check whether covered code drifted since the synced commit (including uncommitted edits):
 
 ```sh
-git diff --stat 2d0bfa7eb43bc1da626f6ed4ab4604e4095d7f94 -- \
+git diff --stat ca700636ef7215ba206ab2573164a4363cdcf886 -- \
   crates/fleet/src/engine_desired.rs \
   crates/fleet/src/desired/mod.rs \
   crates/fleet/src/desired/process.rs \
@@ -107,4 +107,5 @@ When you intentionally change locking, process spawning, quit handling, or insta
 
 - **Bounds checked:** One macOS user account (`change.lock` under `~/Library/Application Support/dev.runnerdashboard.app/change.lock`), `Apps = {"app1", "app2"}` (2 app copies / restarts), `SshSlots = {"s1", "s2"}`, `UpdSlots = {"u1", "u2"}`, `TermSlots = {"t1", "t2"}`, `InstallDirs = {"d1", "d2"}`.
 - **Assumptions:** macOS/Unix `flock(2)` semantics (locks attach to open file descriptions, survive `fork`/`exec` on inherited fds without `O_CLOEXEC`, release when the last fd closes); `change.lock` and `.install-lock` files are never unlinked; `open "$DEST_DIR/$APP"` launches via LaunchServices without inheriting installer fds; `git fetch` in `$cache_dir/source` does not touch `$DEST_DIR` or a Terminal checkout.
+- **Short-lived children holding the locks:** `github_url` in `scripts/install-app.sh` (#47) runs `ssh -G` (or `GIT_SSH_COMMAND` / `core.sshCommand` with `-G`) in a command substitution while the installer holds fd 8 and fd 9, not through `run_unlocked`. The child inherits both locks but only prints its resolved config and exits before the install continues, so the model's atomic installer step still holds. A `GIT_SSH_COMMAND` that leaves a background process behind would keep the locks past the installer's exit, which the model does not cover.
 - **Not covered:** Temporal liveness / deadline enforcement of detached supervisors (covered instead by runtime tests `locked_supervisor_enforces_deadline_and_frees_lock_after_parent_exits` and `locked_subprocess_descendant_cannot_retain_lock_after_direct_child_exits` in `crates/fleet/src/desired/process.rs`); sub-step fd inheritance and signal-cancellation cleanup within a single installer or worker process (the TLA+ model abstracts installer and worker exit as atomic, while runtime tests `install_script_serializes_with_change_lock_across_terminal_and_in_app_runs`, `install_script_sigterm_terminates_body_before_releasing_locks`, and `install_script_handles_ditto_helper_osascript_cancel_and_swap_sigterm` in `src-tauri/src/app_update.rs`, plus `worker_mutation_lock_is_not_retained_by_detached_service_helper`, `worker_mutation_lock_survives_sighup_and_stops_service_child_on_sigterm`, and `locked_runner_timeout_disconnects_transport_while_worker_mutation_lock_blocks_retry` in `crates/fleet/src/desired/tests/remote.rs`, verify those process-level properties directly); a second macOS user account running `scripts/install-app.sh` into shared `/Applications` while another account holds its own `change.lock` (only `.Runner Dashboard.app.install-lock` is shared across accounts); Windows `File::try_lock` / `windows-logon` locking; remote worker-side locking across two different operator machines; network/filesystem corruption (NFS/SMB `flock` quirks); or the internals of `Ops::apply_host` / `recheck` review validation.

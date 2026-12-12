@@ -274,7 +274,7 @@ FleetChangeRecordDone(a) ==
                    termState, termDir, changeLockHolders, installLockHolders, workerLockHolders>>
 
 \* ---------------------------------------------------------------------------
-\* In-App Update (commands.rs:251, app_update.rs:135, app_update.sh, install-app.sh)
+\* In-App Update (commands::install_app_update, app_update::install, app_update.sh, install-app.sh)
 \* ---------------------------------------------------------------------------
 
 \* install_app_update: hold_changes_for_update() acquires canonical change.lock.
