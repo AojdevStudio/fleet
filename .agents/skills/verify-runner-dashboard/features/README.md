@@ -44,8 +44,9 @@ the recipe. The harness is `verify.sh` in this skill's `scripts/` folder, called
   `sidebar-filter-typed`.
 - Report an unreachable path with the attempted command and the unmet precondition.
 - Do not report a skipped entry point as verified through a different path.
-- Live actions (Check now, Run checks, changes, Settings edits, the local API) are out of reach
-  here. Report them as unproven, never as passed.
+- Live actions (Check now, Run checks, changes, Settings edits, Clear, Send to T3, Fix in T3 Code,
+  Prioritize, Maintenance for 1 hour, the local API) are out of reach here. Report them as unproven,
+  never as passed.
 - Native looks (window glass, title bar, menus) are not in the preview. See them in the
   desktop app with `scripts/desktop.sh` (`SKILL.md`, Desktop proof) before you call a visual
   change done.
@@ -75,3 +76,15 @@ state, commands, and observable proof.
 - [Queued jobs](./queued-jobs.md) covers the queued-jobs page and the four stuck reasons.
 - [Add machine](./add-machine.md) covers the tailnet devices list and the inventory entry for
   each.
+- [Alerts and Needs attention](./alerts-and-attention.md) covers findings, open alerts, their
+  action texts and cleared rows.
+- [Fix in T3 Code](./fix-in-t3.md) covers the brief a finding sends to T3 Code, and how to read
+  it without starting a thread.
+- [Event history](./event-history.md) covers the fleet-wide and per-machine history and paging.
+- [Source health](./source-health.md) covers the overview's line of data sources and their ages.
+- [Pool places](./pool-places.md) covers the pool table, place headings, their machines and pool
+  runner panes.
+- [Machine recording](./machine-recording.md) covers the `Recording` section: Cirro and PR
+  evidence.
+- [Tailnet matching](./tailnet-matching.md) covers how inventory hosts match tailnet nodes, LAN
+  SSH included.

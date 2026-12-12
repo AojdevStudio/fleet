@@ -30,8 +30,9 @@ Preconditions:
 - **Open the page.** Run `$V browser click '[data-nav="add-machine"]'`. The breadcrumb reads
   `Fleet` › `Add machine`, the snapshot has `heading "Add machine"`, and the sidebar row reads
   `Add machine 2`.
-- **Keyboard entry.** Choose the row above `Add machine`, then press `ArrowDown`. Run
-  `$V browser click '[data-nav="runner:gh:acme-demo:401"]'` and `$V browser press ArrowDown`.
+- **Keyboard entry.** Choose the row above `Add machine`, then press `ArrowDown`. Machines start
+  folded, so that row is the `win-builder` machine. Run
+  `$V browser click '[data-nav="machine:ts:nWin"]'` and `$V browser press ArrowDown`.
   `$V browser get attr '[aria-current="page"][data-nav]' data-nav` prints `add-machine`, and the
   breadcrumb reads `Fleet` › `Add machine`.
 - **First device open.** The snapshot has `button "home-nas" [expanded=true, ref=…]` and
@@ -56,3 +57,6 @@ Preconditions:
   `Inventory entry copied` status is the proof that the copy ran. It does not prove the
   clipboard's contents.
 - The status clears after 2 seconds. Read it right after the click.
+- A tailnet device that an inventory host already matches (by its `tailnet` key, its SSH
+  destination, or the node it reported) is not offered (see [tailnet matching](./tailnet-matching.md)).
+  Neither is a device offline and unseen for more than 30 days (#41). The fixture has neither.
