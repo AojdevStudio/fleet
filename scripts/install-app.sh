@@ -357,7 +357,8 @@ github_url() {
   case "$gh_host" in ''|-*) return 0 ;; esac
   if [ -n "$gh_ssh" ]; then
     case "$gh_user" in -*|*[!A-Za-z0-9._-]*) return 0 ;; esac
-    gh_ssh_cmd=${GIT_SSH_COMMAND:-$(git config --get core.sshCommand 2>/dev/null)}
+    # git config exits 1 when the setting is unset, which must not stop the install under set -e.
+    gh_ssh_cmd=${GIT_SSH_COMMAND:-$(git config --get core.sshCommand 2>/dev/null || true)}
     gh_conf=$(sh -c "${gh_ssh_cmd:-ssh} -G \"\$@\"" sh ${gh_user:+-l "$gh_user"} ${gh_port:+-p "$gh_port"} "$gh_host" 2>/dev/null) || return 0
     gh_host=$(printf '%s\n' "$gh_conf" | awk '$1 == "hostname" { print $2; exit }')
     case "$gh_host" in github.com|ssh.github.com) ;; *) return 0 ;; esac
