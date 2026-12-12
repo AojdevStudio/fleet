@@ -163,6 +163,69 @@ fn maintenance_keeps_history_and_notifies_still_active_alert_once_when_resumed()
     assert!(store.deliver(&v, v.generated_at).is_empty());
 }
 
+/// The native API refused an alert's announcement, so it was still queued when the user paused
+/// the machine. It is shown once after the pause while the alert is open, and never once the
+/// alert cleared during the pause. Found by AlertLifecycle.tla (KeepsFailingIsAnnounced).
+#[test]
+fn a_queued_announcement_waits_out_a_pause_only_while_its_alert_is_open() {
+    fn low_disk(v: &mut FleetView, free: u64) {
+        let disk = &mut v.machines[0].health.as_mut().unwrap().disks[0];
+        disk.total_bytes = 1000;
+        disk.available_bytes = free;
+    }
+    for (disk, clears) in [(false, false), (false, true), (true, false), (true, true)] {
+        let case = format!("disk {disk}, clears during the pause {clears}");
+        let (_dir, mut store) = store();
+        let mut v = view(now());
+        assert!(store.deliver(&v, now()).is_empty());
+        if disk {
+            low_disk(&mut v, 90)
+        } else {
+            offline(&mut v)
+        }
+        let mut refused = Vec::new();
+        for tick in 1..=16 {
+            sample(&mut v, now() + Duration::seconds(tick * 15));
+            refused.extend(store.record(&v, v.generated_at));
+        }
+        let raise = if disk {
+            FleetEventKind::LowDisk
+        } else {
+            FleetEventKind::OfflineAlert
+        };
+        assert!(refused.iter().any(|e| e.kind == raise), "{case}: {refused:?}");
+
+        let paused = now() + Duration::minutes(5);
+        store
+            .maintenance(&v.machines[0], Some(paused + Duration::hours(1)), paused)
+            .unwrap();
+        if clears {
+            if disk {
+                low_disk(&mut v, 500);
+            } else {
+                v.machines[0].tailnet.as_mut().unwrap().online = true;
+            }
+        }
+        for tick in 1..=8 {
+            sample(&mut v, paused + Duration::seconds(tick * 15));
+            assert!(
+                store.deliver(&v, v.generated_at).is_empty(),
+                "{case}: shown while paused"
+            );
+        }
+        let resumed = paused + Duration::minutes(3);
+        store.maintenance(&v.machines[0], None, resumed).unwrap();
+        let mut shown = Vec::new();
+        for tick in 1..=40 {
+            sample(&mut v, resumed + Duration::seconds(tick * 15));
+            shown.extend(store.deliver(&v, v.generated_at));
+        }
+        let kinds: Vec<_> = shown.iter().map(|e| e.kind.clone()).collect();
+        let expected = if clears { vec![] } else { vec![raise] };
+        assert_eq!(kinds, expected, "{case}");
+    }
+}
+
 #[test]
 fn boots_and_services_use_observed_changes_not_uptime_jitter_or_missing_data() {
     let (_dir, mut store) = store();
