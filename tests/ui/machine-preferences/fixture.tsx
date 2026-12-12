@@ -1,6 +1,7 @@
 // Renders the real MachinePreferencesForm for the first demo machine, with synthetic preferences.
 // When the form closes after a save, a fresh form mounts so the run can go on. Mounts alternate between two
-// starting states: a personal name and a note, and the machine's default name with no note.
+// starting states: a personal name and a note, the machine's default name with no note, and an inventory-only
+// machine whose ID does not come from Tailscale.
 import "./native.ts";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { useLayoutEffect, useReducer, useRef } from "react";
@@ -8,10 +9,11 @@ import { createRoot } from "react-dom/client";
 import { defaultMachineName, MachinePreferencesForm } from "../../../src/components/MachinePreferencesForm";
 import { previewFleet } from "../../../src/lib/preview";
 
-const demo = previewFleet().machines[0];
+const [demo, inventoryOnly] = previewFleet().machines;
 const machines = [
   { ...demo, displayName: "Bench machine", description: "Synthetic test note." },
   { ...demo, displayName: defaultMachineName(demo), description: null },
+  { ...inventoryOnly, displayName: defaultMachineName(inventoryOnly), description: null },
 ];
 const queryClient = new QueryClient();
 

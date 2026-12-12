@@ -51,6 +51,8 @@ const save = registerCustomAction("save", async (doc, win) => {
   if (!(writes instanceof view.HTMLElement) || !(machine instanceof view.HTMLElement) || !input || !textarea) return;
   const problem = (text: string) => void (writes.dataset.problem ??= text);
   const shown = { displayName: input.value, description: textarea.value };
+  // A successful Save mounts the next form, which changes these, so read them now.
+  const machineId = machine.dataset.id;
   const edited = shown.displayName !== machine.dataset.mountedName || shown.description !== machine.dataset.mountedDescription;
   if (!button) return problem("Save was missing.");
   // A form may disable Save until something changes. That is fine. A disabled Save after an edit is not.
@@ -71,7 +73,7 @@ const save = registerCustomAction("save", async (doc, win) => {
   const matches =
     requests.length === 1 &&
     request.cmd === "set_machine_preferences" &&
-    request.payload.id === machine.dataset.id &&
+    request.payload.id === machineId &&
     request.payload.displayName === shown.displayName &&
     request.payload.description === shown.description;
   if (!matches) return problem(`The screen showed ${JSON.stringify(shown)}, and Save sent ${JSON.stringify(requests)}.`);
@@ -84,9 +86,18 @@ const save = registerCustomAction("save", async (doc, win) => {
 // line breaks and tabs, non-ASCII letters, and characters HTML or JSON escape. "" clears the field.
 const texts = ["a", " ", "  ", "\n", "\t", "é漢", `<&>"'\\`, ""];
 
+/** Types the name field's placeholder, which is the machine's default name. */
+const typePlaceholder = registerCustomAction("typePlaceholder", async (doc, win) => {
+  const input = doc.querySelector("input");
+  if (!input || input.disabled || input.value === input.placeholder) return;
+  Object.getOwnPropertyDescriptor(Object.getPrototypeOf(input), "value")?.set?.call(input, input.placeholder);
+  input.dispatchEvent(new (win as View).Event("input", { bubbles: true }));
+});
+
 export const steps = actions(() => [
   ...texts.map((text) => edit("input", text)),
   ...texts.map((text) => edit("textarea", text)),
+  typePlaceholder(),
   save(),
   save(),
 ]);
