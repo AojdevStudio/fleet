@@ -3,7 +3,7 @@
 use super::{Fixture, ago, demo, gh, job, now};
 use crate::model::*;
 
-fn coordinator_read(f: &mut Fixture, read: bool) {
+pub(super) fn coordinator_read(f: &mut Fixture, read: bool) {
     f.obs.pools = Some(PoolsObservation {
         runner_up: crate::desired::model::RunnerUp {
             host: "coordinator".into(),

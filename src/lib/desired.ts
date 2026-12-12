@@ -165,15 +165,20 @@ export function requestTitle(r: ChangeRequest): string {
   }
 }
 
+/** A restart names an inventory runner. A runner linked only by label never is one, even by the same name. */
+function restartTargets(name: string, runner: RunnerView): boolean {
+  return runner.name === name && !!runner.desired && runner.desired.role.kind !== "undeclared";
+}
+
 /** The change is about this machine: its inventory host, or for a restart one of its runners. */
 export function requestTargetsMachine(r: ChangeRequest, m: MachineView): boolean {
-  if (r.kind === "restart") return m.runners.some((x) => x.name === r.runner);
+  if (r.kind === "restart") return m.runners.some((x) => restartTargets(r.runner, x));
   return !!m.desired && r.host === m.desired.host.id;
 }
 
 /** The change is about this runner, including a host-wide apply and retiring it as a legacy runner. */
 export function requestTargetsRunner(r: ChangeRequest, runner: RunnerView): boolean {
-  if (r.kind === "restart") return r.runner === runner.name;
+  if (r.kind === "restart") return restartTargets(r.runner, runner);
   const d = runner.desired;
   if (!d || r.host !== d.hostId) return false;
   switch (r.kind) {
