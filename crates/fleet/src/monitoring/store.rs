@@ -182,7 +182,7 @@ impl MonitorStore {
                 // so an alert that cleared during the pause is never announced after it.
                 self.journal
                     .pending_notifications
-                    .retain(|e| e.machine_key != key || state.announces_open_alert(&e.id));
+                    .retain(|e| e.machine_key != key || state.announces_open_alert(e));
             }
             self.journal.machines.insert(key, state);
         }
@@ -353,7 +353,11 @@ impl MonitorStore {
         let original = self.journal.clone();
         let key = machine.preferences_key();
         let state = self.journal.machines.entry(key.clone()).or_default();
-        state.target = target(machine);
+        // A changed target is left for record() to see, so it resets the old machine's alerts and
+        // queue instead of handing them to the new target.
+        if state.target.is_empty() {
+            state.target = target(machine);
+        }
         state.name.clone_from(&machine.display_name);
         state.last_seen = Some(now);
         state.maintenance_until = until;
@@ -363,7 +367,7 @@ impl MonitorStore {
             let state = &self.journal.machines[&key];
             self.journal
                 .pending_notifications
-                .retain(|e| e.machine_key != key || state.announces_open_alert(&e.id));
+                .retain(|e| e.machine_key != key || state.announces_open_alert(e));
             if self.journal.pending_notifications.is_empty() {
                 self.journal.notification_retry_at = None;
             }
