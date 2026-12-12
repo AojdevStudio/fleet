@@ -205,4 +205,5 @@ here exactly.
 - [docs/FLEET.md](docs/FLEET.md): operating the fleet and the inventory format.
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): data flow, status rules and boundaries.
 - [docs/HTTP_API.md](docs/HTTP_API.md): the local API.
+- [docs/PERFORMANCE.md](docs/PERFORMANCE.md): the performance harness and the measured base.
 - [AGENTS.md](AGENTS.md): rules for coding agents.

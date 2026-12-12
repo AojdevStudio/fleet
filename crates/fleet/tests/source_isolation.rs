@@ -110,8 +110,10 @@ async fn a_slow_source_times_out_and_a_failing_one_never_holds_up_the_others() {
         orgs: vec![OrgConfig {
             login: "acme".into(),
             api_base: base,
+            // A repository's run reads go out together, 4 repositories at a time: 32 of them
+            // take 8 slow answers, 152 seconds, well past the 90-second job scan deadline.
             repo_scope: RepoScope::Selected {
-                repos: (0..16).map(|n| format!("app-{n:02}")).collect(),
+                repos: (0..32).map(|n| format!("app-{n:02}")).collect(),
             },
             added_at: Utc::now(),
             auth: OrgAuth::Token,

@@ -1,0 +1,52 @@
+// Sizes the web bundle in dist/assets and, with --check, fails when it grows past the budget.
+//
+// The bundle loads from disk inside the app, so its size isn't what limits launch: the 2026-12-11
+// measurement on the M5 (scripts/perf/measure.ts) put first data at 0.24 s on demo data. The
+// budget sits just above the size measured then, so growth is a decision, not an accident. A Vite
+// build of the same source and lockfile gives the same bytes, so the check can't flake. Raise a
+// budget in the change that needs it, and say why in that PR.
+//
+// Usage: node scripts/bundle-size.mjs [--check] [dist dir]   (default dist; build it first)
+import { readdirSync, readFileSync, realpathSync } from "node:fs";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { gzipSync } from "node:zlib";
+
+/** Raw bytes, measured on origin/main 2026-12-11 at 460,171 (JS) and 33,207 (CSS), with about 2 % headroom. */
+export const BUDGET = { js: 470_000, css: 34_000 };
+
+/** Raw and gzip bytes of the JS and CSS files in `<dist>/assets`. */
+export function measureBundle(dist) {
+  const assets = join(dist, "assets");
+  const files = readdirSync(assets);
+  const size = (ext) =>
+    files
+      .filter((f) => f.endsWith(ext))
+      .reduce(
+        (acc, f) => {
+          const bytes = readFileSync(join(assets, f));
+          return { raw: acc.raw + bytes.length, gzip: acc.gzip + gzipSync(bytes, { level: 9 }).length };
+        },
+        { raw: 0, gzip: 0 },
+      );
+  return { js: size(".js"), css: size(".css") };
+}
+
+// Run as a script, not imported (the perf harness imports measureBundle).
+if (import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
+  const args = process.argv.slice(2);
+  const check = args.includes("--check");
+  const dist = args.find((a) => a !== "--check") ?? "dist";
+  const bundle = measureBundle(dist);
+  let over = false;
+  for (const kind of ["js", "css"]) {
+    const { raw, gzip } = bundle[kind];
+    const fits = raw <= BUDGET[kind];
+    over ||= !fits;
+    console.log(`${kind}: ${raw} bytes (gzip ${gzip}), budget ${BUDGET[kind]}${fits ? "" : "  OVER BUDGET"}`);
+  }
+  if (check && over) {
+    console.error("bundle-size: the web bundle grew past its budget. Find what grew, or raise BUDGET in scripts/bundle-size.mjs and say why.");
+    process.exit(1);
+  }
+}

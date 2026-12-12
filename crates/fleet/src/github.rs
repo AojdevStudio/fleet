@@ -19,6 +19,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use futures::future::Either;
 use futures::stream::{self, StreamExt};
 use reqwest::StatusCode;
 use reqwest::header::{ACCEPT, ETAG, HeaderMap, IF_NONE_MATCH, LINK, USER_AGENT};
@@ -679,19 +680,25 @@ impl GithubClient {
         let results: Vec<Result<Collection<GhJob>, GithubError>> = stream::iter(repos.iter().cloned())
             .map(|repo| async move {
                 // An archived repository runs no workflows. It still counts as read. The archived
-                // read runs beside the first runs read, so it adds no time to the scan.
-                let (archived, active) = futures::join!(
-                    async { listed && self.archived(org, &repo).await },
-                    self.runs(org, &repo, "in_progress")
-                );
-                if archived {
+                // read and both run reads go out together, so a repository costs one round trip
+                // before its jobs are read, not two. A failed run read drops the other one, and
+                // an archived answer drops both.
+                let archived = std::pin::pin!(async { listed && self.archived(org, &repo).await });
+                let runs = std::pin::pin!(async {
+                    futures::try_join!(self.runs(org, &repo, "in_progress"), self.runs(org, &repo, "queued"))
+                });
+                let runs = match futures::future::select(archived, runs).await {
+                    Either::Left((true, _)) => None,
+                    Either::Left((false, runs)) => Some(runs.await),
+                    Either::Right((runs, archived)) => (!archived.await).then_some(runs),
+                };
+                let Some(runs) = runs else {
                     return Ok(Collection {
                         items: Vec::new(),
                         truncated: false,
                     });
-                }
-                let active = active?;
-                let queued = self.runs(org, &repo, "queued").await?;
+                };
+                let (active, queued) = runs?;
                 let mut truncated = active.truncated || queued.truncated;
                 let mut runs = active.items;
                 runs.extend(queued.items);
@@ -1104,6 +1111,93 @@ mod tests {
         assert_eq!(scan.jobs[0].repo, "acme/web");
         assert_eq!(scan.jobs[1].runner_id, None);
         assert!(!scan.truncated);
+    }
+
+    /// A scan's time is its round trips: the queued read goes out while the running read is
+    /// still open, not after it. The running read answers only once the queued one arrived.
+    #[tokio::test]
+    async fn a_repository_reads_queued_and_running_runs_together() {
+        let queued_arrived = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+        let router = Router::new()
+            .route("/orgs/{org}/repos", get(|| async { Json(json!([{"name": "web"}])) }))
+            .route(
+                "/repos/{org}/{repo}/actions/runs",
+                get({
+                    let queued_arrived = queued_arrived.clone();
+                    move |Query(q): Query<HashMap<String, String>>| async move {
+                        if q["status"] == "queued" {
+                            queued_arrived.add_permits(1);
+                        } else {
+                            let wait = queued_arrived.acquire();
+                            if tokio::time::timeout(std::time::Duration::from_secs(2), wait)
+                                .await
+                                .is_err()
+                            {
+                                let message = "the queued read waited for the running read";
+                                return (AxStatus::UNPROCESSABLE_ENTITY, Json(json!({ "message": message })));
+                            }
+                        }
+                        (AxStatus::OK, Json(json!({"total_count": 0, "workflow_runs": []})))
+                    }
+                }),
+            );
+        let base = serve(router).await;
+        let scan = GithubClient::new(&base, "t")
+            .scan_jobs("acme", &RepoScope::Recent { max_repos: 10 })
+            .await;
+        assert!(scan.is_ok(), "{scan:?}");
+    }
+
+    /// A repository the token can't read fails at once. Its other run read, still waiting,
+    /// must not hold the scan's slot.
+    #[tokio::test]
+    async fn a_failed_run_read_drops_the_repository_s_other_run_read() {
+        let router = Router::new()
+            .route("/orgs/{org}/repos", get(|| async { Json(json!([{"name": "secret"}])) }))
+            .route(
+                "/repos/{org}/{repo}/actions/runs",
+                get(|Query(q): Query<HashMap<String, String>>| async move {
+                    if q["status"] == "queued" {
+                        std::future::pending::<()>().await;
+                    }
+                    (AxStatus::NOT_FOUND, Json(json!({"message": "Not Found"})))
+                }),
+            );
+        let base = serve(router).await;
+        let scan = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            GithubClient::new(&base, "t").scan_jobs("acme", &RepoScope::Recent { max_repos: 10 }),
+        )
+        .await
+        .expect("the scan waited on the queued read of a repository it can't read")
+        .unwrap();
+        assert!(scan.truncated && scan.jobs.is_empty());
+    }
+
+    /// An archived repository runs nothing, so its run reads, still waiting, are dropped.
+    #[tokio::test]
+    async fn an_archived_repository_drops_its_run_reads() {
+        let router = Router::new()
+            .route("/repos/{org}/{repo}", get(|| async { Json(json!({"archived": true})) }))
+            .route(
+                "/repos/{org}/{repo}/actions/runs",
+                get(|| async {
+                    std::future::pending::<()>().await;
+                    Json(json!({}))
+                }),
+            );
+        let base = serve(router).await;
+        let scope = RepoScope::Selected {
+            repos: vec!["old".into()],
+        };
+        let scan = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            GithubClient::new(&base, "t").scan_jobs("acme", &scope),
+        )
+        .await
+        .expect("the scan waited on the run reads of an archived repository")
+        .unwrap();
+        assert!(scan.jobs.is_empty() && !scan.truncated);
     }
 
     #[tokio::test]
