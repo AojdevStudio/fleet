@@ -182,8 +182,9 @@ mod tests {
 
     const MAIN: &str = "ad93dbb0d054c074089e1664f52afa9a7096eae5";
 
-    /// `install-app.sh`'s `github_url`, run by `sh` with a fake `ssh` on `PATH`. The fake resolves
-    /// `github.com-*`, `gh-*` and `ssh.github.com` aliases to GitHub and any other name to itself.
+    /// `install-app.sh`'s `github_url`, run by `sh` with a fake `ssh -G` on `PATH`. The fake resolves
+    /// `github.com-*` and `gh-*` to GitHub, `review-gh` to GitHub except for user `git`, fails for
+    /// `broken-gh` after printing GitHub, and resolves any other name to itself.
     #[cfg(unix)]
     fn github_url(remote: &str) -> String {
         use std::os::unix::fs::PermissionsExt;
@@ -196,7 +197,19 @@ mod tests {
         let ssh = dir.path().join("ssh");
         std::fs::write(
             &ssh,
-            "#!/bin/sh\n[ \"$1\" = -G ] || exit 2\ncase \"$2\" in\n  github.com-*|gh-*) echo \"hostname github.com\" ;;\n  *) echo \"hostname $2\" ;;\nesac\n",
+            concat!(
+                "#!/bin/sh\n",
+                "[ \"$1\" = -G ] || exit 2\n",
+                "shift\n",
+                "user=\"\"\n",
+                "while [ $# -gt 1 ]; do case \"$1\" in -l) user=$2; shift 2 ;; -p) shift 2 ;; *) shift ;; esac; done\n",
+                "case \"$1:$user\" in\n",
+                "  review-gh:git) echo \"hostname mirror.example\" ;;\n",
+                "  review-gh:*|github.com-*|gh-*) echo \"hostname github.com\" ;;\n",
+                "  broken-gh:*) echo \"hostname github.com\"; exit 255 ;;\n",
+                "  *) echo \"hostname $1\" ;;\n",
+                "esac\n",
+            ),
         )
         .expect("write fake ssh");
         std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).expect("chmod fake ssh");
@@ -214,8 +227,6 @@ mod tests {
 
     #[cfg(unix)]
     proptest! {
-        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
-
         /// Every remote form that names a github.com repository gives its public HTTPS URL.
         #[test]
         fn every_github_remote_form_gives_the_public_url(
@@ -253,6 +264,27 @@ mod tests {
                 _ => format!("ssh://git@{host}/{owner}/{repo}.git"),
             };
             prop_assert_eq!(github_url(&remote), "", "remote {}", remote);
+        }
+    }
+
+    /// Remotes that once gave a GitHub URL they don't name: GitHub in another transport's path,
+    /// a newline, a `..` path, ssh.github.com over https, a port that isn't a number, an alias that
+    /// is GitHub only for another user, and an `ssh -G` that failed.
+    #[cfg(unix)]
+    #[test]
+    fn remotes_that_only_look_like_github_give_no_url() {
+        for remote in [
+            "git://mirror.example/team/user@github.com:owner/repo",
+            "/some/path/user@github.com:owner/repo",
+            "https://github.com/owner/bad dir\nother/repo",
+            "https://github.com/owner/..",
+            "https://github.com/../repo",
+            "https://ssh.github.com/owner/repo",
+            "https://github.com:notaport/owner/repo",
+            "git@review-gh:owner/repo",
+            "git@broken-gh:owner/repo",
+        ] {
+            assert_eq!(github_url(remote), "", "remote {remote:?}");
         }
     }
 
