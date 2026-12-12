@@ -1120,3 +1120,6 @@ mod add_machine;
 
 #[path = "derive_tailnet_tests.rs"]
 mod tailnet;
+
+#[path = "derive_coverage_tests.rs"]
+mod coverage;

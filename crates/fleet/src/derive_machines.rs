@@ -67,6 +67,8 @@ struct DeriveCtx<'a> {
     inventory: &'a Inventory,
     checked: Option<&'a Checked>,
     gh: &'a GithubIndex,
+    /// GitHub runner key -> the host its labels name ([`label_owners`]).
+    owners: &'a HashMap<String, &'a str>,
     now: DateTime<Utc>,
 }
 
@@ -103,12 +105,14 @@ pub(super) fn assemble(
             devices: Vec::new(),
         };
     };
+    let owners = label_owners(inventory, gh);
     let ctx = DeriveCtx {
         obs,
         plan,
         inventory,
         checked,
         gh,
+        owners: &owners,
         now,
     };
 
@@ -147,6 +151,67 @@ pub(super) fn assemble(
     }
     fleet.sort_by_key(|m| (m.display_name.to_lowercase(), m.id.clone()));
     Machines { fleet, devices }
+}
+
+/// Which inventory host each GitHub runner's labels name, by runner key. Labels compare without case.
+///
+/// - `host-<id>` names that host, in every watched account. A host needs no `labels` for it, as for
+///   a VM watched only for SSH health whose runner was registered by hand.
+/// - A `host-*` alias a host lists names that host too.
+/// - A label two hosts claim (IDs that differ only in case, an alias both list, or another host's ID
+///   a host lists) names neither, and a runner whose labels name two hosts names none, so inventory
+///   order never decides.
+/// - The runner a declared name finds stays with the host that declares it, and a runner-up runner
+///   stays with its pool, whether or not its place is shown, so neither moves by label.
+fn label_owners<'a>(inventory: &'a Inventory, gh: &GithubIndex) -> HashMap<String, &'a str> {
+    // Label -> its host, or `None` when two hosts claim it.
+    fn claim<'a>(claims: &mut HashMap<String, Option<&'a str>>, label: String, id: &'a str) {
+        claims
+            .entry(label)
+            .and_modify(|owner| {
+                if *owner != Some(id) {
+                    *owner = None;
+                }
+            })
+            .or_insert(Some(id));
+    }
+    let mut claims = HashMap::new();
+    for host in &inventory.hosts {
+        claim(&mut claims, format!("host-{}", host.id.to_lowercase()), &host.id);
+    }
+    for host in &inventory.hosts {
+        for label in host.labels.iter().map(|l| l.to_lowercase()) {
+            if label.starts_with("host-") {
+                claim(&mut claims, label, &host.id);
+            }
+        }
+    }
+    let org = inventory.organization.name.to_lowercase();
+    let declared: HashSet<&str> = inventory
+        .hosts
+        .iter()
+        .flat_map(Host::runner_names)
+        .filter_map(|name| gh.find(&org, name))
+        .map(|e| e.key.as_str())
+        .collect();
+    gh.runners
+        .iter()
+        .filter(|e| !declared.contains(e.key.as_str()))
+        .filter(|e| crate::runner_up::place_id(&e.runner.name).is_none())
+        .filter_map(|e| {
+            let named: HashSet<&str> = e
+                .runner
+                .labels
+                .iter()
+                .filter_map(|l| claims.get(&l.to_lowercase()).copied().flatten())
+                .collect();
+            let mut named = named.into_iter();
+            match (named.next(), named.next()) {
+                (Some(id), None) => Some((e.key.clone(), id)),
+                _ => None,
+            }
+        })
+        .collect()
 }
 
 /// One slot per inventory host, matched to its tailnet peer.
@@ -363,8 +428,8 @@ fn observation<'a>(slot: &Slot<'_>, obs: &'a Observations) -> Option<&'a Machine
         .filter(|o| o.target == *slot.host)
 }
 
-/// Declared runners (and the legacy runners they replace) and GitHub runners
-/// carrying this host's `host-*` label.
+/// Declared runners (and the legacy runners they replace) and the GitHub runners
+/// whose labels name this host ([`label_owners`]).
 fn inventory_runners(
     slot: &Slot<'_>,
     ctx: &DeriveCtx<'_>,
@@ -376,6 +441,7 @@ fn inventory_runners(
         inventory,
         checked,
         gh,
+        owners,
         now,
         ..
     } = *ctx;
@@ -462,23 +528,22 @@ fn inventory_runners(
     if slot.identity_error.is_some() {
         return runners;
     }
-    let Some(label) = host.labels.iter().find(|l| l.starts_with("host-")) else {
-        return runners;
-    };
     let labelled: Vec<_> = gh
         .runners
         .iter()
-        .filter(|e| e.org == org && !matched.contains(&e.key) && e.runner.labels.contains(label))
+        .filter(|e| !matched.contains(&e.key) && owners.get(&e.key) == Some(&host.id.as_str()))
         .collect();
     for e in labelled {
         matched.insert(e.key.clone());
         let mut view = runner_view(e.key.clone(), Some(slot.id.as_str()), Some(e), None, gh);
+        // The last check has rows only for runners the inventory declares. A runner linked by label
+        // that shares one's name, in another repository or account, must not show its results.
         view.desired = Some(runner_desired(
             host,
             &e.runner.name,
             DesiredRunnerRole::Undeclared,
             Vec::new(),
-            checked,
+            None,
         ));
         runners.push(view);
     }

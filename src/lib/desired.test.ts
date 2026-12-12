@@ -223,18 +223,24 @@ describe("desired properties", () => {
       fc.record({ kind: fc.constant("decommission" as const), host: fc.constantFrom(...hosts), runner: fc.constantFrom(...names) }),
       fc.record({ kind: fc.constant("restart" as const), runner: fc.constantFrom(...names) }),
     );
-    const allRunners = view.machines.flatMap((m) => m.runners);
+    // A runner of another account linked by label can share a declared runner's name.
+    const labelTwin = (r: RunnerView): RunnerView => ({ ...r, key: `${r.key}:twin`, desired: r.desired && { ...r.desired, role: { kind: "undeclared" } } });
+    const machines = view.machines.map((m) => ({ ...m, runners: [...m.runners, ...m.runners.map(labelTwin)] }));
+    const allRunners = machines.flatMap((m) => m.runners);
+    // A restart names an inventory runner, so a runner linked only by label is never its target.
+    const restarts = (name: string, r: RunnerView) =>
+      name === r.name && !!r.desired && r.desired.role.kind !== "undeclared";
     fc.assert(
       fc.property(
         arbRequest,
         fc.constantFrom(...allRunners),
-        fc.constantFrom(...view.machines),
+        fc.constantFrom(...machines),
         (req, r, m) => {
           const hitsRunner = requestTargetsRunner(req, r);
           const hitsMachine = requestTargetsMachine(req, m);
           if (req.kind === "restart") {
-            expect(hitsRunner).toBe(req.runner === r.name);
-            expect(hitsMachine).toBe(m.runners.some((x) => x.name === req.runner));
+            expect(hitsRunner).toBe(restarts(req.runner, r));
+            expect(hitsMachine).toBe(m.runners.some((x) => restarts(req.runner, x)));
           } else {
             expect(hitsMachine).toBe(!!m.desired && m.desired.host.id === req.host);
             if (!r.desired || r.desired.hostId !== req.host) {

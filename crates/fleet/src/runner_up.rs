@@ -411,15 +411,18 @@ pub fn pools_view(
     }
 }
 
-/// The place a GitHub runner runs in. runner-up names each one-job runner
+/// The place id in a runner-up runner's name. runner-up names each one-job runner
 /// `runner-up-<place id>-<number>`, so the place id is the text between the
-/// prefix and the last dash. It links only when it is exactly the id of a
-/// place in `places`.
-pub fn place_for_runner<'a>(name: &str, places: &'a [PlaceView]) -> Option<&'a PlaceView> {
+/// prefix and the last dash.
+pub fn place_id(name: &str) -> Option<&str> {
     let (id, number) = name.strip_prefix(PLACE_PREFIX)?.rsplit_once('-')?;
-    if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
+    (!number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())).then_some(id)
+}
+
+/// The place a GitHub runner runs in. It links only when the [`place_id`] in its
+/// name is exactly the id of a place in `places`.
+pub fn place_for_runner<'a>(name: &str, places: &'a [PlaceView]) -> Option<&'a PlaceView> {
+    let id = place_id(name)?;
     places.iter().find(|p| p.id == id)
 }
 

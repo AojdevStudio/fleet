@@ -141,7 +141,13 @@ Windows:     C:\gh-runners\acme\runner-01
 
 Machines are the inventory's hosts. Each one is matched to its tailnet machine (as `ssh -G`
 resolves its target) and listed with its runners: declared runners, legacy runners
-still present, runners pending decommission, and GitHub runners carrying its `host-*` label.
+still present, runners pending decommission, and GitHub runners whose labels name it. `host-<id>`
+names a host in every account the app watches, even a host with no `labels`, such as a VM watched
+for SSH health whose runner was registered by hand. A `host-*` alias a host lists names it too.
+Labels compare without case, and a label two hosts claim (IDs that differ only in case, an alias
+both list, or another host's `host-<id>` that a host lists) names neither. A runner whose labels name two hosts stays unlinked. The runner a
+host's declared name finds stays on that host, and a runner-up pool runner never moves by label,
+even before the coordinator's first read.
 A tailnet device outside the inventory is never a machine, and is never contacted or alerted on.
 A machine joins the fleet when you add a `[[hosts]]` entry for it, in the format described above.
 The inventory needs at least one host, so add the first one by hand.

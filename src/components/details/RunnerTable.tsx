@@ -24,7 +24,8 @@ export function RunnerTable({ m }: { m: MachineView }) {
         const status = runnerStatus(r);
         const since = busySince(r);
         const asOf = runnerAsOf(r) ?? r.github?.asOf;
-        const labels = r.desired?.desiredLabels ?? r.github?.labels ?? [];
+        // A runner linked only by label has no inventory labels, so it shows the ones GitHub reports.
+        const labels = r.desired && r.desired.role.kind !== "undeclared" ? r.desired.desiredLabels : r.github?.labels ?? [];
         return (
           <LinkRow
             key={r.key}
