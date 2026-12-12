@@ -268,7 +268,8 @@ Rules:
 
 Some features show only with live data: a real finding's brief for Fix in T3 Code, LAN-SSH
 matching, pool places linked to machines, a live Recording read, and the source line's ages.
-Drive them with `$D open-live`, read-only, on an inventory you write for the run:
+Drive them with `$D open-live` on an inventory you write for the run. Only its reads are safe:
+it keeps notifications and T3 sends off, but it can't turn off the app's write controls.
 
 ```sh
 $D open-live /path/outside/the/repo/fleet.toml \
@@ -282,8 +283,14 @@ $D open-live /path/outside/the/repo/fleet.toml \
 - The build polls for real but changes nothing on its own: desktop notifications stay off, and
   `RUNNER_DASHBOARD_T3` names no program, so `Fix in T3 Code` stops at `The T3 Code command line
   tool (t3) isn't installed.` Choose `Copy brief`, then read the brief with `pbpaste`. If the
-  clipboard stays empty, choose it again. Never choose Apply, Retire, Decommission, Restart,
-  `Check now`, a review or a Settings edit.
+  clipboard stays empty, choose it again.
+- Choose only selection, folding, scrolling, `Fix in T3 Code` and `Copy brief`. These still
+  write: `Prioritize` changes a pull request's label on GitHub, and Restart, Apply, Retire,
+  Decommission and every change review can change a machine. `Clear`, `Pause alerts` and
+  Settings edits change the build's own state. Never choose any of them.
+- Folds you open are saved in the app's WebKit storage under your real account, which the
+  installed app also reads. On a Mac where someone uses the app, close every fold you opened
+  before you quit.
 - A finding to drive: give one host a runner that doesn't exist
   (`runners = [{ name = "probe", directory = "probe" }]`, with that host's labels). The
   read-only plan check raises `runner plan needs attention` for it.
@@ -389,7 +396,7 @@ notification.
 | `VRD_RUN=<id> $V cleanup` | Stop the run, keep the evidence |
 | `$V runs` | List runs with state on disk and whether their Vite still runs |
 | `$D build` / `open [settings json]` / `shot <file>` / `click <x> <y>` / `quit` | Build this checkout's app, open it on demo data, take a voxl screenshot, click through voxl, quit it |
-| `$D open-live <inventory> <settings json>` | Open the build read-only on live data from that inventory (see Live fleet run) |
+| `$D open-live <inventory> <settings json>` | Open the build on live data from that inventory, notifications and T3 sends off (see Live fleet run) |
 
 Needs `agent-browser` (with its Chrome, `agent-browser install`), Node, pnpm, `curl`, `jq`,
 `lsof`, `perl` and `git`. `launch` stops with an install hint when agent-browser is missing.

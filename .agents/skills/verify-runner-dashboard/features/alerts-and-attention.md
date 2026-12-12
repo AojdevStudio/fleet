@@ -64,8 +64,8 @@ the inventory has one).
 
 ## Gotchas
 
-- `Clear` and `Bring back` fail in the preview with `"clear_issue" is only available in the
-  desktop app`. Report clearing unproven there.
+- `Clear` and `Bring back` fail in the preview, with `"clear_issue" is only available in the
+  desktop app` and `"restore_issue" is only available in the desktop app`. Report clearing unproven there.
 - Queue findings (stuck jobs) and storage or operation errors are not in this list. They show on
   the job board and in their own callouts.
 - A runner whose service is stopped shows its warning on its runner row, not again in the

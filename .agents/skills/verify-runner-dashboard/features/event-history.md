@@ -47,7 +47,8 @@ Preconditions:
   `$V capture event-history row-opens-machine` after the row click and
   `$V capture event-history studio` on `studio`.
 
-Desktop, live fleet: after the first round every machine has `Monitoring started`. With more
+Desktop, live fleet: each enabled machine gets `Monitoring started` once the app has its first
+fresh tailnet or health reading. A disabled machine gets none. With more
 than 50 events, `Show older events` keeps loading without repeating a row. The cursor can be
 checked read-only with `curl -s 'http://127.0.0.1:47622/v1/events?limit=5'`, then `&before=` the
 returned `nextCursor`. The next page starts below the first page's last ID.
