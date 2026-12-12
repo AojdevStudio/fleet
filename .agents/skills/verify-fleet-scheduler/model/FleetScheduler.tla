@@ -85,7 +85,8 @@ JobStates == {"absent", "queued", "leased", "needsconf", "done"}
 Job == [st : JobStates, m : Machines \cup {NoMachine}, f : 0..MaxFence]
 Res == [j : Jobs, f : Fences, m : Machines]
 \* A worker's attempt: "leased" (received, not started), "running", "draining" (the result is
-\* reported or the worker was told to stop, and children may still run). It ends with Released.
+\* reported or the worker was told to stop, and children may still run). It ends when the
+\* worker's observation no longer lists the attempt (the Release step below).
 \* A process that exits while its worker is cut off counts as running until it reports.
 Phases == {"leased", "running", "draining"}
 Attempt == [j : Jobs, f : Fences, m : Machines, ph : Phases]
@@ -94,7 +95,7 @@ VARIABLES
     jobs,     \* the ledger: one record per idempotency key
     order,    \* queued jobs in the order they started waiting
     hold,     \* the machine an aged job holds, or NoMachine
-    res,      \* reservations, held from assignment until Released
+    res,      \* reservations, held from assignment until the Release step
     att,      \* attempts the workers know about
     link,     \* "up" or "cut": can the worker on this machine reach the scheduler
     obs,      \* the scheduler's view of each machine's last observation: "fresh" or "stale"
@@ -267,7 +268,7 @@ Refused(j, f, m) ==
 
 \* The job's main process exits and the worker reports Event::Finished. The scheduler accepts
 \* the result only from the attempt it holds: same machine, same fence. Children may still run,
-\* so the reservation stays until Released.
+\* so the reservation stays until the Release step.
 Finish(j, f, m) ==
     LET accept == IF Bug = "no-fence" THEN jobs[j].st \in {"leased", "needsconf"}
                   ELSE Holds(j, m, f)
@@ -282,7 +283,9 @@ Finish(j, f, m) ==
     /\ UNCHANGED <<order, hold, res, link, obs, acked, pending, cuts, crashes, started,
                    staleAssign>>
 
-\* Event::Released: every process of the attempt has exited, so its reservation goes.
+\* The worker's next observation no longer lists the attempt: nothing of it is left, so its
+\* reservation goes. The design has no separate release message. This step stands for that
+\* observation.
 Release(j, f, m) ==
     /\ link[m] = "up"
     /\ At(j, f, m, "draining") \in att
@@ -450,7 +453,7 @@ AcceptedNeverLost == \A k \in acked : jobs[k].st # "absent"
 
 \* 6: the scheduler accepts a result only from the current fence. A job is done after its first
 \* accepted result, so this also means at most one accepted result per job.
-OneLiveAttempt == ~staleResult
+OneAcceptedAttempt == ~staleResult
 
 \* 6: a lease the scheduler holds always has its reservation.
 LeaseHasReservation ==

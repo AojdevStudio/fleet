@@ -34,17 +34,17 @@ skill, which tells the shortest failing path in plain words.
 
 | Config | Result | Meaning |
 | --- | --- | --- |
-| `FleetScheduler.cfg` | passes | Every safety invariant holds: `NoOvercommit`, `NoAssignToStale`, `AcceptedNeverLost`, `OneLiveAttempt`, `LeaseHasReservation`, `AtMostOnceNeverRepeats`. |
+| `FleetScheduler.cfg` | passes | Every safety invariant holds: `NoOvercommit`, `NoAssignToStale`, `AcceptedNeverLost`, `OneAcceptedAttempt`, `LeaseHasReservation`, `AtMostOnceNeverRepeats`. |
 | `FleetSchedulerLive.cfg` | passes | Under fairness, every queued job is assigned (`QueuedEventuallyRuns`), including j3 while small jobs keep arriving. |
 | `FleetSchedulerSplitReserve.cfg` | fails `NoOvercommit` | Checking free capacity and reserving in two transactions lets two placements share the same free units. |
 | `FleetSchedulerStalePlace.cfg` | fails `NoAssignToStale` | Placement that ignores observation age sends work to a cut-off machine. |
 | `FleetSchedulerMemQueue.cfg` | fails `AcceptedNeverLost` | A queue kept only in memory loses an acked job on restart. |
-| `FleetSchedulerNoFence.cfg` | fails `OneLiveAttempt` | Without the fence check, a cut-off worker's old result is accepted while the retry is live. |
+| `FleetSchedulerNoFence.cfg` | fails `OneAcceptedAttempt` | Without the fence check, a cut-off worker's old result is accepted while the retry is live. |
 | `FleetSchedulerAmoRequeue.cfg` | fails `AtMostOnceNeverRepeats` | Queuing an expired AtMostOnce job again runs it a second time beside the cut-off copy. |
 | `FleetSchedulerStarve.cfg` | fails `QueuedEventuallyRuns` | Without the age hold, small jobs keep one unit busy on each machine and j3 never fits. |
 
 The fairness assumption: the scheduler keeps placing and ageing jobs, workers keep receiving,
-starting, finishing and releasing, a cut link comes back, a connected worker keeps reporting
+starting, finishing and reporting that nothing of an attempt is left, a cut link comes back, a connected worker keeps reporting
 observations, and someone answers NeedsConfirmation. All of it is weak fairness. Submitters,
 cut-offs, crashes and record collection get none. Cut-offs and crashes are bounded, so the
 liveness property says "once failures stop".

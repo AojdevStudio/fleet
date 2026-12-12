@@ -17,7 +17,7 @@
 #   FleetSchedulerSplitReserve.cfg     must violate NoOvercommit           (exit 12)
 #   FleetSchedulerStalePlace.cfg       must violate NoAssignToStale        (exit 12)
 #   FleetSchedulerMemQueue.cfg         must violate AcceptedNeverLost      (exit 12)
-#   FleetSchedulerNoFence.cfg          must violate OneLiveAttempt         (exit 12)
+#   FleetSchedulerNoFence.cfg          must violate OneAcceptedAttempt     (exit 12)
 #   FleetSchedulerAmoRequeue.cfg       must violate AtMostOnceNeverRepeats (exit 12)
 #   FleetSchedulerStarve.cfg           must violate QueuedEventuallyRuns   (exit 13, liveness)
 # Any tool or config error fails the script.
@@ -90,7 +90,7 @@ pass FleetSchedulerLive.cfg FleetScheduler.tla
 fails FleetSchedulerSplitReserve.cfg FleetScheduler.tla 12 NoOvercommit
 fails FleetSchedulerStalePlace.cfg FleetScheduler.tla 12 NoAssignToStale
 fails FleetSchedulerMemQueue.cfg FleetScheduler.tla 12 AcceptedNeverLost
-fails FleetSchedulerNoFence.cfg FleetScheduler.tla 12 OneLiveAttempt
+fails FleetSchedulerNoFence.cfg FleetScheduler.tla 12 OneAcceptedAttempt
 fails FleetSchedulerAmoRequeue.cfg FleetScheduler.tla 12 AtMostOnceNeverRepeats
 fails FleetSchedulerStarve.cfg FleetScheduler.tla 13 QueuedEventuallyRuns
 echo "verify-models: ok"

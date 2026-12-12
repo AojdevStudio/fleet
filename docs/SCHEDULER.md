@@ -177,6 +177,16 @@ pub fn place(job: &JobSpec, fleet: &FleetView, now: Timestamp) -> Decision;
 A job's outcome and its reservation have separate lives. `Scheduler` holds the jobs, the
 reservations and the last observation of each machine.
 
+### Timing rules
+
+The model check found two rules the timing values must obey. `Policy` refuses values that
+break them.
+
+- The stale limit is shorter than the lease period. A cut-off machine then stops looking
+  fresh before its lease runs out, so a retry never goes back to the same cut-off machine.
+- A worker's own copy of a lease runs out no later than the scheduler's copy. A cut-off
+  worker then never starts an attempt the scheduler has already given up on.
+
 ### When a reservation ends
 
 A reservation starts `Pending` at assignment. `Started` makes it `Live`. A `Pending`
