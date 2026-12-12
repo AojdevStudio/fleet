@@ -728,7 +728,10 @@ pub(crate) mod rules {
         use FleetPlanAction::*;
         let off = |action: &str, goal: &str| format!("{} {goal}", crate::engine::desired::disabled_message(action));
         match step.action {
-            Install => off("Apply", "Install it by hand, registered directly into the inventory's runner group."),
+            Install => off(
+                "Apply",
+                "Once the runner group passes its policy check, install it by hand, registered directly into that group.",
+            ),
             ReconcileLabels => {
                 "Add and remove the listed labels on the runner in GitHub's runner settings, or change the labels in the inventory."
                     .into()
@@ -801,7 +804,7 @@ pub(crate) mod rules {
             "runner" => format!("Start {name}'s service, or restart it from its runner pane."),
             "legacy" => format!("Check {name}'s service. It stays until its replacement is online."),
             "decommission" => format!(
-                "{} Decommission {name} by hand once it runs no job.",
+                "{} Decommission {name} by hand once it runs no job and its GitHub registration and directory match the inventory.",
                 crate::engine::desired::disabled_message("Decommission")
             ),
             "runner-probe" => {

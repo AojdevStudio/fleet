@@ -710,6 +710,11 @@ proptest::proptest! {
         // Retire refuses while the replacement has a step left, so the hand-made path waits too.
         let retire = rules::plan_steps(&[&PlanItem::new(FleetPlanAction::RetireLegacy, "fake-host", "fake-old", "reason")]);
         proptest::prop_assert!(retire.action.contains("no steps left"), "{}", retire.action);
+        // Apply registers only into a group that passes its policy check, so installing by hand waits too.
+        let install = rules::plan_steps(&[&PlanItem::new(FleetPlanAction::Install, "fake-host", "fake-runner", "reason")]);
+        proptest::prop_assert!(install.action.contains("policy check"), "{}", install.action);
+        // Decommission refuses a runner whose registration and directory don't match the inventory.
+        proptest::prop_assert!(action.contains("registration and directory"), "{}", action);
     }
 }
 
