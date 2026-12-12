@@ -1,11 +1,12 @@
 //! GitHub organizations: adding and signing in, the cached API clients, and runner and job polls.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use chrono::Utc;
 use futures::future::join_all;
 
-use super::{Engine, EngineError, SecretStore};
+use super::{Engine, EngineError, SecretStore, deadline};
 use crate::desired::model::Inventory;
 use crate::gh;
 use crate::github::{GithubClient, GithubError};
@@ -132,8 +133,11 @@ impl Engine {
     }
 
     /// Fetch one kind of GitHub data for every org, keeping the last good value beside the newest error.
+    /// A fetch past `limit` records that as its error, named by `what`.
     async fn poll_github<T>(
         &self,
+        what: &str,
+        limit: Duration,
         fetch: impl AsyncFn(&GithubClient, &PolledOrg) -> Result<T, GithubError>,
         refetch_token_on: fn(&GithubError) -> bool,
         store: ObservationStore<T>,
@@ -152,8 +156,10 @@ impl Engine {
                     return;
                 }
             };
-            let result = fetch(&client, polled).await;
-            if result.as_ref().is_err_and(refetch_token_on) {
+            let read = tokio::time::timeout(limit, fetch(&client, polled)).await;
+            if let Ok(Err(e)) = &read
+                && refetch_token_on(e)
+            {
                 self.drop_github_client(org);
             }
             let mut obs = self.obs.write_locked();
@@ -161,9 +167,13 @@ impl Engine {
             entry.missing_token = false;
             entry.rate_limit = client.rate_limit();
             let now = Utc::now();
-            let result = match result {
-                Ok(fetched) => Ok(Timed::new(now, fetched)),
-                Err(e) => Err(Timed::new(now, self.github_error_text(org, &e))),
+            let result = match read {
+                Ok(Ok(fetched)) => Ok(Timed::new(now, fetched)),
+                Ok(Err(e)) => Err(Timed::new(now, self.github_error_text(org, &e))),
+                Err(_) => Err(Timed::new(
+                    now,
+                    deadline::missed(&format!("GitHub's {what} for {}", org.login), limit),
+                )),
             };
             store(entry, result);
         }))
@@ -172,6 +182,8 @@ impl Engine {
 
     pub async fn poll_github_runners(&self) {
         self.poll_github(
+            "runner list",
+            deadline::GITHUB_RUNNERS,
             async |client, polled| {
                 let org = &polled.config;
                 match &polled.listed {
@@ -192,6 +204,8 @@ impl Engine {
     pub async fn poll_github_jobs(&self) {
         let _one_scan = self.job_poll.lock().await;
         self.poll_github(
+            "job scan",
+            deadline::GITHUB_JOBS,
             async |client, polled| {
                 let org = &polled.config;
                 client.scan_account_jobs(&org.login, org.kind, &org.repo_scope).await

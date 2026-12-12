@@ -1,6 +1,7 @@
 import type { FleetView } from "../../bindings/FleetView";
 import { useNow } from "../../hooks";
 import { plural, timeAgo } from "../../lib/format";
+import { sourceHealth } from "../../lib/status";
 import { isLive } from "../../lib/tauri";
 import { Section } from "../ui";
 import { Icon } from "../icons";
@@ -33,6 +34,7 @@ export function Overview({ view }: { view: FleetView }) {
         subtitle={`${plural(machines.length, "machine")} · ${plural(s.runners, "runner")}${orgs ? ` · ${orgs}` : ""}`}
       />
       <PlanLine view={view} />
+      <SourceLine view={view} />
 
       {/* 1. Fix: what blocks the fleet right now. Each part is absent while it has nothing to say. */}
       <InventoryProblem view={view} />
@@ -83,6 +85,23 @@ function Legend({ color, children }: { color: string; children: React.ReactNode 
 }
 
 /** When the fleet was last compared with the inventory. */
+/** Each source's last good read. A failing one shows in red with its error on hover. */
+function SourceLine({ view }: { view: FleetView }) {
+  const now = useNow();
+  return (
+    <p className="mt-0.5 break-words text-[12px] text-ink-2">
+      {sourceHealth(view).map((s, i) => (
+        <span key={s.name}>
+          {i > 0 && " · "}
+          <span className={s.error ? "text-bad" : undefined} title={s.error ?? undefined}>
+            {s.name} {s.error ? `failing, last good ${timeAgo(s.checkedAt, now)}` : timeAgo(s.checkedAt, now)}
+          </span>
+        </span>
+      ))}
+    </p>
+  );
+}
+
 function PlanLine({ view }: { view: FleetView }) {
   const now = useNow();
   const p = view.plan;

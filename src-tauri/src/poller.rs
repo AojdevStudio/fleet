@@ -33,7 +33,10 @@ pub fn start(app: AppHandle, engine: Arc<Engine>) -> Poller {
         if !e.tailnet_available() {
             e.poll_tailscale().await;
         }
-        e.poll_machines().await;
+        e.poll_machines().await
+    });
+    // Its own loop, so a slow machine round never holds up the pools.
+    spawn_loop(&app, &engine, &refresh, Duration::from_secs(60), live, |e| async move {
         e.poll_pools().await
     });
     // One fleet-wide read for every machine's Recording row, at the machine check's cadence.

@@ -15,9 +15,15 @@ Nothing is installed on the machines. A bounded local journal keeps observed eve
 ## Data flow
 
 Tailscale is read every 15 seconds, GitHub runners every 20 seconds, GitHub jobs every 45 seconds,
-and machines over SSH every 60 seconds after the previous round completes. Refresh Now wakes the
-pollers. SSH rounds coalesce and use at most four concurrent sessions. Blocking remote commands
-run off the async runtime, with a 30-second timeout per machine.
+and machines over SSH, the runner-up pools and Slopalytics every 60 seconds after the previous round
+completes. Each source has its own loop, so a slow or failing one never holds up another. Refresh
+Now wakes the pollers. SSH rounds coalesce and use at most four concurrent sessions. Blocking remote
+commands run off the async runtime, with a 30-second timeout per machine.
+
+Each read also has a deadline (`engine::deadline`): Tailscale 20 seconds, each machine 45, the
+pools 75, Slopalytics 15, and each GitHub account's runner list 60 and job scan 90. A read past
+its deadline records that as its error and keeps its last good read and its time. The Overview
+shows each source's last good read on one line, with a failing source in red.
 
 `machine.rs` combines the native health script with the inventory runner probe in one SSH
 session. macOS uses sysctl, vm_stat, top and df; Linux uses procfs and df; Windows uses CIM.

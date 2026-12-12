@@ -595,6 +595,8 @@ fn org_statuses(config: &AppConfig, obs: &Observations) -> Vec<OrgStatusView> {
                     (Some(error), None) | (None, Some(error)) => Some(error.value.clone()),
                     (None, None) => None,
                 }),
+                runners_error: o.and_then(|o| o.runners.error()).map(|e| e.value.clone()),
+                jobs_error: o.and_then(|o| o.jobs.error()).map(|e| e.value.clone()),
                 rate_limit: o.and_then(|o| o.rate_limit.clone()),
                 repo_scope: cfg.repo_scope.clone(),
                 auth: cfg.auth,

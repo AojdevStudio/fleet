@@ -2460,6 +2460,8 @@
       "reposScanned": 5,
       "jobsTruncated": false,
       "error": null,
+      "runnersError": null,
+      "jobsError": null,
       "rateLimit": {
         "limit": 5000,
         "remaining": 4712,

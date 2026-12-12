@@ -49,7 +49,7 @@ const current = fc.record({
 const evidence: fc.Arbitrary<RecordingEvidence> = fc.oneof(
   fc.constant({ kind: "notLinked" } as const),
   fc.constant({ kind: "pending" } as const),
-  fc.record({ kind: fc.constant("down" as const), reason: fc.string(), since: iso }),
+  fc.record({ kind: fc.constant("down" as const), reason: fc.string(), since: iso, lastGoodAt: fc.option(iso, { nil: null }) }),
   current,
 );
 

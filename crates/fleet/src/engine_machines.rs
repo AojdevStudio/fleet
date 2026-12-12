@@ -5,9 +5,11 @@ use std::sync::Arc;
 use chrono::Utc;
 use futures::{StreamExt, stream};
 
-use super::{Engine, EngineError};
+use super::{Engine, EngineError, deadline};
 use crate::machine::MachineSource;
-use crate::model::{MachineObservation, MachinePreferences, Polled, Timed, inventory_machine_key};
+use crate::model::{
+    MachineObservation, MachinePreferences, MachineTailnetStatus, Polled, Timed, inventory_machine_key,
+};
 use crate::sync::RwLockExt;
 
 impl Engine {
@@ -91,17 +93,24 @@ impl Engine {
         };
         let this_mac = self.resolve_ssh_hosts(&inventory).await.this_mac;
         let view = self.view();
-        let targets = view
+        let mut targets = view
             .machines
             .into_iter()
             .filter(|m| machine.is_none_or(|id| m.id == id || m.preferences_key() == id))
-            .filter_map(|m| m.desired.map(|d| (d.host, m.tailnet)))
-            .filter(|(host, tailnet)| this_mac.contains(&host.id) || tailnet.as_ref().is_none_or(|p| p.online))
-            .filter(|(host, _)| host.enabled)
-            .filter(|(host, _)| inventory.hosts.contains(host))
-            .map(|(host, _)| (inventory_machine_key(&host.id), host))
+            .filter_map(|m| {
+                let stale = matches!(m.tailnet_status, MachineTailnetStatus::Peer { stale: true, .. });
+                let offline = m.tailnet.as_ref().is_some_and(|p| !p.online);
+                m.desired.map(|d| (d.host, offline, stale))
+            })
+            // Only a current tailnet read can say a peer is offline. A failed one leaves it read.
+            .filter(|(host, offline, stale)| this_mac.contains(&host.id) || !offline || *stale)
+            .filter(|(host, ..)| host.enabled)
+            .filter(|(host, ..)| inventory.hosts.contains(host))
+            .map(|(host, offline, _)| (offline, inventory_machine_key(&host.id), host))
             .collect::<Vec<_>>();
-        let mut reads = stream::iter(targets.into_iter().map(|(id, target)| {
+        // Machines last seen offline go last, so their likely timeouts never hold every SSH slot.
+        targets.sort_by_key(|(offline, ..)| *offline);
+        let mut reads = stream::iter(targets.into_iter().map(|(_, id, target)| {
             let source: Arc<dyn MachineSource> = if this_mac.contains(&target.id) {
                 self.this_mac.clone()
             } else {
@@ -109,10 +118,14 @@ impl Engine {
             };
             async move {
                 let inspected = target.clone();
-                let result = tokio::task::spawn_blocking(move || source.inspect(&inspected))
-                    .await
-                    .map_err(|e| format!("The SSH check stopped unexpectedly: {e}"))
-                    .and_then(|r| r.map_err(|e| e.to_string()));
+                // A missed deadline leaves the blocking read to end at its own SSH limit.
+                let read = async {
+                    tokio::task::spawn_blocking(move || source.inspect(&inspected))
+                        .await
+                        .map_err(|e| format!("The SSH check stopped unexpectedly: {e}"))
+                        .and_then(|r| r.map_err(|e| e.to_string()))
+                };
+                let result = deadline::within("The SSH check", deadline::MACHINE, read).await;
                 (id, target, result)
             }
         }))

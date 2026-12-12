@@ -15,6 +15,41 @@ use crate::model::*;
 use crate::sync::{MutexExt, RwLockExt};
 use crate::{demo, tailscale};
 
+/// How long one read of each source may run before it is recorded as failed, beside its last good
+/// read. Each is longer than the limits inside the source (a CLI's 15 seconds, an SSH read's 30, a
+/// GitHub request's 20), so their more exact messages win when they fire first. These catch what
+/// those limits miss, such as a GitHub scan of many slow pages.
+pub mod deadline {
+    use std::time::Duration;
+
+    pub const TAILSCALE: Duration = Duration::from_secs(20);
+    /// For each machine.
+    pub const MACHINE: Duration = Duration::from_secs(45);
+    /// The coordinator read and a tart read on another Mac.
+    pub const POOLS: Duration = Duration::from_secs(75);
+    pub const SLOPALYTICS: Duration = Duration::from_secs(15);
+    /// For each GitHub account.
+    pub const GITHUB_RUNNERS: Duration = Duration::from_secs(60);
+    /// For each GitHub account.
+    pub const GITHUB_JOBS: Duration = Duration::from_secs(90);
+
+    /// The error a read records when it misses its deadline.
+    pub(crate) fn missed(what: &str, limit: Duration) -> String {
+        format!("{what} didn't finish within {} seconds.", limit.as_secs())
+    }
+
+    /// `read`, or the error that it missed `limit`.
+    pub(crate) async fn within<T>(
+        what: &str,
+        limit: Duration,
+        read: impl Future<Output = Result<T, String>>,
+    ) -> Result<T, String> {
+        tokio::time::timeout(limit, read)
+            .await
+            .unwrap_or_else(|_| Err(missed(what, limit)))
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum EngineError {
     #[error("{0}")]
@@ -204,7 +239,7 @@ impl Engine {
     }
 
     pub async fn poll_tailscale(&self) {
-        let result = (self.tailscale_status)().await;
+        let result = deadline::within("The Tailscale read", deadline::TAILSCALE, (self.tailscale_status)()).await;
         if let Err(e) = &result {
             tracing::warn!("tailscale status failed: {e}");
         }
@@ -225,9 +260,14 @@ impl Engine {
                 .and_then(|inventory| inventory.slopalytics_url)
         });
         let result = match base {
-            Some(base) => crate::recording::read_pr_evidence(&self.http, &base)
-                .await
-                .map_err(|e| e.to_string()),
+            Some(base) => {
+                let read = async {
+                    crate::recording::read_pr_evidence(&self.http, &base)
+                        .await
+                        .map_err(|e| e.to_string())
+                };
+                deadline::within("The Slopalytics read", deadline::SLOPALYTICS, read).await
+            }
             None => Err("No Slopalytics URL is set. Add slopalytics_url to the inventory (docs/FLEET.md).".into()),
         };
         if let Err(e) = &result {

@@ -822,7 +822,14 @@ pub struct OrgStatusView {
     pub jobs_as_of: Option<DateTime<Utc>>,
     pub repos_scanned: u32,
     pub jobs_truncated: bool,
+    /// Both reads' errors, for the account's status.
     pub error: Option<String>,
+    /// The latest runner read's error, beside `runners_as_of`.
+    #[serde(default)]
+    pub runners_error: Option<String>,
+    /// The latest job scan's error, beside `jobs_as_of`.
+    #[serde(default)]
+    pub jobs_error: Option<String>,
     pub rate_limit: Option<RateLimit>,
     pub repo_scope: RepoScope,
     pub auth: OrgAuth,
