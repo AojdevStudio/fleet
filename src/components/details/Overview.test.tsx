@@ -27,11 +27,13 @@ describe("source health line", () => {
     const { Overview } = await import("./Overview");
     const view = previewFleet();
     const org = view.orgs[0]!;
-    view.orgs = [{ ...org, error: "GitHub's job scan for acme-demo didn't finish within 90 seconds." }];
+    const late = "GitHub's job scan for acme-demo didn't finish within 90 seconds.";
+    view.orgs = [{ ...org, error: late, jobsError: late, runnersError: null }];
     const html = renderToStaticMarkup(
       <QueryClientProvider client={new QueryClient()}><Overview view={view} /></QueryClientProvider>,
     );
-    expect(html).toContain(`GitHub ${org.login} failing, last good `);
+    expect(html).toContain(`GitHub ${org.login} jobs failing, last good `);
+    expect(html).toMatch(new RegExp(`>GitHub ${org.login} runners (just now|\\d+\\w ago)<`));
     expect(html).toContain("didn&#x27;t finish within 90 seconds");
     expect(html).toMatch(/>Tailscale (just now|\d+\w ago)</);
     expect(html).toMatch(/>Pools (just now|\d+\w ago)</);

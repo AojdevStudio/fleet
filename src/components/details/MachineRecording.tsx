@@ -27,7 +27,7 @@ export function MachineRecording({ machine: m }: { machine: MachineView }) {
       {stale && <Callout tone="warn" className="mt-3">{stale} These numbers may have changed.</Callout>}
       {e.kind === "down" && (
         <Callout tone="bad" className="mt-3" title="Couldn't read Slopalytics">
-          {e.reason} Checked {timeAgo(e.since, now)}. The app tries again every minute.
+          {e.reason} Checked {timeAgo(e.since, now)}, last good read {timeAgo(e.lastGoodAt, now)}. The app tries again every minute.
         </Callout>
       )}
       {e.kind === "notLinked" && (

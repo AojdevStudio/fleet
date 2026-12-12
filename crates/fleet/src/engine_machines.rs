@@ -7,7 +7,9 @@ use futures::{StreamExt, stream};
 
 use super::{Engine, EngineError, deadline};
 use crate::machine::MachineSource;
-use crate::model::{MachineObservation, MachinePreferences, Polled, Timed, inventory_machine_key};
+use crate::model::{
+    MachineObservation, MachinePreferences, MachineTailnetStatus, Polled, Timed, inventory_machine_key,
+};
 use crate::sync::RwLockExt;
 
 impl Engine {
@@ -95,7 +97,11 @@ impl Engine {
             .machines
             .into_iter()
             .filter(|m| machine.is_none_or(|id| m.id == id || m.preferences_key() == id))
-            .filter_map(|m| m.desired.map(|d| (d.host, m.tailnet)))
+            // Only a current tailnet read can say a peer is offline. A failed one leaves it read.
+            .filter_map(|m| {
+                let stale = matches!(m.tailnet_status, MachineTailnetStatus::Peer { stale: true, .. });
+                m.desired.map(|d| (d.host, m.tailnet.filter(|_| !stale)))
+            })
             .filter(|(host, tailnet)| this_mac.contains(&host.id) || tailnet.as_ref().is_none_or(|p| p.online))
             .filter(|(host, _)| host.enabled)
             .filter(|(host, _)| inventory.hosts.contains(host))

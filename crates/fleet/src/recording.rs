@@ -343,7 +343,12 @@ pub enum RecordingEvidence {
     /// No Slopalytics read has finished yet.
     Pending,
     /// The latest read failed. It shows no numbers, not even older ones.
-    Down { reason: String, since: DateTime<Utc> },
+    Down {
+        reason: String,
+        since: DateTime<Utc>,
+        /// When Slopalytics last answered, if it has since launch.
+        last_good_at: Option<DateTime<Utc>>,
+    },
     Current {
         machine: SlopalyticsMachine,
         generated_at: DateTime<Utc>,
@@ -441,6 +446,7 @@ fn evidence_view(
         return RecordingEvidence::Down {
             reason: error.value.clone(),
             since: error.at,
+            last_good_at: api.last_good().map(|r| r.at),
         };
     }
     let Some(read) = api.current() else {

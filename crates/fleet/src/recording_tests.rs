@@ -272,16 +272,17 @@ proptest! {
         }
     }
 
-    /// A failed latest read shows the cause and no numbers, even with an older good read kept.
+    /// A failed latest read shows the cause and no numbers, only when the older good read came in.
     #[test]
     fn a_down_api_never_shows_numbers(body in body(), machine in fleet_machine(), reason in "[ -~]{1,40}", earlier in any::<bool>()) {
         let mut api = Polled::default();
         if earlier && let Ok(evidence) = parse_pr_evidence(&serde_json::to_vec(&body).unwrap()) {
             api = read(evidence);
         }
+        let last_good_at = api.last_good().map(|r| r.at);
         let at = Utc::now();
         api.record(Err(Timed::new(at, reason.clone())));
-        prop_assert_eq!(recording_view(Some(machine), &api, None, at).evidence, RecordingEvidence::Down { reason, since: at });
+        prop_assert_eq!(recording_view(Some(machine), &api, None, at).evidence, RecordingEvidence::Down { reason, since: at, last_good_at });
     }
 
     /// The rate shows 0% only when UI PRs exist and none has proof, and 100% only when all do.

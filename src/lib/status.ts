@@ -118,15 +118,14 @@ export interface SourceHealth {
   error: string | null;
 }
 
-/**
- * Tailscale, each GitHub account and the pools, each with its own last good read and error.
- * An account shows its older read (runners or jobs), so a stalled job scan shows its age.
- */
+/** Tailscale, each GitHub account's runner and job reads, and the pools, each with its own last good read and error. */
 export function sourceHealth(view: FleetView): SourceHealth[] {
-  const older = (a: string | null, b: string | null) => (a && b ? (Date.parse(a) < Date.parse(b) ? a : b) : null);
   return [
     { name: "Tailscale", checkedAt: view.tailnet.asOf, error: view.tailnet.error },
-    ...view.orgs.map((o) => ({ name: `GitHub ${o.login}`, checkedAt: older(o.runnersAsOf, o.jobsAsOf), error: o.error })),
+    ...view.orgs.flatMap((o) => [
+      { name: `GitHub ${o.login} runners`, checkedAt: o.runnersAsOf, error: o.runnersError },
+      { name: `GitHub ${o.login} jobs`, checkedAt: o.jobsAsOf, error: o.jobsError },
+    ]),
     ...(view.pools ? [{ name: "Pools", checkedAt: view.pools.checkedAt, error: view.pools.error }] : []),
   ];
 }

@@ -6,7 +6,11 @@ import type { SlopalyticsMachine } from "./SlopalyticsMachine";
 /**
  * The evidence part of the row, from Slopalytics.
  */
-export type RecordingEvidence = { "kind": "notLinked" } | { "kind": "pending" } | { "kind": "down", reason: string, since: string, } | { "kind": "current", machine: SlopalyticsMachine, generatedAt: string, 
+export type RecordingEvidence = { "kind": "notLinked" } | { "kind": "pending" } | { "kind": "down", reason: string, since: string, 
+/**
+ * When Slopalytics last answered, if it has since launch.
+ */
+lastGoodAt: string | null, } | { "kind": "current", machine: SlopalyticsMachine, generatedAt: string, 
 /**
  * This machine's usage report is missing or older than two hours.
  */

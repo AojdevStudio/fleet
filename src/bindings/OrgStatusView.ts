@@ -3,4 +3,16 @@ import type { OrgAuth } from "./OrgAuth";
 import type { RateLimit } from "./RateLimit";
 import type { RepoScope } from "./RepoScope";
 
-export type OrgStatusView = { login: string, hasToken: boolean, runnersAsOf: string | null, jobsAsOf: string | null, reposScanned: number, jobsTruncated: boolean, error: string | null, rateLimit: RateLimit | null, repoScope: RepoScope, auth: OrgAuth, };
+export type OrgStatusView = { login: string, hasToken: boolean, runnersAsOf: string | null, jobsAsOf: string | null, reposScanned: number, jobsTruncated: boolean, 
+/**
+ * Both reads' errors, for the account's status.
+ */
+error: string | null, 
+/**
+ * The latest runner read's error, beside `runners_as_of`.
+ */
+runnersError: string | null, 
+/**
+ * The latest job scan's error, beside `jobs_as_of`.
+ */
+jobsError: string | null, rateLimit: RateLimit | null, repoScope: RepoScope, auth: OrgAuth, };
