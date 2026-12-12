@@ -1,0 +1,190 @@
+#![expect(clippy::unwrap_used, reason = "tests fail at the assertion site")]
+//! One slow source and one failing source never hold up or blank the others.
+//! Everything is a local fake: GitHub is a loopback server, SSH and Tailscale are in-process.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use axum::Json;
+use axum::Router;
+use axum::extract::Query;
+use axum::routing::get;
+use chrono::Utc;
+use fleet::desired::model::Host;
+use fleet::desired::remote::RemoteError;
+use fleet::engine::desired::DesiredIo;
+use fleet::engine::{Engine, MemorySecrets, SecretStore};
+use fleet::machine::{MachineReport, MachineSource};
+use fleet::model::{AppConfig, MachineConnection, OrgAuth, OrgConfig, RepoScope, TailnetSnapshot};
+use fleet::runner_up::{PoolSource, fixture};
+use serde_json::json;
+
+mod common;
+use common::serve;
+
+const INVENTORY: &str = r#"
+[organization]
+name = "test"
+url = "https://github.com/test"
+runner_group = "test"
+
+[runner_up]
+host = "coordinator"
+config = "~/.config/runner-up/config.json"
+pools = ["central-linux", "central-linux-kvm", "central-macos"]
+
+[[hosts]]
+id = "coordinator"
+platform = "darwin-arm64"
+ssh = "ci@192.0.2.20"
+root = "~/gh-runners"
+service_mode = "launchagent"
+"#;
+
+/// Every SSH machine read fails, the way a machine that refuses connections does.
+struct RefusingMachines;
+
+impl MachineSource for RefusingMachines {
+    fn inspect(&self, host: &Host) -> Result<MachineReport, RemoteError> {
+        Err(RemoteError(format!("{}: ssh: connection refused", host.id)))
+    }
+}
+
+struct GoodCoordinator;
+
+impl PoolSource for GoodCoordinator {
+    fn read(&self, _host: &Host, _script: &str) -> Result<String, RemoteError> {
+        Ok(fixture::output())
+    }
+}
+
+/// The jobs poll runs every 45 seconds. A poll still running after this long has no limit.
+const JOBS_BOUND: Duration = Duration::from_secs(120);
+/// Each slow GitHub answer stays under the client's 20-second request limit.
+const SLOW_ANSWER: Duration = Duration::from_secs(19);
+/// How far the test moves the paused clock at a time.
+const STEP: Duration = Duration::from_millis(500);
+
+/// Stops tokio's paused clock from jumping ahead on its own until dropped: a running blocking
+/// task holds it, so loopback replies always land before the test moves the clock.
+struct ClockHold(#[expect(dead_code, reason = "dropping it releases the blocking task")] std::sync::mpsc::Sender<()>);
+
+fn hold_clock() -> ClockHold {
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    drop(tokio::task::spawn_blocking(move || released.recv()));
+    ClockHold(release)
+}
+
+/// Gives sockets real time to deliver what is in flight, without moving the paused clock.
+async fn settle() {
+    tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_millis(5)))
+        .await
+        .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slow_source_times_out_and_a_failing_one_never_holds_up_the_others() {
+    let _clock = hold_clock();
+    // GitHub answers at once, then every answer takes 19 seconds.
+    let slow = Arc::new(AtomicBool::new(false));
+    let answers = slow.clone();
+    let app = Router::new().route(
+        "/repos/{org}/{repo}/actions/runs",
+        get(move |Query(_q): Query<HashMap<String, String>>| {
+            let slow = answers.clone();
+            async move {
+                if slow.load(Ordering::SeqCst) {
+                    tokio::time::sleep(SLOW_ANSWER).await;
+                }
+                Json(json!({"total_count": 0, "workflow_runs": []}))
+            }
+        }),
+    );
+    let base = serve(app).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("fleet.toml"), INVENTORY).unwrap();
+    let config = AppConfig {
+        orgs: vec![OrgConfig {
+            login: "acme".into(),
+            api_base: base,
+            repo_scope: RepoScope::Selected {
+                repos: (0..16).map(|n| format!("app-{n:02}")).collect(),
+            },
+            added_at: Utc::now(),
+            auth: OrgAuth::Token,
+            kind: Default::default(),
+        }],
+        ..Default::default()
+    };
+    std::fs::write(dir.path().join("config.json"), serde_json::to_vec(&config).unwrap()).unwrap();
+    let secrets = Arc::new(MemorySecrets::default());
+    secrets.set("acme", "fake").unwrap();
+    let tailscale_reads = Arc::new(AtomicUsize::new(0));
+    let reads = tailscale_reads.clone();
+    let engine = Engine::load(dir.path().join("config.json"), secrets)
+        .unwrap()
+        .with_tailscale_source(move || {
+            reads.fetch_add(1, Ordering::SeqCst);
+            async { Ok(TailnetSnapshot::default()) }
+        })
+        .with_machine_source(Arc::new(RefusingMachines))
+        .with_pool_source(Arc::new(GoodCoordinator))
+        .with_desired_io(DesiredIo {
+            boundaries: Arc::new(|_, _| panic!("telemetry reads never use runner operations")),
+            sleep: |_| panic!("no operation waits"),
+            resolve_ssh_transport: Arc::new(|_| None),
+        });
+    engine
+        .set_inventory_path(Some(dir.path().join("fleet.toml").display().to_string()))
+        .unwrap();
+    let engine = Arc::new(engine);
+
+    engine.poll_github_jobs().await;
+    let last_good = engine.view().orgs[0].jobs_as_of.expect("the first jobs read works");
+
+    slow.store(true, Ordering::SeqCst);
+    let jobs = tokio::spawn({
+        let engine = engine.clone();
+        async move { engine.poll_github_jobs().await }
+    });
+    settle().await;
+
+    // While the jobs scan is still running, the other sources still read and record.
+    engine.poll_tailscale().await;
+    engine.poll_machines().await;
+    engine.poll_pools().await;
+    let started = Instant::now();
+    let view = engine.view();
+    assert!(started.elapsed() < Duration::from_secs(1), "the view took {:?}", started.elapsed());
+    assert_eq!(tailscale_reads.load(Ordering::SeqCst), 1);
+    assert!(view.tailnet.as_of.is_some() && view.tailnet.error.is_none());
+    let pools = view.pools.expect("pools read while GitHub is slow");
+    assert!(pools.checked_at.is_some() && pools.error.is_none(), "{:?}", pools.error);
+    let coordinator = view.machines.iter().find(|m| m.desired.as_ref().is_some_and(|d| d.host.id == "coordinator")).unwrap();
+    assert!(
+        matches!(&coordinator.connection, MachineConnection::Error { detail } if detail.contains("connection refused")),
+        "{:?}",
+        coordinator.connection
+    );
+    assert!(!jobs.is_finished(), "the slow scan is still running");
+
+    // The slow source ends in its own error and keeps its last good read and its age.
+    let mut waited = Duration::ZERO;
+    while !jobs.is_finished() && waited < JOBS_BOUND {
+        tokio::time::advance(STEP).await;
+        waited += STEP;
+        settle().await;
+    }
+    assert!(
+        jobs.is_finished(),
+        "the GitHub jobs poll was still running after {JOBS_BOUND:?}, with no error shown"
+    );
+    jobs.await.unwrap();
+    let org = &engine.view().orgs[0];
+    assert_eq!(org.jobs_as_of, Some(last_good), "the last good read stays with its time");
+    let error = org.error.as_deref().expect("the slow scan reports an error");
+    assert!(error.contains("didn't finish"), "{error}");
+}
