@@ -1,0 +1,12 @@
+{
+  "private": true,
+  "scripts": {
+    "typecheck": "bun ../../node_modules/typescript/bin/tsc -p .",
+    "build": "bun build machine-preferences/fixture.tsx --target browser --format iife --outfile ../../target/ui/machine-preferences/fixture.js && cp machine-preferences/fixture.html ../../target/ui/machine-preferences/fixture.html",
+    "check": "bun run typecheck && bun run build && bun node_modules/@antithesishq/bombadil/bin/bombadil.js browser test \"file://$PWD/../../target/ui/machine-preferences/fixture.html\" machine-preferences/spec.ts --headless --output-path-overwrite --exit-on-violation --time-limit 15s --output-path ../../target/ui/machine-preferences/trace.bin",
+    "replay": "bun run build && bun node_modules/@antithesishq/bombadil/bin/bombadil.js browser test \"file://$PWD/../../target/ui/machine-preferences/fixture.html\" machine-preferences/spec.ts --headless --output-path-overwrite --output-path ../../target/ui/machine-preferences/replay.bin --reproduce"
+  },
+  "devDependencies": {
+    "@antithesishq/bombadil": "0.8.1"
+  }
+}

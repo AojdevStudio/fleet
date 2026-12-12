@@ -1,0 +1,81 @@
+// Bombadil spec for MachinePreferencesForm. Bombadil picks name and description edits and Save in random orders.
+// The save action reads the fields on screen, presses Save and waits for the form to finish. It then checks that
+// exactly one native request went out and that it carries what the screen showed.
+import { always, eventually } from "@antithesishq/bombadil";
+import { actions, extract, registerCustomAction } from "@antithesishq/bombadil/browser";
+
+const outcome = extract((s) => {
+  const writes = s.document.querySelector("#writes");
+  return {
+    problem: writes?.getAttribute("data-problem") ?? null,
+    editedSaves: Number(writes?.getAttribute("data-edited-saves") ?? 0),
+  };
+});
+
+/** Every Save sends exactly one native request, and it carries the name and description the screen showed. */
+export const saveSendsWhatTheScreenShows = always(() => outcome.current.problem === null);
+
+/** The run is only worth something if a Save of edited values ran. */
+export const anEditedSaveRan = eventually(() => outcome.current.editedSaves > 0).within(5, "seconds");
+
+// Bombadil types the page's window as Window, which leaves out its constructors.
+type View = Window & typeof globalThis;
+type Field = "input" | "textarea";
+interface Write {
+  cmd: string;
+  payload: { id: string; displayName: string; description: string };
+}
+
+const edit = registerCustomAction("edit", async (doc, win, field: Field, text: string) => {
+  const element = doc.querySelector(field);
+  const next = text === "" ? "" : `${element?.value}${text}`;
+  if (!element || element.disabled || next === element.value) return;
+  // React tracks the value setter, so set it through the element's prototype and send the input event React reads.
+  Object.getOwnPropertyDescriptor(Object.getPrototypeOf(element), "value")?.set?.call(element, next);
+  element.dispatchEvent(new (win as View).Event("input", { bubbles: true }));
+});
+
+const save = registerCustomAction("save", async (doc, win) => {
+  const view = win as View;
+  const writes = doc.querySelector("#writes");
+  const machine = doc.querySelector("#machine");
+  const input = doc.querySelector("input");
+  const textarea = doc.querySelector("textarea");
+  const button = Array.from(doc.querySelectorAll("button")).find((b) => b.textContent === "Save");
+  if (!(writes instanceof view.HTMLElement) || !(machine instanceof view.HTMLElement) || !input || !textarea) return;
+  const problem = (text: string) => void (writes.dataset.problem ??= text);
+  if (!button || button.disabled) return problem("Save was missing or disabled.");
+
+  const shown = { displayName: input.value, description: textarea.value };
+  // The fixture's own mock writes this list, so its shape is known.
+  const sent = () => JSON.parse(writes.dataset.list ?? "[]") as Write[];
+  const before = sent().length;
+  button.click();
+  // Wait until the request arrived and the form is idle again, up to one second.
+  const busy = () => Array.from(doc.querySelectorAll("button")).some((b) => b.textContent === "Saving…");
+  for (let i = 0; i < 100 && (sent().length === before || busy()); i++) {
+    await new Promise((resolve) => view.setTimeout(resolve, 10));
+  }
+
+  const requests = sent().slice(before);
+  const [request] = requests;
+  const matches =
+    requests.length === 1 &&
+    request.cmd === "set_machine_preferences" &&
+    request.payload.id === machine.dataset.id &&
+    request.payload.displayName === shown.displayName &&
+    request.payload.description === shown.description;
+  if (!matches) return problem(`The screen showed ${JSON.stringify(shown)}, and Save sent ${JSON.stringify(requests)}.`);
+  if (shown.displayName !== machine.dataset.displayName || shown.description !== machine.dataset.description) {
+    writes.dataset.editedSaves = String(Number(writes.dataset.editedSaves ?? 0) + 1);
+  }
+});
+
+export const steps = actions(() => [
+  edit("input", "a"),
+  edit("input", " "),
+  edit("input", ""),
+  edit("textarea", "b"),
+  edit("textarea", ""),
+  save(),
+]);
