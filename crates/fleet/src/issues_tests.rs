@@ -632,14 +632,39 @@ fn a_runner_warning_with_no_runner_row_of_its_own_stays_in_the_diagnostics_row()
 }
 
 #[test]
-fn a_service_state_the_read_could_not_tell_is_not_a_runner_warning() {
-    let view = demo_with_studio_1(|r| r.service_state = "unknown".into());
+fn a_runner_row_from_another_read_never_hides_the_diagnostic_warning() {
+    use chrono::TimeZone;
+    let now = Utc.with_ymd_and_hms(2026, 10, 3, 12, 0, 0).unwrap();
+    let (config, mut obs) = crate::demo::dataset(now);
+    // The machine's SSH read finds studio-1 not configured.
+    let report = obs
+        .machines
+        .get_mut("inv:studio")
+        .unwrap()
+        .report
+        .last_good_mut()
+        .unwrap();
+    report.value.runners.get_mut("studio-1").unwrap().configured = false;
+    let read_at = report.at;
+    // A later inventory check probed it earlier as configured but stopped.
+    let mut plan = crate::demo_desired::plan_inputs(now);
+    plan.host_checked_at
+        .insert("studio".into(), read_at + chrono::Duration::seconds(1));
+    plan.snapshot
+        .as_mut()
+        .unwrap()
+        .local
+        .get_mut("studio-1")
+        .unwrap()
+        .service_state = "inactive".into();
+    let view = crate::derive::derive(&config, &obs, &plan, now, DataSource::Live);
+    let studio = view.machines.iter().find(|m| m.display_name == "studio").unwrap();
+    let runner = studio.runners.iter().find(|r| r.name == "studio-1").unwrap();
+    assert!(!runner.warnings.is_empty(), "{runner:#?}");
+    let diagnostics = issue(&view, &format!("{}:diagnostics", studio.id));
     assert!(
-        !view
-            .issues
-            .iter()
-            .any(|i| i.category == Runner && i.title == "studio-1"),
-        "{:#?}",
-        view.issues
+        diagnostics.detail.contains("studio-1: Not configured"),
+        "{}",
+        diagnostics.detail
     );
 }

@@ -397,7 +397,7 @@ fn runner_view(
     if let Some(l) = local_fresh {
         if !l.configured {
             warnings.push("The runner is not configured at its inventory path (no .runner file).".into());
-        } else if l.service_state != "unknown" && !crate::desired::model::is_active(&l.service_state) {
+        } else if !crate::desired::model::is_active(&l.service_state) {
             warnings.push(format!("Runner service is {} on the machine.", l.service_state));
         }
     }

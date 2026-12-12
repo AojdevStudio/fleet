@@ -646,7 +646,7 @@ fn failed_record_purge_is_saved_before_reenabling_even_when_memory_queue_is_empt
 }
 
 proptest::proptest! {
-    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(256))]
 
     /// Low disk opens after 60 seconds below 10% free and closes on the first fresh read at
     /// 12% or more. Between the two it holds. One reading a minute, so no gap resets it.
