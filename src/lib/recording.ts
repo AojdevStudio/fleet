@@ -22,9 +22,14 @@ const RESULT = {
 export function cirroFact(c: CirroView, thisMac: boolean): RecordingFact {
   const where = thisMac ? "read on this Mac" : "read over SSH";
   switch (c.kind) {
-    case "installed":
-      // A commit SHA shows at 12 characters, as the app shows SHAs elsewhere.
-      return { tone: "ok", value: c.version.replace(/\b([0-9a-f]{12})[0-9a-f]+\b/g, "$1"), sub: where };
+    case "installed": {
+      // The tile is narrow: the version is the value, and its commit SHA goes on the line under it
+      // at 12 characters, as the app shows SHAs elsewhere.
+      const commit = /^(.+?)\s*\(([0-9a-f]{12})[0-9a-f]*\)$/.exec(c.version);
+      return commit
+        ? { tone: "ok", value: commit[1], sub: `${commit[2]}, ${where}` }
+        : { tone: "ok", value: c.version, sub: where };
+    }
     case "notInstalled":
       return { tone: "muted", value: "Not installed", sub: `no cirro found, ${where}`, hollow: true };
     case "unread":

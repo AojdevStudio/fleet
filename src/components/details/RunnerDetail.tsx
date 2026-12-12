@@ -34,13 +34,17 @@ export function RunnerDetail({ runner: r, view }: { runner: RunnerView; view: Fl
   const busy = operationRunning(view);
   const live = isLive(view);
   const actions = live ? runnerActions(r) : [];
-  // A pool runner's labels are its place's pools, which runner-up asks GitHub for.
+  // A pool runner serves its place's pools. GitHub gives it the label of the one pool whose job it
+  // took, so with GitHub's labels known the other pools are not missing, and without them the
+  // place's pools are what the data holds.
   const declared = r.desired ? null : place?.pools ?? null;
-  const labels = r.desired ? labelDiff(r).map((l) => l.label) : [...new Set([...(declared ?? []), ...(gh?.labels ?? [])])];
+  const githubLabels = gh?.labels.length ? gh.labels : null;
+  const labels = r.desired ? labelDiff(r).map((l) => l.label) : githubLabels ?? declared ?? [];
   // runner-up starts each place runner for one job, and no SSH read covers it.
   const placeDetail = place && (placeMachine
-    ? <>runner-up starts it on <PlaceMachine name={placeMachine.displayName} machine={placeMachine} open={(id) => select({ kind: "machine", id })} /> for one job</>
-    : `Place ${place.id} isn't linked to a fleet machine.`);
+    ? <>On <PlaceMachine name={placeMachine.displayName} machine={placeMachine} open={(id) => select({ kind: "machine", id })} />, one job</>
+    : `Place ${place.id}: no fleet machine`);
+  const poolsAge = declared && view.pools ? ` · pools as of ${timeAgo(view.pools.checkedAt, now)}${view.pools.error ? " · latest read failed" : ""}` : "";
 
   return (
     <div>
@@ -104,12 +108,12 @@ export function RunnerDetail({ runner: r, view }: { runner: RunnerView; view: Fl
         </div>
       </Section>
 
-      {labels.length > 0 && <Section title="Labels" action={<span className="text-[12px] text-ink-2">{declared ? "place pools" : "declared"} vs GitHub{gh?.stale ? " · last known" : ""}</span>}>
+      {labels.length > 0 && <Section title="Labels" action={<span className="text-[12px] text-ink-2">{declared ? "place pools" : "declared"} vs GitHub{gh?.stale ? " · last known" : ""}{poolsAge}</span>}>
         <Card className="overflow-hidden">
           <ul className="divide-y divide-line">{labels.map((label) => <li key={label} className="grid grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-4 px-4 py-2 text-[13px]">
             <span className="min-w-0"><Label>{label}</Label></span>
-            <Presence value={r.desired ? r.desired.desiredLabels.includes(label) : declared ? declared.includes(label) : null} label={declared ? "Pool" : "Declared"} />
-            <Presence value={gh ? gh.labels.includes(label) : null} label="GitHub" stale={gh?.stale} />
+            <Presence value={r.desired ? r.desired.desiredLabels.includes(label) : declared?.includes(label) || null} label={declared ? "Pool" : "Declared"} />
+            <Presence value={gh && (r.desired || githubLabels) ? gh.labels.includes(label) : null} label="GitHub" stale={gh?.stale} />
           </li>)}</ul>
         </Card>
       </Section>}

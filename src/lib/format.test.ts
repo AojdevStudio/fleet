@@ -98,6 +98,8 @@ describe("format boundaries and OS unit parity", () => {
         const shown = formatBytes(bytes, byteUnits(kind));
         expect(shown).not.toMatch(/iB$/);
         if (kind === "disk") expect(shown).toBe(formatBytes(bytes));
+        // Memory counts in powers of 1024, so 48 GiB of RAM reads as the 48 GB it is sold as.
+        if (kind === "memory") expect(formatBytes(48 * 1024 ** 3, byteUnits(kind))).toBe("48.0 GB");
       }),
       { numRuns: NUM_RUNS },
     );

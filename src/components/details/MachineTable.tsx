@@ -19,7 +19,8 @@ const COLUMNS = [
   { label: "Uptime", className: "hidden px-3 min-[1300px]:table-cell" },
 ];
 
-export function MachineTable({ machines }: { machines: MachineView[] }) {
+/** `runnersRead`: GitHub's runner lists have been read, so a machine's empty list is final. */
+export function MachineTable({ machines, runnersRead }: { machines: MachineView[]; runnersRead: boolean }) {
   const select = useUi((s) => s.select);
   const now = useNow();
   if (!machines.length) return <List><EmptyLine>No machines yet.</EmptyLine></List>;
@@ -45,7 +46,7 @@ export function MachineTable({ machines }: { machines: MachineView[] }) {
               </span>
             </>}
           >
-            <td className="px-3 py-2.5"><div className="flex flex-wrap items-center gap-2"><RunnerCells runners={m.runners} /><span className="whitespace-nowrap font-mono text-[11px] text-ink-2">{m.runners.length ? machineSummary(m) : "No runners"}</span></div></td>
+            <td className="px-3 py-2.5"><div className="flex flex-wrap items-center gap-2"><RunnerCells runners={m.runners} /><span className="whitespace-nowrap font-mono text-[11px] text-ink-2">{m.runners.length || m.connection.kind === "offline" ? machineSummary(m) : runnersRead ? "No runners" : "Checking runners…"}</span></div></td>
             <td className={`px-3 py-2.5 text-[12px] ${diagnosticWarnings(m).length ? "text-warn" : "text-ink-2"}`}>{diagnosticSummary(m)}</td>
             <MetricCell value={h?.cpuPercent == null ? "—" : formatPercent(h.cpuPercent)} fraction={h?.cpuPercent == null ? null : h.cpuPercent / 100} stale={h?.stale} />
             <MetricCell value={memory == null ? "—" : formatPercent(memory * 100)} fraction={memory} stale={h?.stale} />
