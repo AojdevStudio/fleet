@@ -36,6 +36,6 @@ impl Policy {
     /// The priority steps a job queued since `since` has gained by `now`.
     #[must_use]
     pub fn aging_steps(&self, since: Timestamp, now: Timestamp) -> u64 {
-        now.since(since).0 / self.aging_interval.0.get()
+        now.since(since).0 / self.aging_interval.0
     }
 }
