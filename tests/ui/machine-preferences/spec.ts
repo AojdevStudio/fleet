@@ -1,6 +1,10 @@
 // Bombadil spec for MachinePreferencesForm. Bombadil picks name and description edits and Save in random orders.
 // The save action reads the fields on screen, presses Save and waits for the form to finish. It then checks that
 // exactly one native request went out and that it carries what the screen showed.
+//
+// Run it from tests/ui with the repo's packages installed (bun install --frozen-lockfile at the root):
+//   bun install --frozen-lockfile && bun run check   a 15 s run, trace in target/ui/machine-preferences/trace.bin
+//   bun run replay <trace>                           replays a trace against the current form
 import { always, eventually } from "@antithesishq/bombadil";
 import { actions, extract, registerCustomAction } from "@antithesishq/bombadil/browser";
 
@@ -41,8 +45,8 @@ const save = registerCustomAction("save", async (doc, win) => {
   const machine = doc.querySelector("#machine");
   const input = doc.querySelector("input");
   const textarea = doc.querySelector("textarea");
-  // Find Save by its role in the form, not its label.
-  const submit = () => doc.querySelector<HTMLButtonElement>('form button[type="submit"]');
+  // Find Save by its role in the form, not its label. The type property includes the browser's default of submit.
+  const submit = () => Array.from(doc.querySelectorAll<HTMLButtonElement>("form button")).find((b) => b.type === "submit");
   const button = submit();
   if (!(writes instanceof view.HTMLElement) || !(machine instanceof view.HTMLElement) || !input || !textarea) return;
   const problem = (text: string) => void (writes.dataset.problem ??= text);
@@ -73,12 +77,13 @@ const save = registerCustomAction("save", async (doc, win) => {
   }
 });
 
+// Text that a Save path is likely to mangle: plain letters, single and double spaces (trimming and collapsing),
+// line breaks and tabs, non-ASCII letters, and characters HTML or JSON escape. "" clears the field.
+const texts = ["a", " ", "  ", "\n", "\t", "é漢", `<&>"'\\`, ""];
+
 export const steps = actions(() => [
-  edit("input", "a"),
-  edit("input", " "),
-  edit("input", ""),
-  edit("textarea", "b"),
-  edit("textarea", "\nline"),
-  edit("textarea", ""),
+  ...texts.map((text) => edit("input", text)),
+  ...texts.map((text) => edit("textarea", text)),
+  save(),
   save(),
 ]);
