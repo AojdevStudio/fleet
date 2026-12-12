@@ -25,9 +25,9 @@ export function cirroFact(c: CirroView, thisMac: boolean): RecordingFact {
     case "installed": {
       // The tile is narrow: the version is the value, and its commit SHA goes on the line under it
       // at 12 characters, as the app shows SHAs elsewhere.
-      const commit = /^(.+?)\s*\(([0-9a-f]{12})[0-9a-f]*\)$/.exec(c.version);
+      const commit = /^(.+?)\s*\(([0-9a-f]{7,})\)$/.exec(c.version);
       return commit
-        ? { tone: "ok", value: commit[1], sub: `${commit[2]}, ${where}` }
+        ? { tone: "ok", value: commit[1], sub: `${commit[2].slice(0, 12)}, ${where}` }
         : { tone: "ok", value: c.version, sub: where };
     }
     case "notInstalled":

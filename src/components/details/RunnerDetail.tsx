@@ -43,7 +43,8 @@ export function RunnerDetail({ runner: r, view }: { runner: RunnerView; view: Fl
   // runner-up starts each place runner for one job, and no SSH read covers it.
   const placeDetail = place && (placeMachine
     ? <>On <PlaceMachine name={placeMachine.displayName} machine={placeMachine} open={(id) => select({ kind: "machine", id })} />, one job</>
-    : `Place ${place.id}: no fleet machine`);
+    // A failed pools read drops the place's machine link, so the absence isn't known then.
+    : view.pools?.error ? `Place ${place.id}: pools read failed` : `Place ${place.id}: no fleet machine`);
   const poolsAge = declared && view.pools ? ` · pools as of ${timeAgo(view.pools.checkedAt, now)}${view.pools.error ? " · latest read failed" : ""}` : "";
 
   return (

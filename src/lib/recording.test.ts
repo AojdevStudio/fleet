@@ -112,7 +112,7 @@ describe("Cirro version", () => {
         const shown = cirroFact({ kind: "installed", version: `${v} (${sha})` }, thisMac);
         expect(shown.value).toBe(v);
         expect(shown.sub).toContain(sha.slice(0, 12));
-        expect(shown.sub).not.toContain(sha.slice(0, 13));
+        if (sha.length > 12) expect(shown.sub).not.toContain(sha.slice(0, 13));
         expect(cirroFact({ kind: "installed", version: v }, thisMac).value).toBe(v);
       }),
       { numRuns: NUM_RUNS },

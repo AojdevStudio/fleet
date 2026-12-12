@@ -58,7 +58,9 @@ export function Overview({ view }: { view: FleetView }) {
           <Legend color="border border-dashed border-muted">Unknown</Legend>
         </div>
       }>
-        <MachineTable machines={machines} runnersRead={view.orgs.every((o) => o.runnersAsOf !== null)} />
+        <MachineTable machines={machines} runnerLists={
+          view.orgs.some((o) => o.runnersError !== null) ? "failed" : view.orgs.every((o) => o.runnersAsOf !== null) ? "read" : "checking"
+        } />
       </Section>
 
       {/* 4. Look up: reference that waits behind one click. */}
