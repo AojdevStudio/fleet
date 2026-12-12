@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use chrono::Utc;
 
-use super::Engine;
+use super::{Engine, deadline};
 use crate::desired::model::{Host, Inventory};
 use crate::model::{Polled, PoolsObservation, Timed};
 use crate::runner_up::{self, PoolSource};
@@ -35,19 +35,23 @@ impl Engine {
         let ssh = self.pool_source.clone();
         let local: Arc<dyn PoolSource> = self.this_mac.clone();
         let read = runner_up.clone();
-        let result = tokio::task::spawn_blocking(move || {
-            let source = |host: &Host| {
-                if local_hosts.contains(&host.id) {
-                    local.clone()
-                } else {
-                    ssh.clone()
-                }
-            };
-            read_coordinator(&inventory, &source)
-        })
-        .await
-        .map_err(|e| format!("The runner-up read stopped unexpectedly: {e}"))
-        .and_then(|r| r);
+        // A missed deadline leaves the blocking read to end at its own SSH limits.
+        let coordinator_read = async {
+            tokio::task::spawn_blocking(move || {
+                let source = |host: &Host| {
+                    if local_hosts.contains(&host.id) {
+                        local.clone()
+                    } else {
+                        ssh.clone()
+                    }
+                };
+                read_coordinator(&inventory, &source)
+            })
+            .await
+            .map_err(|e| format!("The runner-up read stopped unexpectedly: {e}"))
+            .and_then(|r| r)
+        };
+        let result = deadline::within("The runner-up read", deadline::POOLS, coordinator_read).await;
         let now = Utc::now();
         {
             let mut obs = self.obs.write_locked();

@@ -19,3 +19,21 @@ describe("inventory that fails to load", () => {
     }
   });
 });
+
+describe("source health line", () => {
+  it("shows every source, and a failing one with its error and last good read", async () => {
+    const { QueryClient, QueryClientProvider } = await import("@tanstack/react-query");
+    const { previewFleet } = await import("../../lib/preview");
+    const { Overview } = await import("./Overview");
+    const view = previewFleet();
+    const org = view.orgs[0]!;
+    view.orgs = [{ ...org, error: "GitHub's job scan for acme-demo didn't finish within 90 seconds." }];
+    const html = renderToStaticMarkup(
+      <QueryClientProvider client={new QueryClient()}><Overview view={view} /></QueryClientProvider>,
+    );
+    expect(html).toContain(`GitHub ${org.login} failing, last good `);
+    expect(html).toContain("didn&#x27;t finish within 90 seconds");
+    expect(html).toMatch(/>Tailscale (just now|\d+\w ago)</);
+    expect(html).toMatch(/>Pools (just now|\d+\w ago)</);
+  });
+});

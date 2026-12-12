@@ -158,12 +158,20 @@ async fn a_slow_source_times_out_and_a_failing_one_never_holds_up_the_others() {
     engine.poll_pools().await;
     let started = Instant::now();
     let view = engine.view();
-    assert!(started.elapsed() < Duration::from_secs(1), "the view took {:?}", started.elapsed());
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "the view took {:?}",
+        started.elapsed()
+    );
     assert_eq!(tailscale_reads.load(Ordering::SeqCst), 1);
     assert!(view.tailnet.as_of.is_some() && view.tailnet.error.is_none());
     let pools = view.pools.expect("pools read while GitHub is slow");
     assert!(pools.checked_at.is_some() && pools.error.is_none(), "{:?}", pools.error);
-    let coordinator = view.machines.iter().find(|m| m.desired.as_ref().is_some_and(|d| d.host.id == "coordinator")).unwrap();
+    let coordinator = view
+        .machines
+        .iter()
+        .find(|m| m.desired.as_ref().is_some_and(|d| d.host.id == "coordinator"))
+        .unwrap();
     assert!(
         matches!(&coordinator.connection, MachineConnection::Error { detail } if detail.contains("connection refused")),
         "{:?}",
@@ -184,7 +192,11 @@ async fn a_slow_source_times_out_and_a_failing_one_never_holds_up_the_others() {
     );
     jobs.await.unwrap();
     let org = &engine.view().orgs[0];
-    assert_eq!(org.jobs_as_of, Some(last_good), "the last good read stays with its time");
+    assert_eq!(
+        org.jobs_as_of,
+        Some(last_good),
+        "the last good read stays with its time"
+    );
     let error = org.error.as_deref().expect("the slow scan reports an error");
     assert!(error.contains("didn't finish"), "{error}");
 }

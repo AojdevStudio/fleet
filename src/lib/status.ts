@@ -1,3 +1,4 @@
+import type { FleetView } from "../bindings/FleetView";
 import type { MachineConnection } from "../bindings/MachineConnection";
 import type { MachineView } from "../bindings/MachineView";
 import type { RunnerView } from "../bindings/RunnerView";
@@ -108,6 +109,26 @@ export function tailnetState(t: TailnetStatusView): { kind: "ok" | "checking" | 
   if (t.available) return { kind: "ok", text: t.tailnetName ?? "Tailscale" };
   if (t.error) return { kind: "error", text: `Tailscale unavailable: ${t.error}` };
   return { kind: "checking", text: "Checking Tailscale…" };
+}
+
+/** A polled data source: when its last good read came in, and its newest error. */
+export interface SourceHealth {
+  name: string;
+  checkedAt: string | null;
+  error: string | null;
+}
+
+/**
+ * Tailscale, each GitHub account and the pools, each with its own last good read and error.
+ * An account shows its older read (runners or jobs), so a stalled job scan shows its age.
+ */
+export function sourceHealth(view: FleetView): SourceHealth[] {
+  const older = (a: string | null, b: string | null) => (a && b ? (Date.parse(a) < Date.parse(b) ? a : b) : null);
+  return [
+    { name: "Tailscale", checkedAt: view.tailnet.asOf, error: view.tailnet.error },
+    ...view.orgs.map((o) => ({ name: `GitHub ${o.login}`, checkedAt: older(o.runnersAsOf, o.jobsAsOf), error: o.error })),
+    ...(view.pools ? [{ name: "Pools", checkedAt: view.pools.checkedAt, error: view.pools.error }] : []),
+  ];
 }
 
 export function hasWarning(r: RunnerView): boolean {

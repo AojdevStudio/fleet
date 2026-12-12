@@ -5,7 +5,7 @@ use std::sync::Arc;
 use chrono::Utc;
 use futures::{StreamExt, stream};
 
-use super::{Engine, EngineError};
+use super::{Engine, EngineError, deadline};
 use crate::machine::MachineSource;
 use crate::model::{MachineObservation, MachinePreferences, Polled, Timed, inventory_machine_key};
 use crate::sync::RwLockExt;
@@ -109,10 +109,14 @@ impl Engine {
             };
             async move {
                 let inspected = target.clone();
-                let result = tokio::task::spawn_blocking(move || source.inspect(&inspected))
-                    .await
-                    .map_err(|e| format!("The SSH check stopped unexpectedly: {e}"))
-                    .and_then(|r| r.map_err(|e| e.to_string()));
+                // A missed deadline leaves the blocking read to end at its own SSH limit.
+                let read = async {
+                    tokio::task::spawn_blocking(move || source.inspect(&inspected))
+                        .await
+                        .map_err(|e| format!("The SSH check stopped unexpectedly: {e}"))
+                        .and_then(|r| r.map_err(|e| e.to_string()))
+                };
+                let result = deadline::within("The SSH check", deadline::MACHINE, read).await;
                 (id, target, result)
             }
         }))
