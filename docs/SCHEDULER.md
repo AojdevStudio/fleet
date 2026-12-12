@@ -11,17 +11,17 @@ that broke the first design.
 
 ## Why
 
-On 2026-12-12 the Mac mini reached a one-minute load of 440 on 10 cores while five other
+On 2026-12-12 one 10-core Mac in the fleet reached a one-minute load of 440 while five other
 machines sat near idle. The measurements behind this design:
 
 - T3 Code's load balancer runs only for a thread a person starts in the composer. In seven
-  days, agents started 780 of the mini's 811 threads, and each one ran where its parent ran.
+  days, agents started 780 of that Mac's 811 threads, and each one ran where its parent ran.
 - The peak had zero GitHub Actions jobs. Agents started the heavy work: iOS simulators, review
   gates that fan out to four test suites, and Git sweeps.
 - Work kept running after its turn ended. Nine agent sessions still held test trees while only
   three turns were open.
 - Each machine limits review gates to two at a time, but the limit is local. A gate waits on
-  the mini while other machines are free.
+  one machine while other machines are free.
 - CPU percent was pinned at 100 long before the peak, and the kernel's memory pressure level
   stayed Normal through it. Load per core and swap in use showed the trouble: 2.8 per core
   and 6.7 GiB of swap one scrape before the first simulator boot.
@@ -71,12 +71,12 @@ The dashboard reads the same HTTP API later. The scheduler never depends on it.
 A scheduler that runs jobs over SSH with no worker is simpler to install. It was rejected for
 three reasons, each from a measurement:
 
-1. A reservation must outlast the command, because on the mini most load came from children
+1. A reservation must outlast the command, because on the overloaded Mac most load came from children
    that outlived their parent. Only a local process can keep finding them.
 2. A lost network link must not end in two accepted copies of a job. The worker holds the
    fence, and it stops a retry-safe attempt when it cannot renew its lease.
 3. Fleet's own once-a-minute SSH probe starts one `Runner.Listener --version` per runner on
-   the mini. A worker reads the load average, CPU counters and memory counters in its own
+   that Mac. A worker reads the load average, CPU counters and memory counters in its own
    process and starts no program per reading.
 
 ### Why not Nomad
@@ -207,13 +207,13 @@ The worker decides what is "left" of an attempt in two ways:
 A machine can take a job only when all of these hold:
 
 1. **Compatible.** The OS, architecture, GPU kind and capabilities meet the class's needs.
-2. **Permitted.** The machine's `allowed` list includes the class and the project. An ACP
-   machine allows only the church project.
+2. **Permitted.** The machine's `allowed` list includes the class and the project. A machine
+   set aside for one project allows only that project.
 3. **Fresh.** The newest observation is younger than the stale limit. A machine with no fresh
    observation gets nothing.
 4. **Healthy.** Load per core is under the machine's measured knee, swap in use is under the
    machine's limit, pressure is not Critical, and each volume is above its floor. The kernel's
-   pressure level alone is not enough: it read Normal on the mini at load 440.
+   pressure level alone is not enough: it read Normal on the overloaded Mac at load 440.
 5. **CPU fits.**
    `max(protected.cpu, busy_cores - fleet_usage.cpu) + reserved.cpu + demand.cpu <= cores`
    Outside load is measured as busy cores minus what Fleet's own tagged processes use. The
@@ -245,7 +245,7 @@ when one is nearly as fast, so the Macs stay free for work only a Mac can do. Re
 go to the machine with the most free capacity.
 
 If no machine passes, the job stays queued with the reason from the best candidate, for
-example "dev-substrate: needs 6 GiB, 2 GiB free after reservations".
+example "linux-build-01: needs 6 GiB, 2 GiB free after reservations".
 
 Every `Decision` stores its inputs and one verdict per machine. `fleet explain <job>` prints
 it. Replaying `place` on the stored inputs gives the same answer.
@@ -342,7 +342,7 @@ Each property test and model has a planted-bug variant that must fail, checked i
 
 - Fleet controls only work that goes through it. Work started another way is seen as outside
   load and slows new admissions, but Fleet cannot stop or move it.
-- Admission does not cap a job once it runs. On 2026-12-12 one iOS test job took the mini
+- Admission does not cap a job once it runs. On 2026-12-12 one iOS test job took that Mac
   from 2 to 44 load per core in under three minutes. Fleet prevents that by sending the job
   to a machine with room and by sizing the class from measurement, not by limiting the job.
   A hard limit per job is possible on Linux with cgroups and is not possible on macOS.
@@ -368,7 +368,7 @@ Each property test and model has a planted-bug variant that must fail, checked i
 | `inventory/fleet.toml` hosts | Source of machine identity and SSH targets. Scheduling facts go in new optional keys. |
 | `Polled<T>` | The same rule: a failed or stale read is never an empty answer. |
 | Fleet's fake-boundary tests, proptest setup and must-fail model checks | Same patterns for the new crate. |
-| Prometheus on CT 102 | History for the overload replay. |
+| The homelab Prometheus server | History for the overload replay. |
 | `heavy-slots` and homelab ADR 0013 | The rule that a lease outlasts its command comes from ADR 0013. `heavy-slots` stays in place and becomes a client of Fleet in a later phase. |
 | runner-up | Keeps CI. Fleet sees its jobs as outside load. |
 
