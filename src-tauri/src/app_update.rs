@@ -187,6 +187,12 @@ mod tests {
     /// `broken-gh` after printing GitHub, and resolves any other name to itself.
     #[cfg(unix)]
     fn github_url(remote: &str) -> String {
+        github_url_with(remote, &[])
+    }
+
+    /// `github_url` with extra environment, such as git config set through `GIT_CONFIG_*`.
+    #[cfg(unix)]
+    fn github_url_with(remote: &str, env: &[(&str, &str)]) -> String {
         use std::os::unix::fs::PermissionsExt;
 
         let script = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/install-app.sh"))
@@ -202,7 +208,9 @@ mod tests {
                 "[ \"$1\" = -G ] || exit 2\n",
                 "shift\n",
                 "user=\"\"\n",
-                "while [ $# -gt 1 ]; do case \"$1\" in -l) user=$2; shift 2 ;; -p) shift 2 ;; *) shift ;; esac; done\n",
+                "named=\"\"\n",
+                "while [ $# -gt 1 ]; do case \"$1\" in -l) user=$2; shift 2 ;; -p) shift 2 ;; -o) case \"$2\" in HostName=*) named=${2#HostName=} ;; esac; shift 2 ;; *) shift ;; esac; done\n",
+                "[ -z \"$named\" ] || { echo \"hostname $named\"; exit 0; }\n",
                 "case \"$1:$user\" in\n",
                 "  review-gh:git) echo \"hostname mirror.example\" ;;\n",
                 "  review-gh:*|github.com-*|gh-*) echo \"hostname github.com\" ;;\n",
@@ -220,6 +228,10 @@ mod tests {
             .arg("sh")
             .arg(remote)
             .env("PATH", path)
+            .env_remove("GIT_SSH_COMMAND")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .envs(env.iter().copied())
             .output()
             .expect("run github_url");
         String::from_utf8(out.stdout).expect("utf-8").trim().to_string()
@@ -283,9 +295,30 @@ mod tests {
             "https://github.com:notaport/owner/repo",
             "git@review-gh:owner/repo",
             "git@broken-gh:owner/repo",
+            "https://github.com:65536/owner/repo.git",
+            "https://fake-user@other.example@github.com/owner/repo.git",
         ] {
             assert_eq!(github_url(remote), "", "remote {remote:?}");
         }
+    }
+
+    /// Git reaches an SSH remote through its own SSH command, so the host that command names counts.
+    #[cfg(unix)]
+    #[test]
+    fn git_ssh_command_decides_the_ssh_host() {
+        let elsewhere = "ssh -o HostName=mirror.example";
+        for env in [
+            vec![("GIT_SSH_COMMAND", elsewhere)],
+            vec![("GIT_CONFIG_COUNT", "1"), ("GIT_CONFIG_KEY_0", "core.sshCommand"), ("GIT_CONFIG_VALUE_0", elsewhere)],
+        ] {
+            assert_eq!(github_url_with("git@github.com:owner/repo.git", &env), "", "env {env:?}");
+        }
+        assert_eq!(
+            github_url_with("git@github.com:owner/repo.git", &[("GIT_SSH_COMMAND", "ssh -o HostName=github.com")]),
+            "https://github.com/owner/repo"
+        );
+        // Host names are not case sensitive.
+        assert_eq!(github_url("https://GitHub.COM/owner/repo.git"), "https://github.com/owner/repo");
     }
 
     #[test]
