@@ -463,3 +463,219 @@ proptest! {
         }
     }
 }
+
+/// A lab where SSH reaches machines by LAN addresses: an alias that resolves to a LAN IP for a
+/// machine that reported its tailnet node, and a pool VM reached through a jump host whose read
+/// failed. The tailnet lists the first machine's node, a device offline for months, one offline
+/// for two days, and a new one.
+const LAN_INVENTORY: &str = r#"
+[organization]
+name = "acme"
+url = "https://github.com/acme"
+runner_group = "trusted"
+
+[[hosts]]
+id = "mini"
+platform = "darwin-arm64"
+ssh = "fleet-mini"
+root = "~/gh-runners/acme"
+service_mode = "launchagent"
+
+[[hosts]]
+id = "vm-pool"
+platform = "linux-x64"
+ssh = "fleet-vm-pool"
+root = "~/gh-runners/acme"
+service_mode = "systemd"
+"#;
+
+fn lan_lab() -> Fixture {
+    let mut f = Fixture::new();
+    let inventory = crate::desired::inventory::parse_inventory(LAN_INVENTORY, &Default::default()).unwrap();
+    f.plan.ssh_hosts = BTreeMap::from([
+        ("fleet-mini".to_string(), "10.0.0.100".to_string()),
+        ("fleet-vm-pool".to_string(), "10.0.0.226".to_string()),
+    ]);
+    let tailnet = &mut f.obs.tailscale.last_good_mut().unwrap().value;
+    let device = |id: &str, name: &str, online: bool, last_seen_days: i64| TailnetPeer {
+        dns_name: Some(format!("{name}.example.ts.net")),
+        ips: vec![format!("100.64.2.{}", name.len())],
+        last_seen: (!online).then(|| ago(last_seen_days * 86_400)),
+        ..peer(id, name, "linux", online)
+    };
+    tailnet.peers.extend([
+        device("nMini", "mini-box", true, 0),
+        device("nGhost", "old-builder", false, 120),
+        device("nAway", "travel-laptop", false, 2),
+        device("nNew", "new-box", true, 0),
+    ]);
+    let mini = &inventory.hosts[0];
+    let facts = "RFM\tos\tmacos\nRFM_END\nRFM\tdiag:tailscale_cli\t/usr/local/bin/tailscale\n\
+                 RFM\tdiag:tailscale_node_id\tnMini\nRFM\tdiag:complete\t1\nRFM_RUNNERS\n";
+    f.obs.machines.insert(
+        inventory_machine_key(&mini.id),
+        MachineObservation {
+            target: mini.clone(),
+            report: Polled::read(Timed::new(
+                ago(5),
+                crate::machine::parse_inspection(mini, facts).unwrap(),
+            )),
+        },
+    );
+    let vm = &inventory.hosts[1];
+    let mut failed = Polled::default();
+    failed.record(Err(Timed::new(ago(5), "Permission denied (publickey).".to_string())));
+    f.obs.machines.insert(
+        inventory_machine_key(&vm.id),
+        MachineObservation {
+            target: vm.clone(),
+            report: failed,
+        },
+    );
+    f.plan.inventory = Some(Ok(inventory));
+    f
+}
+
+#[test]
+fn lan_alias_hosts_match_their_tailnet_node_and_add_machine_offers_only_new_recent_devices() {
+    let view = lan_lab().view();
+    let tailnet: BTreeMap<&str, (&MachineTailnetStatus, Option<&str>)> = view
+        .machines
+        .iter()
+        .map(|m| {
+            let node = m.tailnet.as_ref().map(|p| p.node_id.as_str());
+            (m.display_name.as_str(), (&m.tailnet_status, node))
+        })
+        .collect();
+    assert_eq!(
+        tailnet,
+        BTreeMap::from([
+            (
+                "mini",
+                (
+                    &MachineTailnetStatus::Peer {
+                        ssh_over_tailnet: false,
+                        stale: false
+                    },
+                    Some("nMini")
+                )
+            ),
+            ("vm-pool", (&MachineTailnetStatus::NotFound, None)),
+        ])
+    );
+    let offered: Vec<&str> = view.tailnet_devices.iter().map(|d| d.name.as_str()).collect();
+    assert_eq!(offered, ["new-box", "travel-laptop"]);
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(300))]
+
+    /// Add machine offers a device no host claims unless it is offline and was last seen longer
+    /// ago than the app keeps history ([`crate::monitoring::EVENT_RETENTION`]). A device whose
+    /// last-seen time Tailscale doesn't give stays offered.
+    #[test]
+    fn add_machine_hides_only_devices_offline_past_the_history_window(
+        devices in proptest::collection::vec((any::<bool>(), proptest::option::of(0i64..400)), 1..6)
+    ) {
+        let mut f = Fixture::new();
+        f.plan.inventory = Some(Ok(crate::desired::inventory::parse_inventory(LAN_INVENTORY, &Default::default()).unwrap()));
+        let tailnet = &mut f.obs.tailscale.last_good_mut().unwrap().value;
+        tailnet.peers.extend(devices.iter().enumerate().map(|(i, (online, days))| TailnetPeer {
+            dns_name: Some(format!("d{i}.example.ts.net")),
+            ips: vec![format!("100.64.3.{i}")],
+            last_seen: days.map(|d| ago(d * 86_400)),
+            ..peer(&format!("nD{i}"), &format!("d{i}"), "linux", *online)
+        }));
+        let window = crate::monitoring::EVENT_RETENTION.num_days();
+        let expected: Vec<String> = devices
+            .iter()
+            .enumerate()
+            .filter(|(_, (online, days))| *online || days.is_none_or(|d| d <= window))
+            .map(|(i, _)| format!("d{i}"))
+            .collect();
+        let offered: Vec<String> = f.view().tailnet_devices.iter().map(|d| d.name.clone()).collect();
+        prop_assert_eq!(offered, expected);
+    }
+}
+
+/// A coordinator Mac and a pool VM. runner-up's config names the VM's places by an SSH target
+/// that the inventory's alias for the VM resolves to, and runs its tart places on the coordinator.
+const POOL_INVENTORY: &str = r#"
+[organization]
+name = "acme"
+url = "https://github.com/acme"
+runner_group = "trusted"
+
+[runner_up]
+host = "coordinator"
+config = "~/.config/runner-up/config.json"
+
+[[hosts]]
+id = "coordinator"
+platform = "darwin-arm64"
+ssh = "fleet-coordinator"
+root = "~/gh-runners/acme"
+service_mode = "launchagent"
+
+[[hosts]]
+id = "vm-a"
+platform = "linux-x64"
+ssh = "fleet-vm-a"
+root = "~/gh-runners/acme"
+service_mode = "systemd"
+
+[[hosts]]
+id = "nas"
+platform = "linux-x64"
+ssh = "admin@10.0.0.173"
+root = "~/gh-runners/acme"
+service_mode = "systemd"
+"#;
+
+#[test]
+fn each_pool_place_links_to_the_machine_it_runs_on() {
+    let mut f = Fixture::new();
+    f.plan.inventory = Some(Ok(crate::desired::inventory::parse_inventory(
+        POOL_INVENTORY,
+        &Default::default(),
+    )
+    .unwrap()));
+    f.plan.ssh_hosts = BTreeMap::from([
+        ("fleet-coordinator".to_string(), "10.0.0.139".to_string()),
+        // The fixture config reaches the pool VM as ci@192.0.2.10.
+        ("fleet-vm-a".to_string(), "192.0.2.10".to_string()),
+    ]);
+    super::pools::coordinator_read(&mut f, true);
+    let view = f.view();
+    let machine_of = |id: &str| {
+        view.machines
+            .iter()
+            .find(|m| m.display_name == id)
+            .map(|m| m.id.clone())
+    };
+    let places = serde_json::to_value(&view.pools.as_ref().unwrap().places).unwrap();
+    let linked: BTreeMap<String, Option<String>> = places
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| {
+            let machine = p["machineId"].as_str().map(str::to_string);
+            (p["id"].as_str().unwrap().to_string(), machine)
+        })
+        .collect();
+    let vm = machine_of("vm-a");
+    let coordinator = machine_of("coordinator");
+    assert_eq!(
+        linked,
+        BTreeMap::from([
+            ("ci-kvm-1".to_string(), vm.clone()),
+            ("ci-linux-1".to_string(), vm.clone()),
+            ("ci-linux-2".to_string(), vm),
+            ("mac-1".to_string(), coordinator.clone()),
+            ("mac-2".to_string(), coordinator),
+        ])
+    );
+    // A host watched only for SSH health, with no runners, is still one machine.
+    let nas = view.machines.iter().find(|m| m.display_name == "nas").unwrap();
+    assert!(nas.runners.is_empty());
+}

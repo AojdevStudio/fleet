@@ -89,6 +89,9 @@ pub struct ConfigFacts {
     pub pools: Vec<String>,
     /// Place id → (machine, provider, pools).
     pub places: BTreeMap<String, (String, String, Vec<String>)>,
+    /// runner-up machine name → the words of its `ssh` value, the destination last. A machine with
+    /// none is the coordinator itself.
+    pub machine_ssh: BTreeMap<String, Vec<String>>,
 }
 
 /// One VM from `tart list`.
@@ -155,6 +158,8 @@ pub struct PlaceView {
     pub pools: Vec<String>,
     pub state: PlaceState,
     pub detail: Option<String>,
+    /// The fleet machine the place runs on ([`link_places`]), when one is clearly it.
+    pub machine_id: Option<String>,
 }
 
 /// Reads the coordinator host. Tests replace it; the app uses SSH.
@@ -301,6 +306,9 @@ pub fn parse_config(text: &str) -> Result<ConfigFacts, String> {
     #[derive(Deserialize)]
     struct Machine {
         name: String,
+        /// A target or a list of SSH words. Only its strings matter here.
+        #[serde(default)]
+        ssh: serde_json::Value,
         #[serde(default)]
         places: Vec<Place>,
     }
@@ -314,7 +322,17 @@ pub fn parse_config(text: &str) -> Result<ConfigFacts, String> {
     let config: Config =
         serde_json::from_str(text.trim()).map_err(|e| format!("Couldn't read runner-up's config: {e}"))?;
     let mut places = BTreeMap::new();
+    let mut machine_ssh = BTreeMap::new();
     for machine in config.machines {
+        let ssh: Vec<String> = match machine.ssh {
+            serde_json::Value::String(target) => vec![target],
+            serde_json::Value::Array(words) => words
+                .into_iter()
+                .filter_map(|w| w.as_str().map(str::to_string))
+                .collect(),
+            _ => Vec::new(),
+        };
+        machine_ssh.insert(machine.name.clone(), ssh);
         for place in machine.places {
             places.insert(place.id, (machine.name.clone(), place.provider, place.pools));
         }
@@ -322,6 +340,7 @@ pub fn parse_config(text: &str) -> Result<ConfigFacts, String> {
     Ok(ConfigFacts {
         pools: config.pools.into_iter().map(|p| p.label).collect(),
         places,
+        machine_ssh,
     })
 }
 
@@ -373,6 +392,7 @@ pub fn pools_view(
                 pools: pools.clone(),
                 state: line.map_or(PlaceState::Unknown, |l| l.state),
                 detail: line.map(|l| l.detail.clone()),
+                machine_id: None,
             }
         })
         .collect();
@@ -424,6 +444,39 @@ pub fn place_id(name: &str) -> Option<&str> {
 pub fn place_for_runner<'a>(name: &str, places: &'a [PlaceView]) -> Option<&'a PlaceView> {
     let id = place_id(name)?;
     places.iter().find(|p| p.id == id)
+}
+
+/// A fleet machine a place can run on: its inventory host ID, its SSH destinations (as written
+/// and as `ssh -G` resolves them), and its machine view ID.
+#[derive(Debug)]
+pub struct PlaceHost<'a> {
+    pub host_id: &'a str,
+    pub destinations: Vec<String>,
+    pub machine_id: &'a str,
+}
+
+/// Links each place to the fleet machine it runs on. runner-up reaches a machine through its `ssh`
+/// value, whose last word is the destination (earlier words are options such as a jump host), and
+/// runs a machine without one on the coordinator. A place links when exactly one fleet machine is
+/// that machine: its host ID is the coordinator, or one of its SSH destinations is that
+/// destination. Comparisons ignore case, the user part and a final dot. A place that names no
+/// machine, or two, stays unlinked.
+pub fn link_places(pools: &mut PoolsView, machine_ssh: &BTreeMap<String, Vec<String>>, hosts: &[PlaceHost<'_>]) {
+    let host_part = |word: &str| crate::add_machine::normalized(word);
+    for place in &mut pools.places {
+        let destination = machine_ssh
+            .get(&place.machine)
+            .and_then(|ssh| ssh.last())
+            .map(|w| host_part(w));
+        let mut matches = hosts.iter().filter(|h| match &destination {
+            None => h.host_id == pools.coordinator,
+            Some(destination) => h.destinations.iter().any(|d| host_part(d) == *destination),
+        });
+        place.machine_id = match (matches.next(), matches.next()) {
+            (Some(host), None) => Some(host.machine_id.to_string()),
+            _ => None,
+        };
+    }
 }
 
 /// The pools view from the latest observations, when the inventory names a coordinator.

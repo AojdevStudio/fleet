@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 7dfe5b9712343ad1c4b549c52003688cf0a4fefca17609e4c9f2f6d1647f5d5a # shrinks to hosts = [[(2, 0)]], coordinator = 0, destination = Some((2, 0, true))
+cc 6e63b3825bc4b514c93e3e1cd054539da05b14acbaf9e803c1e56490cb537fc9 # shrinks to hosts = [[(2, 1)]], coordinator = 0, destination = Some((2, 0, false))

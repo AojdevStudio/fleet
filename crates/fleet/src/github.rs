@@ -476,6 +476,15 @@ impl GithubClient {
         }
     }
 
+    /// Whether GitHub reports `owner/repo` as archived. A listed repository can be archived after
+    /// it was listed. A read that fails says nothing, so the repository is read as before and that
+    /// read reports its own error. The ETag cache makes repeat reads cheap.
+    async fn archived(&self, owner: &str, repo: &str) -> bool {
+        self.get(&format!("/repos/{owner}/{repo}"))
+            .await
+            .is_ok_and(|page| page.body["archived"].as_bool() == Some(true))
+    }
+
     async fn repo_runners(&self, owner: &str, repo: &str) -> Result<Vec<GhRunner>, GithubError> {
         let runners = self
             .collection::<RawRunner>(
@@ -514,6 +523,7 @@ impl GithubClient {
 
     /// The runners registered to each of `owner`'s `repos`, read one repository at a
     /// time. This works for an organization too, and never calls an `/orgs` endpoint.
+    /// An archived repository is skipped: its runners take no jobs, so they are not fleet runners.
     /// A repository that can't be read fails the whole refresh, so a partial list
     /// never looks complete. The error names each repository that failed. A
     /// repository listed twice (names are case-insensitive) is read once.
@@ -521,7 +531,11 @@ impl GithubClient {
         let repos = unique_repos(repos);
         let results: Vec<(String, Result<Vec<GhRunner>, GithubError>)> = stream::iter(repos.iter().cloned())
             .map(|repo| async move {
-                let result = self.repo_runners(owner, &repo).await;
+                let result = if self.archived(owner, &repo).await {
+                    Ok(Vec::new())
+                } else {
+                    self.repo_runners(owner, &repo).await
+                };
                 (repo, result)
             })
             .buffer_unordered(CONCURRENCY)
@@ -618,6 +632,8 @@ impl GithubClient {
     ) -> Result<JobScan, GithubError> {
         let started_at = chrono::Utc::now();
         let mut truncated = false;
+        // A listed repository can be archived. Account lists leave archived ones out already.
+        let listed = matches!(scope, RepoScope::Selected { .. });
         let repos = match scope {
             RepoScope::None => return Ok(JobScan::default()),
             RepoScope::Selected { repos } => unique_repos(repos),
@@ -626,6 +642,13 @@ impl GithubClient {
 
         let results: Vec<Result<Collection<GhJob>, GithubError>> = stream::iter(repos.iter().cloned())
             .map(|repo| async move {
+                // An archived repository runs no workflows. It still counts as read.
+                if listed && self.archived(org, &repo).await {
+                    return Ok(Collection {
+                        items: Vec::new(),
+                        truncated: false,
+                    });
+                }
                 let active = self.runs(org, &repo, "in_progress").await?;
                 let queued = self.runs(org, &repo, "queued").await?;
                 let mut truncated = active.truncated || queued.truncated;
@@ -1162,6 +1185,62 @@ mod tests {
             .unwrap();
         assert_eq!(scan.repos_scanned, vec!["app", "site"]);
         assert_eq!(scan.jobs.len(), 2, "one in-progress job per repository, read once");
+    }
+
+    #[tokio::test]
+    async fn a_listed_archived_repository_is_skipped() {
+        let router = Router::new()
+            .route(
+                "/repos/{owner}/{repo}",
+                get(|Path((_owner, repo)): Path<(String, String)>| async move {
+                    Json(json!({"name": repo, "archived": repo == "old"}))
+                }),
+            )
+            .route(
+                "/repos/{owner}/{repo}/actions/runners",
+                get(|Path((_owner, repo)): Path<(String, String)>| async move {
+                    Json(json!({"total_count": 1, "runners": [runner(7, &format!("{repo}-7"), false)]}))
+                }),
+            )
+            .route(
+                "/repos/{owner}/{repo}/actions/runs",
+                get(|Query(q): Query<HashMap<String, String>>| async move {
+                    let runs = if q["status"] == "in_progress" {
+                        json!([{"id": 1}])
+                    } else {
+                        json!([])
+                    };
+                    Json(json!({"total_count": 0, "workflow_runs": runs}))
+                }),
+            )
+            .route(
+                "/repos/{owner}/{repo}/actions/runs/{run}/jobs",
+                get(|| async {
+                    Json(
+                        json!({"total_count": 1, "jobs": [{"id": 1, "run_id": 1, "name": "build",
+                        "status": "in_progress", "labels": ["self-hosted"], "runner_id": 7}]}),
+                    )
+                }),
+            );
+        let base = serve(router).await;
+        let client = GithubClient::new(&base, "t");
+        let repos = vec!["app".to_string(), "old".to_string()];
+        let runners = client.listed_repo_runners("solo", &repos).await.unwrap();
+        assert_eq!(
+            runners.iter().map(|r| r.repository.as_deref()).collect::<Vec<_>>(),
+            vec![Some("solo/app")],
+            "an archived repository's runners are not live fleet runners"
+        );
+        let scan = client
+            .scan_account_jobs("solo", AccountKind::User, &RepoScope::Selected { repos })
+            .await
+            .unwrap();
+        assert_eq!(scan.jobs.len(), 1, "an archived repository is not scanned for jobs");
+        assert_eq!(
+            scan.repos_scanned,
+            vec!["app", "old"],
+            "a checked archived repository counts as read"
+        );
     }
 
     #[tokio::test]

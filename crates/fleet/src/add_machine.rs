@@ -4,6 +4,8 @@
 use std::collections::{BTreeMap, HashSet};
 use std::net::IpAddr;
 
+use chrono::{DateTime, Utc};
+
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
@@ -27,6 +29,9 @@ use crate::model::TailnetPeer;
 ///   first DNS label.
 /// - Comparisons ignore case and a final dot. Disabled and decommissioned hosts count, because
 ///   they are still in the inventory.
+/// - A device that is offline and that Tailscale last saw longer ago than the app keeps history
+///   ([`crate::monitoring::EVENT_RETENTION`]) is not offered: it left the lab before anything the
+///   app can show. A device with no last-seen time stays offered.
 /// - Everything else is offered. An entry's `id` is one no inventory host or other entry uses.
 ///
 /// What it does not cover: a device in the inventory under a name unlike all of its own, such as
@@ -38,6 +43,7 @@ pub(crate) fn tailnet_devices(
     inventory: &Inventory,
     ssh_hosts: &BTreeMap<String, String>,
     rows: &[(&Host, Option<&TailnetPeer>)],
+    now: DateTime<Utc>,
 ) -> Vec<TailnetDeviceView> {
     let shown: HashSet<&str> = rows
         .iter()
@@ -51,6 +57,11 @@ pub(crate) fn tailnet_devices(
     let mut offered: Vec<_> = peers
         .iter()
         .filter(|p| !shown.contains(p.node_id.as_str()))
+        .filter(|p| {
+            p.online
+                || p.last_seen
+                    .is_none_or(|at| now - at <= crate::monitoring::EVENT_RETENTION)
+        })
         .filter(|p| !ssh_target_reaches_device(&inventory.hosts, ssh_hosts, p))
         .filter(|p| !unmatched_host_names_device(&unmatched, ssh_hosts, p))
         .collect();
@@ -117,7 +128,7 @@ fn first_label(name: &str) -> &str {
 
 /// The host part, lowercase, without a final dot, and an IP address in its canonical spelling.
 /// An `ssh://` URI loses its scheme, user, port and path.
-fn normalized(name: &str) -> String {
+pub(crate) fn normalized(name: &str) -> String {
     let name = name.trim().to_ascii_lowercase();
     let (uri, name) = name.strip_prefix("ssh://").map_or((false, name.as_str()), |rest| {
         (true, rest.split('/').next().unwrap_or(rest))

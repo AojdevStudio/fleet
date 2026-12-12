@@ -137,6 +137,7 @@ fn place(id: &str) -> PlaceView {
         pools: vec!["central-linux".into()],
         state: PlaceState::Busy,
         detail: None,
+        machine_id: None,
     }
 }
 
@@ -156,4 +157,73 @@ fn a_pool_runner_links_to_the_place_its_name_names() {
         None,
         "no coordinator read"
     );
+}
+
+mod place_links {
+    use super::*;
+    use proptest::prelude::*;
+
+    const ADDRESSES: [&str; 3] = ["10.0.0.1", "10.0.0.2", "vm-a.example.ts.net"];
+
+    /// How a host or runner-up writes an address: as is, with a user, or in capitals.
+    fn spelled(address: usize, style: u8) -> String {
+        let address = ADDRESSES[address];
+        match style {
+            0 => address.to_string(),
+            1 => format!("agent@{address}"),
+            _ => address.to_uppercase(),
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(300))]
+
+        /// A place links to the one host that is its runner-up machine: the coordinator when
+        /// runner-up names no destination, otherwise the host with that destination. No match,
+        /// or two, leaves it unlinked. A jump host before the destination never matches.
+        #[test]
+        fn a_place_links_to_exactly_the_host_its_destination_names(
+            hosts in proptest::collection::vec(proptest::collection::vec((0..3usize, 0..3u8), 0..3), 1..4),
+            coordinator in 0..4usize,
+            destination in proptest::option::of((0..3usize, 0..3u8, any::<bool>())),
+        ) {
+            let ssh: Vec<String> = destination.map_or_else(Vec::new, |(address, style, jump)| {
+                let jump = jump.then(|| ["-J".to_string(), spelled((address + 1) % 3, 0)]);
+                jump.into_iter().flatten().chain([spelled(address, style)]).collect()
+            });
+            let ids: Vec<String> = (0..hosts.len()).map(|i| format!("h{i}")).collect();
+            let machine_ids: Vec<String> = (0..hosts.len()).map(|i| format!("inv:h{i}")).collect();
+            let place_hosts: Vec<PlaceHost<'_>> = hosts
+                .iter()
+                .enumerate()
+                .map(|(i, dests)| PlaceHost {
+                    host_id: &ids[i],
+                    destinations: dests.iter().map(|&(a, s)| spelled(a, s)).collect(),
+                    machine_id: &machine_ids[i],
+                })
+                .collect();
+            let mut pools = PoolsView {
+                coordinator: format!("h{coordinator}"),
+                checked_at: None,
+                error: None,
+                pools: Vec::new(),
+                places: vec![place("p1")],
+                tart_vms: None,
+            };
+            let machine_ssh = BTreeMap::from([(pools.places[0].machine.clone(), ssh)]);
+            link_places(&mut pools, &machine_ssh, &place_hosts);
+
+            let named: Vec<usize> = match destination {
+                None => (0..hosts.len()).filter(|&i| i == coordinator).collect(),
+                Some((address, _, _)) => (0..hosts.len())
+                    .filter(|&i| hosts[i].iter().any(|&(a, _)| a == address))
+                    .collect(),
+            };
+            let expected = match named[..] {
+                [i] => Some(format!("inv:h{i}")),
+                _ => None,
+            };
+            prop_assert_eq!(pools.places[0].machine_id.clone(), expected);
+        }
+    }
 }

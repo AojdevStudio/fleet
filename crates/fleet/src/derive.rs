@@ -61,7 +61,10 @@ pub(crate) fn derive_without_issues(
     let machines::Machines { fleet, devices } =
         machines::assemble(config, obs, plan, checked.as_ref(), &gh, &mut matched, now);
 
-    let pools = crate::runner_up::view(obs);
+    let mut pools = crate::runner_up::view(obs);
+    if let Some(pools) = &mut pools {
+        link_places(pools, obs, plan, &fleet);
+    }
     let places = pools.as_ref().map_or(&[][..], |p| p.places.as_slice());
     let (mut pool_runners, mut unmatched_runners): (Vec<RunnerView>, Vec<RunnerView>) = gh
         .runners
@@ -114,6 +117,32 @@ pub(crate) fn derive_without_issues(
         crate::monitoring::demo::attach(&mut view, now);
     }
     view
+}
+
+/// Links each pool place to its machine from runner-up's config and the machines' inventory hosts.
+fn link_places(
+    pools: &mut crate::runner_up::PoolsView,
+    obs: &Observations,
+    plan: &FleetPlanInputs,
+    fleet: &[MachineView],
+) {
+    let Some(report) = obs.pools.as_ref().and_then(|p| p.report.last_good()) else {
+        return;
+    };
+    let hosts: Vec<crate::runner_up::PlaceHost<'_>> = fleet
+        .iter()
+        .filter_map(|m| {
+            let host = &m.desired.as_ref()?.host;
+            let written = host.ssh_target.as_deref();
+            let resolved = written.and_then(|t| plan.ssh_hosts.get(t)).map(String::as_str);
+            Some(crate::runner_up::PlaceHost {
+                host_id: &host.id,
+                destinations: written.into_iter().chain(resolved).map(str::to_string).collect(),
+                machine_id: &m.id,
+            })
+        })
+        .collect();
+    crate::runner_up::link_places(pools, &report.value.config.machine_ssh, &hosts);
 }
 
 /// The latest SSH reads also inform drift, without changing stored reviews.

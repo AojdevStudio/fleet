@@ -32,4 +32,14 @@ describe("central pools", () => {
     expect(html).toContain(">ci-kvm-1<");
     expect(html).not.toContain(">ci-linux-2<");
   });
+
+  it("links a place to the machine it runs on, and leaves an unlinked place as text", () => {
+    const view = demo as unknown as FleetView;
+    const target = view.machines[0];
+    const places = view.pools!.places.map((p) => ({ ...p, machineId: p.id === "ci-linux-1" ? target.id : null }));
+    const html = renderToStaticMarkup(<Pools pools={{ ...view.pools!, places }} view={view} />);
+    const heading = (id: string) => html.split("<h3").find((h) => h.includes(`>${id}<`))!.split("</h3>")[0];
+    expect(heading("ci-linux-1")).toMatch(new RegExp(`<button[^>]*title="Open ${target.displayName}"[^>]*>ci-linux</button>`));
+    expect(heading("ci-kvm-1")).not.toContain("<button");
+  });
 });
