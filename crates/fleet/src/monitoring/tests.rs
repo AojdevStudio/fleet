@@ -205,8 +205,10 @@ fn a_failed_read_of_this_mac_is_not_an_ssh_outage() {
         v.machines[0].this_mac = mac;
         store.deliver(&v, now());
         failed(&mut v, mac);
-        v.generated_at = now() + Duration::minutes(1);
-        store.deliver(&v, v.generated_at);
+        for tick in 1..=8 {
+            v.generated_at = now() + Duration::seconds(tick * 30);
+            store.deliver(&v, v.generated_at);
+        }
         let events = store.events(None, None, v.generated_at);
         let ssh = events
             .iter()
@@ -676,5 +678,143 @@ proptest::proptest! {
             let alert = v.monitoring.alerts.iter().any(|a| a.kind == FleetAlertKind::LowDisk);
             proptest::prop_assert_eq!(alert, open, "after reading {} of {:?}", i, free);
         }
+    }
+}
+
+/// What one SSH read showed by the time monitoring observed it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum SshRead {
+    Worked,
+    Failed,
+    /// A read worked a second before this observation, and the next one failed.
+    WorkedThenFailed,
+}
+
+/// One monitoring observation of a machine's SSH, and the seconds since the previous one.
+type SshObservation = (SshRead, i64);
+
+/// What an SSH history run produced.
+struct SshHistory {
+    /// Each observation's time.
+    times: Vec<DateTime<Utc>>,
+    /// The last working read as of each observation.
+    worked: Vec<Option<DateTime<Utc>>>,
+    /// The SSH events, oldest first.
+    events: Vec<(DateTime<Utc>, FleetEventKind)>,
+    /// Every notification requested.
+    notified: Vec<FleetEventKind>,
+}
+
+/// Observes `steps` on one machine, after a working baseline read when `baseline` is set. A
+/// failed read shows as `Stale` since the last working read, or `Error` when none worked yet,
+/// the way `derive` shows it.
+fn ssh_history(baseline: bool, steps: &[SshObservation]) -> SshHistory {
+    let (_dir, mut store) = store();
+    let mut v = view(now());
+    let mut notified = Vec::new();
+    let mut last_worked = None;
+    if baseline {
+        notified.extend(store.deliver(&v, now()).into_iter().map(|e| e.kind));
+        last_worked = Some(now());
+    }
+    let (mut at, mut times, mut worked) = (now(), Vec::new(), Vec::new());
+    for &(read, after) in steps {
+        at += Duration::seconds(after);
+        sample(&mut v, at);
+        match read {
+            SshRead::Worked => last_worked = Some(at),
+            SshRead::WorkedThenFailed => last_worked = Some(at - Duration::seconds(1)),
+            SshRead::Failed => {}
+        }
+        if read != SshRead::Worked {
+            v.machines[0].connection = match last_worked {
+                Some(checked_at) => MachineConnection::Stale {
+                    checked_at,
+                    reason: "SSH timed out.".into(),
+                },
+                None => MachineConnection::Error {
+                    detail: "SSH timed out.".into(),
+                },
+            };
+        }
+        times.push(at);
+        worked.push(last_worked);
+        notified.extend(store.deliver(&v, at).into_iter().map(|e| e.kind));
+    }
+    let mut events: Vec<_> = store
+        .event_page(None, None, MAX_EVENTS, at)
+        .into_iter()
+        .filter(|e| matches!(e.kind, FleetEventKind::SshUnavailable | FleetEventKind::SshRecovered))
+        .map(|e| (e.at, e.kind))
+        .collect();
+    events.reverse();
+    SshHistory {
+        times,
+        worked,
+        events,
+        notified,
+    }
+}
+
+/// Whether observation `end` closes three minutes without a working read: a run of failed
+/// observations with no gap over a minute, counted from its first observation or the last
+/// working read, whichever is later. With no working read yet there is no outage to report.
+fn three_minute_outage_ends_at(history: &SshHistory, steps: &[SshObservation], end: usize) -> bool {
+    let failed = |i: usize| steps[i].0 != SshRead::Worked;
+    let times = &history.times;
+    let mut start = end;
+    while start > 0 && failed(start - 1) && times[start] - times[start - 1] <= Duration::seconds(60) {
+        start -= 1;
+    }
+    let since = history.worked[end].map_or(times[start], |worked| times[start].max(worked));
+    failed(end) && history.worked[end].is_some() && times[end] - since >= Duration::minutes(3)
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(200))]
+
+    /// SSH is reported unavailable only once its last working read is three minutes old, across
+    /// observations with no gap over a minute, the way an offline alert waits. Observing the
+    /// same failed read again still needs the full three minutes, a read that worked between
+    /// two observations restarts the clock, a short blip writes nothing, recovery follows only
+    /// a reported outage, and neither ever becomes a notification.
+    #[test]
+    fn ssh_unavailable_needs_three_minutes_without_a_working_read_and_never_notifies(
+        baseline in proptest::bool::ANY,
+        runs in proptest::collection::vec(
+            (
+                proptest::sample::select(vec![SshRead::Worked, SshRead::Failed, SshRead::WorkedThenFailed]),
+                1usize..40,
+                proptest::sample::select(vec![5i64, 15, 60, 90]),
+            ),
+            1..8,
+        ),
+    ) {
+        let steps: Vec<SshObservation> = runs
+            .iter()
+            .flat_map(|&(read, n, every)| std::iter::repeat_n((read, every), n))
+            .collect();
+        let history = ssh_history(baseline, &steps);
+        let mut reported = false;
+        for (i, at) in history.times.iter().enumerate() {
+            let here: Vec<_> = history.events.iter().filter(|(t, _)| t == at).map(|(_, k)| k).collect();
+            if here.contains(&&FleetEventKind::SshUnavailable) {
+                proptest::prop_assert!(three_minute_outage_ends_at(&history, &steps, i), "unavailable at {i}: {steps:?}");
+                reported = true;
+            }
+            if here.contains(&&FleetEventKind::SshRecovered) {
+                proptest::prop_assert!(reported && steps[i].0 == SshRead::Worked, "recovered at {i} without an outage: {steps:?}");
+                reported = false;
+            }
+            if three_minute_outage_ends_at(&history, &steps, i) {
+                proptest::prop_assert!(reported, "three minutes without SSH at {i} were not reported: {steps:?}");
+            }
+        }
+        for pair in history.events.windows(2) {
+            proptest::prop_assert_ne!(&pair[0].1, &pair[1].1, "events must alternate: {:?}", history.events);
+        }
+        proptest::prop_assert!(
+            !history.notified.iter().any(|k| matches!(k, FleetEventKind::SshUnavailable | FleetEventKind::SshRecovered))
+        );
     }
 }

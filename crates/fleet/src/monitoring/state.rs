@@ -9,6 +9,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 const OFFLINE_DELAY: Duration = Duration::minutes(3);
+/// SSH counts as unavailable after failing this long, like an offline alert, so a blip writes nothing.
+const SSH_DELAY: Duration = OFFLINE_DELAY;
+/// Observations further apart than this are a gap, which doesn't accrue outage time.
+const OBSERVATION_GAP: Duration = Duration::seconds(60);
 const DISK_DELAY: Duration = Duration::seconds(60);
 /// A low-disk alert clears only this far above the threshold, so readings near it don't flap.
 const DISK_RECOVERY_MARGIN_PERCENT: f64 = 2.0;
@@ -33,6 +37,13 @@ pub(super) struct MachineState {
     pub health_at: Option<DateTime<Utc>>,
     pub boot_id: Option<String>,
     pub ssh_available: Option<bool>,
+    /// When the current run of observations without a working SSH read began. The outage itself
+    /// starts at the later of this and the last working read.
+    #[serde(default)]
+    pub ssh_failing_since: Option<DateTime<Utc>>,
+    /// The latest observation in that run. A longer gap than [`OBSERVATION_GAP`] starts a new run.
+    #[serde(default)]
+    pub ssh_failing_at: Option<DateTime<Utc>>,
     pub services: BTreeMap<String, String>,
     pub disks: BTreeMap<String, DiskState>,
     pub maintenance_until: Option<DateTime<Utc>>,
@@ -80,7 +91,7 @@ impl MachineState {
         self.observe_network(m, network_at, muted, &mut changes);
         // This Mac is read locally, so it has no SSH to lose or recover.
         if !m.this_mac {
-            self.observe_ssh(&m.connection, &mut changes);
+            self.observe_ssh(&m.connection, now, &mut changes);
         }
         if let Some(health) = m
             .health
@@ -105,7 +116,7 @@ impl MachineState {
         if let Some(at) = network_at.filter(|at| self.network_at.is_none_or(|prev| *at > prev))
             && let Some(peer) = &m.tailnet
         {
-            let gap = self.network_at.is_none_or(|prev| at - prev > Duration::seconds(60));
+            let gap = self.network_at.is_none_or(|prev| at - prev > OBSERVATION_GAP);
             self.network_at = Some(at);
             if let Some(was_online) = self.online
                 && was_online != peer.online
@@ -153,24 +164,56 @@ impl MachineState {
         }
     }
 
-    fn observe_ssh(&mut self, connection: &MachineConnection, changes: &mut Vec<Change>) {
-        let available = match connection {
-            MachineConnection::Connected { .. } => true,
-            MachineConnection::Error { .. } | MachineConnection::Stale { .. } => false,
-            MachineConnection::Offline { .. } | MachineConnection::Disabled | MachineConnection::Pending => return,
+    /// SSH is unavailable once its last working read is [`SSH_DELAY`] old, across observations
+    /// with no gap, and recovers only from a reported outage. Neither is announced.
+    fn observe_ssh(&mut self, connection: &MachineConnection, now: DateTime<Utc>, changes: &mut Vec<Change>) {
+        let (available, last_worked) = match connection {
+            MachineConnection::Connected { .. } => (true, None),
+            MachineConnection::Stale { checked_at, .. } => (false, Some(*checked_at)),
+            // An outage needs a working read before it. Without one, an error may come from the
+            // inventory, such as an identity conflict, and no SSH read was ever tried.
+            MachineConnection::Error { .. } if self.ssh_available.is_some() => (false, None),
+            MachineConnection::Error { .. }
+            | MachineConnection::Offline { .. }
+            | MachineConnection::Disabled
+            | MachineConnection::Pending => {
+                self.ssh_failing_since = None;
+                self.ssh_failing_at = None;
+                return;
+            }
         };
-        if self.ssh_available.is_some_and(|old| old != available) {
-            changes.push(if available {
-                change(Kind::SshRecovered, "SSH health checks are succeeding again.", false)
-            } else {
-                change(
-                    Kind::SshUnavailable,
-                    "A current SSH health read is unavailable. Last successful values are retained.",
+        if available {
+            self.ssh_failing_since = None;
+            self.ssh_failing_at = None;
+            if self.ssh_available == Some(false) {
+                changes.push(change(
+                    Kind::SshRecovered,
+                    "SSH health checks are succeeding again.",
                     false,
-                )
-            });
+                ));
+            }
+            self.ssh_available = Some(true);
+            return;
         }
-        self.ssh_available = Some(available);
+        if self.ssh_failing_at.is_none_or(|at| now - at > OBSERVATION_GAP) {
+            self.ssh_failing_since = None;
+        }
+        self.ssh_failing_at = Some(now);
+        // A read can work and fail again between two observations, so the outage starts no
+        // earlier than the last working read.
+        let first = *self.ssh_failing_since.get_or_insert(now);
+        let since = last_worked.map_or(first, |worked| first.max(worked));
+        if now - since < SSH_DELAY {
+            return;
+        }
+        if self.ssh_available != Some(false) {
+            changes.push(change(
+                Kind::SshUnavailable,
+                "No SSH health read has worked for three minutes. Last successful values are retained.",
+                false,
+            ));
+        }
+        self.ssh_available = Some(false);
     }
 
     fn observe_boot(&mut self, health: &HealthView, changes: &mut Vec<Change>) {

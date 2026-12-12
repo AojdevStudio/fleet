@@ -93,7 +93,11 @@ local Tailscale connection; a local Tailscale outage, stale data or a gap in obs
 doesn't accrue time. Low-disk alerts require distinct SSH samples below 10% free at least 60
 seconds apart, and clear at 12%. Active disk conditions are grouped into one alert per machine;
 equal capacity readings share one detail line. Unknown or stale observations can't clear an
-alert. OS boot-session IDs detect observed reboots; uptime jitter doesn't. Service events
+alert. SSH counts as unavailable once its last working read is three minutes old, across
+observations with no gap over a minute, the way an offline alert waits. A short blip writes no
+unavailable and recovered pair, and a recovery always follows a reported outage. SSH events are
+history only and never notify. OS boot-session IDs detect observed reboots; uptime jitter doesn't.
+Service events
 describe observed state transitions and can't count restarts between samples.
 
 Desktop notifications are opt-in and batched per monitoring round by the Tauri shell. Each new
