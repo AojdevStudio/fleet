@@ -175,9 +175,182 @@ pub async fn install(lock: ChangeLock, cache_dir: PathBuf, log_dir: PathBuf) -> 
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use proptest::prelude::*;
+
     use super::*;
 
     const MAIN: &str = "ad93dbb0d054c074089e1664f52afa9a7096eae5";
+
+    /// `install-app.sh`'s `github_url`, run by `sh` with a fake `ssh -G` on `PATH`. The fake resolves
+    /// `github.com-*` and `gh-*` to GitHub, `review-gh` to GitHub except for user `git`, fails for
+    /// `broken-gh` after printing GitHub, and resolves any other name to itself.
+    #[cfg(unix)]
+    fn github_url(remote: &str) -> String {
+        github_url_with(remote, &[])
+    }
+
+    /// `github_url` with extra environment, such as git config set through `GIT_CONFIG_*`.
+    #[cfg(unix)]
+    fn github_url_with(remote: &str, env: &[(&str, &str)]) -> String {
+        use std::os::unix::fs::PermissionsExt;
+
+        let script = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/install-app.sh"))
+            .expect("read install-app.sh");
+        let start = script.find("github_url() {").expect("github_url is defined");
+        let end = start + script[start..].find("\n}\n").expect("github_url ends") + 3;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ssh = dir.path().join("ssh");
+        std::fs::write(
+            &ssh,
+            concat!(
+                "#!/bin/sh\n",
+                // Like ssh, -G may come anywhere before the host, after options such as -o.
+                "config=\"\"; user=\"\"; named=\"\"\n",
+                "while [ $# -gt 1 ]; do case \"$1\" in\n",
+                "  -G) config=1; shift ;;\n",
+                "  -l) user=$2; shift 2 ;;\n",
+                "  -p) shift 2 ;;\n",
+                "  -o) case \"$2\" in HostName=*) named=${2#HostName=} ;; esac; shift 2 ;;\n",
+                "  *) shift ;;\n",
+                "esac; done\n",
+                "[ -n \"$config\" ] || exit 2\n",
+                "[ -z \"$named\" ] || { echo \"hostname $named\"; exit 0; }\n",
+                "case \"$1:$user\" in\n",
+                "  review-gh:git) echo \"hostname mirror.example\" ;;\n",
+                "  review-gh:*|github.com-*|gh-*) echo \"hostname github.com\" ;;\n",
+                "  broken-gh:*) echo \"hostname github.com\"; exit 255 ;;\n",
+                "  *) echo \"hostname $1\" ;;\n",
+                "esac\n",
+            ),
+        )
+        .expect("write fake ssh");
+        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).expect("chmod fake ssh");
+        let path = format!("{}:{}", dir.path().display(), std::env::var("PATH").unwrap_or_default());
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            // The script runs under `set -eu` and calls github_url in an assignment, so a step that
+            // fails there stops the install. The helper runs it the same way.
+            .arg(format!(
+                "set -eu\n{}\nurl=\"$(github_url \"$1\")\"\nprintf '%s\\n' \"$url\"",
+                &script[start..end]
+            ))
+            .arg("sh")
+            .arg(remote)
+            .env("PATH", path)
+            // Outside any repository, so no checkout's own git config decides the result.
+            .current_dir(dir.path())
+            .env_remove("GIT_SSH_COMMAND")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .envs(env.iter().copied())
+            .output()
+            .expect("run github_url");
+        assert!(
+            out.status.success(),
+            "github_url stopped the install for {remote:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).expect("utf-8").trim().to_string()
+    }
+
+    #[cfg(unix)]
+    proptest! {
+        /// Every remote form that names a github.com repository gives its public HTTPS URL.
+        #[test]
+        fn every_github_remote_form_gives_the_public_url(
+            owner in "[A-Za-z0-9][A-Za-z0-9-]{0,15}",
+            repo in "[A-Za-z0-9_][A-Za-z0-9_.-]{0,15}".prop_filter("a repo name never ends in .git", |r| !r.ends_with(".git") && !r.ends_with('.')),
+            git in proptest::bool::ANY,
+            form in 0usize..9,
+        ) {
+            let suffix = if git { ".git" } else { "" };
+            let remote = match form {
+                0 => format!("https://github.com/{owner}/{repo}{suffix}"),
+                1 => format!("https://github.com/{owner}/{repo}/"),
+                2 => format!("https://{owner}@github.com/{owner}/{repo}{suffix}"),
+                3 => format!("git@github.com:{owner}/{repo}{suffix}"),
+                4 => format!("ssh://git@github.com/{owner}/{repo}{suffix}"),
+                5 => format!("git@github.com-work:{owner}/{repo}{suffix}"),
+                6 => format!("git@gh-{owner}:{owner}/{repo}{suffix}"),
+                7 => format!("ssh://git@github.com-work/{owner}/{repo}{suffix}"),
+                _ => format!("ssh://git@ssh.github.com:443/{owner}/{repo}{suffix}"),
+            };
+            prop_assert_eq!(github_url(&remote), format!("https://github.com/{owner}/{repo}"), "remote {}", remote);
+        }
+
+        /// A remote on any other host, or an alias that resolves to one, gives no URL.
+        #[test]
+        fn other_hosts_give_no_url(
+            owner in "[A-Za-z0-9][A-Za-z0-9-]{0,15}",
+            repo in "[A-Za-z0-9_][A-Za-z0-9_.-]{0,15}",
+            host in proptest::sample::select(vec!["gitlab.com", "example.org", "github.com.example.org", "gitlab-work"]),
+            form in 0usize..3,
+        ) {
+            let remote = match form {
+                0 => format!("https://{host}/{owner}/{repo}"),
+                1 => format!("git@{host}:{owner}/{repo}.git"),
+                _ => format!("ssh://git@{host}/{owner}/{repo}.git"),
+            };
+            prop_assert_eq!(github_url(&remote), "", "remote {}", remote);
+        }
+    }
+
+    /// Remotes that once gave a GitHub URL they don't name: GitHub in another transport's path,
+    /// a newline, a `..` path, ssh.github.com over https, a port that isn't a number, an alias that
+    /// is GitHub only for another user, and an `ssh -G` that failed.
+    #[cfg(unix)]
+    #[test]
+    fn remotes_that_only_look_like_github_give_no_url() {
+        for remote in [
+            "git://mirror.example/team/user@github.com:owner/repo",
+            "/some/path/user@github.com:owner/repo",
+            "https://github.com/owner/bad dir\nother/repo",
+            "https://github.com/owner/..",
+            "https://github.com/../repo",
+            "https://ssh.github.com/owner/repo",
+            "https://github.com:notaport/owner/repo",
+            "git@review-gh:owner/repo",
+            "git@broken-gh:owner/repo",
+            "https://github.com:65536/owner/repo.git",
+            "https://fake-user@other.example@github.com/owner/repo.git",
+        ] {
+            assert_eq!(github_url(remote), "", "remote {remote:?}");
+        }
+    }
+
+    /// Git reaches an SSH remote through its own SSH command, so the host that command names counts.
+    #[cfg(unix)]
+    #[test]
+    fn git_ssh_command_decides_the_ssh_host() {
+        let elsewhere = "ssh -o HostName=mirror.example";
+        for env in [
+            vec![("GIT_SSH_COMMAND", elsewhere)],
+            vec![
+                ("GIT_CONFIG_COUNT", "1"),
+                ("GIT_CONFIG_KEY_0", "core.sshCommand"),
+                ("GIT_CONFIG_VALUE_0", elsewhere),
+            ],
+        ] {
+            assert_eq!(
+                github_url_with("git@github.com:owner/repo.git", &env),
+                "",
+                "env {env:?}"
+            );
+        }
+        assert_eq!(
+            github_url_with(
+                "git@github.com:owner/repo.git",
+                &[("GIT_SSH_COMMAND", "ssh -o HostName=github.com")]
+            ),
+            "https://github.com/owner/repo"
+        );
+        // Host names are not case sensitive.
+        assert_eq!(
+            github_url("https://GitHub.COM/owner/repo.git"),
+            "https://github.com/owner/repo"
+        );
+    }
 
     #[test]
     fn the_same_commit_is_up_to_date() {
