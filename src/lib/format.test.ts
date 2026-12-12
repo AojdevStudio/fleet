@@ -105,3 +105,10 @@ describe("format boundaries and OS unit parity", () => {
     );
   });
 });
+
+describe("sizes in the fleet view", () => {
+  it("use one unit system everywhere: no KiB, MiB, GiB or TiB in any text the view carries", async () => {
+    const { previewFleet } = await import("./preview");
+    expect(JSON.stringify(previewFleet()).match(/\d\s?[KMGT]iB\b[^"]*/g) ?? []).toEqual([]);
+  });
+});
