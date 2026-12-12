@@ -43,7 +43,9 @@ Preconditions:
 Desktop, live fleet: a host whose `ssh` is a LAN name or IP gets a `machine:ts:<node id>` row
 once a good SSH read reported its node, or at once when the inventory has a `tailnet` key. Its `Tailnet` tile reads `Online` with its MagicDNS name, not `SSH
 over the tailnet`, and its node is not in Add machine. A host without Tailscale reads `Not on
-tailnet` / `SSH over LAN`.
+tailnet` / `SSH over LAN`. This Mac reached by its LAN address reads `Online` / `This Mac`
+after its first SSH read, through the node it reports. `GET /v1/machines` on the local API shows
+each machine's `tailnetStatus`.
 
 ## Gotchas
 

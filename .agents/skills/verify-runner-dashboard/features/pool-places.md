@@ -49,7 +49,10 @@ Preconditions:
 
 Desktop, live fleet: with a `[runner_up]` coordinator in the inventory and a place busy with a
 job, the place heading's machine name is a button titled `Open <machine>`, and the pool runner's
-`Installed` tile reads `On <machine>, one job`. Choosing the name opens that machine.
+`Installed` tile reads `On <machine>, one job`. Choosing the name opens that machine. Places that
+have no runners in the scanned repositories show only in the table, so check the links in
+`GET /v1/pools`: each place has `machineId`, set when the place runs on an inventory machine
+(the coordinator's own places link to the coordinator host).
 
 ## Gotchas
 

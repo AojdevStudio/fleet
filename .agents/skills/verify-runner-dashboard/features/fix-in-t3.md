@@ -50,9 +50,9 @@ Preconditions:
   `Needs attention` row. Scope by `data-section`.
 - A headless clipboard may fail on `Copy brief` ("Couldn't copy…"). Read its `title` instead.
 - The brief's `Fleet sent this brief at …` line changes on every click. Don't compare it.
-- Desktop with live data: start the app with `RUNNER_DASHBOARD_T3=/nonexistent` in its
-  environment. The send then stops before it picks a project or runs anything, with `The T3
-  Code command line tool (t3) isn't installed. Copy the brief and start the thread yourself.`,
-  and `Copy brief` holds the exact brief a real send would use. That is the only safe way to
-  see the live brief.
+- Desktop with live data: open it with `$D open-live` (see `SKILL.md`, Live fleet run), which
+  sets `RUNNER_DASHBOARD_T3` to no program. The send then stops before it picks a project or
+  runs anything, with `The T3 Code command line tool (t3) isn't installed. Copy the brief and
+  start the thread yourself.`, and `Copy brief` copies the exact brief a real send would use.
+  Read it with `pbpaste`. That is the only safe way to see the live brief.
 - Stuck jobs use a separate `Send to T3` button (see [queued jobs](./queued-jobs.md)).
