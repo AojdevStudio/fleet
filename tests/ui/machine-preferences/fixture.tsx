@@ -1,28 +1,39 @@
 // Renders the real MachinePreferencesForm for the first demo machine, with synthetic preferences.
-// When the form closes after a save, a fresh form mounts so the run can go on.
+// When the form closes after a save, a fresh form mounts so the run can go on. Mounts alternate between two
+// starting states: a personal name and a note, and the machine's default name with no note.
 import "./native.ts";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { useReducer } from "react";
+import { useLayoutEffect, useReducer, useRef } from "react";
 import { createRoot } from "react-dom/client";
-import { MachinePreferencesForm } from "../../../src/components/MachinePreferencesForm";
+import { defaultMachineName, MachinePreferencesForm } from "../../../src/components/MachinePreferencesForm";
 import { previewFleet } from "../../../src/lib/preview";
 
-const machine = { ...previewFleet().machines[0], displayName: "Bench machine", description: "Synthetic test note." };
+const demo = previewFleet().machines[0];
+const machines = [
+  { ...demo, displayName: "Bench machine", description: "Synthetic test note." },
+  { ...demo, displayName: defaultMachineName(demo), description: null },
+];
 const queryClient = new QueryClient();
 
 function Harness() {
   const [generation, remount] = useReducer((n: number) => n + 1, 0);
+  const root = useRef<HTMLDivElement>(null);
+  const machine = machines[generation % machines.length];
+  // spec.ts reads the machine and what the fresh form showed here. The form's DOM is in place before this runs.
+  useLayoutEffect(() => {
+    const element = root.current;
+    if (!element) return;
+    element.dataset.id = machine.id;
+    element.dataset.mountedName = element.querySelector("input")?.value ?? "";
+    element.dataset.mountedDescription = element.querySelector("textarea")?.value ?? "";
+  }, [generation, machine]);
   return (
-    <QueryClientProvider client={queryClient}>
-      <MachinePreferencesForm key={generation} machine={machine} close={remount} />
-    </QueryClientProvider>
+    <div id="machine" ref={root}>
+      <QueryClientProvider client={queryClient}>
+        <MachinePreferencesForm key={generation} machine={machine} close={remount} />
+      </QueryClientProvider>
+    </div>
   );
 }
 
-const root = document.body.appendChild(document.createElement("div"));
-// spec.ts reads the machine and its stored values here, to build the request a Save should send.
-root.id = "machine";
-root.dataset.id = machine.id;
-root.dataset.displayName = machine.displayName;
-root.dataset.description = machine.description;
-createRoot(root).render(<Harness />);
+createRoot(document.body.appendChild(document.createElement("div"))).render(<Harness />);

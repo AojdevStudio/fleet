@@ -50,9 +50,12 @@ const save = registerCustomAction("save", async (doc, win) => {
   const button = submit();
   if (!(writes instanceof view.HTMLElement) || !(machine instanceof view.HTMLElement) || !input || !textarea) return;
   const problem = (text: string) => void (writes.dataset.problem ??= text);
-  if (!button || button.disabled) return problem("Save was missing or disabled.");
-
   const shown = { displayName: input.value, description: textarea.value };
+  const edited = shown.displayName !== machine.dataset.mountedName || shown.description !== machine.dataset.mountedDescription;
+  if (!button) return problem("Save was missing.");
+  // A form may disable Save until something changes. That is fine. A disabled Save after an edit is not.
+  if (button.disabled) return edited ? problem(`Save was disabled after an edit to ${JSON.stringify(shown)}.`) : undefined;
+
   // The fixture's own mock writes this list, so its shape is known.
   const sent = () => JSON.parse(writes.dataset.list ?? "[]") as Write[];
   const before = sent().length;
@@ -72,7 +75,7 @@ const save = registerCustomAction("save", async (doc, win) => {
     request.payload.displayName === shown.displayName &&
     request.payload.description === shown.description;
   if (!matches) return problem(`The screen showed ${JSON.stringify(shown)}, and Save sent ${JSON.stringify(requests)}.`);
-  if (shown.displayName !== machine.dataset.displayName || shown.description !== machine.dataset.description) {
+  if (edited) {
     writes.dataset.editedSaves = String(Number(writes.dataset.editedSaves ?? 0) + 1);
   }
 });
