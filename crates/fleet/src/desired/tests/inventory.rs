@@ -13,6 +13,7 @@ fn arb_platform() -> impl Strategy<Value = Platform> {
         Platform::WindowsArm64,
         Platform::WindowsX64,
         Platform::LinuxX64,
+        Platform::LinuxArm64,
     ])
 }
 
@@ -131,6 +132,13 @@ proptest! {
         let err = load_err(&text);
         prop_assert!(err.starts_with("duplicate runner path on win:"), "unexpected err: {err}");
     }
+}
+
+#[test]
+fn linux_arm64_keeps_its_architecture_when_selecting_a_runner() {
+    let inventory = load(&EXAMPLE.replace("linux-x64", "linux-arm64")).unwrap();
+    let host = inventory.find_host("linux-canary").unwrap();
+    assert_eq!(host.platform.runner_asset(), "linux-arm64");
 }
 
 #[test]

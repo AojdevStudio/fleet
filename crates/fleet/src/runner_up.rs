@@ -457,8 +457,8 @@ pub struct PlaceHost<'a> {
 
 /// Links each place to the fleet machine it runs on. runner-up runs a machine without an `ssh`
 /// value, or with a loopback one, on the coordinator, and reaches one whose `ssh` value is a
-/// single word at that destination. Options can change where SSH goes (`-o HostName=…`, `-J`, `-p`), so a value with
-/// more than one word links nothing. A place links when exactly one fleet machine is that machine:
+/// single word at that destination. A jump through localhost keeps the same remote destination.
+/// Other options can redirect SSH and stay unlinked. A place links when exactly one fleet machine is that machine:
 /// its host ID is the coordinator, or one of its SSH destinations is that destination. Comparisons
 /// ignore case, the user part and a final dot. A place that names no machine, or two, stays
 /// unlinked.
@@ -470,6 +470,14 @@ pub fn link_places(pools: &mut PoolsView, machine_ssh: &BTreeMap<String, Vec<Str
         let loopback = |word: &str| {
             let host = host_part(word);
             host == "localhost" || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+        };
+        let ssh = match ssh {
+            [flag, jump, target]
+                if flag == "-J" && jump == "localhost" && !target.starts_with('-') && !loopback(target) =>
+            {
+                std::slice::from_ref(target)
+            }
+            other => other,
         };
         let mut matches = hosts.iter().filter(|h| match ssh {
             [] => h.host_id == pools.coordinator,

@@ -106,7 +106,7 @@ report that there is nothing to read rather than show an empty fleet. Apply stil
 | Key | Meaning |
 |---|---|
 | `id` | Unique host ID. The local API accepts `inv:<id>` for the host's machine. |
-| `platform` | `darwin-arm64`, `windows-arm64`, `windows-x64` or `linux-x64`. |
+| `platform` | `darwin-arm64`, `windows-arm64`, `windows-x64`, `linux-x64` or `linux-arm64`. |
 | `ssh` | SSH target, or `${NAME}` to read it from the environment variable `NAME`. |
 | `ssh_transport` | `openssh` (default) or `tailscale`. |
 | `root` | The dedicated directory that holds this host's runners. |
@@ -468,8 +468,8 @@ Each place links to the fleet machine it runs on, from the coordinator's latest 
 runs a machine without an `ssh` value, or with a loopback one such as `localhost`, on the
 coordinator, and reaches one whose `ssh` value is a single destination there. A place links when exactly one inventory host is that machine: the
 coordinator host, or a host whose `ssh` target, or the hostname `ssh -G` resolves it to, is that
-destination. An `ssh` value with options (`-J`, `-p`, `-o`) links nothing, because options can
-change where SSH goes. The place's machine name in the pools section and on a pool runner's pane
+destination. A jump through `-J localhost` also links to the remote destination. Other SSH options
+leave the place unlinked because they can change where SSH goes. The place's machine name in the pools section and on a pool runner's pane
 then opens that machine. While the coordinator can't be read, no place is linked, and a pool
 runner's pane names no machine. A pool
 runner still counts in the runner totals and shows under **Running now** while it works.

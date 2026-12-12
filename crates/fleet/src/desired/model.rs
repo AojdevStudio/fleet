@@ -45,10 +45,18 @@ pub enum Platform {
     WindowsX64,
     #[serde(rename = "linux-x64")]
     LinuxX64,
+    #[serde(rename = "linux-arm64")]
+    LinuxArm64,
 }
 
 impl Platform {
-    const ALL: [Self; 4] = [Self::DarwinArm64, Self::WindowsArm64, Self::WindowsX64, Self::LinuxX64];
+    const ALL: [Self; 5] = [
+        Self::DarwinArm64,
+        Self::WindowsArm64,
+        Self::WindowsX64,
+        Self::LinuxX64,
+        Self::LinuxArm64,
+    ];
 
     /// The inventory spelling.
     pub const fn as_str(self) -> &'static str {
@@ -57,6 +65,7 @@ impl Platform {
             Self::WindowsArm64 => "windows-arm64",
             Self::WindowsX64 => "windows-x64",
             Self::LinuxX64 => "linux-x64",
+            Self::LinuxArm64 => "linux-arm64",
         }
     }
 
@@ -67,7 +76,7 @@ impl Platform {
     pub const fn is_windows(self) -> bool {
         match self {
             Self::WindowsArm64 | Self::WindowsX64 => true,
-            Self::DarwinArm64 | Self::LinuxX64 => false,
+            Self::DarwinArm64 | Self::LinuxX64 | Self::LinuxArm64 => false,
         }
     }
 
@@ -76,7 +85,7 @@ impl Platform {
         match self {
             Self::DarwinArm64 => &[ServiceMode::Launchagent],
             Self::WindowsArm64 | Self::WindowsX64 => &[ServiceMode::WindowsService, ServiceMode::WindowsLogon],
-            Self::LinuxX64 => &[ServiceMode::Systemd],
+            Self::LinuxX64 | Self::LinuxArm64 => &[ServiceMode::Systemd],
         }
     }
 
@@ -85,7 +94,7 @@ impl Platform {
         match self {
             Self::DarwinArm64 => &["macos-build"],
             Self::WindowsArm64 | Self::WindowsX64 => &["windows-build"],
-            Self::LinuxX64 => &["linux-build", "linux-experimental"],
+            Self::LinuxX64 | Self::LinuxArm64 => &["linux-build", "linux-experimental"],
         }
     }
 
@@ -96,6 +105,7 @@ impl Platform {
             Self::WindowsArm64 => "win-arm64",
             Self::WindowsX64 => "win-x64",
             Self::LinuxX64 => "linux-x64",
+            Self::LinuxArm64 => "linux-arm64",
         }
     }
 }
