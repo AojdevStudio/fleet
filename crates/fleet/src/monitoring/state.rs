@@ -2,7 +2,7 @@
 
 use super::{FleetAlertKind, FleetEventKind as Kind, FleetMachineAlert};
 use crate::desired::model::is_active;
-use crate::machine::{LOW_DISK_FREE_PERCENT, free_percent, gib};
+use crate::machine::{LOW_DISK_FREE_PERCENT, disk_gb, free_percent};
 use crate::model::{HealthView, MachineConnection, MachineView};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
@@ -371,9 +371,9 @@ impl MachineState {
 
 fn disk_detail(mount: &str, disk: &DiskState) -> String {
     format!(
-        "{mount}: {:.1}% free ({:.1} GiB of {:.1} GiB).",
+        "{mount}: {:.1}% free ({:.1} GB of {:.1} GB).",
         free_percent(disk.free, disk.total),
-        gib(disk.free),
-        gib(disk.total)
+        disk_gb(disk.free),
+        disk_gb(disk.total)
     )
 }

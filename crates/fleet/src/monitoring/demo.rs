@@ -32,7 +32,7 @@ pub(crate) fn attach(view: &mut FleetView, now: DateTime<Utc>) {
             add(37, Kind::RunnerServiceChanged, "studio-1: inactive → running.".into());
         }
         if key == inventory_machine_key("mac-mini-02") {
-            let detail = "/: 5.7% free (13.0 GiB of 228.2 GiB).".to_owned();
+            let detail = "/: 5.7% free (14.0 GB of 245.0 GB).".to_owned();
             add(12, Kind::LowDisk, detail.clone());
             let alert = FleetMachineAlert {
                 id: format!("{key}:disk"),

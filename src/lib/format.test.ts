@@ -1,6 +1,5 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
-import type { OsFamily } from "../bindings/OsFamily";
 import { byteUnits, elapsedSince, formatBytes, formatElapsed, formatUptime, shortDuration, timeAgo } from "./format";
 
 const NUM_RUNS = Number(process.env.FC_NUM_RUNS) || 300;
@@ -46,12 +45,11 @@ describe("format properties", () => {
     );
   });
 
-  it("formatBytes always emits a valid unit label for every OS and non-negative finite byte count", () => {
-    const osArb = fc.constantFrom<OsFamily | null | undefined>("macos", "windows", "linux", "other", null, undefined);
+  it("formatBytes always emits a valid unit label for every non-negative finite byte count", () => {
     const kindArb = fc.constantFrom<"memory" | "disk">("memory", "disk");
     fc.assert(
-      fc.property(fc.integer({ min: 0, max: 10_000_000_000_000 }), osArb, kindArb, (bytes, os, kind) => {
-        const units = byteUnits(os, kind);
+      fc.property(fc.integer({ min: 0, max: 10_000_000_000_000 }), kindArb, (bytes, kind) => {
+        const units = byteUnits(kind);
         const text = formatBytes(bytes, units);
         const [num, unit] = text.split(" ");
         expect(units.names).toContain(unit);
@@ -94,14 +92,23 @@ describe("format boundaries and OS unit parity", () => {
     expect(formatBytes(null)).toBe("—");
   });
 
-  it("matches each OS's own byte tools", () => {
-    const mem48 = 48 * 1024 ** 3;
-    expect(formatBytes(mem48, byteUnits("macos", "memory"))).toBe("48.0 GB");
-    expect(formatBytes(mem48, byteUnits("windows", "memory"))).toBe("48.0 GB");
-    expect(formatBytes(mem48, byteUnits("linux", "memory"))).toBe("48.0 GiB");
-    expect(formatBytes(500_000_000_000, byteUnits("macos", "disk"))).toBe("500 GB");
-    expect(formatBytes(500_000_000_000, byteUnits("windows", "disk"))).toBe("466 GB");
-    expect(formatBytes(500_000_000_000, byteUnits("linux", "disk"))).toBe("466 GiB");
-    expect(formatBytes(mem48, byteUnits(null, "memory"))).toBe("51.5 GB");
+  it("shows every machine's sizes in one unit system: GB names, disks in powers of 1000", () => {
+    fc.assert(
+      fc.property(fc.integer({ min: 0, max: 10_000_000_000_000 }), fc.constantFrom<"memory" | "disk">("memory", "disk"), (bytes, kind) => {
+        const shown = formatBytes(bytes, byteUnits(kind));
+        expect(shown).not.toMatch(/iB$/);
+        if (kind === "disk") expect(shown).toBe(formatBytes(bytes));
+        // Memory counts in powers of 1024, so 48 GiB of RAM reads as the 48 GB it is sold as.
+        if (kind === "memory") expect(formatBytes(48 * 1024 ** 3, byteUnits(kind))).toBe("48.0 GB");
+      }),
+      { numRuns: NUM_RUNS },
+    );
+  });
+});
+
+describe("sizes in the fleet view", () => {
+  it("use one unit system everywhere: no KiB, MiB, GiB or TiB in any text the view carries", async () => {
+    const { previewFleet } = await import("./preview");
+    expect(JSON.stringify(previewFleet()).match(/\d\s?[KMGT]iB\b[^"]*/g) ?? []).toEqual([]);
   });
 });

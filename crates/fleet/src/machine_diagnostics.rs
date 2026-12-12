@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::desired::model::{Host, ServiceMode, is_active};
-use crate::machine::{LOW_DISK_FREE_PERCENT, MachineReport, OsFamily, free_percent, gib};
+use crate::machine::{LOW_DISK_FREE_PERCENT, MachineReport, OsFamily, disk_gb, free_percent};
 use DiagnosticGroup::{Network, Power, Runners, System};
 use DiagnosticStatus::{Info, Pass, Unknown, Warn};
 
@@ -441,10 +441,10 @@ impl<'a> Checks<'a> {
             .iter()
             .map(|d| {
                 format!(
-                    "{}: {:.1} GiB free of {:.1} GiB",
+                    "{}: {:.1} GB free of {:.1} GB",
                     d.mount_point,
-                    gib(d.available_bytes),
-                    gib(d.total_bytes)
+                    disk_gb(d.available_bytes),
+                    disk_gb(d.total_bytes)
                 )
             })
             .collect::<Vec<_>>()

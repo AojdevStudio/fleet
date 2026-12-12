@@ -512,7 +512,7 @@ fn report(
         }],
         runners,
         warnings: vec![],
-        cirro: crate::recording::CirroFact::Installed("0.4.0 (demo)".into()),
+        cirro: crate::recording::CirroFact::Installed("0.4.0 (5ca1ab1e0ddba11c0ffee0a11ba5eba11deadbee)".into()),
         diagnostics: [
             ("identity", "ci"),
             ("architecture", "arm64"),

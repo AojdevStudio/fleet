@@ -36,9 +36,9 @@ pub(crate) fn free_percent(available: u64, total: u64) -> f64 {
     100.0 * available as f64 / total.max(1) as f64
 }
 
-/// Bytes in GiB, for display.
-pub(crate) fn gib(bytes: u64) -> f64 {
-    bytes as f64 / 1_073_741_824.0
+/// Disk bytes in GB (powers of 1000), the unit the app shows every disk in.
+pub(crate) fn disk_gb(bytes: u64) -> f64 {
+    bytes as f64 / 1e9
 }
 
 /// The operating system read from a machine.
