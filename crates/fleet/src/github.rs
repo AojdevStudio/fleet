@@ -509,6 +509,15 @@ impl GithubClient {
         archived
     }
 
+    /// The archived answer the job scan last read for `owner/repo`, whatever its age. A repository
+    /// the scan hasn't read yet counts as not archived.
+    fn known_archived(&self, owner: &str, repo: &str) -> bool {
+        self.archived
+            .locked()
+            .get(&format!("{owner}/{repo}").to_lowercase())
+            .is_some_and(|(archived, _)| *archived)
+    }
+
     async fn repo_runners(&self, owner: &str, repo: &str) -> Result<Vec<GhRunner>, GithubError> {
         let runners = self
             .collection::<RawRunner>(
@@ -547,7 +556,8 @@ impl GithubClient {
 
     /// The runners registered to each of `owner`'s `repos`, read one repository at a
     /// time. This works for an organization too, and never calls an `/orgs` endpoint.
-    /// An archived repository is skipped: its runners take no jobs, so they are not fleet runners.
+    /// A repository the job scan found archived is skipped: its runners take no jobs, so they are
+    /// not fleet runners.
     /// A repository that can't be read fails the whole refresh, so a partial list
     /// never looks complete. The error names each repository that failed. A
     /// repository listed twice (names are case-insensitive) is read once.
@@ -555,9 +565,14 @@ impl GithubClient {
         let repos = unique_repos(repos);
         let results: Vec<(String, Result<Vec<GhRunner>, GithubError>)> = stream::iter(repos.iter().cloned())
             .map(|repo| async move {
-                // Side by side, so the archived read adds no time to the poll.
-                let (archived, result) = futures::join!(self.archived(owner, &repo), self.repo_runners(owner, &repo));
-                (repo, if archived { Ok(Vec::new()) } else { result })
+                // The job scan reads whether a repository is archived. The runner read only uses
+                // that answer, so it never waits on a metadata request.
+                let result = if self.known_archived(owner, &repo) {
+                    Ok(Vec::new())
+                } else {
+                    self.repo_runners(owner, &repo).await
+                };
+                (repo, result)
             })
             .buffer_unordered(CONCURRENCY)
             .collect()
@@ -1217,6 +1232,10 @@ mod tests {
     async fn slow_repository_metadata_never_holds_up_a_runner_read() {
         let router = Router::new()
             .route(
+                "/repos/{owner}/{repo}/actions/runs",
+                get(|| async { Json(json!({"total_count": 0, "workflow_runs": []})) }),
+            )
+            .route(
                 "/repos/{owner}/{repo}",
                 get(|| async {
                     tokio::time::sleep(Duration::from_secs(60)).await;
@@ -1230,15 +1249,23 @@ mod tests {
                 }),
             );
         let base = serve(router).await;
+        let client = GithubClient::new(&base, "t");
         let started = std::time::Instant::now();
-        let runners = GithubClient::new(&base, "t")
-            .listed_repo_runners("solo", &["app".to_string()])
+        let runners = client.listed_repo_runners("solo", &["app".to_string()]).await.unwrap();
+        assert_eq!(runners.len(), 1);
+        client
+            .scan_account_jobs(
+                "solo",
+                AccountKind::User,
+                &RepoScope::Selected {
+                    repos: vec!["app".into()],
+                },
+            )
             .await
             .unwrap();
-        assert_eq!(runners.len(), 1);
         assert!(
             started.elapsed() < REQUEST_TIMEOUT / 2,
-            "the runner read waited {:?} on metadata",
+            "the runner read and job scan waited {:?} on metadata",
             started.elapsed()
         );
     }
@@ -1284,14 +1311,12 @@ mod tests {
         let base = serve(router).await;
         let client = GithubClient::new(&base, "t");
         let repos = vec!["app".to_string(), "old".to_string()];
-        let runners = client.listed_repo_runners("solo", &repos).await.unwrap();
-        assert_eq!(
-            runners.iter().map(|r| r.repository.as_deref()).collect::<Vec<_>>(),
-            vec![Some("solo/app")],
-            "an archived repository's runners are not live fleet runners"
-        );
+        let reads = || metadata_reads.load(std::sync::atomic::Ordering::SeqCst);
+        // The runner read never asks for metadata itself.
+        client.listed_repo_runners("solo", &repos).await.unwrap();
+        assert_eq!(reads(), 0, "the runner read made a metadata request");
         let scan = client
-            .scan_account_jobs("solo", AccountKind::User, &RepoScope::Selected { repos })
+            .scan_account_jobs("solo", AccountKind::User, &RepoScope::Selected { repos: repos.clone() })
             .await
             .unwrap();
         assert_eq!(scan.jobs.len(), 1, "an archived repository is not scanned for jobs");
@@ -1300,16 +1325,19 @@ mod tests {
             vec!["app", "old"],
             "a checked archived repository counts as read"
         );
-        // The answer is reused, so polls don't read each repository's metadata again.
+        // Once the scan has read it, the runner read leaves the archived repository out.
+        let runners = client.listed_repo_runners("solo", &repos).await.unwrap();
+        assert_eq!(
+            runners.iter().map(|r| r.repository.as_deref()).collect::<Vec<_>>(),
+            vec![Some("solo/app")],
+            "an archived repository's runners are not live fleet runners"
+        );
+        // The answer is reused, so the next scan reads no metadata again.
         client
-            .listed_repo_runners("solo", &["app".to_string(), "old".to_string()])
+            .scan_account_jobs("solo", AccountKind::User, &RepoScope::Selected { repos })
             .await
             .unwrap();
-        assert_eq!(
-            metadata_reads.load(std::sync::atomic::Ordering::SeqCst),
-            2,
-            "one metadata read per repository"
-        );
+        assert_eq!(reads(), 2, "one metadata read per repository");
     }
 
     #[tokio::test]

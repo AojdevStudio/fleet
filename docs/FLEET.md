@@ -87,8 +87,10 @@ An optional top-level `repositories = ["owner/repo", ...]` key, written before
 there, the app reads runners and jobs from exactly those repositories. It never lists the
 account's repositories to find them, and there is no cap on how many you list. The dashboard's
 runner and job reads skip a listed repository that GitHub reports as archived: its runners take
-no jobs, so they don't count as fleet runners. The answer is reused for an hour, and one that
-takes longer than 3 seconds counts as not archived, so it never holds up a read. The fleet checks
+no jobs, so they don't count as fleet runners. The job scan reads whether a repository is
+archived, beside the reads it already makes, and reuses the answer for an hour. One that takes
+longer than 3 seconds counts as not archived. The runner read uses the scan's answer and never
+waits on it, so an archived repository's runners leave the view after the first job scan. The fleet checks
 (**Check now**) still read it, so drop an archived repository from the list. Runners are
 read one repository at a time, for an organization too, so the organization runner list is
 not called. Without a `runner_group`, the fleet checks read these repositories the same way.
