@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import type { FleetView } from "../../bindings/FleetView";
 import type { RunnerView } from "../../bindings/RunnerView";
 import type { RunnerDesired } from "../../bindings/RunnerDesired";
@@ -16,7 +17,7 @@ import { LogsPanel } from "./LogsPanel";
 import { ChangePanel } from "./ReviewCard";
 import { JobCard, PageHeader } from "./shared";
 import { CopyValue } from "../CopyValue";
-import { PoolPlace } from "./Pools";
+import { PlaceMachine, PoolPlace } from "./Pools";
 
 export function RunnerDetail({ runner: r, view }: { runner: RunnerView; view: FleetView }) {
   const now = useNow();
@@ -33,7 +34,13 @@ export function RunnerDetail({ runner: r, view }: { runner: RunnerView; view: Fl
   const busy = operationRunning(view);
   const live = isLive(view);
   const actions = live ? runnerActions(r) : [];
-  const labels = r.desired ? labelDiff(r).map((l) => l.label) : gh?.labels ?? [];
+  // A pool runner's labels are its place's pools, which runner-up asks GitHub for.
+  const declared = r.desired ? null : place?.pools ?? null;
+  const labels = r.desired ? labelDiff(r).map((l) => l.label) : [...new Set([...(declared ?? []), ...(gh?.labels ?? [])])];
+  // runner-up starts each place runner for one job, and no SSH read covers it.
+  const placeDetail = place && (placeMachine
+    ? <>runner-up starts it on <PlaceMachine name={placeMachine.displayName} machine={placeMachine} open={(id) => select({ kind: "machine", id })} /> for one job</>
+    : `Place ${place.id} isn't linked to a fleet machine.`);
 
   return (
     <div>
@@ -55,7 +62,7 @@ export function RunnerDetail({ runner: r, view }: { runner: RunnerView; view: Fl
       <ChangePanel change={change} busy={busy} />
 
       <div className="mt-8"><StatStrip cols={3}>
-        <Fact label="Installed" value={r.installed} detail={local ? local.stale ? `Last read ${timeAgo(local.asOf, now)} (stale)` : local.configured ? "configured on the machine" : "not configured at its inventory path" : "No SSH read yet"} />
+        <Fact label="Installed" value={r.installed} detail={local ? local.stale ? `Last read ${timeAgo(local.asOf, now)} (stale)` : local.configured ? "configured on the machine" : "not configured at its inventory path" : placeDetail ?? "No SSH read yet"} />
         <Fact label="Connected to GitHub" value={r.connected} detail={gh ? `${gh.status}${gh.stale ? `, as of ${timeAgo(gh.asOf, now)} · stale` : ""}` : "Not in GitHub's list"} />
         <Stat
           label="Doing work"
@@ -83,7 +90,7 @@ export function RunnerDetail({ runner: r, view }: { runner: RunnerView; view: Fl
             ["Status", `${gh.status}${gh.busy ? ", busy" : ""}`],
             ["Runner ID", <span className="font-mono text-[12px]">{gh.id}</span>, String(gh.id)],
             ["Version", gh.version ?? "—"],
-            ["Ephemeral", gh.ephemeral == null ? "—" : gh.ephemeral ? "Yes" : "No"],
+            ["Ephemeral", gh.ephemeral == null ? place ? "One job per runner (runner-up)" : "—" : gh.ephemeral ? "Yes" : "No"],
           ] : []} footer={gh ? <span className={`flex items-center gap-1.5 ${gh.stale ? "text-warn" : ""}`}>{gh.stale && <Icon name="alert" size={12} />}As of {timeAgo(gh.asOf, now)}{gh.stale ? " (stale)" : ""}</span> : r.org ? `Not in ${r.org}'s runner list.` : "Not registered to an organization added to the dashboard."} />
           <KeyValuePanel title="On the machine" rows={local ? [
             ["Configured", local.configured ? "Yes" : "No .runner file"],
@@ -92,15 +99,16 @@ export function RunnerDetail({ runner: r, view }: { runner: RunnerView; view: Fl
             ["Install directory", <span className="font-mono text-[12px]">{local.installDir}</span>, local.installDir],
           ] : []} footer={local ? `As of ${timeAgo(local.asOf, now)}${local.stale ? " (stale)" : ""}`
             : r.desired?.status?.serviceState != null ? `Last check: service ${r.desired.status.serviceState}${r.desired.status.version != null ? `, runner ${r.desired.status.version}` : ""}.`
-            : `No SSH read yet. Check ${(machine ?? placeMachine)?.displayName ?? "its machine"} to see local details.`} />
+            : placeDetail ? "runner-up runs it in a place, so no SSH read covers it."
+            : `No SSH read yet. Check ${machine?.displayName ?? "its machine"} to see local details.`} />
         </div>
       </Section>
 
-      {labels.length > 0 && <Section title="Labels" action={<span className="text-[12px] text-ink-2">declared vs GitHub{gh?.stale ? " · last known" : ""}</span>}>
+      {labels.length > 0 && <Section title="Labels" action={<span className="text-[12px] text-ink-2">{declared ? "place pools" : "declared"} vs GitHub{gh?.stale ? " · last known" : ""}</span>}>
         <Card className="overflow-hidden">
           <ul className="divide-y divide-line">{labels.map((label) => <li key={label} className="grid grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-4 px-4 py-2 text-[13px]">
             <span className="min-w-0"><Label>{label}</Label></span>
-            <Presence value={r.desired ? r.desired.desiredLabels.includes(label) : null} label="Declared" />
+            <Presence value={r.desired ? r.desired.desiredLabels.includes(label) : declared ? declared.includes(label) : null} label={declared ? "Pool" : "Declared"} />
             <Presence value={gh ? gh.labels.includes(label) : null} label="GitHub" stale={gh?.stale} />
           </li>)}</ul>
         </Card>
@@ -123,7 +131,7 @@ function Desired({ r, d, machineName }: { r: RunnerView; d: RunnerDesired; machi
   return <KeyValuePanel title="Inventory" rows={rows} footer={items.length ? <PlanItems items={items} /> : !d.status ? "Check the machine to compare it with the inventory and GitHub." : undefined} />;
 }
 
-function Fact({ label, value, detail }: { label: string; value: Tri; detail: string }) {
+function Fact({ label, value, detail }: { label: string; value: Tri; detail: ReactNode }) {
   return <Stat label={label} value={value === "yes" ? "Yes" : value === "no" ? "No" : "Unknown"} tone={value === "yes" ? "ok" : value === "no" ? "bad" : "warn"} sub={detail} />;
 }
 

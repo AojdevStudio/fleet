@@ -2,7 +2,6 @@ import { useMutation } from "@tanstack/react-query";
 import type { FleetView } from "../../bindings/FleetView";
 import type { HealthView } from "../../bindings/HealthView";
 import type { JobView } from "../../bindings/JobView";
-import type { OsFamily } from "../../bindings/OsFamily";
 import type { RunnerView } from "../../bindings/RunnerView";
 import { memoryUsedFraction, primaryDisk, diskUsedFraction } from "../../lib/health";
 import { useNow } from "../../hooks";
@@ -144,9 +143,9 @@ export function RunnerCells({ runners }: { runners: RunnerView[] }) {
   );
 }
 
-export function HealthMeters({ h, os }: { h: HealthView; os: OsFamily | null }) {
-  const memUnits = byteUnits(os, "memory");
-  const diskUnits = byteUnits(os, "disk");
+export function HealthMeters({ h }: { h: HealthView }) {
+  const memUnits = byteUnits("memory");
+  const diskUnits = byteUnits("disk");
   const now = useNow();
   const memUsed = memoryUsedFraction(h);
   const disk = primaryDisk(h);

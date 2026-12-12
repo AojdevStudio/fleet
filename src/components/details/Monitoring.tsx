@@ -137,7 +137,7 @@ export function EventTimeline({ latest, view, machineKey = null, fold }: { lates
               {!machineKey && (machine
                 ? <button className="text-ink-2 hover:underline" onClick={() => select({ kind: "machine", id: machine.id })}>{event.machineName}</button>
                 : <span className="text-ink-2">{event.machineName}</span>)}
-              <time dateTime={event.at} title={new Date(event.at).toLocaleString()} className="ml-auto whitespace-nowrap text-[11px] text-ink-3">{timeAgo(event.at, now)}</time>
+              <time dateTime={event.at} title={new Date(event.at).toLocaleString()} className="ml-auto whitespace-nowrap text-[11px] text-ink-2">{timeAgo(event.at, now)}</time>
             </div>
             <p className="mt-1 break-words text-[12px] text-ink-2 selectable">{event.detail}</p>
           </div>

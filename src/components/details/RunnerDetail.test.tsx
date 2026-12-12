@@ -31,6 +31,6 @@ describe("pool runner pane", () => {
   it("says plainly why a place has no machine link", () => {
     const { html, place } = poolRunner(false);
     const installed = html.slice(html.indexOf(">Installed<"), html.indexOf(">Connected to GitHub<"));
-    expect(installed).toContain(`Place ${place.id} isn't linked to a fleet machine`);
+    expect(installed).toContain(`Place ${place.id} isn&#x27;t linked to a fleet machine`);
   });
 });

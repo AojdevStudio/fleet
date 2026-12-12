@@ -1,4 +1,3 @@
-import type { OsFamily } from "../bindings/OsFamily";
 
 /** Elapsed time as a steady timer: `0:42`, `12:05`, `1:02:09`. */
 export function formatElapsed(ms: number): string {
@@ -40,21 +39,15 @@ export function shortDuration(secs: number): string {
 export type ByteUnits = { base: 1000 | 1024; names: readonly string[] };
 
 const DECIMAL: ByteUnits = { base: 1000, names: ["B", "KB", "MB", "GB", "TB", "PB"] };
-/** Powers of 1024 under the GB names, as Activity Monitor, Task Manager and Explorer show them. */
+/** Powers of 1024 under the GB names, as Activity Monitor, Task Manager and Explorer show memory. */
 const BINARY: ByteUnits = { base: 1024, names: DECIMAL.names };
-/** Powers of 1024 under IEC names, as `free -h` and `df -h` show them. */
-const IEC: ByteUnits = { base: 1024, names: ["B", "KiB", "MiB", "GiB", "TiB", "PiB"] };
 
-/** The units each OS's own tools use, so a size matches what the machine itself shows. */
-const OS_UNITS: Record<OsFamily, { memory: ByteUnits; disk: ByteUnits }> = {
-  macos: { memory: BINARY, disk: DECIMAL },
-  windows: { memory: BINARY, disk: BINARY },
-  linux: { memory: IEC, disk: IEC },
-  other: { memory: DECIMAL, disk: DECIMAL },
-};
-
-export function byteUnits(os: OsFamily | null | undefined, kind: "memory" | "disk"): ByteUnits {
-  return OS_UNITS[os ?? "other"][kind];
+/**
+ * One unit system for every machine, so sizes compare across a table: memory in powers of 1024 and
+ * disks in powers of 1000, as they are sold, both under GB names.
+ */
+export function byteUnits(kind: "memory" | "disk"): ByteUnits {
+  return kind === "disk" ? DECIMAL : BINARY;
 }
 
 export function formatBytes(bytes: number | null | undefined, units: ByteUnits = DECIMAL): string {
