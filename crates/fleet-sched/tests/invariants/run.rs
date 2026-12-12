@@ -87,6 +87,7 @@ fn exit_status() -> impl Strategy<Value = ExitStatus> {
         2 => Just(ExitStatus::Code(1)),
         1 => Just(ExitStatus::Signal(9)),
         1 => Just(ExitStatus::SourceUnavailable),
+        1 => Just(ExitStatus::SourceMismatch),
         2 => Just(ExitStatus::NotStarted),
     ]
 }
