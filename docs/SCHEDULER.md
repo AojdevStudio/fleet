@@ -1,10 +1,13 @@
 # Fleet scheduler: design
 
-Status: prototype design, 2026-12-12. Nothing here is deployed.
+Status: prototype design, revision 2, 2026-12-12. Nothing here is deployed.
 
 Fleet's scheduler lets an agent say what a piece of work is and lets Fleet pick the machine.
 It reserves capacity before the work starts, runs the work on the exact source state, returns
 the result, and records why it chose that machine.
+
+Revision 2 folds in three adversarial reviews of revision 1. Each fix below came from a run
+that broke the first design.
 
 ## Why
 
@@ -19,8 +22,9 @@ machines sat near idle. The measurements behind this design:
   three turns were open.
 - Each machine limits review gates to two at a time, but the limit is local. A gate waits on
   the mini while other machines are free.
-- CPU percent was pinned at 100 long before the peak. Runnable threads per core, memory
-  pressure and swap predicted the trouble.
+- CPU percent was pinned at 100 long before the peak, and the kernel's memory pressure level
+  stayed Normal through it. Load per core and swap in use showed the trouble: 2.8 per core
+  and 6.7 GiB of swap one scrape before the first simulator boot.
 
 So the missing piece is one place that knows every machine's capacity, counts work from the
 moment it is assigned, and can send work to another machine.
@@ -33,11 +37,12 @@ moment it is assigned, and can send work to another machine.
 | Job | One command to run, with its class, source state and limits. |
 | Workload class | A named kind of job with a default demand and placement rules. |
 | Demand | What a job needs: CPU in core units, memory, GPU use, disk. |
-| Reservation | Demand held on a machine for a job, from assignment until every process of the job has exited. |
-| Lease | A worker's time-limited right to run one attempt of a job. The worker renews it with heartbeats. |
+| Reservation | Demand held on a machine for one attempt of a job, from assignment until the worker sees nothing of that attempt left. |
+| Tag | An environment variable the worker sets on a job's command. Every process the job starts inherits it. |
+| Lease | A worker's time-limited right to run one attempt. The worker renews it with heartbeats. |
 | Fence | A number that goes up with each attempt. A result with an old fence is refused. |
-| Observation | One reading of a machine's live state, with the time it was taken. |
-| Foreign load | Demand seen on a machine that no Fleet reservation explains. |
+| Observation | One reading of a machine's live state, stamped by the scheduler's clock when it arrives. |
+| Outside load | CPU and memory in use on a machine that no Fleet job's processes account for. |
 | Decision | The record of one placement: inputs, every machine's verdict, and the choice. |
 
 ## Shape
@@ -47,16 +52,15 @@ moment it is assigned, and can send work to another machine.
         |                                   +--------+           +--------+
    fleet run / submit ---- HTTP ---->  fleet serve <--- HTTP --- fleet worker
         ^                              (scheduler)               (one per machine)
-        |                              SQLite ledger             runs the job,
+        |                              SQLite event log          runs the job,
    result, logs, artifacts <---------- job, lease, decision      heartbeats, reports
 ```
 
 Three programs, one binary (`fleet`), in a new crate `crates/fleet-sched`:
 
-- `fleet serve` is the scheduler. It is headless and does not need the desktop app. It owns a
-  SQLite file with the queue, the reservations and the decision records.
-- `fleet worker` runs on each machine. It reports observations, asks for work, runs the job
-  under a supervisor that tracks every child process, and reports the result.
+- `fleet serve` is the scheduler. It is headless and does not need the desktop app.
+- `fleet worker` runs on each machine. It reports observations, asks for work, runs each job
+  with a tag, and reports the result.
 - `fleet run`, `submit`, `wait`, `status`, `logs`, `cancel`, `explain`, `capacity`, `jobs`,
   `classes`, `artifacts`, `retry` and `resolve` are the client commands. Each takes `--json`.
 
@@ -67,12 +71,21 @@ The dashboard reads the same HTTP API later. The scheduler never depends on it.
 A scheduler that runs jobs over SSH with no worker is simpler to install. It was rejected for
 three reasons, each from a measurement:
 
-1. A reservation must last until every process of the job has exited, and on the mini most
-   load came from children that outlived their parent. Only a local supervisor can see that.
-2. A lost network link must not end in two copies of a job. The worker holds the fence and
-   can refuse to report a stale attempt.
+1. A reservation must outlast the command, because on the mini most load came from children
+   that outlived their parent. Only a local process can keep finding them.
+2. A lost network link must not end in two accepted copies of a job. The worker holds the
+   fence, and it stops a retry-safe attempt when it cannot renew its lease.
 3. Fleet's own once-a-minute SSH probe starts one `Runner.Listener --version` per runner on
-   the mini. A worker reads local counters with no new process per reading.
+   the mini. A worker reads the load average, CPU counters and memory counters in its own
+   process and starts no program per reading.
+
+### Why not Nomad
+
+A hands-on run on three machines settled it. Nomad placed a job on a machine with outside
+load and gave it the same score as before the load. It started a second copy of a job 28
+seconds after a worker was paused, with both copies running. Shared budgets for VMs on one
+host are an Enterprise feature. Fleet would still have to build its own load reading,
+run-once guard, source transfer and explanations.
 
 ## The pure core
 
@@ -80,13 +93,18 @@ three reasons, each from a measurement:
 It does no I/O and reads no clock. Every rule the invariants need lives here, so property
 tests and the simulator exercise the same code the service runs.
 
+Time is `Timestamp`, milliseconds on the scheduler's wall clock. The scheduler stamps every
+event when it arrives. Machine clocks are never compared, and a stored time can be reloaded
+after a restart.
+
 ```rust
 pub struct MachineSpec {
     pub id: MachineId,
     pub os: Os,                          // Macos | Linux | Windows
     pub arch: Arch,                      // Arm64 | X86_64
-    pub capacity: Demand,                // total core units, memory, disk
+    pub cores: CoreUnits,                // CPU capacity
     pub protected: Demand,               // kept free for services and the operator
+    pub limits: HealthLimits,            // measured: load-per-core knee, swap limit, disk floors
     pub gpu: Option<Gpu>,                // Metal { unified_memory } | Cuda { vram_mb }
     pub capabilities: BTreeSet<Capability>,   // xcode, ios-simulator, blender, docker, ...
     pub allowed: Allowed,                // which classes and projects may run here
@@ -95,19 +113,22 @@ pub struct MachineSpec {
 }
 
 pub struct Observation {
-    pub taken_at: Instant,
-    pub runnable_per_core: f32,
+    pub load_per_core: f32,              // one-minute load average / cores
+    pub busy_cores: CoreUnits,           // from CPU counters since the last reading
+    pub memory_total_mb: u64,            // read live: a VM's memory can shrink
     pub memory_available_mb: u64,
+    pub swap_used_mb: u64,
     pub pressure: Pressure,              // Normal | Warning | Critical
     pub disk_free_mb: BTreeMap<Volume, u64>,
-    pub foreign: Demand,                 // observed demand minus Fleet's reservations
+    pub fleet_usage: Demand,             // measured use of this machine's tagged processes
+    pub live: BTreeSet<AttemptId>,       // attempts the worker still finds something of
 }
 
 pub struct JobSpec {
     pub key: IdempotencyKey,
     pub class: ClassName,
     pub command: Vec<String>,
-    pub source: Option<SourceRef>,       // repo + exact commit of the snapshot
+    pub source: Option<SourceRef>,       // repo + snapshot commit + tree hash
     pub project: Option<ProjectName>,
     pub submitter: Submitter,            // who and from which machine
     pub retry: RetryClass,               // Idempotent | AtMostOnce
@@ -116,37 +137,70 @@ pub struct JobSpec {
     pub artifacts: Vec<String>,          // paths to return
 }
 
+pub struct AttemptId { pub job: JobId, pub fence: Fence }
+
 pub enum JobState {
-    Queued { since: Instant, reason: WaitReason },
-    Leased { machine: MachineId, fence: Fence, expires: Instant },
-    Running { machine: MachineId, fence: Fence, expires: Instant },
+    Queued { since: Timestamp, reason: WaitReason },
+    Leased { machine: MachineId, fence: Fence, expires: Timestamp },   // assigned, not started
+    Running { machine: MachineId, fence: Fence, expires: Timestamp },
     Succeeded { fence: Fence },
     Failed { fence: Fence, exit: ExitStatus },
     Cancelled,
     NeedsConfirmation { machine: MachineId, fence: Fence },  // AtMostOnce job, worker lost
 }
 
+pub struct Reservation {
+    pub attempt: AttemptId,
+    pub machine: MachineId,
+    pub demand: Demand,
+    pub phase: ReservationPhase,         // Pending { until: Timestamp } | Live
+}
+
 pub enum Event {
     Submit(JobSpec),
     Observe(MachineId, Observation),
     Tick,                                // place queued jobs, expire leases
-    Started { job: JobId, fence: Fence },
-    Heartbeat { job: JobId, fence: Fence },
-    Finished { job: JobId, fence: Fence, exit: ExitStatus },
-    Released { job: JobId, fence: Fence },   // every process of the attempt has exited
+    Started(AttemptId),
+    Heartbeat(AttemptId),
+    Finished { attempt: AttemptId, exit: ExitStatus },
     Cancel(JobId),
     Resolve { job: JobId, ran: bool },
+    Forget(MachineId),                   // the operator removed a machine for good
 }
 
 impl Scheduler {
-    pub fn apply(&mut self, now: Instant, event: Event) -> Vec<Effect>;
+    pub fn apply(&mut self, now: Timestamp, event: Event) -> Vec<Effect>;
 }
-pub fn place(job: &JobSpec, fleet: &FleetView, now: Instant) -> Decision;
+pub fn place(job: &JobSpec, fleet: &FleetView, now: Timestamp) -> Decision;
 ```
 
-`Scheduler` holds the jobs, the reservations and the last observation of each machine. The
-service wraps each `apply` call in one SQLite write transaction, so two submitters can never
-both read the same free capacity.
+A job's outcome and its reservation have separate lives. `Scheduler` holds the jobs, the
+reservations and the last observation of each machine.
+
+### When a reservation ends
+
+A reservation starts `Pending` at assignment. `Started` makes it `Live`. A `Pending`
+reservation whose time runs out is dropped, because the worker never started the attempt.
+
+A `Live` reservation ends on the first observation from its machine that no longer lists the
+attempt in `live`. There is one rule, with no separate release message. It covers each case:
+
+- The command exits and nothing is left: the next observation drops the reservation.
+- The command exits but a child is still running: the reservation stays.
+- The worker crashes and comes back: its first observation lists what is really left.
+- The machine is cut off: its reservations stay. A stale machine gets no new work anyway.
+  `Forget` drops them when the operator removes the machine.
+
+The worker decides what is "left" of an attempt in two ways:
+
+1. **By tag.** The worker sets `FLEET_ATTEMPT=<job>.<fence>` on the command. It scans the
+   processes it may read for that variable. A child that forks twice and starts a new session
+   still carries the tag. A probe found such a child, with parent pid 1, by its tag.
+2. **By class probe.** Some work never becomes a child of the job. An iOS simulator runs under
+   a system launcher, and a Docker container runs under the Docker service. A class can name
+   a probe command that reports whether the attempt still holds such a resource. The
+   `ios-simulator` class lists the simulator devices that booted during the attempt and holds
+   the reservation until they shut down.
 
 ### Admission
 
@@ -157,21 +211,27 @@ A machine can take a job only when all of these hold:
    machine allows only the church project.
 3. **Fresh.** The newest observation is younger than the stale limit. A machine with no fresh
    observation gets nothing.
-4. **Healthy.** Memory pressure is normal, runnable threads per core are under the machine's
-   measured knee, and each volume is above its floor.
-5. **Fits.** For CPU and memory:
-   `reserved + foreign + demand <= capacity - protected`.
-   On a Mac the GPU shares that same memory, so a GPU job's memory counts once in the same sum.
-6. **Host fits.** For a VM, the reservations of every guest on its physical host stay within
-   the host's budget.
+4. **Healthy.** Load per core is under the machine's measured knee, swap in use is under the
+   machine's limit, pressure is not Critical, and each volume is above its floor. The kernel's
+   pressure level alone is not enough: it read Normal on the mini at load 440.
+5. **CPU fits.**
+   `max(protected.cpu, busy_cores - fleet_usage.cpu) + reserved.cpu + demand.cpu <= cores`
+   Outside load is measured as busy cores minus what Fleet's own tagged processes use. The
+   protected share is a floor for it, so idle services are not counted twice.
+6. **Memory fits.**
+   `memory_available - unused_reserved - demand.memory >= protected.memory`
+   where `unused_reserved` is memory reserved for running jobs that they have not taken yet.
+   The rule reads memory available now, so it holds when a VM's memory shrinks, and on a Mac
+   where the GPU shares the same memory.
+7. **Host fits.** For a VM, the reservations of every Fleet guest on its physical host stay
+   within the host's budget.
 
 `reserved` counts from the instant of assignment, so work that has not yet shown up in any
-metric still blocks the next assignment. `foreign` makes work that went around Fleet push
-back on admission.
+reading still blocks the next assignment.
 
 ### Choice
 
-Among machines that pass, `place` picks the lowest estimated completion time:
+For each machine that passes, `place` estimates the completion time:
 
 ```
 estimate = transfer time + run time on this machine
@@ -179,9 +239,13 @@ transfer time = bytes the machine lacks / measured link speed
 run time = class baseline (or the history of this command) / machine speed factor
 ```
 
-Ties go to the machine with the most free capacity. If no machine passes, the job stays
-queued with the reason from the best candidate, for example "dev-substrate: needs 6 GiB,
-2 GiB free after reservations".
+Among the machines whose estimate is within 20 percent of the best, `place` picks the one
+with the fewest capabilities the job does not need. A portable build goes to a Linux machine
+when one is nearly as fast, so the Macs stay free for work only a Mac can do. Remaining ties
+go to the machine with the most free capacity.
+
+If no machine passes, the job stays queued with the reason from the best candidate, for
+example "dev-substrate: needs 6 GiB, 2 GiB free after reservations".
 
 Every `Decision` stores its inputs and one verdict per machine. `fleet explain <job>` prints
 it. Replaying `place` on the stored inputs gives the same answer.
@@ -189,46 +253,70 @@ it. Replaying `place` on the stored inputs gives the same answer.
 ### Queue order
 
 Jobs are ordered by priority, then by wait time. A waiting job gains priority with age. Once
-a job has aged past a limit it holds its best machine: smaller jobs may no longer jump ahead
-of it there. This keeps a large job from starving behind a stream of small ones.
+a job has aged past a limit it holds its own demand on its best machine. Other jobs may use
+the rest of that machine, so the old job starts as soon as its share is free and a machine
+never sits idle behind it.
 
 ### Workload classes
 
 Classes are data in `classes.toml`, not code. A class gives a default demand, needs, a retry
-class and whether the work may be split. Defaults come from benchmarks. After three runs of
-the same class, project and command, Fleet uses the measured 95th percentile in place of the
-default. An agent names a class and nothing else. `fleet run` can also infer the class from a
-known command, such as `cargo build` or `xcodebuild test`.
+class, an optional probe command and whether the work may be split. Defaults come from
+benchmarks. After three runs of the same class, project and command, Fleet uses the measured
+95th percentile in place of the default. An agent names a class and nothing else. `fleet run`
+can also infer the class from a known command, such as `cargo build` or `xcodebuild test`.
 
 Starting set: `agent-light`, `agent-coordination`, `rust-build`, `ts-build`, `test`,
 `review-gate`, `xcode-build`, `ios-simulator`, `gpu-render`, `video-encode`, `tts`,
 `ai-inference`, `batch`.
 
+## Storage
+
+`fleet serve` keeps an append-only event log in SQLite. One task owns the `Scheduler`. For
+each event it opens a write transaction with `BEGIN IMMEDIATE`, appends the event with its
+timestamp, commits, and only then applies the event in memory. A failed write changes
+nothing. On start the scheduler replays the log, from the newest saved snapshot, to rebuild
+the same state. Two submitters wait their turn at the write lock, so they can never both read
+the same free capacity.
+
 ## Source state and artifacts
 
 A job must run on exactly the source the submitter had.
 
-1. The client builds a snapshot commit of the working tree, including uncommitted and
-   untracked files, without touching the index or the branch. Its hash is the job's source.
-2. The client uploads a Git bundle of the commits the remote does not have.
-3. The worker keeps one bare cache per repository. It fetches the remote, applies the bundle,
-   and checks out the snapshot into a fresh worktree for the job.
-4. Before the command starts, the worker checks that the worktree's commit equals the job's
-   source hash. It reports that hash with the result.
-5. The worker packs the named artifact paths, records a SHA-256 for each, and uploads them.
-   The client checks the hashes when it fetches them.
+1. **Snapshot.** The client builds a snapshot commit of the working tree: tracked files as
+   they are on disk, plus untracked files that Git does not ignore. It writes the objects to
+   a temporary object folder, so the index, the branch and the repository's own object store
+   are untouched. The snapshot's commit and tree hash are the job's source.
+2. **What does not travel.** Ignored files stay behind, because they are build output and
+   secrets. `--include <path>` adds a named ignored file. The client refuses to submit, with
+   an error that names the path, when the tree has a submodule with unpushed or uncommitted
+   changes, a nested repository, or a changed Git LFS file. These cases need work the
+   prototype does not do.
+3. **Bundle.** The client uploads a Git bundle of the commits the remote does not have. If a
+   worker's cache lacks a commit the bundle builds on, the attempt fails with
+   `SourceUnavailable` before the command runs, and `fleet run` submits again with a complete
+   bundle.
+4. **Checkout.** The worker keeps one bare cache per repository. It fetches the remote,
+   applies the bundle, and checks out the snapshot into a fresh worktree for the job.
+5. **Round-trip check.** Before the command starts, the worker rebuilds a tree hash from the
+   files on disk and compares it with the job's tree hash. A mismatch fails the attempt with
+   the differing paths. This catches two names that differ only by case on a Mac disk,
+   line-ending filters, and any file that did not arrive intact.
+6. **Artifacts.** The worker packs the named artifact paths only after nothing of the attempt
+   is left, so a late child cannot change a file after its hash is taken. It records a
+   SHA-256 for each file. The client checks the hashes when it fetches them.
 
 ## Failure handling
 
 | Event | What Fleet does |
 | --- | --- |
-| Worker misses heartbeats past the lease limit | The lease expires. An `Idempotent` job is queued again with a higher fence. An `AtMostOnce` job moves to `NeedsConfirmation` and does not run again until the worker or a person reports what happened. |
-| Lost worker comes back | It reports its attempt. A result with an old fence is refused. A worker that lost its lease stops an `Idempotent` attempt. |
-| Scheduler restarts | It reloads every job and reservation from SQLite. Live leases get one lease period to heartbeat again before they expire. |
+| Worker cannot renew a lease | The worker stops a retry-safe (`Idempotent`) attempt before the lease runs out. It lets an `AtMostOnce` attempt finish and reports later. |
+| Lease runs out at the scheduler | An `Idempotent` job is queued again with a higher fence, after a margin that lets the worker stop first. An `AtMostOnce` job moves to `NeedsConfirmation`. |
+| `NeedsConfirmation` | The job leaves this state in three ways. The worker returns and reports the attempt's result, which is accepted because no other attempt exists. The worker returns and reports the attempt never started, and the job is queued again. A person runs `fleet resolve` and states whether it ran. |
+| Lost worker comes back | Its observation lists what is left, and reservations settle. A result with an old fence is refused. |
+| Scheduler restarts | It replays the event log. Live leases get one lease period to heartbeat again before they expire. |
 | Same submission arrives twice | The idempotency key matches, so the client gets the existing job. |
 | Stale observation | The machine gets no new work. Running jobs continue. |
-| Job exits but children remain | The result is recorded. The reservation stays until the worker reports `Released`. |
-| Disk below its floor | The machine fails the health check and gets no new work. |
+| Disk below its floor, or swap above its limit | The machine fails the health check and gets no new work. |
 
 Fleet never stops a process it did not start, and it never moves a running job.
 
@@ -240,11 +328,11 @@ Fleet never stops a process it did not start, and it never moves a running job.
 | 2 | A machine that is down or has stale observations gets no new assignment | Property test on `place`. TLA+ `NoAssignToStale`. |
 | 3 | A job runs only on a compatible and permitted machine | Property test on `place`. |
 | 4 | Protected capacity stays reserved | Property test on `apply`. |
-| 5 | A restart does not lose an accepted job | Property test: save, reload, compare. TLA+ `AcceptedNeverLost`. |
-| 6 | Reservations recover after a failure with no conflicting execution | TLA+ `OneLiveAttempt`. Property test over event sequences. |
+| 5 | A restart does not lose an accepted job | Property test: replay the event log, compare states. TLA+ `AcceptedNeverLost`. |
+| 6 | Reservations recover after a failure, and Fleet accepts the result of one attempt only | TLA+ `OneAcceptedAttempt`. Property test over event sequences. |
 | 7 | A retry cannot silently repeat consequential work | TLA+ `AtMostOnceNeverRepeats`. Property test over event sequences. |
 | 8 | A queued job that fits makes progress when capacity returns | TLA+ liveness `QueuedEventuallyRuns`. Property test on queue order. |
-| 9 | Remote execution uses the intended commit and returns the right artifacts | Real integration test with two local workers. |
+| 9 | Remote execution uses the intended source and returns the right artifacts | Real integration test with two local workers, including the round-trip check. |
 | 10 | A decision can be explained from recorded inputs | Property test: replaying `place` on the stored inputs gives the stored decision. |
 
 Each property test and model has a planted-bug variant that must fail, checked in
@@ -252,15 +340,24 @@ Each property test and model has a planted-bug variant that must fail, checked i
 
 ### Limits of these guarantees
 
-- Fleet controls only work that goes through it. Work started another way is seen as foreign
+- Fleet controls only work that goes through it. Work started another way is seen as outside
   load and slows new admissions, but Fleet cannot stop or move it.
-- A worker cut off from the scheduler can keep running its job. Fleet guarantees that the
-  stale result is refused and that an `AtMostOnce` job does not start a second time. It
-  cannot guarantee the cut-off process has stopped.
+- Admission does not cap a job once it runs. On 2026-12-12 one iOS test job took the mini
+  from 2 to 44 load per core in under three minutes. Fleet prevents that by sending the job
+  to a machine with room and by sizing the class from measurement, not by limiting the job.
+  A hard limit per job is possible on Linux with cgroups and is not possible on macOS.
+- After a lease runs out, the old attempt and the new attempt of a retry-safe job can both be
+  alive for a short time, for example when the old worker is frozen. Fleet guarantees that it
+  accepts one result. It cannot guarantee a cut-off process has stopped.
+- `fleet resolve --did-not-run` is a person's statement. If it is wrong, an `AtMostOnce` job
+  runs twice. Fleet records who made it.
+- Tag tracking finds only processes the worker may read, which means the worker's own user.
+  A job that hands work to a system service is covered only when its class has a probe.
+  The prototype has a probe for simulators and none for Docker containers.
+- On macOS a normal user cannot count runnable threads for the whole machine without starting
+  a privileged program. The worker uses the load average, which lags by up to a minute.
 - Demand is an estimate. A job that uses more than its class says can still overload a
   machine. The health check then stops new admissions there.
-- On macOS a child that leaves its parent between two supervisor readings can escape the
-  reservation.
 - The physical host budget covers Fleet's guests only. Another tenant on the same Proxmox node
   shows up only if the host itself reports an observation.
 
@@ -272,10 +369,11 @@ Each property test and model has a planted-bug variant that must fail, checked i
 | `Polled<T>` | The same rule: a failed or stale read is never an empty answer. |
 | Fleet's fake-boundary tests, proptest setup and must-fail model checks | Same patterns for the new crate. |
 | Prometheus on CT 102 | History for the overload replay. |
-| `heavy-slots` and homelab ADR 0013 | The lease-until-children-exit rule comes from ADR 0013. `heavy-slots` stays in place and becomes a client of Fleet in a later phase. |
-| runner-up | Keeps CI. Fleet reads its reservations as foreign load. |
+| `heavy-slots` and homelab ADR 0013 | The rule that a lease outlasts its command comes from ADR 0013. `heavy-slots` stays in place and becomes a client of Fleet in a later phase. |
+| runner-up | Keeps CI. Fleet sees its jobs as outside load. |
 
 ## Out of scope for the prototype
 
-Dashboard views, MCP tools, splitting one job across machines, Colab, and any change to T3,
+Dashboard views, MCP tools, splitting one job across machines, Colab, shipping Git LFS
+objects and submodule changes, a Docker probe, cgroup limits, and any change to T3,
 agents-config, CI or review gates. The phased plan covers them.
