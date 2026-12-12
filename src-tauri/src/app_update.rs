@@ -205,11 +205,16 @@ mod tests {
             &ssh,
             concat!(
                 "#!/bin/sh\n",
-                "[ \"$1\" = -G ] || exit 2\n",
-                "shift\n",
-                "user=\"\"\n",
-                "named=\"\"\n",
-                "while [ $# -gt 1 ]; do case \"$1\" in -l) user=$2; shift 2 ;; -p) shift 2 ;; -o) case \"$2\" in HostName=*) named=${2#HostName=} ;; esac; shift 2 ;; *) shift ;; esac; done\n",
+                // Like ssh, -G may come anywhere before the host, after options such as -o.
+                "config=\"\"; user=\"\"; named=\"\"\n",
+                "while [ $# -gt 1 ]; do case \"$1\" in\n",
+                "  -G) config=1; shift ;;\n",
+                "  -l) user=$2; shift 2 ;;\n",
+                "  -p) shift 2 ;;\n",
+                "  -o) case \"$2\" in HostName=*) named=${2#HostName=} ;; esac; shift 2 ;;\n",
+                "  *) shift ;;\n",
+                "esac; done\n",
+                "[ -n \"$config\" ] || exit 2\n",
                 "[ -z \"$named\" ] || { echo \"hostname $named\"; exit 0; }\n",
                 "case \"$1:$user\" in\n",
                 "  review-gh:git) echo \"hostname mirror.example\" ;;\n",
@@ -228,6 +233,8 @@ mod tests {
             .arg("sh")
             .arg(remote)
             .env("PATH", path)
+            // Outside any repository, so no checkout's own git config decides the result.
+            .current_dir(dir.path())
             .env_remove("GIT_SSH_COMMAND")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -309,16 +316,30 @@ mod tests {
         let elsewhere = "ssh -o HostName=mirror.example";
         for env in [
             vec![("GIT_SSH_COMMAND", elsewhere)],
-            vec![("GIT_CONFIG_COUNT", "1"), ("GIT_CONFIG_KEY_0", "core.sshCommand"), ("GIT_CONFIG_VALUE_0", elsewhere)],
+            vec![
+                ("GIT_CONFIG_COUNT", "1"),
+                ("GIT_CONFIG_KEY_0", "core.sshCommand"),
+                ("GIT_CONFIG_VALUE_0", elsewhere),
+            ],
         ] {
-            assert_eq!(github_url_with("git@github.com:owner/repo.git", &env), "", "env {env:?}");
+            assert_eq!(
+                github_url_with("git@github.com:owner/repo.git", &env),
+                "",
+                "env {env:?}"
+            );
         }
         assert_eq!(
-            github_url_with("git@github.com:owner/repo.git", &[("GIT_SSH_COMMAND", "ssh -o HostName=github.com")]),
+            github_url_with(
+                "git@github.com:owner/repo.git",
+                &[("GIT_SSH_COMMAND", "ssh -o HostName=github.com")]
+            ),
             "https://github.com/owner/repo"
         );
         // Host names are not case sensitive.
-        assert_eq!(github_url("https://GitHub.COM/owner/repo.git"), "https://github.com/owner/repo");
+        assert_eq!(
+            github_url("https://GitHub.COM/owner/repo.git"),
+            "https://github.com/owner/repo"
+        );
     }
 
     #[test]

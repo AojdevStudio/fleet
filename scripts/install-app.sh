@@ -323,8 +323,9 @@ run_swap_cmd() {
 
 # A github.com repository's public HTTPS URL, from the remote forms git takes: https://, ssh:// and
 # [user@]host:owner/repo. An https user part and port are dropped, so no credential reaches the
-# build. An SSH remote counts only when `ssh -G`, run for its user and port, resolves its host to
-# github.com or ssh.github.com. Anything else gets no URL rather than a wrong one.
+# build. An SSH remote counts only when git's SSH command (GIT_SSH_COMMAND, core.sshCommand, or
+# ssh), asked with -G for the remote's user and port, resolves its host to github.com or
+# ssh.github.com. Anything else gets no URL rather than a wrong one.
 github_url() {
   case "$1" in
     *[!A-Za-z0-9@:/._-]*) return 0 ;;
@@ -346,11 +347,18 @@ github_url() {
   gh_host=${gh_hostport%%:*}
   gh_port=""
   case "$gh_hostport" in *:*) gh_port=${gh_hostport#*:} ;; esac
-  case "$gh_port" in *[!0-9]*) return 0 ;; esac
+  case "$gh_user" in *@*) return 0 ;; esac
+  case "$gh_port" in
+    '') ;;
+    *[!0-9]*|0*|??????*) return 0 ;;
+    *) [ "$gh_port" -le 65535 ] || return 0 ;;
+  esac
+  gh_host=$(printf '%s' "$gh_host" | tr 'A-Z' 'a-z')
   case "$gh_host" in ''|-*) return 0 ;; esac
   if [ -n "$gh_ssh" ]; then
     case "$gh_user" in -*|*[!A-Za-z0-9._-]*) return 0 ;; esac
-    gh_conf=$(ssh -G ${gh_user:+-l "$gh_user"} ${gh_port:+-p "$gh_port"} "$gh_host" 2>/dev/null) || return 0
+    gh_ssh_cmd=${GIT_SSH_COMMAND:-$(git config --get core.sshCommand 2>/dev/null)}
+    gh_conf=$(sh -c "${gh_ssh_cmd:-ssh} -G \"\$@\"" sh ${gh_user:+-l "$gh_user"} ${gh_port:+-p "$gh_port"} "$gh_host" 2>/dev/null) || return 0
     gh_host=$(printf '%s\n' "$gh_conf" | awk '$1 == "hostname" { print $2; exit }')
     case "$gh_host" in github.com|ssh.github.com) ;; *) return 0 ;; esac
   else
