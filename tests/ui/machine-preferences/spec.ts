@@ -41,7 +41,9 @@ const save = registerCustomAction("save", async (doc, win) => {
   const machine = doc.querySelector("#machine");
   const input = doc.querySelector("input");
   const textarea = doc.querySelector("textarea");
-  const button = Array.from(doc.querySelectorAll("button")).find((b) => b.textContent === "Save");
+  // Find Save by its role in the form, not its label.
+  const submit = () => doc.querySelector<HTMLButtonElement>('form button[type="submit"]');
+  const button = submit();
   if (!(writes instanceof view.HTMLElement) || !(machine instanceof view.HTMLElement) || !input || !textarea) return;
   const problem = (text: string) => void (writes.dataset.problem ??= text);
   if (!button || button.disabled) return problem("Save was missing or disabled.");
@@ -52,7 +54,7 @@ const save = registerCustomAction("save", async (doc, win) => {
   const before = sent().length;
   button.click();
   // Wait until the request arrived and the form is idle again, up to one second.
-  const busy = () => Array.from(doc.querySelectorAll("button")).some((b) => b.textContent === "Saving…");
+  const busy = () => submit()?.disabled === true;
   for (let i = 0; i < 100 && (sent().length === before || busy()); i++) {
     await new Promise((resolve) => view.setTimeout(resolve, 10));
   }
@@ -76,6 +78,7 @@ export const steps = actions(() => [
   edit("input", " "),
   edit("input", ""),
   edit("textarea", "b"),
+  edit("textarea", "\nline"),
   edit("textarea", ""),
   save(),
 ]);
