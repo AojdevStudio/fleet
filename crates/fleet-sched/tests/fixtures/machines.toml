@@ -1,0 +1,46 @@
+period = 1000
+[policy]
+stale_after = 3000
+lease = 5000
+requeue_margin = 1000
+start_within = 2000
+aging_interval = 5000
+hold_after = 10000
+near_best = 200
+
+[classes.check]
+demand = { cpu = 2000, memory = 512, disk = 0 }
+needs = { os = "any", arch = "any", capabilities = ["test"] }
+baseline = 10000
+retry = "idempotent"
+split = "whole"
+
+[[machines]]
+id = "oak"
+os = "linux"
+arch = "arm64"
+cores = 3000
+memory = 2048
+protected = { cpu = 1000, memory = 512, disk = 0 }
+limits = { load_knee = 2000, swap_limit = 512, disk_floors = {} }
+allowed = { classes = "any", projects = "any" }
+speed = 1000
+link = 1000000
+capabilities = ["test"]
+work_volume = "/"
+disk_free = { "/" = 10000 }
+
+[[machines]]
+id = "elm"
+os = "linux"
+arch = "arm64"
+cores = 3000
+memory = 2048
+protected = { cpu = 1000, memory = 512, disk = 0 }
+limits = { load_knee = 2000, swap_limit = 512, disk_floors = {} }
+allowed = { classes = "any", projects = "any" }
+speed = 2000
+link = 1000000
+capabilities = ["test"]
+work_volume = "/"
+disk_free = { "/" = 10000 }
