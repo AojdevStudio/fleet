@@ -3,8 +3,8 @@
 //! Everything is a local fake: GitHub is a loopback server, SSH and Tailscale are in-process.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::Json;
@@ -285,5 +285,105 @@ async fn a_machine_last_seen_offline_is_still_read_while_tailscale_is_down() {
         ssh.0.load(Ordering::SeqCst),
         1,
         "a stale Tailscale read stopped the machine check"
+    );
+}
+
+/// Reads of `off-*` hosts hang until the test lets them go. Other hosts answer at once.
+struct HangingOffline {
+    release: Mutex<std::sync::mpsc::Receiver<()>>,
+    healthy_read: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+}
+
+impl MachineSource for HangingOffline {
+    fn inspect(&self, host: &Host) -> Result<MachineReport, RemoteError> {
+        if host.id.starts_with("off-") {
+            // Each hung read waits for the end of the test.
+            let _ = self.release.lock().unwrap().recv();
+        } else if let Some(read) = self.healthy_read.lock().unwrap().take() {
+            let _ = read.send(());
+        }
+        Err(RemoteError(format!("{}: ssh: connection refused", host.id)))
+    }
+}
+
+fn peer(name: &str, online: bool) -> TailnetPeer {
+    TailnetPeer {
+        node_id: format!("n-{name}"),
+        hostname: name.into(),
+        dns_name: Some(format!("{name}.example.ts.net")),
+        os: "macOS".into(),
+        ips: vec![],
+        online,
+        last_seen: None,
+        tags: vec![],
+        ssh_host_keys: vec![],
+    }
+}
+
+#[tokio::test]
+async fn machines_last_seen_offline_never_take_every_ssh_slot_while_tailscale_is_down() {
+    // The healthy machine sorts after the four that were last seen offline.
+    let names = ["off-1", "off-2", "off-3", "off-4", "web"];
+    let mut inventory =
+        String::from("[organization]\nname = \"test\"\nurl = \"https://github.com/test\"\nrunner_group = \"test\"\n");
+    for name in names {
+        inventory.push_str(&format!(
+            "\n[[hosts]]\nid = \"{name}\"\nplatform = \"darwin-arm64\"\nssh = \"{name}-alias\"\nroot = \"~/gh-runners\"\nservice_mode = \"launchagent\"\n"
+        ));
+    }
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("fleet.toml"), inventory).unwrap();
+    let (let_go, release) = std::sync::mpsc::channel();
+    let (healthy_read, read) = std::sync::mpsc::channel();
+    let ssh = Arc::new(HangingOffline {
+        release: Mutex::new(release),
+        healthy_read: Mutex::new(Some(healthy_read)),
+    });
+    let tailscale_up = Arc::new(AtomicBool::new(true));
+    let up = tailscale_up.clone();
+    let engine = Engine::load(dir.path().join("config.json"), Arc::new(MemorySecrets::default()))
+        .unwrap()
+        .with_machine_source(ssh)
+        .with_tailscale_source(move || {
+            let up = up.load(Ordering::SeqCst);
+            async move {
+                if !up {
+                    return Err("The Tailscale CLI didn't respond within 15 seconds.".into());
+                }
+                Ok(TailnetSnapshot {
+                    magic_dns: true,
+                    peers: names.iter().map(|n| peer(n, !n.starts_with("off-"))).collect(),
+                    ..Default::default()
+                })
+            }
+        })
+        .with_desired_io(DesiredIo {
+            boundaries: Arc::new(|_, _| panic!("telemetry reads never use runner operations")),
+            sleep: |_| panic!("no operation waits"),
+            resolve_ssh_transport: Arc::new(|target| {
+                let name = target.strip_suffix("-alias")?;
+                SshTransportIdentity::from_config(&format!("hostname {name}.example.ts.net\nport 22\nuser ci\n"))
+            }),
+        });
+    engine
+        .set_inventory_path(Some(dir.path().join("fleet.toml").display().to_string()))
+        .unwrap();
+    let engine = Arc::new(engine);
+    engine.poll_tailscale().await;
+    tailscale_up.store(false, Ordering::SeqCst);
+    engine.poll_tailscale().await;
+
+    let poll = tokio::spawn({
+        let engine = engine.clone();
+        async move { engine.poll_machines().await }
+    });
+    let healthy_started = tokio::task::spawn_blocking(move || read.recv_timeout(Duration::from_secs(5)))
+        .await
+        .unwrap();
+    drop(let_go);
+    poll.await.unwrap();
+    assert!(
+        healthy_started.is_ok(),
+        "four machines last seen offline held every SSH slot, so the healthy machine was never read"
     );
 }
