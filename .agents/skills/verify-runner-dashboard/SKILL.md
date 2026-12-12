@@ -285,12 +285,13 @@ $D open-live /path/outside/the/repo/fleet.toml \
   tool (t3) isn't installed.` Choose `Copy brief`, then read the brief with `pbpaste`. If the
   clipboard stays empty, choose it again.
 - Choose only selection, folding, scrolling, `Fix in T3 Code` and `Copy brief`. These still
-  write: `Prioritize` changes a pull request's label on GitHub, and Restart, Apply, Retire,
-  Decommission and every change review can change a machine. `Clear`, `Pause alerts` and
-  Settings edits change the build's own state. Never choose any of them.
-- Folds you open are saved in the app's WebKit storage under your real account, which the
-  installed app also reads. On a Mac where someone uses the app, close every fold you opened
-  before you quit.
+  write: `Prioritize` changes a pull request's label on GitHub, and confirming Restart, Apply,
+  Retire, Decommission or any other change review can change a machine (opening a review only
+  reads it). `Clear`, `Maintenance for 1 hour`, `End maintenance` and Settings edits change the
+  build's own state. Never choose any of them.
+- Folds and sidebar groups you change are saved in the app's WebKit storage under your real
+  account, which the installed app also reads. On a Mac where someone uses the app, put every
+  fold and group you changed back to how it was before you quit.
 - A finding to drive: give one host a runner that doesn't exist
   (`runners = [{ name = "probe", directory = "probe" }]`, with that host's labels). The
   read-only plan check raises `runner plan needs attention` for it.

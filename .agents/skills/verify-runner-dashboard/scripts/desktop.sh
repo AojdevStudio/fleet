@@ -8,7 +8,7 @@
 #   desktop.sh open-live <inventory.toml> <json>
 #                             open the build on live data from that inventory: desktop notifications
 #                             stay off and Fix in T3 Code cannot start a thread. Its reads change
-#                             nothing, but Prioritize, Restart and change reviews still write.
+#                             nothing, but Prioritize and confirmed change reviews still write.
 #                             Choose only selection, folding and scrolling.
 #                             json adds settings and must name the GitHub account, such as
 #                             '{"orgs": [{"login": "acme", "kind": "organization", "auth": "ghCli",
@@ -102,7 +102,7 @@ case "${1:-}" in
     # RUNNER_DASHBOARD_T3 names no program, so Fix in T3 Code fails before it starts a thread and
     # Copy brief shows the brief it would have sent. The app's own write controls stay live and
     # this script can't turn them off: Prioritize changes a pull request's label on GitHub, and
-    # Restart or any change review can change a machine. Never choose them.
+    # confirming Restart or any other change review can change a machine. Never choose them.
     inventory="${2:-}"; extra="${3:-}"
     [ -f "$inventory" ] || die "usage: desktop.sh open-live <inventory.toml> <json with orgs>"
     command -v jq >/dev/null || die "jq is not installed."

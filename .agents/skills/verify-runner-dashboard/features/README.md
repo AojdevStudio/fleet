@@ -45,7 +45,7 @@ the recipe. The harness is `verify.sh` in this skill's `scripts/` folder, called
 - Report an unreachable path with the attempted command and the unmet precondition.
 - Do not report a skipped entry point as verified through a different path.
 - Live actions (Check now, Run checks, changes, Settings edits, Clear, Send to T3, Fix in T3 Code,
-  Prioritize, Pause alerts, the local API) are out of reach here. Report them as unproven,
+  Prioritize, Maintenance for 1 hour, the local API) are out of reach here. Report them as unproven,
   never as passed.
 - Native looks (window glass, title bar, menus) are not in the preview. See them in the
   desktop app with `scripts/desktop.sh` (`SKILL.md`, Desktop proof) before you call a visual

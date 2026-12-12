@@ -43,12 +43,14 @@ Preconditions:
   `runner-up runs it in a place, so no SSH read covers it.`, and the `Labels` section reads
   `place pools vs GitHub` with `pools as of`. `Ephemeral` reads `One job per runner
   (runner-up)` only when GitHub doesn't say. In the fixture GitHub says `No`.
-- **Unlinked.** Open `[data-section="Not linked to a machine"] button[aria-expanded]`. It lists
+- **Unlinked.** Go back to the overview with `$V browser click '[data-nav="overview"]'`, then
+  open `[data-section="Not linked to a machine"] button[aria-expanded]`. It lists
   `cloud-gpu-1`.
 - **Proof.** `$V capture pool-places central-pools` and `$V capture pool-places runner-602`.
 
-Desktop, live fleet: with a `[runner_up]` coordinator in the inventory and a place busy with a
-job, the place heading's machine name is a button titled `Open <machine>`, and the pool runner's
+Desktop, live fleet: with a `[runner_up]` coordinator in the inventory and a place whose runner
+is in the fleet view (its repository is scanned) and that runs on an inventory machine, the place
+heading's machine name is a button titled `Open <machine>`, and the pool runner's
 `Installed` tile reads `On <machine>, one job`. Choosing the name opens that machine. Places that
 have no runners in the scanned repositories show only in the table, so check the links in
 `GET /v1/pools`: each place has `machineId`, set when the place runs on an inventory machine
