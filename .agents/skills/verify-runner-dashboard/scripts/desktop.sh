@@ -5,6 +5,12 @@
 #   desktop.sh build          build the .app from this checkout
 #   desktop.sh open [json]    open the build on demo data (refuses while another Runner Dashboard runs);
 #                             json adds settings, such as '{"seeThrough": 0}'. demoMode stays on.
+#   desktop.sh open-live <inventory.toml> <json>
+#                             open the build on live data from that inventory, read-only: desktop
+#                             notifications stay off and Fix in T3 Code cannot start a thread.
+#                             json adds settings and must name the GitHub account, such as
+#                             '{"orgs": [{"login": "acme", "kind": "organization", "auth": "ghCli",
+#                             "repoScope": {"kind": "recent", "maxRepos": 10}}]}'.
 #   desktop.sh shot <file>    wait for the screen to settle, then save a voxl screenshot
 #   desktop.sh click <x> <y>  click at screen pixel x,y (as in a shot) through voxl's own input
 #   desktop.sh quit           quit the build this checkout opened and close the click session
@@ -39,6 +45,26 @@ STATE="$CARGO_TARGET_DIR/desktop-proof"
 PID_FILE="$STATE/pid"
 
 running_pids() { pgrep -f "/$APP/Contents/MacOS/" || true; }
+
+# Start the build with its own HOME and the given config.json, and wait for its process.
+# $1 is the config, $2 what the build shows. The rest are environment assignments for it.
+launch() {
+  config="$1"; shows="$2"; shift 2
+  [ -x "$EXE" ] || die "no build at $BUILT. Run desktop.sh build first."
+  others="$(running_pids)"
+  [ -z "$others" ] || die "a Runner Dashboard already runs (pids: $(echo $others)). It may be the user's copy or another checkout's build, so leave it alone or use another Mac."
+  rm -rf "$STATE/home"
+  mkdir -p "$STATE/home/$CONFIG_DIR"
+  printf '%s\n' "$config" >"$STATE/home/$CONFIG_DIR/config.json"
+  env HOME="$STATE/home" "$@" nohup "$EXE" >"$STATE/app.log" 2>&1 &
+  echo "$!" >"$PID_FILE"
+  i=0
+  while [ -z "$(own_pid)" ]; do
+    i=$((i + 1)); [ "$i" -lt 50 ] || die "the build did not start. See $STATE/app.log."
+    sleep 0.2
+  done
+  echo "opened: $BUILT (pid $(own_pid), $shows)"
+}
 # The pid open recorded, only while that process still runs this build's executable.
 own_pid() {
   [ -r "$PID_FILE" ] || return 0
@@ -62,23 +88,30 @@ case "${1:-}" in
     echo "built: $BUILT"
     ;;
   open)
-    [ -x "$EXE" ] || die "no build at $BUILT. Run desktop.sh build first."
-    others="$(running_pids)"
-    [ -z "$others" ] || die "a Runner Dashboard already runs (pids: $(echo $others)). It may be the user's copy or another checkout's build, so leave it alone or use another Mac."
-    rm -rf "$STATE/home"
-    mkdir -p "$STATE/home/$CONFIG_DIR"
     extra="${2:-}"; [ -n "$extra" ] || extra='{}'
     command -v jq >/dev/null || die "jq is not installed."
-    jq -n --argjson extra "$extra" '$extra + {demoMode: true}' >"$STATE/home/$CONFIG_DIR/config.json" ||
+    config="$(jq -n --argjson extra "$extra" '$extra + {demoMode: true}')" ||
       die "settings must be a JSON object, such as '{\"seeThrough\": 0}'."
-    HOME="$STATE/home" nohup "$EXE" >"$STATE/app.log" 2>&1 &
-    echo "$!" >"$PID_FILE"
-    i=0
-    while [ -z "$(own_pid)" ]; do
-      i=$((i + 1)); [ "$i" -lt 50 ] || die "the build did not start. See $STATE/app.log."
-      sleep 0.2
-    done
-    echo "opened: $BUILT (pid $(own_pid), demo data)"
+    launch "$config" "demo data"
+    ;;
+  open-live)
+    # Live data, read-only. The build polls the inventory's machines over SSH, Tailscale, GitHub
+    # through the user's gh login, runner-up and Slopalytics, all reads. Notifications are off,
+    # and RUNNER_DASHBOARD_T3 names no program, so Fix in T3 Code fails before it starts a thread
+    # and Copy brief shows the brief it would have sent. Never choose Apply, Retire, Decommission,
+    # Restart, Check now's changes or a review in it: those change machines.
+    inventory="${2:-}"; extra="${3:-}"
+    [ -f "$inventory" ] || die "usage: desktop.sh open-live <inventory.toml> <json with orgs>"
+    command -v jq >/dev/null || die "jq is not installed."
+    config="$(jq -n --argjson extra "$extra" --arg inv "$(cd "$(dirname "$inventory")" && pwd -P)/$(basename "$inventory")" \
+      --arg now "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+      '$extra + {demoMode: false, desktopNotifications: false, inventoryPath: $inv}
+       | .orgs = [(.orgs // [])[] | {addedAt: $now} + .]
+       | if (.orgs | length) == 0 then error("name the GitHub account in orgs") else . end')" ||
+      die "settings must be a JSON object that names the GitHub account in orgs (see the usage above)."
+    # gh keeps its login under the real HOME, which the build doesn't see.
+    launch "$config" "live data from $inventory, read-only" \
+      GH_CONFIG_DIR="${GH_CONFIG_DIR:-$HOME/.config/gh}" RUNNER_DASHBOARD_T3=/nonexistent/t3
     ;;
   shot)
     out="${2:-}"; [ -n "$out" ] || die "usage: desktop.sh shot <file.png>"
@@ -137,7 +170,7 @@ case "${1:-}" in
     echo "quit: $BUILT"
     ;;
   *)
-    sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'
     exit 2
     ;;
 esac
