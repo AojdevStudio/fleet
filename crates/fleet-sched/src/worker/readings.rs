@@ -1,0 +1,253 @@
+//! Reads the machine's live state in the worker's own process, and finds tagged processes.
+//!
+//! No reading starts a program. CPU, load, memory and processes come from `sysinfo`, free disk
+//! from `statvfs`, pressure from the kernel (`sysctl` on macOS, `/proc/pressure` on Linux).
+//!
+//! A process belongs to an attempt when any of these hold:
+//!
+//! - it carries `FLEET_ATTEMPT=<job>.<fence>` in its environment (readable on Linux),
+//! - its working folder is inside the attempt's job folder,
+//! - it holds the attempt's marker file open (read on macOS, see [`super::marker`]).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+
+use crate::core::{AttemptId, LoadPerCore, Mib, MilliCores, Pressure, Usage, Volume};
+
+/// The variable the worker sets on every job's command. Every process the job starts inherits it.
+pub const TAG: &str = "FLEET_ATTEMPT";
+
+const MIB: u64 = 1024 * 1024;
+
+/// What a reading of the machine found, before the worker adds the attempts it tracks.
+#[derive(Debug, Clone)]
+pub struct Reading {
+    /// The one-minute load average divided by the core count.
+    pub load_per_core: LoadPerCore,
+    /// Busy CPU since the last reading.
+    pub busy: MilliCores,
+    /// Total memory.
+    pub memory_total: Mib,
+    /// Memory available now.
+    pub memory_available: Mib,
+    /// Swap in use.
+    pub swap_used: Mib,
+    /// The kernel's memory pressure level.
+    pub pressure: Pressure,
+    /// Free space per volume that could be read.
+    pub disk_free: BTreeMap<Volume, Mib>,
+}
+
+/// The processes that carry one attempt's tag.
+#[derive(Debug, Clone, Default)]
+pub struct Tagged {
+    /// Their process ids.
+    pub pids: Vec<Pid>,
+    /// Their summed CPU and resident memory.
+    pub usage: Usage,
+}
+
+/// The worker's view of the machine. It keeps the CPU counters between readings.
+#[derive(Debug)]
+pub struct Readings {
+    system: System,
+    volumes: BTreeSet<Volume>,
+    own_pid: Option<Pid>,
+    /// The folder that holds one folder per attempt, with symbolic links resolved.
+    jobs: PathBuf,
+    /// The folder that holds one marker file per attempt, with symbolic links resolved.
+    tags: PathBuf,
+}
+
+impl Readings {
+    /// Starts the CPU counters. The first busy reading covers the time from here. `jobs` and
+    /// `tags` must exist.
+    ///
+    /// # Errors
+    ///
+    /// Fails when a folder's real path cannot be read.
+    pub fn new(volumes: BTreeSet<Volume>, jobs: &Path, tags: &Path) -> std::io::Result<Readings> {
+        let mut system = System::new();
+        system.refresh_cpu_usage();
+        Ok(Readings {
+            system,
+            volumes,
+            own_pid: sysinfo::get_current_pid().ok(),
+            jobs: jobs.canonicalize()?,
+            tags: tags.canonicalize()?,
+        })
+    }
+
+    /// Reads load, CPU, memory, swap, pressure and free disk.
+    pub fn read(&mut self) -> Reading {
+        self.system.refresh_cpu_usage();
+        self.system.refresh_memory();
+        let cores = self.system.cpus().len().max(1);
+        #[expect(clippy::cast_precision_loss, reason = "a core count is far below 2^52")]
+        let core_count = cores as f64;
+        let load = System::load_average().one / core_count;
+        let busy = f64::from(self.system.global_cpu_usage()) / 100.0 * core_count;
+        let memory_total = self.system.total_memory();
+        Reading {
+            load_per_core: LoadPerCore(u32::try_from(thousandths(load)).unwrap_or(u32::MAX)),
+            busy: MilliCores(thousandths(busy)),
+            memory_total: Mib(memory_total / MIB),
+            memory_available: Mib(available_memory(&self.system) / MIB),
+            swap_used: Mib(self.system.used_swap() / MIB),
+            pressure: pressure(),
+            disk_free: self
+                .volumes
+                .iter()
+                .filter_map(|volume| {
+                    let stat = rustix::fs::statvfs(volume.0.as_str()).ok()?;
+                    Some((volume.clone(), Mib(stat.f_bavail.saturating_mul(stat.f_frsize) / MIB)))
+                })
+                .collect(),
+        }
+    }
+
+    /// Finds every process this user may read that belongs to an attempt, by attempt. The
+    /// marker check, the costly one, looks only at processes that started at or after `since`
+    /// (seconds since the Unix epoch).
+    pub fn scan(&mut self, since: u64) -> BTreeMap<AttemptId, Tagged> {
+        let kind = ProcessRefreshKind::nothing()
+            .with_cpu()
+            .with_memory()
+            .with_cwd(UpdateKind::Always);
+        // macOS hides other processes' environments, so reading them there costs time for nothing.
+        let kind = if cfg!(target_os = "macos") {
+            kind
+        } else {
+            kind.with_environ(UpdateKind::Always)
+        };
+        self.system
+            .refresh_processes_specifics(ProcessesToUpdate::All, true, kind);
+        let prefix = format!("{TAG}=");
+        let mut found: BTreeMap<AttemptId, Tagged> = BTreeMap::new();
+        for (pid, process) in self.system.processes() {
+            if Some(*pid) == self.own_pid {
+                continue;
+            }
+            let mut attempts: BTreeSet<AttemptId> = process
+                .environ()
+                .iter()
+                .filter_map(|entry| entry.to_str()?.strip_prefix(&prefix)?.parse().ok())
+                .collect();
+            if let Some(attempt) = process
+                .cwd()
+                .and_then(|cwd| cwd.strip_prefix(&self.jobs).ok())
+                .and_then(|inside| inside.components().next())
+                .and_then(|folder| folder.as_os_str().to_str()?.parse().ok())
+            {
+                attempts.insert(attempt);
+            }
+            #[cfg(target_os = "macos")]
+            if process.start_time() >= since
+                && let Ok(raw) = i32::try_from(pid.as_u32())
+            {
+                attempts.extend(super::marker::held(raw, &self.tags));
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = (since, &self.tags);
+            for attempt in attempts {
+                let entry = found.entry(attempt).or_default();
+                entry.pids.push(*pid);
+                entry.usage.cpu = entry.usage.cpu + MilliCores(thousandths(f64::from(process.cpu_usage()) / 100.0));
+                entry.usage.memory = entry.usage.memory + Mib(process.memory() / MIB);
+            }
+        }
+        found
+    }
+}
+
+/// Turns a decimal such as 2.5 into whole thousandths, 2500. Negative and odd values become 0.
+fn thousandths(value: f64) -> u64 {
+    let scaled = (value * 1000.0).round();
+    if scaled.is_finite() && scaled > 0.0 {
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "the value is finite and positive, and the cast saturates at u64::MAX"
+        )]
+        let whole = scaled as u64;
+        whole
+    } else {
+        0
+    }
+}
+
+/// Memory available now, in bytes. On macOS this is the kernel's available percentage times the
+/// installed memory, the same reading `crates/fleet/scripts/machine-health.sh` uses.
+#[cfg(target_os = "macos")]
+fn available_memory(_system: &System) -> u64 {
+    let level = sysctl_number(c"kern.memorystatus_level").unwrap_or(0).min(100);
+    let total = sysctl_number(c"hw.memsize").unwrap_or(0);
+    total / 100 * level
+}
+
+#[cfg(not(target_os = "macos"))]
+fn available_memory(system: &System) -> u64 {
+    system.available_memory()
+}
+
+/// The kernel's memory pressure level. On macOS it is `kern.memorystatus_vm_pressure_level`
+/// (1 normal, 2 warning, 4 critical).
+#[cfg(target_os = "macos")]
+fn pressure() -> Pressure {
+    match sysctl_number(c"kern.memorystatus_vm_pressure_level") {
+        Some(4) => Pressure::Critical,
+        Some(2) => Pressure::Warning,
+        _ => Pressure::Normal,
+    }
+}
+
+/// The memory pressure level from `/proc/pressure/memory`. Linux reports stall time, not a
+/// level, so the levels are starting guesses: 10 percent of the last ten seconds with every task
+/// stalled is critical, and 10 percent with some task stalled is a warning.
+#[cfg(not(target_os = "macos"))]
+fn pressure() -> Pressure {
+    let Ok(text) = std::fs::read_to_string("/proc/pressure/memory") else {
+        return Pressure::Normal;
+    };
+    let average = |kind: &str| -> f64 {
+        text.lines()
+            .find(|line| line.starts_with(kind))
+            .and_then(|line| line.split_whitespace().find_map(|field| field.strip_prefix("avg10=")))
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0.0)
+    };
+    if average("full") >= 10.0 {
+        Pressure::Critical
+    } else if average("some") >= 10.0 {
+        Pressure::Warning
+    } else {
+        Pressure::Normal
+    }
+}
+
+/// Reads a numeric `sysctl` value of 4 or 8 bytes.
+#[cfg(target_os = "macos")]
+fn sysctl_number(name: &std::ffi::CStr) -> Option<u64> {
+    let mut buffer = [0_u8; 8];
+    let mut size = buffer.len();
+    // SAFETY: `name` is a valid C string. `buffer` is writable for `size` bytes, and the kernel
+    // writes at most `size` bytes and stores the real length back in `size`. No new value is set.
+    let status = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            buffer.as_mut_ptr().cast(),
+            &raw mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    match (status, size) {
+        (0, 4) => Some(u64::from(u32::from_ne_bytes([
+            buffer[0], buffer[1], buffer[2], buffer[3],
+        ]))),
+        (0, 8) => Some(u64::from_ne_bytes(buffer)),
+        _ => None,
+    }
+}
