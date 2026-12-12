@@ -94,14 +94,16 @@ describe("format boundaries and OS unit parity", () => {
     expect(formatBytes(null)).toBe("—");
   });
 
-  it("matches each OS's own byte tools", () => {
-    const mem48 = 48 * 1024 ** 3;
-    expect(formatBytes(mem48, byteUnits("macos", "memory"))).toBe("48.0 GB");
-    expect(formatBytes(mem48, byteUnits("windows", "memory"))).toBe("48.0 GB");
-    expect(formatBytes(mem48, byteUnits("linux", "memory"))).toBe("48.0 GiB");
-    expect(formatBytes(500_000_000_000, byteUnits("macos", "disk"))).toBe("500 GB");
-    expect(formatBytes(500_000_000_000, byteUnits("windows", "disk"))).toBe("466 GB");
-    expect(formatBytes(500_000_000_000, byteUnits("linux", "disk"))).toBe("466 GiB");
-    expect(formatBytes(mem48, byteUnits(null, "memory"))).toBe("51.5 GB");
+  it("shows every machine's sizes in one unit system: GB names, disks in powers of 1000", () => {
+    const osArb = fc.constantFrom<OsFamily | null | undefined>("macos", "windows", "linux", "other", null, undefined);
+    fc.assert(
+      fc.property(fc.integer({ min: 0, max: 10_000_000_000_000 }), osArb, osArb, fc.constantFrom<"memory" | "disk">("memory", "disk"), (bytes, a, b, kind) => {
+        const shown = formatBytes(bytes, byteUnits(a, kind));
+        expect(shown).toBe(formatBytes(bytes, byteUnits(b, kind)));
+        expect(shown).not.toMatch(/iB$/);
+        if (kind === "disk") expect(shown).toBe(formatBytes(bytes));
+      }),
+      { numRuns: NUM_RUNS },
+    );
   });
 });

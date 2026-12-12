@@ -2,7 +2,7 @@ import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import type { ProofView } from "../bindings/ProofView";
 import type { RecordingEvidence } from "../bindings/RecordingEvidence";
-import { attemptFact, proofFact, staleMark } from "./recording";
+import { attemptFact, cirroFact, proofFact, staleMark } from "./recording";
 
 const NUM_RUNS = Number(process.env.FC_NUM_RUNS) || 300;
 const NOW = Date.parse("2026-12-07T12:00:00Z");
@@ -95,6 +95,21 @@ describe("Recording row properties", () => {
         expect(mark).toMatch(/never read this machine's usage report/);
         expect(mark).not.toMatch(/usage report (is|and)/);
         expect(attemptFact(e, NOW).sub).not.toMatch(/no attempts/);
+      }),
+      { numRuns: NUM_RUNS },
+    );
+  });
+});
+
+describe("Cirro version", () => {
+  it("shows a commit SHA at 12 characters, as the app shows SHAs elsewhere, and keeps the rest", () => {
+    const hex = fc.stringMatching(/^[0-9a-f]{40}$/);
+    const version = fc.stringMatching(/^[0-9]{1,2}\.[0-9]{1,2}\.[0-9]{1,2}$/);
+    fc.assert(
+      fc.property(version, hex, fc.boolean(), (v, sha, thisMac) => {
+        const shown = cirroFact({ kind: "installed", version: `${v} (${sha})` }, thisMac).value;
+        expect(shown).toBe(`${v} (${sha.slice(0, 12)})`);
+        expect(cirroFact({ kind: "installed", version: v }, thisMac).value).toBe(v);
       }),
       { numRuns: NUM_RUNS },
     );
