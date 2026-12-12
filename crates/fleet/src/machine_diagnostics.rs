@@ -267,10 +267,18 @@ impl<'a> Checks<'a> {
     }
 
     fn power_mac(&mut self) {
+        // pmset lists only the settings this Mac model has. A setting missing from a list that
+        // was read is one the model doesn't offer, not a failed read.
+        let pmset_read = self.get("ac_sleep").is_some() || self.get("ac_displaysleep").is_some();
+        let missing = if pmset_read {
+            (Info, "Not available on this Mac")
+        } else {
+            (Unknown, "Unknown")
+        };
         let (status, value) = match self.get("ac_autorestart") {
             Some("1") => (Pass, "Enabled"),
             Some("0") => (Warn, "Disabled"),
-            _ => (Unknown, "Unknown"),
+            _ => missing,
         };
         self.add(
             "power-recovery",
@@ -283,7 +291,7 @@ impl<'a> Checks<'a> {
         let (status, value) = match self.get("ac_womp") {
             Some("1") => (Info, "Enabled"),
             Some("0") => (Info, "Disabled"),
-            _ => (Unknown, "Unknown"),
+            _ => missing,
         };
         self.add(
             "power-wake",
@@ -356,7 +364,17 @@ impl<'a> Checks<'a> {
             "suspend-then-hibernate",
         ];
         let target = |t: &str| self.get(&format!("target_{t}"));
-        let blocked = target("sleep") == Some("masked") || targets[1..].iter().all(|t| target(t) == Some("masked"));
+        // `masked-runtime` blocks sleep until the next reboot.
+        let masked = |t: &str| matches!(target(t), Some("masked" | "masked-runtime"));
+        let blocked = masked("sleep") || targets[1..].iter().all(|t| masked(t));
+        // Every target read and none masked: sleep isn't blocked, and the idle action below
+        // says whether anything starts it. Only a target that couldn't be read is unknown.
+        let read = targets.iter().all(|t| target(t).is_some());
+        let (status, value) = match (blocked, read) {
+            (true, _) => (Pass, "Blocked by systemd"),
+            (false, true) => (Info, "Not blocked by systemd"),
+            (false, false) => (Unknown, "Not confirmed disabled"),
+        };
         let detail = targets
             .map(|t| format!("{t}: {}", target(t).unwrap_or("unknown")))
             .join("; ");
@@ -364,12 +382,8 @@ impl<'a> Checks<'a> {
             "power-sleep",
             Power,
             "System sleep protection",
-            if blocked { Pass } else { Unknown },
-            if blocked {
-                "Blocked by systemd"
-            } else {
-                "Not confirmed disabled"
-            },
+            status,
+            value,
             format!(
                 "{detail}. Unmasked targets do not prove automatic sleep is enabled; desktop and logind policies can differ."
             ),
@@ -377,7 +391,9 @@ impl<'a> Checks<'a> {
         let idle = self.get("idle_action");
         let status = match idle {
             Some("ignore") => Pass,
-            Some("suspend" | "hibernate" | "hybrid-sleep" | "suspend-then-hibernate" | "poweroff") if !blocked => Warn,
+            // Masked sleep targets stop sleeping, never a power-off.
+            Some("poweroff") => Warn,
+            Some("suspend" | "hibernate" | "hybrid-sleep" | "suspend-then-hibernate") if !blocked => Warn,
             Some(_) => Info,
             None => Unknown,
         };
