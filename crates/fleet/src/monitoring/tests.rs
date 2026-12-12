@@ -644,3 +644,37 @@ fn failed_record_purge_is_saved_before_reenabling_even_when_memory_queue_is_empt
     let journal: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
     assert_eq!(journal["pending_notifications"], serde_json::json!([]));
 }
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+
+    /// Low disk opens after 60 seconds below 10% free and closes on the first fresh read at
+    /// 12% or more. Between the two it holds. One reading a minute, so no gap resets it.
+    #[test]
+    fn low_disk_alert_follows_fresh_reads_and_resolves_when_space_returns(
+        free in proptest::collection::vec(proptest::sample::select(vec![50u64, 99, 100, 110, 119, 120, 150]), 1..20)
+    ) {
+        let (_dir, mut store) = store();
+        let mut v = view(now());
+        store.deliver(&v, now());
+        let (mut open, mut low_since) = (false, None);
+        for (i, &available) in free.iter().enumerate() {
+            let at = now() + Duration::minutes(1) * (i32::try_from(i).unwrap() + 1);
+            let disk = &mut v.machines[0].health.as_mut().unwrap().disks[0];
+            disk.total_bytes = 1000;
+            disk.available_bytes = available;
+            sample(&mut v, at);
+            store.deliver(&v, at);
+            if available < 100 {
+                let since = *low_since.get_or_insert(at);
+                open |= at - since >= Duration::seconds(60);
+            } else {
+                low_since = None;
+                open &= available < 120;
+            }
+            attach(&store, &mut v);
+            let alert = v.monitoring.alerts.iter().any(|a| a.kind == FleetAlertKind::LowDisk);
+            proptest::prop_assert_eq!(alert, open, "after reading {} of {:?}", i, free);
+        }
+    }
+}

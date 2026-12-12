@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc e6bc1ba48f9809e05ecaa920e10c69ca8bb822e7758943a489b6cbfd0b922a61 # shrinks to targets = [None, None, None, None, None], pmset_read = true, autorestart = None, womp = None
+cc 6bc16e4e6ad009e2af0f736cb4eacab7d2d30fbf42f3615613b5a8e0edb1ff0c # shrinks to targets = [Some("masked"), None, None, None, None], pmset_read = false, autorestart = None, womp = None, idle = "poweroff"

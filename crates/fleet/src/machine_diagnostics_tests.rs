@@ -75,7 +75,11 @@ fn unmasked_linux_targets_do_not_claim_the_machine_will_sleep() {
         &report("linux", &[("target_sleep", "static"), ("idle_action", "ignore")]),
         None,
     );
-    assert_eq!(check(&linux, "power-sleep").status, DiagnosticStatus::Unknown);
+    assert_eq!(
+        check(&linux, "power-sleep").status,
+        DiagnosticStatus::Unknown,
+        "four targets unread"
+    );
     assert_eq!(check(&linux, "power-idle").status, DiagnosticStatus::Pass);
     let masked = evaluate(
         &report("linux", &[("target_sleep", "masked"), ("idle_action", "suspend")]),
@@ -231,6 +235,55 @@ esac
         } else {
             assert_eq!(report.diagnostics["target_sleep"], "masked");
             assert_eq!(report.diagnostics["idle_action"], "suspend");
+        }
+    }
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(256))]
+
+    /// Unknown means the read failed. A fact the platform read but can't report, such as
+    /// systemd's static sleep targets or a Mac model without auto-restart, is information.
+    #[test]
+    fn a_check_is_unknown_only_when_its_read_failed(
+        targets in proptest::collection::vec(
+            proptest::option::of(proptest::sample::select(vec!["static", "enabled", "disabled", "masked", "masked-runtime", "indirect"])),
+            5,
+        ),
+        pmset_read in proptest::bool::ANY,
+        autorestart in proptest::option::of(proptest::sample::select(vec!["0", "1"])),
+        womp in proptest::option::of(proptest::sample::select(vec!["0", "1"])),
+        idle in proptest::sample::select(vec!["ignore", "suspend", "poweroff", "lock"]),
+    ) {
+        let names = ["sleep", "suspend", "hibernate", "hybrid-sleep", "suspend-then-hibernate"];
+        let keys: Vec<String> = names.iter().map(|t| format!("target_{t}")).collect();
+        let mut facts: Vec<(&str, &str)> = keys.iter().zip(&targets).filter_map(|(k, v)| v.map(|v| (k.as_str(), v))).collect();
+        facts.push(("idle_action", idle));
+        let linux = evaluate(&report("linux", &facts), None);
+        let sleep = check(&linux, "power-sleep");
+        // A masked sleep.target blocks every kind of sleep, so the other targets don't matter then.
+        let masked = |t: &Option<&str>| matches!(t, Some("masked" | "masked-runtime"));
+        let blocked = masked(&targets[0]) || targets[1..].iter().all(masked);
+        proptest::prop_assert_eq!(sleep.status == DiagnosticStatus::Pass, blocked, "{:?}", sleep);
+        proptest::prop_assert_eq!(
+            sleep.status == DiagnosticStatus::Unknown,
+            !blocked && targets.iter().any(Option::is_none),
+            "{:?}",
+            sleep
+        );
+        // Blocking sleep never hides an idle action that powers the machine off.
+        let idle_warns = check(&linux, "power-idle").status == DiagnosticStatus::Warn;
+        proptest::prop_assert_eq!(idle_warns, idle == "poweroff" || (idle == "suspend" && !blocked));
+
+        let mut facts = vec![];
+        if pmset_read {
+            facts.push(("ac_sleep", "0"));
+            facts.extend(autorestart.map(|v| ("ac_autorestart", v)));
+            facts.extend(womp.map(|v| ("ac_womp", v)));
+        }
+        let mac = evaluate(&report("macos", &facts), None);
+        for id in ["power-recovery", "power-wake"] {
+            proptest::prop_assert_eq!(check(&mac, id).status == DiagnosticStatus::Unknown, !pmset_read, "{:?}", check(&mac, id));
         }
     }
 }

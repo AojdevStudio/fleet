@@ -239,10 +239,17 @@ fn issues_for_machine(machine: &MachineView) -> Vec<FleetIssue> {
         && !diagnostics.stale
         && matches!(machine.connection, MachineConnection::Connected { .. })
     {
+        // A runner row with warnings already shows its service problem, read in the same SSH read.
+        let runner_row_warns = |id: &str| {
+            id.strip_prefix("runner:")
+                .is_some_and(|name| machine.runners.iter().any(|r| r.name == name && !r.warnings.is_empty()))
+        };
         let warnings: Vec<_> = diagnostics
             .checks
             .iter()
-            .filter(|c| c.status == DiagnosticStatus::Warn && !(disk_alert && c.id == "disk-space"))
+            .filter(|c| {
+                c.status == DiagnosticStatus::Warn && !(disk_alert && c.id == "disk-space") && !runner_row_warns(&c.id)
+            })
             .collect();
         if !warnings.is_empty() {
             issues.push(FleetIssue::new(

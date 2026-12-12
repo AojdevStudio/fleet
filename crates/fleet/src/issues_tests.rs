@@ -577,3 +577,69 @@ fn this_macs_failed_read_never_reads_as_an_ssh_problem() {
         .unwrap();
     assert!(check.action.contains("without SSH"), "{}", check.action);
 }
+
+/// The demo, with one change to the studio machine's latest SSH read of `studio-1`.
+fn demo_with_studio_1(edit: impl FnOnce(&mut crate::desired::model::LocalRunner)) -> FleetView {
+    use chrono::TimeZone;
+    let now = Utc.with_ymd_and_hms(2026, 10, 3, 12, 0, 0).unwrap();
+    let (config, mut obs) = crate::demo::dataset(now);
+    let report = obs
+        .machines
+        .get_mut("inv:studio")
+        .unwrap()
+        .report
+        .last_good_mut()
+        .unwrap();
+    edit(report.value.runners.get_mut("studio-1").unwrap());
+    crate::derive::derive(
+        &config,
+        &obs,
+        &crate::demo_desired::plan_inputs(now),
+        now,
+        DataSource::Live,
+    )
+}
+
+#[test]
+fn a_stopped_runner_is_one_runner_row_not_also_a_diagnostic_warning() {
+    let view = demo_with_studio_1(|r| r.service_state = "inactive".into());
+    let studio = view.machines.iter().find(|m| m.display_name == "studio").unwrap();
+    assert!(matches!(studio.connection, MachineConnection::Connected { .. }));
+    let runner_rows: Vec<_> = view
+        .issues
+        .iter()
+        .filter(|i| i.category == Runner && i.title == "studio-1")
+        .collect();
+    assert_eq!(runner_rows.len(), 1, "{:#?}", view.issues);
+    assert!(runner_rows[0].detail.contains("Runner service is inactive"));
+    let diagnostics = view
+        .issues
+        .iter()
+        .find(|i| i.id == format!("{}:diagnostics", studio.id));
+    assert!(
+        diagnostics.is_none_or(|d| !d.detail.contains("studio-1")),
+        "{diagnostics:#?}"
+    );
+}
+
+#[test]
+fn a_runner_warning_with_no_runner_row_of_its_own_stays_in_the_diagnostics_row() {
+    let mut view = one_machine();
+    set_diagnostics(&mut view, vec![warn("runner:BUILD")]);
+    attach(&mut view, |_| false);
+    let id = format!("{}:diagnostics", view.machines[0].id);
+    assert!(issue(&view, &id).detail.contains("runner:BUILD"));
+}
+
+#[test]
+fn a_service_state_the_read_could_not_tell_is_not_a_runner_warning() {
+    let view = demo_with_studio_1(|r| r.service_state = "unknown".into());
+    assert!(
+        !view
+            .issues
+            .iter()
+            .any(|i| i.category == Runner && i.title == "studio-1"),
+        "{:#?}",
+        view.issues
+    );
+}
