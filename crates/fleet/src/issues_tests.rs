@@ -713,6 +713,11 @@ proptest::proptest! {
         // Apply registers only into a group that passes its policy check, so installing by hand waits too.
         let install = rules::plan_steps(&[&PlanItem::new(FleetPlanAction::Install, "fake-host", "fake-runner", "reason")]);
         proptest::prop_assert!(install.action.contains("policy check"), "{}", install.action);
+        // The same guard holds for moving a runner into the group.
+        let assign = rules::plan_steps(&[&PlanItem::new(FleetPlanAction::AssignGroup, "fake-host", "fake-runner", "reason")]);
+        proptest::prop_assert!(assign.action.contains("policy check"), "{}", assign.action);
+        // Retire refuses a legacy runner whose own inventory directory isn't configured.
+        proptest::prop_assert!(retire.action.contains("directory"), "{}", retire.action);
         // Decommission refuses a runner whose registration and directory don't match the inventory.
         proptest::prop_assert!(action.contains("registration and directory"), "{}", action);
     }

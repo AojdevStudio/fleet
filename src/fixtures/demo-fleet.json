@@ -74,7 +74,7 @@
       "category": "inventory",
       "title": "studio: runner plan needs attention",
       "detail": "Studio-Old-2: replacement studio-2 is healthy; exact directory ~/actions-runner-2 will be preserved",
-      "action": "Studio-Old-2: Retire is turned off until the desired-state rewrite. The dashboard only reads runners for now. Retire the legacy runner by hand once its replacement has no steps left.",
+      "action": "Studio-Old-2: Retire is turned off until the desired-state rewrite. The dashboard only reads runners for now. Retire the legacy runner by hand once its replacement has no steps left and the legacy runner's own inventory directory is configured.",
       "machineId": "ts:nStudio",
       "runnerKey": null,
       "stale": false,

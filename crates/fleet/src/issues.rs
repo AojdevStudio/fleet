@@ -736,12 +736,16 @@ pub(crate) mod rules {
                 "Add and remove the listed labels on the runner in GitHub's runner settings, or change the labels in the inventory."
                     .into()
             }
-            AssignGroup => "Move it into the runner group in GitHub.".into(),
+            AssignGroup => {
+                "Once the runner group passes its policy check, move the runner into it in GitHub.".into()
+            }
             StartService => "Start its service on the machine.".into(),
-            // Retire refuses while the replacement still has a step of its own, such as its group.
+            // Retire refuses while the replacement still has a step of its own, such as its group,
+            // or while the legacy runner's own directory isn't configured.
             RetireLegacy => off(
                 "Retire",
-                "Retire the legacy runner by hand once its replacement has no steps left.",
+                "Retire the legacy runner by hand once its replacement has no steps left and the legacy runner's \
+                 own inventory directory is configured.",
             ),
             Decommission => off("Decommission", "Decommission it by hand once it runs no job."),
             Restart => "Restart it from its runner pane.".into(),
