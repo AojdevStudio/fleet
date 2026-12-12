@@ -226,6 +226,56 @@ fn a_queued_announcement_waits_out_a_pause_only_while_its_alert_is_open() {
     }
 }
 
+/// A pause keeps the right announcement when the machine changed under it: a new SSH target
+/// starts over with nothing queued, and an alert saved before announcements were tracked still
+/// keeps its queued notification.
+#[test]
+fn a_pause_after_a_target_change_or_an_upgrade_holds_only_the_open_alert() {
+    let mut results = Vec::new();
+    for upgraded in [false, true] {
+        let (dir, mut store) = store();
+        let mut v = view(now());
+        assert!(store.deliver(&v, now()).is_empty());
+        offline(&mut v);
+        let mut refused = Vec::new();
+        for tick in 1..=16 {
+            sample(&mut v, now() + Duration::seconds(tick * 15));
+            refused.extend(store.record(&v, v.generated_at));
+        }
+        assert!(refused.iter().any(|e| e.kind == FleetEventKind::OfflineAlert));
+        if upgraded {
+            let path = dir.path().join("monitoring.json");
+            let mut journal: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            for machine in journal["machines"].as_object_mut().unwrap().values_mut() {
+                machine.as_object_mut().unwrap().remove("offline_announcement");
+            }
+            std::fs::write(&path, serde_json::to_vec(&journal).unwrap()).unwrap();
+            store = MonitorStore::load(path);
+        } else {
+            // The same inventory host now reaches another machine, which is online.
+            v.machines[0].desired.as_mut().unwrap().host.ssh_target = Some("different-host".into());
+            v.machines[0].tailnet.as_mut().unwrap().online = true;
+        }
+        let paused = now() + Duration::minutes(5);
+        store
+            .maintenance(&v.machines[0], Some(paused + Duration::hours(1)), paused)
+            .unwrap();
+        store.maintenance(&v.machines[0], None, paused).unwrap();
+        let mut shown = Vec::new();
+        for tick in 1..=40 {
+            sample(&mut v, paused + Duration::seconds(tick * 15));
+            shown.extend(store.deliver(&v, v.generated_at));
+        }
+        let kinds: Vec<_> = shown.iter().map(|e| e.kind.clone()).collect();
+        results.push((upgraded, kinds));
+    }
+    assert_eq!(
+        results,
+        [(false, vec![]), (true, vec![FleetEventKind::OfflineAlert])],
+        "(upgraded, notifications shown after the pause)"
+    );
+}
+
 #[test]
 fn boots_and_services_use_observed_changes_not_uptime_jitter_or_missing_data() {
     let (_dir, mut store) = store();
