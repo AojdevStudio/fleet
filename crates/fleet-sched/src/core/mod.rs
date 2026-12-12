@@ -4,7 +4,7 @@
 //! clock or does I/O. Time arrives as a [`Timestamp`] on each call.
 //!
 //! - [`place`] applies the admission checks and the choice rule to one job.
-//! - `Scheduler::apply` is the state machine over [`Event`]s. It returns the [`Effect`]s the
+//! - [`Scheduler::apply`] is the state machine over [`Event`]s. It returns the [`Effect`]s the
 //!   service carries out.
 
 mod class;
@@ -16,6 +16,7 @@ mod ledger;
 mod machine;
 mod place;
 mod policy;
+mod scheduler;
 mod units;
 
 pub use class::{ClassSpec, ClassTable, Needs, ProbeCommand, Split};
@@ -35,6 +36,7 @@ pub use machine::{
 };
 pub use place::place;
 pub use policy::Policy;
+pub use scheduler::{Config, JobRecord, Scheduler};
 pub use units::{
     Bytes, BytesPerSec, Demand, DurationMs, Interval, LoadPerCore, Mib, MilliCores, Permille, SpeedFactor, Timestamp,
     Usage,

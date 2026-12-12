@@ -3,128 +3,19 @@
 //! here proves nothing elsewhere.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::num::{NonZeroU32, NonZeroU64};
+use std::num::NonZeroU64;
 
 use fleet_sched::core::{
-    Allowed, Arch, AttemptId, BytesPerSec, Capability, Claim, ClassName, ClassSpec, ClassTable, Demand, DurationMs,
-    Fence, FleetView, HealthLimits, IdempotencyKey, Interval, JobId, JobRequest, JobSpec, LoadPerCore, MachineId,
-    MachineSpec, MachineView, Mib, MilliCores, Needs, Observation, Os, Permille, Policy, Pressure, Principal, Priority,
-    Reservation, ReservationPhase, RetryClass, Scope, SpeedFactor, Split, Stamped, Submitter, Timestamp, Usage, Volume,
-    place,
+    AttemptId, Claim, ClassName, Demand, DurationMs, Effect, Event, ExitStatus, Fence, FleetView, Interval, JobId,
+    JobRequest, MachineId, MachineView, Mib, MilliCores, Os, Outcome, Policy, Reservation, ReservationPhase,
+    RetryClass, Scheduler, Scope, Stamped, Timestamp, place,
 };
 
 use crate::check;
-use crate::generate::{EPOCH, WORK};
-
-pub fn policy() -> Policy {
-    Policy {
-        stale_after: DurationMs(30_000),
-        lease: DurationMs(20_000),
-        requeue_margin: DurationMs(5_000),
-        start_within: DurationMs(10_000),
-        aging_interval: Interval(NonZeroU64::new(10_000).expect("not zero")),
-        hold_after: DurationMs(60_000),
-        near_best: Permille(200),
-    }
-}
-
-/// An 8-core machine with 16 GiB, 1 core and 1 GiB protected, that takes any class or project.
-pub fn machine(id: &str, os: Os, capabilities: &[&str]) -> MachineSpec {
-    MachineSpec {
-        id: MachineId::from(id),
-        os,
-        arch: Arch::Arm64,
-        cores: MilliCores(8_000),
-        protected: Demand {
-            cpu: MilliCores(1_000),
-            memory: Mib(1_024),
-            disk: Mib(0),
-        },
-        limits: HealthLimits {
-            load_knee: LoadPerCore(2_000),
-            swap_limit: Mib(4_096),
-            disk_floors: BTreeMap::new(),
-        },
-        gpu: None,
-        capabilities: capabilities.iter().copied().map(Capability::from).collect(),
-        allowed: Allowed {
-            classes: Scope::Any,
-            projects: Scope::Any,
-        },
-        physical_host: None,
-        speed: SpeedFactor(NonZeroU32::new(1_000).expect("not zero")),
-        link: BytesPerSec(NonZeroU64::new(100_000_000).expect("not zero")),
-        work_volume: Volume::from(WORK),
-    }
-}
-
-/// An idle, healthy reading of a 16 GiB machine.
-pub fn idle() -> Observation {
-    Observation {
-        load_per_core: LoadPerCore(100),
-        busy: MilliCores(0),
-        memory_total: Mib(16_384),
-        memory_available: Mib(16_384),
-        swap_used: Mib(0),
-        pressure: Pressure::Normal,
-        disk_free: [(Volume::from(WORK), Mib(100_000))].into_iter().collect(),
-        fleet_usage: Usage::default(),
-        live: BTreeSet::new(),
-    }
-}
-
-pub fn class(os: Scope<Os>, cpu: u64) -> ClassSpec {
-    ClassSpec {
-        demand: Demand {
-            cpu: MilliCores(cpu),
-            memory: Mib(2_048),
-            disk: Mib(0),
-        },
-        needs: Needs {
-            os,
-            arch: Scope::Any,
-            gpu: None,
-            capabilities: BTreeSet::new(),
-        },
-        retry: RetryClass::Idempotent,
-        probe: None,
-        split: Split::Whole,
-        baseline: DurationMs(60_000),
-    }
-}
-
-pub fn classes() -> ClassTable {
-    ClassTable(
-        [
-            (ClassName::from("build"), class(Scope::Any, 2_000)),
-            (ClassName::from("big"), class(Scope::Any, 6_000)),
-            (
-                ClassName::from("mac"),
-                class(Scope::Only([Os::Macos].into_iter().collect()), 2_000),
-            ),
-        ]
-        .into_iter()
-        .collect(),
-    )
-}
-
-pub fn spec(key: &str, class: &str, retry: RetryClass) -> JobSpec {
-    JobSpec {
-        key: IdempotencyKey::from(key),
-        class: ClassName::from(class),
-        command: vec!["true".to_owned()],
-        source: None,
-        project: None,
-        submitter: Submitter {
-            who: Principal::from("agent"),
-            machine: MachineId::from("client"),
-        },
-        retry,
-        priority: Priority(0),
-        demand_override: None,
-        artifacts: Vec::new(),
-    }
-}
+use crate::fixture::{classes, config, idle, machine, policy, spec};
+use crate::generate::EPOCH;
+use crate::run::Ran;
+use crate::scheduler_props::{BIG, ROUND, stream};
 
 fn request(id: u64, class_name: &str) -> JobRequest {
     let table = classes();
@@ -275,4 +166,179 @@ fn invariant_10_catches_a_decision_whose_inputs_were_edited() {
     let mut decision = place(&request(1, "build"), &fleet(), EPOCH);
     decision.inputs.now = Timestamp(EPOCH.0 + 1_000_000);
     assert!(check::replays(&decision).is_err());
+}
+
+#[test]
+fn invariant_4_catches_a_ledger_that_ignores_the_protected_share() {
+    // 8 cores with 1 protected: a claim of 7.001 cores uses part of the protected core.
+    let mut view = fleet();
+    view.machines
+        .get_mut(&MachineId::from("linux"))
+        .expect("in the fleet")
+        .claims
+        .push(Claim::Hold {
+            job: JobId(1),
+            demand: Demand {
+                cpu: MilliCores(7_001),
+                memory: Mib(0),
+                disk: Mib(0),
+            },
+        });
+    assert!(check::no_overcommit(&view).is_err());
+}
+
+/// Applies events to a scheduler and records them.
+fn drive(scheduler: &mut Scheduler, events: impl IntoIterator<Item = (u64, Event)>) -> Vec<Ran> {
+    events
+        .into_iter()
+        .map(|(offset, event)| {
+            let now = Timestamp(EPOCH.0 + offset);
+            let effects = scheduler.apply(now, event.clone());
+            Ran { now, event, effects }
+        })
+        .collect()
+}
+
+fn observe_linux(offset: u64) -> (u64, Event) {
+    (offset, Event::Observe(MachineId::from("linux"), idle()))
+}
+
+fn attempt(job: u64, fence: u64) -> AttemptId {
+    AttemptId {
+        job: JobId(job),
+        fence: Fence(fence),
+    }
+}
+
+/// Job 1 (`build`) started on the Linux machine as attempt 1.1.
+fn running(retry: RetryClass) -> (Scheduler, Vec<Ran>) {
+    let mut scheduler = Scheduler::new(config());
+    let trace = drive(
+        &mut scheduler,
+        [
+            observe_linux(0),
+            (0, Event::Submit(spec("k1", "build", retry))),
+            (0, Event::Tick),
+            (0, Event::Started(attempt(1, 1))),
+        ],
+    );
+    assert_eq!(scheduler.job(JobId(1)).map(|record| record.last_fence), Some(Fence(1)));
+    (scheduler, trace)
+}
+
+#[test]
+fn invariant_5_catches_a_replay_that_drops_an_event() {
+    let mut scheduler = Scheduler::new(config());
+    let trace = drive(
+        &mut scheduler,
+        [
+            observe_linux(0),
+            (0, Event::Submit(spec("k1", "build", RetryClass::Idempotent))),
+            (0, Event::Tick),
+        ],
+    );
+    check::replays_to(&config(), &trace, &scheduler).expect("the full log replays");
+    assert!(check::replays_to(&config(), &trace[1..], &scheduler).is_err());
+}
+
+#[test]
+fn invariant_5_catches_a_scheduler_that_lost_its_jobs() {
+    let (_, trace) = running(RetryClass::Idempotent);
+    assert!(check::no_job_lost(&trace, &Scheduler::new(config())).is_err());
+}
+
+#[test]
+fn invariant_6_catches_two_accepted_results_for_one_job() {
+    let accepted = |fence| Ran {
+        now: EPOCH,
+        event: Event::Tick,
+        effects: vec![Effect::ResultAccepted {
+            attempt: attempt(1, fence),
+            outcome: Outcome::Succeeded,
+        }],
+    };
+    assert!(check::one_result_per_job(&[accepted(1), accepted(2)]).is_err());
+}
+
+#[test]
+fn invariant_6_catches_an_old_result_that_changed_the_job() {
+    // Attempt 1.1 lost its lease and the job moved on to attempt 1.2. A scheduler that accepts
+    // the late result of 1.1 ends with the job settled.
+    let (mut before, _) = running(RetryClass::Idempotent);
+    let lapse = policy().lease.0 + policy().requeue_margin.0;
+    drive(&mut before, [observe_linux(lapse), (lapse, Event::Tick)]);
+    assert_eq!(before.job(JobId(1)).map(|record| record.last_fence), Some(Fence(2)));
+    let late = Event::Finished {
+        attempt: attempt(1, 1),
+        exit: ExitStatus::Code(0),
+    };
+    let mut after = before.clone();
+    let ran = Ran {
+        now: EPOCH,
+        event: late.clone(),
+        effects: after.apply(EPOCH, late),
+    };
+    check::old_result_changes_nothing(&before, &ran, &after).expect("the real scheduler refuses it");
+    after.apply(EPOCH, Event::Started(attempt(1, 2)));
+    after.apply(
+        EPOCH,
+        Event::Finished {
+            attempt: attempt(1, 2),
+            exit: ExitStatus::Code(0),
+        },
+    );
+    assert!(check::old_result_changes_nothing(&before, &ran, &after).is_err());
+}
+
+#[test]
+fn invariant_6_catches_a_report_that_left_a_reservation_behind() {
+    // The machine reports that attempt 1.1 is gone. A scheduler that ignores the report keeps
+    // the reservation.
+    let (ignored, _) = running(RetryClass::Idempotent);
+    let ran = Ran {
+        now: EPOCH,
+        event: observe_linux(0).1,
+        effects: Vec::new(),
+    };
+    assert!(check::settled_on_report(&ran, &ignored).is_err());
+}
+
+#[test]
+fn invariant_7_catches_a_second_attempt_of_a_job_that_may_have_run() {
+    let (_, mut trace) = running(RetryClass::AtMostOnce);
+    trace.push(Ran {
+        now: EPOCH,
+        event: Event::Tick,
+        effects: vec![Effect::Assign {
+            attempt: attempt(1, 2),
+            machine: MachineId::from("mac"),
+            demand: Demand::default(),
+            start_by: EPOCH,
+        }],
+    });
+    assert!(check::at_most_once_never_repeats(&trace, |_| Some(RetryClass::AtMostOnce)).is_err());
+}
+
+#[test]
+fn invariant_8_catches_a_tick_that_skipped_a_job_that_fits() {
+    let mut scheduler = Scheduler::new(config());
+    drive(
+        &mut scheduler,
+        [
+            observe_linux(0),
+            (0, Event::Submit(spec("k1", "build", RetryClass::Idempotent))),
+        ],
+    );
+    assert!(check::progress(&scheduler, EPOCH).is_err());
+}
+
+#[test]
+fn invariant_8_catches_starvation_when_jobs_never_age() {
+    let never = Policy {
+        aging_interval: Interval(NonZeroU64::new(u64::MAX).expect("not zero")),
+        hold_after: DurationMs(u64::MAX),
+        ..policy()
+    };
+    let (_, trace) = stream(never, 1_500, 3);
+    assert!(check::served_by(&trace, BIG, Timestamp(EPOCH.0 + 40 * ROUND)).is_err());
 }

@@ -41,7 +41,7 @@ fn names<T: for<'a> From<&'a str> + Ord + Clone + std::fmt::Debug>(
 fn scope<T: for<'a> From<&'a str> + Ord + Clone + std::fmt::Debug>(
     items: &'static [&'static str],
 ) -> impl Strategy<Value = Scope<T>> {
-    prop_oneof![3 => Just(Scope::Any), 1 => names(items).prop_map(Scope::Only)]
+    prop_oneof![5 => Just(Scope::Any), 1 => names(items).prop_map(Scope::Only)]
 }
 
 pub fn os() -> impl Strategy<Value = Os> {
@@ -212,8 +212,8 @@ pub fn demand() -> impl Strategy<Value = Demand> {
 pub fn class_spec() -> impl Strategy<Value = ClassSpec> {
     (
         demand(),
-        prop_oneof![3 => Just(Scope::Any), 1 => proptest::collection::btree_set(os(), 1..=2).prop_map(Scope::Only)],
-        prop_oneof![3 => Just(Scope::Any), 1 => proptest::collection::btree_set(arch(), 1..=1).prop_map(Scope::Only)],
+        prop_oneof![5 => Just(Scope::Any), 1 => proptest::collection::btree_set(os(), 1..=2).prop_map(Scope::Only)],
+        prop_oneof![5 => Just(Scope::Any), 1 => proptest::collection::btree_set(arch(), 1..=1).prop_map(Scope::Only)],
         proptest::option::weighted(0.15, prop_oneof![Just(GpuKind::Metal), Just(GpuKind::Cuda)]),
         proptest::option::weighted(0.2, proptest::sample::select(CAPABILITIES.to_vec())),
         prop_oneof![Just(RetryClass::Idempotent), Just(RetryClass::AtMostOnce)],

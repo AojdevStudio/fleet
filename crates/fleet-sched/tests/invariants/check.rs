@@ -4,9 +4,15 @@
 //! The checkers restate the rules from `docs/SCHEDULER.md` on their own. They do not call the
 //! library's admission code, so a bug there cannot hide from them.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use fleet_sched::core::{
-    Claim, Decision, Demand, FleetView, HostId, JobRequest, MachineId, MachineSpec, MachineView, Scope, Verdict,
+    AttemptId, Claim, Config, Decision, Demand, Effect, Event, ExitStatus, FleetView, HostId, JobId, JobRequest,
+    JobState, MachineId, MachineSpec, MachineView, ReservationPhase, RetryClass, Scheduler, Scope, Timestamp, Verdict,
+    place,
 };
+
+use crate::run::Ran;
 
 pub type Checked = Result<(), String>;
 
@@ -202,4 +208,184 @@ pub fn decision(decision: &Decision) -> Checked {
     chosen_has_room(decision)?;
     choice_follows_rule(decision)?;
     replays(decision)
+}
+
+/// Invariant 6, first half: a worker message about an attempt that is not the job's newest one
+/// changes nothing.
+pub fn old_result_changes_nothing(before: &Scheduler, ran: &Ran, after: &Scheduler) -> Checked {
+    let Event::Finished { attempt, .. } = &ran.event else {
+        return Ok(());
+    };
+    let Some(record) = before.job(attempt.job) else {
+        return Ok(());
+    };
+    if attempt.fence != record.last_fence && before != after {
+        return Err(format!("A result for old attempt {attempt} changed the scheduler."));
+    }
+    Ok(())
+}
+
+/// Invariant 6, second half: after a machine reports, it holds no live reservation for an
+/// attempt the report no longer lists.
+pub fn settled_on_report(ran: &Ran, after: &Scheduler) -> Checked {
+    let Event::Observe(machine, observation) = &ran.event else {
+        return Ok(());
+    };
+    match after.reservations().find(|reservation| {
+        &reservation.machine == machine
+            && reservation.phase == ReservationPhase::Live
+            && !observation.live.contains(&reservation.attempt)
+    }) {
+        Some(stuck) => Err(format!(
+            "{machine} reported without {}, and its reservation stayed.",
+            stuck.attempt
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Invariant 6: each job has at most one accepted result over the whole run.
+pub fn one_result_per_job(trace: &[Ran]) -> Checked {
+    let mut accepted: BTreeMap<JobId, AttemptId> = BTreeMap::new();
+    for effect in trace.iter().flat_map(|ran| &ran.effects) {
+        if let Effect::ResultAccepted { attempt, .. } = effect
+            && let Some(first) = accepted.insert(attempt.job, *attempt)
+        {
+            return Err(format!(
+                "Job {} had results accepted from {first} and from {attempt}.",
+                attempt.job
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Invariant 7: an `AtMostOnce` job gets another attempt only when its last started attempt is
+/// known not to have run: the worker reported `NotStarted`, or a person resolved it as not run.
+/// A job with an accepted result never gets another attempt.
+pub fn at_most_once_never_repeats(trace: &[Ran], retry: impl Fn(JobId) -> Option<RetryClass>) -> Checked {
+    let mut started: BTreeMap<JobId, AttemptId> = BTreeMap::new();
+    let mut done: BTreeSet<JobId> = BTreeSet::new();
+    for ran in trace {
+        match &ran.event {
+            Event::Finished {
+                attempt,
+                exit: ExitStatus::NotStarted,
+            } if started.get(&attempt.job) == Some(attempt) => {
+                started.remove(&attempt.job);
+            }
+            Event::Resolve { job, ran: false } => {
+                started.remove(job);
+            }
+            _ => {}
+        }
+        for effect in &ran.effects {
+            match effect {
+                Effect::StartAccepted { attempt, .. } => {
+                    started.insert(attempt.job, *attempt);
+                }
+                Effect::ResultAccepted { attempt, .. } => {
+                    done.insert(attempt.job);
+                }
+                Effect::Assign { attempt, .. } if retry(attempt.job) == Some(RetryClass::AtMostOnce) => {
+                    if let Some(earlier) = started.get(&attempt.job) {
+                        return Err(format!("{attempt} was assigned while {earlier} may have run."));
+                    }
+                    if done.contains(&attempt.job) {
+                        return Err(format!("{attempt} was assigned after the job had a result."));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Invariant 5: no accepted job disappears.
+pub fn no_job_lost(trace: &[Ran], scheduler: &Scheduler) -> Checked {
+    for effect in trace.iter().flat_map(|ran| &ran.effects) {
+        if let Effect::Accepted { job, .. } = effect
+            && scheduler.job(*job).is_none()
+        {
+            return Err(format!("Job {job} was accepted and is gone."));
+        }
+    }
+    Ok(())
+}
+
+/// Invariant 5: the same timestamped events in a fresh scheduler give an equal state and equal
+/// effects, and the state survives a JSON round trip exactly.
+pub fn replays_to(config: &Config, trace: &[Ran], scheduler: &Scheduler) -> Checked {
+    let mut fresh = Scheduler::new(config.clone());
+    for ran in trace {
+        if fresh.apply(ran.now, ran.event.clone()) != ran.effects {
+            return Err(format!(
+                "Replaying {:?} at {:?} gave other effects.",
+                ran.event, ran.now
+            ));
+        }
+    }
+    if fresh != *scheduler {
+        return Err("Replaying the event list gave a different state.".to_owned());
+    }
+    let json = serde_json::to_string(scheduler).map_err(|error| format!("The state did not serialize: {error}"))?;
+    let back: Scheduler = serde_json::from_str(&json).map_err(|error| format!("The state did not parse: {error}"))?;
+    if back != *scheduler {
+        return Err("The state changed in a JSON round trip.".to_owned());
+    }
+    Ok(())
+}
+
+/// Invariant 8, right after a `Tick` at `now`: every job still queued fits on no machine, given
+/// the reservations and the holds of the aged jobs ahead of it in the queue. An aged job holds
+/// only its own demand, on the machine it would get in an empty fleet.
+pub fn progress(scheduler: &Scheduler, now: Timestamp) -> Checked {
+    let view = scheduler.view();
+    let policy = view.policy;
+    let mut ahead = view.clone();
+    for id in scheduler.queue(now) {
+        let record = scheduler.job(id).ok_or("The queue lists an unknown job.")?;
+        let request = record.request();
+        if let Some(machine) = place(&request, &ahead, now).choice {
+            return Err(format!("Job {id} fits on {machine} and stayed queued after the tick."));
+        }
+        if let JobState::Queued { since, .. } = record.state
+            && policy.is_aged(since, now)
+            && let Some(best) = place(&request, &view.without_claims(), now).choice
+            && let Some(held) = ahead.machines.get_mut(&best)
+        {
+            held.claims.push(Claim::Hold {
+                job: id,
+                demand: request.demand(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Invariant 10 and every placement rule, for each decision the scheduler kept.
+pub fn kept_decisions(scheduler: &Scheduler) -> Checked {
+    for record in scheduler.jobs() {
+        for kept in record.placements.values().chain(&record.waiting) {
+            decision(kept)?;
+        }
+    }
+    Ok(())
+}
+
+/// Invariant 8, liveness: the job was assigned at or before `deadline`.
+pub fn served_by(trace: &[Ran], job: JobId, deadline: Timestamp) -> Checked {
+    let served = trace.iter().any(|ran| {
+        ran.now <= deadline
+            && ran
+                .effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Assign { attempt, .. } if attempt.job == job))
+    });
+    if served {
+        Ok(())
+    } else {
+        Err(format!("Job {job} was still waiting at {deadline:?}."))
+    }
 }
