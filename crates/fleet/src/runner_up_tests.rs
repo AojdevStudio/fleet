@@ -182,23 +182,23 @@ mod place_links {
         /// A place links to the one host that is its runner-up machine: the coordinator when
         /// runner-up names no destination or a loopback one, otherwise the host with that
         /// destination. No match,
-        /// or two, leaves it unlinked. SSH options can change where SSH goes, so an `ssh` value
-        /// with options links nothing.
+        /// or two, leaves it unlinked. Only a jump through localhost preserves a remote match.
         #[test]
         fn a_place_links_to_exactly_the_host_its_destination_names(
             hosts in proptest::collection::vec(proptest::collection::vec((0..4usize, 0..3u8), 0..3), 1..4),
             coordinator in 0..4usize,
-            destination in proptest::option::of((0..4usize, 0..3u8, 0..4u8)),
+            destination in proptest::option::of((0..4usize, 0..3u8, 0..5u8)),
         ) {
             // 0: the destination alone. 1: a jump host before it. 2: a port after it.
-            // 3: an option that sends SSH to another address.
+            // 3: an address override. 4: a local jump to the same destination.
             let ssh: Vec<String> = destination.map_or_else(Vec::new, |(address, style, options)| {
                 let target = spelled(address, style);
                 let other = spelled((address + 1) % 4, 0);
                 match options {
                     0 => vec![target],
-                    1 => vec!["-J".into(), other, target],
+                    1 => vec!["-J".into(), "gateway.example".into(), target],
                     2 => vec![target, "-p".into(), "2222".into()],
+                    4 => vec!["-J".into(), "localhost".into(), target],
                     _ => vec!["-o".into(), format!("HostName={other}"), target],
                 }
             });
@@ -228,7 +228,7 @@ mod place_links {
             // would name this Mac instead.
             let named: Vec<usize> = match destination {
                 None | Some((3, _, 0)) => (0..hosts.len()).filter(|&i| i == coordinator).collect(),
-                Some((address, _, 0)) => (0..hosts.len())
+                Some((address @ 0..=2, _, 0 | 4)) => (0..hosts.len())
                     .filter(|&i| hosts[i].iter().any(|&(a, _)| a == address))
                     .collect(),
                 Some(_) => Vec::new(),

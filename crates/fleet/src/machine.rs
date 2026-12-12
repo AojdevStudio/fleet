@@ -69,7 +69,7 @@ impl From<Platform> for OsFamily {
         match platform {
             Platform::DarwinArm64 => Self::Macos,
             Platform::WindowsArm64 | Platform::WindowsX64 => Self::Windows,
-            Platform::LinuxX64 => Self::Linux,
+            Platform::LinuxX64 | Platform::LinuxArm64 => Self::Linux,
         }
     }
 }

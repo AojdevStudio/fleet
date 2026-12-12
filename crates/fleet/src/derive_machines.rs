@@ -561,7 +561,7 @@ fn checked_github(plan: &FleetPlanInputs, org: &str, name: &str, host: &Host, no
         os: match host.platform {
             Platform::DarwinArm64 => "macOS",
             Platform::WindowsArm64 | Platform::WindowsX64 => "Windows",
-            Platform::LinuxX64 => "Linux",
+            Platform::LinuxX64 | Platform::LinuxArm64 => "Linux",
         }
         .into(),
         status: runner.status.clone(),
