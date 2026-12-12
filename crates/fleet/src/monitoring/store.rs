@@ -182,7 +182,7 @@ impl MonitorStore {
                 // so an alert that cleared during the pause is never announced after it.
                 self.journal
                     .pending_notifications
-                    .retain(|e| e.machine_key != key || state.announces_open_alert(e));
+                    .retain(|e| e.machine_key != key || state.announces_open_alert(&e.id));
             }
             self.journal.machines.insert(key, state);
         }
@@ -367,7 +367,7 @@ impl MonitorStore {
             let state = &self.journal.machines[&key];
             self.journal
                 .pending_notifications
-                .retain(|e| e.machine_key != key || state.announces_open_alert(e));
+                .retain(|e| e.machine_key != key || state.announces_open_alert(&e.id));
             if self.journal.pending_notifications.is_empty() {
                 self.journal.notification_retry_at = None;
             }

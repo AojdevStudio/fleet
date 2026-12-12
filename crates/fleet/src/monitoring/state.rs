@@ -1,6 +1,6 @@
 //! Per-machine transitions, evaluated only from fresh observations.
 
-use super::{FleetAlertKind, FleetEventKind as Kind, FleetMachineAlert, FleetMachineEvent};
+use super::{FleetAlertKind, FleetEventKind as Kind, FleetMachineAlert};
 use crate::desired::model::is_active;
 use crate::machine::{LOW_DISK_FREE_PERCENT, disk_gb, free_percent};
 use crate::model::{HealthView, MachineConnection, MachineView};
@@ -114,33 +114,14 @@ impl MachineState {
         }
     }
 
-    /// Whether a queued notification announces an alert that is still open. A paused machine
-    /// keeps only those, so each is shown once the pause ends.
-    pub fn announces_open_alert(&self, event: &FleetMachineEvent) -> bool {
-        let id = Some(event.id.as_str());
-        let offline = self
-            .offline_alert
-            .is_some()
-            .then_some(self.offline_announcement.as_deref());
-        let disks: Vec<_> = self
-            .disks
-            .values()
-            .filter(|d| d.active_since.is_some())
-            .map(|d| d.announcement.as_deref())
-            .collect();
-        if offline == Some(id) || disks.contains(&id) {
-            return true;
-        }
-        // An alert saved by an earlier version has no announcement id, so a queued alert
-        // notification of its kind stands for it.
-        let earlier_offline = offline == Some(None);
-        let earlier_disk = disks.contains(&None);
-        match event.kind {
-            Kind::OfflineAlert => earlier_offline,
-            Kind::LowDisk => earlier_disk,
-            Kind::AlertsResumed => earlier_offline || earlier_disk,
-            _ => false,
-        }
+    /// Whether the queued notification `id` announces an alert that is still open. A paused
+    /// machine keeps only those, so each is shown once the pause ends.
+    pub fn announces_open_alert(&self, id: &str) -> bool {
+        (self.offline_alert.is_some() && self.offline_announcement.as_deref() == Some(id))
+            || self
+                .disks
+                .values()
+                .any(|d| d.active_since.is_some() && d.announcement.as_deref() == Some(id))
     }
 
     pub fn observe(&mut self, m: &MachineView, network_at: Option<DateTime<Utc>>, now: DateTime<Utc>) -> Vec<Change> {
