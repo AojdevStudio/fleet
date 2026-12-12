@@ -103,7 +103,8 @@ describe("Recording row properties", () => {
 
 describe("Cirro version", () => {
   it("shows a commit SHA at 12 characters, as the app shows SHAs elsewhere, and keeps the rest", () => {
-    const hex = fc.stringMatching(/^[0-9a-f]{40}$/);
+    // Cirro reports a short or a full SHA.
+    const hex = fc.stringMatching(/^[0-9a-f]{7,40}$/);
     const version = fc.stringMatching(/^[0-9]{1,2}\.[0-9]{1,2}\.[0-9]{1,2}$/);
     fc.assert(
       fc.property(version, hex, fc.boolean(), (v, sha, thisMac) => {

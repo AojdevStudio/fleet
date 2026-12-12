@@ -42,6 +42,13 @@ describe("pool runner pane", () => {
     expect(html).toContain(`>${place.pools[0]}<`);
   });
 
+  it("never says a place has no machine when the pools read that would link it failed", () => {
+    const { html, place } = poolRunner(false, [], "ssh: connect timed out");
+    const installed = html.slice(html.indexOf(">Installed<"), html.indexOf(">Connected to GitHub<"));
+    expect(installed).not.toContain("no fleet machine");
+    expect(installed).toContain(`Place ${place.id}: pools read failed`);
+  });
+
   it("shows the place pools' age and that the latest pools read failed", () => {
     const { html } = poolRunner(true, [], "ssh: connect timed out");
     expect(html).toMatch(/pools as of (just now|\d+\w ago) · latest read failed/);

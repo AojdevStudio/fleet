@@ -6,12 +6,15 @@ import { MachineTable } from "./MachineTable";
 describe("machines table Runners column", () => {
   it("never reads as connected runners for a connected machine that has none", () => {
     const machine = previewFleet().machines.find((m) => m.runners.length === 0 && m.connection.kind === "connected")!;
-    const runnersCell = (runnersRead: boolean, m = machine) => renderToStaticMarkup(<MachineTable machines={[m]} runnersRead={runnersRead} />).split("<td")[2];
-    expect(runnersCell(true)).not.toContain("Connected");
-    expect(runnersCell(true)).toContain("No runners");
+    const runnersCell = (runnerLists: "read" | "checking" | "failed", m = machine) =>
+      renderToStaticMarkup(<MachineTable machines={[m]} runnerLists={runnerLists} />).split("<td")[2];
+    expect(runnersCell("read")).not.toContain("Connected");
+    expect(runnersCell("read")).toContain("No runners");
     // Before GitHub's first runner read, a runner it would link may still be missing.
-    expect(runnersCell(false)).toContain("Checking runners");
+    expect(runnersCell("checking")).toContain("Checking runners");
+    // A failed runner read says so, before or after an earlier good one.
+    expect(runnersCell("failed")).toContain("Runners unknown");
     // An offline machine keeps its written status.
-    expect(runnersCell(true, { ...machine, connection: { kind: "offline", lastSeen: null } })).toContain("Offline");
+    expect(runnersCell("read", { ...machine, connection: { kind: "offline", lastSeen: null } })).toContain("Offline");
   });
 });
