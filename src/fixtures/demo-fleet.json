@@ -17,7 +17,7 @@
       "id": "alert:inv:mac-mini-02:disk",
       "category": "alert",
       "title": "mac-mini-02: low disk space",
-      "detail": "/: 5.7% free (13.0 GiB of 228.2 GiB).",
+      "detail": "/: 5.7% free (14.0 GB of 245.0 GB).",
       "action": "Free space on /, or grow the disk.",
       "machineId": "ts:nMini",
       "runnerKey": null,
@@ -278,7 +278,7 @@
             "title": "Disk space",
             "status": "pass",
             "value": "At least 10% free",
-            "detail": "/: 1164.2 GiB free of 1676.4 GiB"
+            "detail": "/: 1250.0 GB free of 1800.0 GB"
           },
           {
             "id": "runner-startup",
@@ -675,7 +675,7 @@
             "title": "Disk space",
             "status": "pass",
             "value": "At least 10% free",
-            "detail": "/: 381.8 GiB free of 925.7 GiB"
+            "detail": "/: 410.0 GB free of 994.0 GB"
           }
         ]
       },
@@ -884,7 +884,7 @@
             "title": "Disk space",
             "status": "warn",
             "value": "Less than 10% free",
-            "detail": "/: 13.0 GiB free of 228.2 GiB"
+            "detail": "/: 14.0 GB free of 245.0 GB"
           },
           {
             "id": "runner-startup",
@@ -939,7 +939,7 @@
             "machineName": "mac-mini-02",
             "kind": "lowDisk",
             "since": "2026-10-03T11:47:00Z",
-            "detail": "/: 5.7% free (13.0 GiB of 228.2 GiB).",
+            "detail": "/: 5.7% free (14.0 GB of 245.0 GB).",
             "mounts": [
               "/"
             ],
@@ -954,7 +954,7 @@
             "machineName": "mac-mini-02",
             "at": "2026-10-03T11:48:00Z",
             "kind": "lowDisk",
-            "detail": "/: 5.7% free (13.0 GiB of 228.2 GiB)."
+            "detail": "/: 5.7% free (14.0 GB of 245.0 GB)."
           },
           {
             "id": "00000000000000000003",
@@ -1404,7 +1404,7 @@
             "title": "Disk space",
             "status": "pass",
             "value": "At least 10% free",
-            "detail": "/: 290.6 GiB free of 925.7 GiB"
+            "detail": "/: 312.0 GB free of 994.0 GB"
           },
           {
             "id": "runner-startup",
@@ -1965,7 +1965,7 @@
             "title": "Disk space",
             "status": "pass",
             "value": "At least 10% free",
-            "detail": "C:\\: 130.4 GiB free of 476.8 GiB"
+            "detail": "C:\\: 140.0 GB free of 512.0 GB"
           },
           {
             "id": "runner-startup",
@@ -2498,7 +2498,7 @@
         "machineName": "mac-mini-02",
         "kind": "lowDisk",
         "since": "2026-10-03T11:47:00Z",
-        "detail": "/: 5.7% free (13.0 GiB of 228.2 GiB).",
+        "detail": "/: 5.7% free (14.0 GB of 245.0 GB).",
         "mounts": [
           "/"
         ],
@@ -2513,7 +2513,7 @@
         "machineName": "mac-mini-02",
         "at": "2026-10-03T11:48:00Z",
         "kind": "lowDisk",
-        "detail": "/: 5.7% free (13.0 GiB of 228.2 GiB)."
+        "detail": "/: 5.7% free (14.0 GB of 245.0 GB)."
       },
       {
         "id": "00000000000000000008",
