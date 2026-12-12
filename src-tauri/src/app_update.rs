@@ -229,7 +229,12 @@ mod tests {
         let path = format!("{}:{}", dir.path().display(), std::env::var("PATH").unwrap_or_default());
         let out = std::process::Command::new("sh")
             .arg("-c")
-            .arg(format!("{}\ngithub_url \"$1\"", &script[start..end]))
+            // The script runs under `set -eu` and calls github_url in an assignment, so a step that
+            // fails there stops the install. The helper runs it the same way.
+            .arg(format!(
+                "set -eu\n{}\nurl=\"$(github_url \"$1\")\"\nprintf '%s\\n' \"$url\"",
+                &script[start..end]
+            ))
             .arg("sh")
             .arg(remote)
             .env("PATH", path)
@@ -241,6 +246,11 @@ mod tests {
             .envs(env.iter().copied())
             .output()
             .expect("run github_url");
+        assert!(
+            out.status.success(),
+            "github_url stopped the install for {remote:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         String::from_utf8(out.stdout).expect("utf-8").trim().to_string()
     }
 
