@@ -1,5 +1,5 @@
 
-// Exercise the public tool. Only the peer's hardware readings and its provider are fixtures.
+// Exercise the public tool. The peers simulate hardware, projects, provider and child execution.
 const submit = (env: Effect.Success<ReturnType<typeof makeLaptop>>, key: string) =>
   env.call("delegate_task", { task: "Read the repository and summarize it.", role: "research", clientRequestId: key }).pipe(
     Effect.map(reply => {
@@ -37,7 +37,7 @@ it.live("Fleet spreads a burst, survives a restart and starts waiting work witho
     failReply=process.env.FLEET_LOST_REPLY==="1";
     const second = yield* makeBoxThread;
     const worker = (id: string, thread: BoxThread) =>
-      Layer.build(Layer.fresh(NodeHttpServer.layerTest)).pipe(Effect.flatMap(ctx => servePeer(descriptorOf(id, id, {runScopedThreadWait:true}), boxToolkitLayer(thread)).pipe(Effect.provide(ctx))));
+      Layer.build(Layer.fresh(NodeHttpServer.layerTest)).pipe(Effect.flatMap(ctx => servePeer(descriptorOf(id, id, {runScopedThreadWait:true}), boxToolkitLayer(thread,id)).pipe(Effect.provide(ctx))));
     const east = yield* worker("environment-east",first);
     const west = yield* worker("environment-west",second);
     const launches = yield* Queue.unbounded<string>();
@@ -65,6 +65,7 @@ it.live("Fleet spreads a burst, survives a restart and starts waiting work witho
       expect(failReply).toBe(false);
       const tasks = (yield* a.orchestrator.getThreadProjection(parentThreadId)).subagents;
       expect(tasks).toHaveLength(3);
+      expect(tasks.filter(t=>t.remoteChild).map(t=>t.remoteChild?.runId)).toEqual([boxRunId,boxRunId]);
       expect(tasks.filter(t=>t.status==="pending")).toHaveLength(1);
       expect(yield* Queue.size(launches)).toBe(0);
       return {ids,free:tasks.find(t=>t.remoteChild?.environmentId==="environment-east")!.id,

@@ -48,7 +48,9 @@ projects = ["github.com/acme/app"]
     subprocess.run(["git","commit","-qm","fixture","--allow-empty"],cwd=fixture,check=True)
     peer=d/"peer"
     subprocess.run(["git","clone","-q","--local",fixture,peer],check=True)
-    env=dict(os.environ,FLEET_PEER=str(peer),T3_FLEET_PROJECTS="github.com/acme/app",FLEET_FIXTURE=str(fixture),
+    west=d/"west"
+    subprocess.run(["git","clone","-q","--local",fixture,west],check=True)
+    env=dict(os.environ,FLEET_PEER=str(peer),FLEET_WEST=str(west),T3_FLEET_PROJECTS="github.com/acme/app",FLEET_FIXTURE=str(fixture),
              T3_FLEET_SERVER="http://"+addr,T3_FLEET_TOKEN_FILE=str(d/"token"))
     server=subprocess.Popen([repo/"target/debug/fleet","serve","--config",d/"config.toml"],cwd=d)
     try:

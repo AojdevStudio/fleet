@@ -22,6 +22,18 @@ let machineReads = 0;
 ''' + s
 s = s.replace('"/home/me/app"', 'process.env.FLEET_FIXTURE!')
 replace('"/srv/app"', 'process.env.FLEET_PEER!')
+replace('const boxToolkitLayer = (thread: BoxThread) => {', """
+const boxToolkitLayer = (thread: BoxThread, id?:string) => {
+  const registered = boxProjects.map(p => p.id===boxProject && id==="environment-west"
+    ? {...p, workspaceRoot:process.env.FLEET_WEST!} : p);
+""")
+for op in ["find", "slice", "length"]:
+    s = s.replace("boxProjects." + op, "registered." + op)
+# A later run must never replace the launch run during recovery.
+replace('...liveThreadShell(threadId, { runtimeMode: "full-access" }),',
+        '...liveThreadShell(threadId, { runtimeMode: "full-access" }), latestRunId: boxLaterRunId,')
+replace('                  runOf(status),',
+        '                  {...runOf(status), userMessageId: MessageId.make(threadId)},')
 replace('getProviders: Effect.succeed([boxClaude])', '''
   refreshWorkspaceSnapshot: () => Effect.succeed([]),
   getProviders: Effect.succeed([boxClaude, {...boxClaude, instanceId, driver,
@@ -51,7 +63,7 @@ replace('Layer.provideMerge(PeerForwarding.layer),', '''
     const real = yield* PeerForwarding.PeerForwarding;
     return PeerForwarding.PeerForwarding.of({...real,call: (scope,tool,id,args) =>
       real.call(scope,tool,id,args).pipe(Effect.tap(() => {
-        if (!failReply || tool.name!=="t3_thread_launch") return Effect.void;
+        if (!failReply || tool.name!=="t3_fleet_launch") return Effect.void;
         failReply=false;
         return Effect.fail(new OrchestratorMcpFailure({code:"orchestration_error",message:"Lost launch response."}));
       }))
