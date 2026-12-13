@@ -20,6 +20,7 @@
 #   FleetSchedulerNoFence.cfg          must violate OneAcceptedAttempt     (exit 12)
 #   FleetSchedulerAmoRequeue.cfg       must violate AtMostOnceNeverRepeats (exit 12)
 #   FleetSchedulerStarve.cfg           must violate QueuedEventuallyRuns   (exit 13, liveness)
+#   FleetSchedulerLeaseStop.cfg        must violate LeaseStopIsNoResult    (exit 12)
 # Any tool or config error fails the script.
 set -eu
 CDPATH='' cd -- "$(dirname "$0")/.."
@@ -93,4 +94,5 @@ fails FleetSchedulerMemQueue.cfg FleetScheduler.tla 12 AcceptedNeverLost
 fails FleetSchedulerNoFence.cfg FleetScheduler.tla 12 OneAcceptedAttempt
 fails FleetSchedulerAmoRequeue.cfg FleetScheduler.tla 12 AtMostOnceNeverRepeats
 fails FleetSchedulerStarve.cfg FleetScheduler.tla 13 QueuedEventuallyRuns
+fails FleetSchedulerLeaseStop.cfg FleetScheduler.tla 12 LeaseStopIsNoResult
 echo "verify-models: ok"

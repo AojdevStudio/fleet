@@ -2,9 +2,8 @@
 \* The protocol of Fleet's workload scheduler (docs/SCHEDULER.md): submitters, the scheduler
 \* (`fleet serve`) with its SQLite ledger, and one worker (`fleet worker`) per machine.
 \*
-\* There is no Rust yet. This model checks the design. When crates/fleet-sched lands, its
-\* `Scheduler::apply` and `place` must match the steps below, and SKILL.md must name the
-\* covered files.
+\* crates/fleet-sched implements it. Its `Scheduler::apply` and `place` must match the steps
+\* below, and SKILL.md names the covered files and what the model leaves out.
 \*
 \* The fleet is fixed and small: two machines with 3 core units each, 1 of them protected, so 2
 \* are free for jobs. Three jobs, each named by its idempotency key: j1 (1 unit, Idempotent),
@@ -45,6 +44,8 @@
 \*   "amo-requeue"    an expired AtMostOnce job is queued again instead of NeedsConfirmation
 \*   "no-hold"        a job that has aged past the limit does not hold its machine, so small
 \*                    jobs keep jumping ahead of a large one
+\*   "stop-is-result" the worker's report that it stopped an Idempotent attempt for a lost
+\*                    lease is taken as the job's result
 
 EXTENDS Naturals, Sequences, FiniteSets
 
@@ -58,7 +59,7 @@ CONSTANTS
                   \* reachable without them.
 
 ASSUME Bug \in {"none", "split-reserve", "stale-place", "mem-queue", "no-fence", "amo-requeue",
-                "no-hold"}
+                "no-hold", "stop-is-result"}
 ASSUME MaxCuts \in Nat /\ MaxCrashes \in Nat /\ Ageing \in BOOLEAN
 
 Machines == {"m1", "m2"}
@@ -84,11 +85,12 @@ NoMachine == "none"
 JobStates == {"absent", "queued", "leased", "needsconf", "done"}
 Job == [st : JobStates, m : Machines \cup {NoMachine}, f : 0..MaxFence]
 Res == [j : Jobs, f : Fences, m : Machines]
-\* A worker's attempt: "leased" (received, not started), "running", "draining" (the result is
-\* reported or the worker was told to stop, and children may still run). It ends when the
-\* worker's observation no longer lists the attempt (the Release step below).
+\* A worker's attempt: "leased" (received, not started), "running", "stopped" (the worker
+\* stopped it because its own copy of the lease ran out, and has not reported that yet),
+\* "draining" (the result is reported or the worker was told to stop, and children may still
+\* run). It ends when the worker's observation no longer lists the attempt (the Release step).
 \* A process that exits while its worker is cut off counts as running until it reports.
-Phases == {"leased", "running", "draining"}
+Phases == {"leased", "running", "stopped", "draining"}
 Attempt == [j : Jobs, f : Fences, m : Machines, ph : Phases]
 
 VARIABLES
@@ -105,10 +107,11 @@ VARIABLES
     \* history, read only by the properties
     started,     \* <<job, fence>> of every AtMostOnce attempt that started its process
     staleResult, \* the scheduler accepted a result whose fence was not the job's current one
-    staleAssign  \* the scheduler assigned a job to a machine with a stale observation
+    staleAssign, \* the scheduler assigned a job to a machine with a stale observation
+    leaseStops   \* <<job, fence>> of every attempt a worker stopped because its lease ran out
 
 vars == <<jobs, order, hold, res, att, link, obs, acked, pending, cuts, crashes, started,
-          staleResult, staleAssign>>
+          staleResult, staleAssign, leaseStops>>
 
 Range(s) == {s[i] : i \in DOMAIN s}
 
@@ -145,6 +148,7 @@ TypeOK ==
     /\ cuts \in 0..MaxCuts /\ crashes \in 0..MaxCrashes
     /\ started \subseteq Jobs \X Fences
     /\ staleResult \in BOOLEAN /\ staleAssign \in BOOLEAN
+    /\ leaseStops \subseteq Jobs \X Fences
 
 Init ==
     /\ jobs = [j \in Jobs |-> [st |-> "absent", m |-> NoMachine, f |-> 0]]
@@ -159,6 +163,7 @@ Init ==
     /\ cuts = 0 /\ crashes = 0
     /\ started = {}
     /\ staleResult = FALSE /\ staleAssign = FALSE
+    /\ leaseStops = {}
 
 \* ---------------------------------------------------------------------------------------------
 \* Submitters
@@ -171,10 +176,10 @@ Submit(s, k) ==
     /\ IF jobs[k].st = "absent"
        THEN /\ jobs' = [jobs EXCEPT ![k] = [st |-> "queued", m |-> NoMachine, f |-> jobs[k].f]]
             /\ order' = Append(order, k)
-       ELSE UNCHANGED <<jobs, order>>
+       ELSE UNCHANGED <<jobs, order, leaseStops>>
     /\ acked' = acked \cup {k}
     /\ UNCHANGED <<hold, res, att, link, obs, pending, cuts, crashes, started, staleResult,
-                   staleAssign>>
+                   staleAssign, leaseStops>>
 
 \* ---------------------------------------------------------------------------------------------
 \* Scheduler: placement (Event::Tick, and the placement a submission triggers)
@@ -202,7 +207,7 @@ Place(j, m) ==
     /\ Bug # "split-reserve"
     /\ Admits(j, m)
     /\ Assign(j, m)
-    /\ UNCHANGED <<att, link, obs, acked, pending, cuts, crashes, started, staleResult>>
+    /\ UNCHANGED <<att, link, obs, acked, pending, cuts, crashes, started, staleResult, leaseStops>>
 
 \* split-reserve: one transaction checks, a later one reserves without checking again.
 CheckFree(j, m) ==
@@ -211,14 +216,14 @@ CheckFree(j, m) ==
     /\ ~\E p \in pending : p.j = j
     /\ pending' = pending \cup {[j |-> j, m |-> m]}
     /\ UNCHANGED <<jobs, order, hold, res, att, link, obs, acked, cuts, crashes, started,
-                   staleResult, staleAssign>>
+                   staleResult, staleAssign, leaseStops>>
 
 Reserve(j, m) ==
     /\ [j |-> j, m |-> m] \in pending
     /\ jobs[j].st = "queued"
     /\ pending' = pending \ {[j |-> j, m |-> m]}
     /\ Assign(j, m)
-    /\ UNCHANGED <<att, link, obs, acked, cuts, crashes, started, staleResult>>
+    /\ UNCHANGED <<att, link, obs, acked, cuts, crashes, started, staleResult, leaseStops>>
 
 \* A job waits past the age limit. Every job ages at the same rate, so the oldest waiting job
 \* that holds no machine passes the limit first. It then holds a machine it fits on when empty
@@ -232,7 +237,7 @@ Age(j, m) ==
     /\ \A k \in Jobs : hold[k] # m
     /\ hold' = [hold EXCEPT ![j] = m]
     /\ UNCHANGED <<jobs, order, res, att, link, obs, acked, pending, cuts, crashes, started,
-                   staleResult, staleAssign>>
+                   staleResult, staleAssign, leaseStops>>
 
 \* ---------------------------------------------------------------------------------------------
 \* Worker
@@ -244,7 +249,7 @@ Receive(j, f, m) ==
     /\ ~HasAttempt(j, f, m)
     /\ att' = att \cup {At(j, f, m, "leased")}
     /\ UNCHANGED <<jobs, order, hold, res, link, obs, acked, pending, cuts, crashes, started,
-                   staleResult, staleAssign>>
+                   staleResult, staleAssign, leaseStops>>
 
 \* The worker starts the job's process. This is local: it needs no link, only a local lease
 \* that has not run out.
@@ -253,7 +258,7 @@ Start(j, f, m) ==
     /\ Move(j, f, m, "leased", "running")
     /\ started' = IF Retry[j] = "AtMostOnce" THEN started \cup {<<j, f>>} ELSE started
     /\ UNCHANGED <<jobs, order, hold, res, link, obs, acked, pending, cuts, crashes, staleResult,
-                   staleAssign>>
+                   staleAssign, leaseStops>>
 
 \* A heartbeat with an old fence is refused. The worker stops an Idempotent attempt. An
 \* AtMostOnce attempt keeps running and reports what happened.
@@ -264,7 +269,35 @@ Refused(j, f, m) ==
     /\ Retry[j] = "Idempotent"
     /\ Move(j, f, m, "running", "draining")
     /\ UNCHANGED <<jobs, order, hold, res, link, obs, acked, pending, cuts, crashes, started,
+                   staleResult, staleAssign, leaseStops>>
+
+\* The worker's own copy of the lease runs out while it cannot reach the scheduler. It stops an
+\* Idempotent attempt. An AtMostOnce attempt runs on, so it never takes this step.
+LeaseRunsOut(j, f, m) ==
+    /\ link[m] = "cut"
+    /\ Retry[j] = "Idempotent"
+    /\ At(j, f, m, "running") \in att
+    /\ Move(j, f, m, "running", "stopped")
+    /\ leaseStops' = leaseStops \cup {<<j, f>>}
+    /\ UNCHANGED <<jobs, order, hold, res, link, obs, acked, pending, cuts, crashes, started,
                    staleResult, staleAssign>>
+
+\* Back in touch, the worker reports ExitStatus::LeaseLost. If the scheduler still holds the
+\* attempt (its own lease had not run out yet, or a restart gave it one more period), the job is
+\* queued again: the stop is not the job's result.
+ReportLeaseLost(j, f, m) ==
+    /\ link[m] = "up"
+    /\ At(j, f, m, "stopped") \in att
+    /\ Move(j, f, m, "stopped", "draining")
+    /\ IF Holds(j, m, f)
+       THEN IF Bug = "stop-is-result"
+            THEN /\ jobs' = [jobs EXCEPT ![j].st = "done"]
+                 /\ order' = order
+            ELSE /\ jobs' = [jobs EXCEPT ![j].st = "queued", ![j].m = NoMachine]
+                 /\ order' = Append(order, j)
+       ELSE UNCHANGED <<jobs, order>>
+    /\ UNCHANGED <<hold, res, link, obs, acked, pending, cuts, crashes, started, staleResult,
+                   staleAssign, leaseStops>>
 
 \* The job's main process exits and the worker reports Event::Finished. The scheduler accepts
 \* the result only from the attempt it holds: same machine, same fence. Children may still run,
@@ -279,9 +312,9 @@ Finish(j, f, m) ==
     /\ IF accept
        THEN /\ jobs' = [jobs EXCEPT ![j].st = "done"]
             /\ staleResult' = (staleResult \/ f # jobs[j].f)
-       ELSE UNCHANGED <<jobs, staleResult>>
+       ELSE UNCHANGED <<jobs, staleResult, leaseStops>>
     /\ UNCHANGED <<order, hold, res, link, obs, acked, pending, cuts, crashes, started,
-                   staleAssign>>
+                   staleAssign, leaseStops>>
 
 \* The worker's next observation no longer lists the attempt: nothing of it is left, so its
 \* reservation goes. The design has no separate release message. This step stands for that
@@ -292,7 +325,7 @@ Release(j, f, m) ==
     /\ att' = att \ {At(j, f, m, "draining")}
     /\ res' = res \ {[j |-> j, f |-> f, m |-> m]}
     /\ UNCHANGED <<jobs, order, hold, link, obs, acked, pending, cuts, crashes, started,
-                   staleResult, staleAssign>>
+                   staleResult, staleAssign, leaseStops>>
 
 \* A worker back from a cut reports the attempts it has. A reservation for an attempt the
 \* worker does not have, and that the scheduler no longer holds, goes: the lease expired before
@@ -304,7 +337,7 @@ Reconcile(j, f, m) ==
     /\ ~Holds(j, m, f)
     /\ res' = res \ {[j |-> j, f |-> f, m |-> m]}
     /\ UNCHANGED <<jobs, order, hold, att, link, obs, acked, pending, cuts, crashes, started,
-                   staleResult, staleAssign>>
+                   staleResult, staleAssign, leaseStops>>
 
 \* The worker reports a fresh observation.
 Observe(m) ==
@@ -312,7 +345,7 @@ Observe(m) ==
     /\ obs[m] = "stale"
     /\ obs' = [obs EXCEPT ![m] = "fresh"]
     /\ UNCHANGED <<jobs, order, hold, res, att, link, acked, pending, cuts, crashes, started,
-                   staleResult, staleAssign>>
+                   staleResult, staleAssign, leaseStops>>
 
 \* ---------------------------------------------------------------------------------------------
 \* Scheduler: failures
@@ -334,7 +367,7 @@ Expire(j) ==
        ELSE /\ jobs' = [jobs EXCEPT ![j].st = "queued", ![j].m = NoMachine]
             /\ order' = Append(order, j)
     /\ UNCHANGED <<hold, res, link, obs, acked, pending, cuts, crashes, started, staleResult,
-                   staleAssign>>
+                   staleAssign, leaseStops>>
 
 \* Event::Resolve, from the worker or a person, who report truthfully whether the attempt ran.
 Resolve(j) ==
@@ -345,7 +378,7 @@ Resolve(j) ==
        ELSE /\ jobs' = [jobs EXCEPT ![j].st = "queued", ![j].m = NoMachine]
             /\ order' = Append(order, j)
     /\ UNCHANGED <<hold, res, att, link, obs, acked, pending, cuts, crashes, started, staleResult,
-                   staleAssign>>
+                   staleAssign, leaseStops>>
 
 \* The scheduler crashes and starts again from SQLite.
 Restart ==
@@ -358,8 +391,8 @@ Restart ==
                                        THEN [jobs[j] EXCEPT !.st = "absent"] ELSE jobs[j]]
             /\ order' = << >>
             /\ hold' = [j \in Jobs |-> NoMachine]
-       ELSE UNCHANGED <<jobs, order, hold>>
-    /\ UNCHANGED <<res, att, link, acked, cuts, started, staleResult, staleAssign>>
+       ELSE UNCHANGED <<jobs, order, hold, leaseStops>>
+    /\ UNCHANGED <<res, att, link, acked, cuts, started, staleResult, staleAssign, leaseStops>>
 
 \* ---------------------------------------------------------------------------------------------
 \* Environment
@@ -370,13 +403,13 @@ Cut(m) ==
     /\ cuts' = cuts + 1
     /\ link' = [link EXCEPT ![m] = "cut"]
     /\ UNCHANGED <<jobs, order, hold, res, att, obs, acked, pending, crashes, started,
-                   staleResult, staleAssign>>
+                   staleResult, staleAssign, leaseStops>>
 
 Reconnect(m) ==
     /\ link[m] = "cut"
     /\ link' = [link EXCEPT ![m] = "up"]
     /\ UNCHANGED <<jobs, order, hold, res, att, obs, acked, pending, cuts, crashes, started,
-                   staleResult, staleAssign>>
+                   staleResult, staleAssign, leaseStops>>
 
 \* A cut-off machine's observation passes the stale limit.
 GoStale(m) ==
@@ -384,7 +417,7 @@ GoStale(m) ==
     /\ obs[m] = "fresh"
     /\ obs' = [obs EXCEPT ![m] = "stale"]
     /\ UNCHANGED <<jobs, order, hold, res, att, link, acked, pending, cuts, crashes, started,
-                   staleResult, staleAssign>>
+                   staleResult, staleAssign, leaseStops>>
 
 \* A finished job's record is collected and its key may be submitted again as new work. Only
 \* once no attempt and no reservation of it is left, so its fence can start again at 1.
@@ -396,6 +429,7 @@ Collect(j) ==
     /\ jobs' = [jobs EXCEPT ![j] = [st |-> "absent", m |-> NoMachine, f |-> 0]]
     /\ acked' = acked \ {j}
     /\ started' = {p \in started : p[1] # j}
+    /\ leaseStops' = {p \in leaseStops : p[1] # j}
     /\ UNCHANGED <<order, hold, res, att, link, obs, pending, cuts, crashes, staleResult,
                    staleAssign>>
 
@@ -414,6 +448,7 @@ Next ==
     \/ \E j \in Jobs, f \in Fences, m \in Machines :
           \/ Receive(j, f, m) \/ Start(j, f, m) \/ Refused(j, f, m)
           \/ Finish(j, f, m) \/ Release(j, f, m) \/ Reconcile(j, f, m)
+          \/ LeaseRunsOut(j, f, m) \/ ReportLeaseLost(j, f, m)
     \/ \E j \in Jobs : Expire(j) \/ Resolve(j) \/ Collect(j)
     \/ \E m \in Machines : Observe(m) \/ Cut(m) \/ Reconnect(m) \/ GoStale(m)
     \/ Restart
@@ -435,6 +470,7 @@ FairSpec ==
           /\ WF_vars(Receive(j, f, m)) /\ WF_vars(Start(j, f, m))
           /\ WF_vars(Refused(j, f, m)) /\ WF_vars(Finish(j, f, m))
           /\ WF_vars(Release(j, f, m)) /\ WF_vars(Reconcile(j, f, m))
+          /\ WF_vars(ReportLeaseLost(j, f, m))
     /\ \A m \in Machines : WF_vars(Reconnect(m)) /\ WF_vars(Observe(m))
 
 \* ---------------------------------------------------------------------------------------------
@@ -463,6 +499,9 @@ LeaseHasReservation ==
 \* 7: an AtMostOnce job starts its process at most once, whatever fails.
 AtMostOnceNeverRepeats ==
     \A j \in Jobs : Retry[j] = "AtMostOnce" => Cardinality({p \in started : p[1] = j}) <= 1
+
+\* Failure table: a worker's stop for a lost lease is never the job's result. The job runs again.
+LeaseStopIsNoResult == \A j \in Jobs : jobs[j].st = "done" => <<j, jobs[j].f>> \notin leaseStops
 
 \* ---------------------------------------------------------------------------------------------
 \* Liveness

@@ -225,6 +225,31 @@ pub fn old_result_changes_nothing(before: &Scheduler, ran: &Ran, after: &Schedul
     Ok(())
 }
 
+/// Failure table: the worker stopped an `Idempotent` attempt because its own lease ran out. That
+/// stop is not a result. While the scheduler still holds the attempt, the job is queued again.
+pub fn lease_lost_runs_again(before: &Scheduler, ran: &Ran, after: &Scheduler) -> Checked {
+    let Event::Finished {
+        attempt,
+        exit: ExitStatus::LeaseLost,
+    } = &ran.event
+    else {
+        return Ok(());
+    };
+    let Some(record) = before.job(attempt.job) else {
+        return Ok(());
+    };
+    let held = matches!(record.state, JobState::Running { fence, .. } if fence == attempt.fence);
+    if !held || record.spec.retry != RetryClass::Idempotent {
+        return Ok(());
+    }
+    match after.job(attempt.job).map(|record| &record.state) {
+        Some(JobState::Queued { .. }) => Ok(()),
+        state => Err(format!(
+            "The worker stopped {attempt} for its lease, and the job ended up {state:?} instead of queued again."
+        )),
+    }
+}
+
 /// Invariant 6, second half: after a machine reports, it holds no live reservation for an
 /// attempt the report no longer lists.
 pub fn settled_on_report(ran: &Ran, after: &Scheduler) -> Checked {

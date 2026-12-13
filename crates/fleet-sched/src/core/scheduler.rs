@@ -471,7 +471,8 @@ impl Scheduler {
     }
 
     /// Accepts the result of the job's current attempt, once. A leased attempt may report only
-    /// that it never ran. A result for any other attempt changes nothing.
+    /// that it never ran. A result for any other attempt changes nothing. An `Idempotent` attempt
+    /// that the worker stopped for its lease is queued again, like one whose lease ran out here.
     fn finish(&mut self, now: Timestamp, attempt: AttemptId, exit: ExitStatus, effects: &mut Vec<Effect>) {
         let Some(record) = self.jobs.get_mut(&attempt.job) else {
             effects.push(Effect::Refused {
@@ -522,9 +523,14 @@ impl Scheduler {
                 requeue(record, now, RequeueCause::WorkerNotStarted, effects);
                 return;
             }
+            ExitStatus::LeaseLost if record.spec.retry == RetryClass::Idempotent => {
+                requeue(record, now, RequeueCause::LeaseExpired, effects);
+                return;
+            }
             ExitStatus::Code(0) => (JobState::Succeeded { fence: attempt.fence }, Outcome::Succeeded),
             ExitStatus::Code(_)
             | ExitStatus::Signal(_)
+            | ExitStatus::LeaseLost
             | ExitStatus::SourceUnavailable
             | ExitStatus::SourceMismatch => (
                 JobState::Failed {

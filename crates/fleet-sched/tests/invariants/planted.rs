@@ -291,6 +291,33 @@ fn invariant_6_catches_an_old_result_that_changed_the_job() {
 }
 
 #[test]
+fn the_failure_table_catches_a_lease_stop_taken_for_the_result() {
+    // The worker stopped attempt 1.1 because its lease ran out. A scheduler that takes how the
+    // command ended for the job's result fails the job with the worker's signal.
+    let (before, _) = running(RetryClass::Idempotent);
+    let stopped = Event::Finished {
+        attempt: attempt(1, 1),
+        exit: ExitStatus::LeaseLost,
+    };
+    let mut after = before.clone();
+    let ran = Ran {
+        now: EPOCH,
+        event: stopped.clone(),
+        effects: after.apply(EPOCH, stopped),
+    };
+    check::lease_lost_runs_again(&before, &ran, &after).expect("the real scheduler queues it again");
+    let mut buggy = before.clone();
+    buggy.apply(
+        EPOCH,
+        Event::Finished {
+            attempt: attempt(1, 1),
+            exit: ExitStatus::Signal(15),
+        },
+    );
+    assert!(check::lease_lost_runs_again(&before, &ran, &buggy).is_err());
+}
+
+#[test]
 fn invariant_6_catches_a_report_that_left_a_reservation_behind() {
     // The machine reports that attempt 1.1 is gone. A scheduler that ignores the report keeps
     // the reservation.

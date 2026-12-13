@@ -381,7 +381,8 @@ fn spawn(
 /// Waits for the command to exit while renewing the lease. Stops the attempt's tagged
 /// processes when the service refuses the attempt, when a stop order arrives, or when an
 /// `Idempotent` attempt's local lease runs out. An `AtMostOnce` attempt runs on after its lease
-/// lapses and reports its result.
+/// lapses and reports its result. An attempt stopped for its lease reports `LeaseLost`, because
+/// how the command ended then is not the job's result.
 async fn supervise(
     worker: &Arc<Worker>,
     order: &AssignOrder,
@@ -394,6 +395,7 @@ async fn supervise(
     let mut beat = tokio::time::interval_at(Instant::now() + every, every);
     let mut renewing = true;
     let mut stopping = false;
+    let mut lease_lost = false;
     let mut listening = true;
     let stop_now = |reason: &str| {
         tracing::info!(%attempt, reason, "stopping the attempt");
@@ -403,6 +405,7 @@ async fn supervise(
         tokio::select! {
             status = child.wait() => {
                 return match status {
+                    _ if lease_lost => ExitStatus::LeaseLost,
                     Ok(status) => exit_status(status),
                     Err(error) => {
                         tracing::warn!(%attempt, %error, "could not wait for the command");
@@ -433,6 +436,7 @@ async fn supervise(
             () = tokio::time::sleep_until(deadline), if !stopping && order.spec.retry == RetryClass::Idempotent => {
                 stopping = true;
                 renewing = false;
+                lease_lost = true;
                 stop_now("the lease ran out before the worker could renew it");
             }
             changed = stop.changed(), if listening && !stopping => {

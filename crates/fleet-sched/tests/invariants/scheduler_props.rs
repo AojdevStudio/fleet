@@ -23,6 +23,7 @@ proptest! {
             check::no_overcommit(&after.view())?;
             check::old_result_changes_nothing(before, ran, after)?;
             check::settled_on_report(ran, after)?;
+            check::lease_lost_runs_again(before, ran, after)?;
             if ran.event == Event::Tick {
                 check::progress(after, ran.now)?;
             }

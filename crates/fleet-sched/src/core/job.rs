@@ -85,6 +85,10 @@ pub enum ExitStatus {
     SourceMismatch,
     /// The worker never started the command. The job is queued again.
     NotStarted,
+    /// The worker stopped the command because its own copy of the lease ran out. This is not a
+    /// result: an `Idempotent` job is queued again. A worker never stops an `AtMostOnce` job for
+    /// its lease, so such a report counts as a failure that is never repeated.
+    LeaseLost,
 }
 
 /// Why a job went back to the queue.

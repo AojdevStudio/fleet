@@ -17,6 +17,9 @@
 //! 5. Restarting the service with jobs queued and running loses none.
 //! 6. Stopping a worker mid-job gets an `Idempotent` job queued again and finished on the other
 //!    machine, and moves an `AtMostOnce` job to `NeedsConfirmation`.
+//!
+//! The other tests each start their own service and workers, most with short leases, and each
+//! checks one promise the design makes when a link or a process breaks.
 
 #![expect(clippy::unwrap_used, reason = "a test fails loudly on a broken fixture")]
 
@@ -82,6 +85,12 @@ impl Fleet {
     }
 
     fn start_worker(&mut self, machine: &'static str) {
+        let server = self.server();
+        self.start_worker_via(machine, &server);
+    }
+
+    /// Starts a worker that reaches the service at `server`.
+    fn start_worker_via(&mut self, machine: &'static str, server: &str) {
         let log = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -92,7 +101,7 @@ impl Fleet {
         let child = Command::new(FLEET)
             .current_dir(self.root.path())
             .args(["worker", "--machine", machine, "--data", &format!("worker-{machine}")])
-            .args(["--server", &self.server(), "--token-file"])
+            .args(["--server", server, "--token-file"])
             .arg(self.path("token"))
             .env("FLEET_LOG", "info")
             .stdout(Stdio::null())
@@ -100,6 +109,25 @@ impl Fleet {
             .spawn()
             .unwrap();
         self.workers.insert(machine, child);
+    }
+
+    fn wait_ready(&self, machines: &[&str]) {
+        wait_until("the machines to be ready", Duration::from_secs(20), || {
+            self.json(&["capacity"])
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|machine| machines.contains(&machine["machine"].as_str().unwrap()))
+                .all(|machine| machine["ready"] == Value::Bool(true))
+        });
+    }
+
+    /// The attempt a job runs as, once it runs.
+    fn running_attempt(&self, job: u64) -> String {
+        wait_until("the job to run", Duration::from_secs(10), || {
+            state(&self.status(job)) == "running"
+        });
+        self.status(job)["attempt"].as_str().unwrap().to_owned()
     }
 
     /// Stops a worker as a crash would: no chance to clean up.
@@ -212,7 +240,46 @@ fn git(folder: &Path, args: &[&str]) {
     );
 }
 
+/// The main test's timing: leases long enough that a busy machine never loses one.
+const STEADY: &str = "
+stale_after_ms = 2000
+lease_ms = 4000
+requeue_margin_ms = 1000
+start_within_ms = 20000
+aging_interval_ms = 60000
+hold_after_ms = 600000
+near_best_percent = 20
+tick_ms = 200
+observe_every_ms = 300
+heartbeat_every_ms = 500
+";
+
+/// Short leases, so a test can make one run out in about a second.
+const QUICK: &str = "
+stale_after_ms = 1000
+lease_ms = 1500
+requeue_margin_ms = 3000
+start_within_ms = 20000
+aging_interval_ms = 60000
+hold_after_ms = 600000
+near_best_percent = 20
+tick_ms = 100
+observe_every_ms = 200
+heartbeat_every_ms = 300
+";
+
+/// The service and both workers, with the main test's timing.
 fn setup() -> Fleet {
+    let mut fleet = configure(STEADY);
+    fleet.start_service();
+    fleet.start_worker("a");
+    fleet.start_worker("b");
+    fleet.wait_ready(&["a", "b"]);
+    fleet
+}
+
+/// Writes the token, the classes and the service's configuration with `policy`. Starts nothing.
+fn configure(policy: &str) -> Fleet {
     let root = tempfile::tempdir().unwrap();
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -271,41 +338,18 @@ data = "service-data"
 token_file = "token"
 classes = "classes.toml"
 
-[policy]
-stale_after_ms = 2000
-lease_ms = 4000
-requeue_margin_ms = 1000
-start_within_ms = 20000
-aging_interval_ms = 60000
-hold_after_ms = 600000
-near_best_percent = 20
-tick_ms = 200
-observe_every_ms = 300
-heartbeat_every_ms = 500
-{}{}"#,
+[policy]{policy}{}{}"#,
             machine("a", 2.0, "\"slot-a\""),
             machine("b", 1.0, "")
         ),
     )
     .unwrap();
-    let mut fleet = Fleet {
+    Fleet {
         root,
         port,
         service: None,
         workers: BTreeMap::new(),
-    };
-    fleet.start_service();
-    fleet.start_worker("a");
-    fleet.start_worker("b");
-    wait_until("both machines to be ready", Duration::from_secs(20), || {
-        fleet
-            .json(&["capacity"])
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|machine| machine["ready"] == Value::Bool(true))
-    });
-    fleet
+    }
 }
 
 #[test]
@@ -526,4 +570,23 @@ fn the_fleet_schedules_runs_and_recovers() {
     assert_eq!(state(&view), "needs-confirmation");
     let resolved = fleet.json(&["resolve", &once.to_string(), "--ran"]);
     assert_eq!(state(&resolved), "ran-no-result");
+}
+
+/// The service is down longer than the lease while an `Idempotent` job runs. The worker stops
+/// the attempt when its own copy of the lease runs out. That stop is not the job's result: when
+/// the service is back, the job runs again.
+#[test]
+fn a_job_stopped_for_its_lease_runs_again() {
+    let mut fleet = configure(QUICK);
+    fleet.start_service();
+    fleet.start_worker("a");
+    fleet.wait_ready(&["a"]);
+    let job = fleet.submit(&["--no-source", "--class", "work", "--", "sleep", "3"]);
+    fleet.running_attempt(job);
+    fleet.stop_service();
+    std::thread::sleep(Duration::from_millis(2500));
+    fleet.start_service();
+    let (code, view) = fleet.wait(job);
+    assert_eq!(code, 0, "{view}");
+    assert_eq!(view["attempt"].as_str().unwrap(), format!("{job}.2"), "{view}");
 }

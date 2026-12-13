@@ -324,7 +324,7 @@ async fn artifacts_view(app: &App, job: JobId) -> Result<ArtifactsView> {
         JobState::Succeeded { fence }
         | JobState::Failed {
             fence,
-            exit: ExitStatus::Code(_) | ExitStatus::Signal(_),
+            exit: ExitStatus::Code(_) | ExitStatus::Signal(_) | ExitStatus::LeaseLost,
         } => AttemptId { job, fence },
         state if state.is_final() => return Ok(ArtifactsView::None),
         _ => return Ok(ArtifactsView::Pending),

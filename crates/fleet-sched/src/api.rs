@@ -218,6 +218,8 @@ pub fn exit_code(state: &JobState) -> Option<i32> {
         JobState::Failed { exit, .. } => Some(match exit {
             ExitStatus::Code(code) => *code,
             ExitStatus::Signal(signal) => 128_i32.saturating_add(*signal),
+            // The worker stopped the command with SIGTERM.
+            ExitStatus::LeaseLost => 128 + 15,
             ExitStatus::SourceUnavailable | ExitStatus::NotStarted => EXIT_SOURCE_UNAVAILABLE,
             ExitStatus::SourceMismatch => EXIT_SOURCE_MISMATCH,
         }),

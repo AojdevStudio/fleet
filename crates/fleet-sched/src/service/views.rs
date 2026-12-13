@@ -59,6 +59,7 @@ fn summary(record: &JobRecord, machine: Option<&MachineId>) -> String {
                 "The files checked out{on} did not match the snapshot, so the command never ran. The job's log names the paths."
             ),
             ExitStatus::NotStarted => format!("The worker{on} did not start the job."),
+            ExitStatus::LeaseLost => format!("The worker{on} stopped the job when its lease ran out."),
         },
         JobState::RanNoResult { fence } => {
             format!("A person stated that attempt {id}.{fence} ran. Its result never arrived.")
