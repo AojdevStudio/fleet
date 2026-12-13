@@ -388,7 +388,7 @@ pub fn progress(scheduler: &Scheduler, now: Timestamp) -> Checked {
         }
         if let JobState::Queued { since, .. } = record.state
             && policy.is_aged(since, now)
-            && let Some(best) = place(&request, &view.without_claims(), now).choice
+            && let Some(best) = place(&request, &view.without_fleet_work(), now).choice
             && let Some(held) = ahead.machines.get_mut(&best)
         {
             held.claims.push(Claim::Hold {

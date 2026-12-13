@@ -15,7 +15,7 @@ use crate::check;
 use crate::fixture::{classes, config, idle, machine, policy, spec};
 use crate::generate::EPOCH;
 use crate::run::Ran;
-use crate::scheduler_props::{BIG, ROUND, stream};
+use crate::scheduler_props::{BIG, ROUND, cpu_bound, stream};
 
 fn request(id: u64, class_name: &str) -> JobRequest {
     let table = classes();
@@ -366,6 +366,7 @@ fn invariant_8_catches_starvation_when_jobs_never_age() {
         hold_after: DurationMs(u64::MAX),
         ..policy()
     };
-    let (_, trace) = stream(never, 1_500, 3);
+    let (big, small) = cpu_bound(1_500);
+    let (_, trace) = stream(never, big, small, 3);
     assert!(check::served_by(&trace, BIG, Timestamp(EPOCH.0 + 40 * ROUND)).is_err());
 }

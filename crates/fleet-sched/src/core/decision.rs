@@ -1,6 +1,6 @@
 //! The data `place` reads and the decision it returns.
 
-use std::cmp::Reverse;
+use std::cmp::{Reverse, min};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
@@ -12,7 +12,7 @@ use super::job::JobSpec;
 use super::ledger::Claim;
 use super::machine::{Arch, GpuKind, HostBudget, MachineSpec, Observation, Os, Stamped};
 use super::policy::Policy;
-use super::units::{Demand, DurationMs, LoadPerCore, Mib, MilliCores, Timestamp};
+use super::units::{Demand, DurationMs, LoadPerCore, Mib, MilliCores, Timestamp, Usage};
 
 /// One machine as `place` sees it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,12 +48,23 @@ pub struct FleetView {
 }
 
 impl FleetView {
-    /// The same view with every claim removed, which is what an empty fleet would look like.
+    /// The same view as it would be with no Fleet work on any machine: no claims, and the CPU
+    /// and memory that Fleet's own processes use given back. An aged job holds the machine it
+    /// would get then.
     #[must_use]
-    pub fn without_claims(&self) -> FleetView {
+    pub fn without_fleet_work(&self) -> FleetView {
         let mut view = self.clone();
         for machine in view.machines.values_mut() {
             machine.claims.clear();
+            if let Some(stamped) = &mut machine.observation {
+                let observation = &mut stamped.value;
+                observation.busy = observation.busy - observation.fleet_usage.cpu;
+                observation.memory_available = min(
+                    observation.memory_available + observation.fleet_usage.memory,
+                    observation.memory_total,
+                );
+                observation.fleet_usage = Usage::default();
+            }
         }
         view
     }

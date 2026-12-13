@@ -27,7 +27,7 @@ proptest! {
         (view, now) in view(),
         jobs in proptest::collection::vec(job_request(), 1..12),
     ) {
-        let mut view = view.without_claims();
+        let mut view = view.without_fleet_work();
         for (index, mut job) in jobs.into_iter().enumerate() {
             job.id = JobId(index as u64);
             let decision = place(&job, &view, now);

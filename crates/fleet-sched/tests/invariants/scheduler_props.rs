@@ -2,7 +2,7 @@
 
 use fleet_sched::core::{
     ClassName, ClassSpec, ClassTable, Config, Demand, DurationMs, Effect, Event, ExitStatus, Interval, JobId, JobState,
-    MachineId, Mib, MilliCores, Os, Policy, Priority, RetryClass, Scheduler, Scope, Timestamp,
+    MachineId, Mib, MilliCores, Os, Policy, Priority, RetryClass, Scheduler, Scope, Timestamp, Usage,
 };
 use proptest::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -62,11 +62,12 @@ proptest! {
 
     /// Invariant 8, liveness: a big job behind a steady stream of higher-priority small jobs on
     /// one machine starts within a bounded time, and every job finishes once the stream stops.
+    /// The big job lacks CPU in some runs and memory in others.
     #[test]
     fn no_job_waits_forever(
         aging in 1_000u64..3_000,
         hold in 0u64..10_000,
-        small_cpu in 1_000u64..=1_700,
+        (big, small) in prop_oneof![(1_000u64..=1_700).prop_map(cpu_bound), Just(memory_bound())],
         run_rounds in 2u64..=4,
     ) {
         let policy = Policy {
@@ -74,7 +75,7 @@ proptest! {
             hold_after: DurationMs(hold),
             ..fixture::policy()
         };
-        let (scheduler, trace) = stream(policy, small_cpu, run_rounds);
+        let (scheduler, trace) = stream(policy, big, small, run_rounds);
         check::served_by(&trace, BIG, Timestamp(EPOCH.0 + 40 * ROUND)).map_err(TestCaseError::fail)?;
         for record in scheduler.jobs() {
             prop_assert!(matches!(record.state, JobState::Succeeded { .. }), "job {} ended {:?}", record.id, record.state);
@@ -85,27 +86,44 @@ proptest! {
 pub const ROUND: u64 = 1_000;
 pub const BIG: JobId = JobId(1);
 
-/// One machine with 7 free cores. A job that needs all 7 is submitted first at priority 0. Then
-/// for 60 rounds a small job at priority 3 arrives every other round and runs for `run_rounds`.
-/// A small job holds its reservation for at least 3 rounds, so some small job always holds part of
-/// the machine, while the small jobs alone stay under its capacity. Then 30 rounds pass with no
-/// new jobs.
-pub fn stream(policy: Policy, small_cpu: u64, run_rounds: u64) -> (Scheduler, Vec<Ran>) {
-    let class = |cpu: u64| ClassSpec {
-        demand: Demand {
-            cpu: MilliCores(cpu),
-            memory: Mib(512),
-            disk: Mib(0),
-        },
-        ..fixture::class(Scope::Any, cpu)
+/// A big job that needs all 7 free cores of the machine, and a small job.
+pub fn cpu_bound(small_cpu: u64) -> (Demand, Demand) {
+    let demand = |cpu, memory| Demand {
+        cpu: MilliCores(cpu),
+        memory: Mib(memory),
+        disk: Mib(0),
+    };
+    (demand(7_000, 512), demand(small_cpu, 512))
+}
+
+/// A big job that needs 12 GiB of the machine's 16 GiB, and a small job that needs 4 GiB. With 1
+/// GiB protected, the big job fits only when no small job runs.
+pub fn memory_bound() -> (Demand, Demand) {
+    let demand = |memory| Demand {
+        cpu: MilliCores(1_000),
+        memory: Mib(memory),
+        disk: Mib(0),
+    };
+    (demand(12_288), demand(4_096))
+}
+
+/// One machine with 7 free cores and 15 free GiB. The big job is submitted first at priority 0.
+/// Then for 60 rounds a small job at priority 3 arrives every other round and runs for
+/// `run_rounds`. A small job holds its reservation for at least 3 rounds, so some small job always
+/// holds part of the machine, while the small jobs alone stay under its capacity. Then 30 rounds
+/// pass with no new jobs. Each round the machine reports what the running jobs really use.
+pub fn stream(policy: Policy, big: Demand, small: Demand, run_rounds: u64) -> (Scheduler, Vec<Ran>) {
+    let class = |demand: Demand| ClassSpec {
+        demand,
+        ..fixture::class(Scope::Any, demand.cpu.0)
     };
     let machine = fixture::machine("m0", Os::Linux, &[]);
     let config = Config {
         policy,
         classes: ClassTable(
             [
-                (ClassName::from("big"), class(7_000)),
-                (ClassName::from("small"), class(small_cpu)),
+                (ClassName::from("big"), class(big)),
+                (ClassName::from("small"), class(small)),
             ]
             .into_iter()
             .collect(),
@@ -164,6 +182,11 @@ pub fn stream(policy: Policy, small_cpu: u64, run_rounds: u64) -> (Scheduler, Ve
             );
         }
         let live: BTreeSet<_> = running.keys().copied().collect();
+        let used = live
+            .iter()
+            .map(|attempt| if attempt.job == BIG { big } else { small })
+            .fold(Demand::default(), |sum, demand| sum + demand);
+        let idle = fixture::idle();
         apply(
             &mut scheduler,
             now,
@@ -171,7 +194,13 @@ pub fn stream(policy: Policy, small_cpu: u64, run_rounds: u64) -> (Scheduler, Ve
                 MachineId::from("m0"),
                 fleet_sched::core::Observation {
                     live,
-                    ..fixture::idle()
+                    busy: used.cpu,
+                    memory_available: idle.memory_available - used.memory,
+                    fleet_usage: Usage {
+                        cpu: used.cpu,
+                        memory: used.memory,
+                    },
+                    ..idle
                 },
             ),
         );

@@ -70,7 +70,7 @@ Mirror every change to these by hand, then rerun the models.
 | --- | --- |
 | `Submit` | `Scheduler::submit` in `src/core/scheduler.rs` |
 | `Place`, `Admits`, `Assign` | `Scheduler::place_queue` and `place` in `src/core/place.rs` |
-| `Age` (fits on the machine when empty) | the hold in `place_queue`, placed with `FleetView::without_claims` |
+| `Age` (fits on the machine when empty) | the hold in `place_queue`, placed with `FleetView::without_fleet_work`, which drops the claims and gives back the CPU and memory Fleet's own processes use |
 | `Start` | `start` and `run_attempt` in `src/worker/attempt.rs`, after `Scheduler::start` |
 | `Finish`, fence check | `Scheduler::finish` |
 | `LeaseRunsOut`, `ReportLeaseLost` | `supervise` in `src/worker/attempt.rs` (reports `ExitStatus::LeaseLost`) and `Scheduler::finish` |
