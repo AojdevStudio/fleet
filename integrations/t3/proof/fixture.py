@@ -15,6 +15,7 @@ s = s.replace('Layer.provideMerge(PeerForwarding.layer),','''Layer.provideMerge(
               return real.call(scope,tool,id,args);
             }});
           })).pipe(Layer.provide(PeerForwarding.layer))),''')
+s = s.replace('getById: (id) =>','workspaceScanDirectory: Effect.succeed, getById: (id) =>', 1).replace('getProviders: Effect.succeed([boxClaude,', 'refreshWorkspaceSnapshot: () => Effect.succeed([]), getProviders: Effect.succeed([boxClaude,',1)
 cases = (root / 'placement.inc').read_text()
 if os.getenv("FLEET_HOLDOUT"):
     cases = cases.replace('role: "research"', 'role: "review"').replace('==="environment-east"', '==="environment-west"').replace('Ref.set(first.', 'Ref.set(placeholder.').replace('Ref.set(second.', 'Ref.set(first.').replace('Ref.set(placeholder.', 'Ref.set(second.').replace('Deferred.succeed(first.finished','Deferred.succeed(placeholder.finished').replace('Deferred.succeed(second.finished','Deferred.succeed(first.finished').replace('Deferred.succeed(placeholder.finished','Deferred.succeed(second.finished').replace('toBe("east")','toBe("west")')

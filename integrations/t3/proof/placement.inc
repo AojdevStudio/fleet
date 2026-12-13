@@ -5,7 +5,7 @@ const submit = (env: Effect.Success<ReturnType<typeof makeLaptop>>, key: string)
     Effect.map(reply => {
       expect(reply.isError, JSON.stringify(reply.content)).toBe(false);
       expect(reply.structuredContent).toMatchObject({ childThreadId: null, workState: "working" });
-      return NodeId.make(String(reply.structuredContent?.taskId));
+      return (reply.structuredContent as {taskId: NodeId}).taskId;
     }),
   );
 
