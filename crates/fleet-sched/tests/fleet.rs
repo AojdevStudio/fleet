@@ -919,6 +919,21 @@ fn logs_of_a_job_never_come_from_another_job() {
     assert_eq!(status, 404, "job {second} served the log of job {first}: {answer}");
 }
 
+/// The audit file holds only statements the scheduler accepted.
+#[test]
+fn a_refused_resolve_leaves_no_audit_line() {
+    let mut fleet = configure(QUICK);
+    fleet.start_service();
+    fleet.start_worker("a");
+    fleet.wait_ready(&["a"]);
+    let job = fleet.submit(&["--no-source", "--class", "work", "--", "true"]);
+    assert_eq!(fleet.wait(job).0, 0);
+    let refused = fleet.fleet(fleet.root.path(), &["resolve", &job.to_string(), "--ran"]);
+    assert!(!refused.status.success(), "a finished job took a resolve");
+    let audit = std::fs::read_to_string(fleet.path("service-data").join("resolutions.jsonl")).unwrap_or_default();
+    assert_eq!(audit, "", "the audit file recorded a statement the scheduler refused");
+}
+
 /// An artifact path names something inside the job's folder, never the folder itself.
 #[test]
 fn an_artifact_path_must_name_something_inside_the_folder() {

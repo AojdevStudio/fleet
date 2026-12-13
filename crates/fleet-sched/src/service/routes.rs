@@ -205,7 +205,10 @@ async fn resolve(
     Json(request): Json<ResolveRequest>,
 ) -> Result<Json<JobView>> {
     let job = JobId(id);
-    // The statement is a person's word, so the service records who made it.
+    let applied = app.owner.apply(Event::Resolve { job, ran: request.ran }).await?;
+    ignored(&applied.effects)?;
+    // The statement is a person's word, so the service records who made it. It records only a
+    // statement the scheduler accepted. The event log already holds the statement itself.
     let mut audit = tokio::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -213,8 +216,6 @@ async fn resolve(
         .await?;
     let line = serde_json::json!({ "job": job, "ran": request.ran, "who": request.who });
     audit.write_all(format!("{line}\n").as_bytes()).await?;
-    let applied = app.owner.apply(Event::Resolve { job, ran: request.ran }).await?;
-    ignored(&applied.effects)?;
     Ok(Json(job_view(&app, job).await?))
 }
 
