@@ -203,9 +203,14 @@ attempt in `live`. There is one rule, with no separate release message. It cover
 
 The worker decides what is "left" of an attempt in two ways:
 
-1. **By tag.** The worker sets `FLEET_ATTEMPT=<job>.<fence>` on the command. It scans the
-   processes it may read for that variable. A child that forks twice and starts a new session
-   still carries the tag. A probe found such a child, with parent pid 1, by its tag.
+1. **By tag.** The worker marks the command in three ways, and every process the job starts
+   inherits them. A child that forks twice and starts a new session still carries them.
+   - The variable `FLEET_ATTEMPT=<job>.<fence>` in its environment. Linux lets the worker
+     read it from `/proc`.
+   - An open marker file named for the attempt. macOS 27 hides another process's
+     environment, even from its parent, so on a Mac the worker looks for this file among a
+     process's open files.
+   - A working folder inside the attempt's job folder.
 2. **By class probe.** Some work never becomes a child of the job. An iOS simulator runs under
    a system launcher, and a Docker container runs under the Docker service. A class can name
    a probe command that reports whether the attempt still holds such a resource. The
@@ -362,6 +367,7 @@ Each property test and model has a planted-bug variant that must fail, checked i
 - `fleet resolve --did-not-run` is a person's statement. If it is wrong, an `AtMostOnce` job
   runs twice. Fleet records who made it.
 - Tag tracking finds only processes the worker may read, which means the worker's own user.
+  On macOS a process that closes its inherited files and also leaves the job folder escapes.
   A job that hands work to a system service is covered only when its class has a probe.
   The prototype has a probe for simulators and none for Docker containers.
 - On macOS a normal user cannot count runnable threads for the whole machine without starting
