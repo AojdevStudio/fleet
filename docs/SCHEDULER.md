@@ -304,16 +304,19 @@ A job must run on exactly the source the submitter had.
 2. **What does not travel.** Ignored files stay behind, because they are build output and
    secrets. `--include <path>` adds a named ignored file. The client refuses to submit, with
    an error that names the path, when the tree has a submodule with unpushed or uncommitted
-   changes, a nested repository, or a changed Git LFS file. These cases need work the
-   prototype does not do.
+   changes, a nested repository, or a Git LFS file whose pointer the remote does not have,
+   whether the change is on disk, staged, or committed but not pushed. These cases need work
+   the prototype does not do. It also refuses a remote whose address starts with a dash,
+   because Git would read it as an option.
 3. **Bundle.** The client uploads a Git bundle of the commits the remote does not have. If a
    worker's cache lacks a commit the bundle builds on, the attempt fails with
    `SourceUnavailable` before the command runs, and `fleet run` submits again with a complete
    bundle.
 4. **Checkout.** The worker keeps one bare cache per repository. It fetches the remote,
    applies the bundle, and checks out the snapshot into a fresh worktree for the job.
-5. **Round-trip check.** Before the command starts, the worker rebuilds a tree hash from the
-   files on disk and compares it with the job's tree hash. A mismatch fails the attempt with
+5. **Round-trip check.** The worker first checks that the snapshot commit's own tree is the
+   job's tree. Then, before the command starts, it rebuilds a tree hash from the files on
+   disk and compares it with the job's tree hash. A mismatch fails the attempt with
    the differing paths. This catches two names that differ only by case on a Mac disk,
    line-ending filters, and any file that did not arrive intact.
 6. **Artifacts.** The worker packs the named artifact paths only after nothing of the attempt
