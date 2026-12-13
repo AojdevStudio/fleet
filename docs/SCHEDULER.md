@@ -335,6 +335,49 @@ A job must run on exactly the source the submitter had.
 
 Fleet never stops a process it did not start, and it never moves a running job.
 
+## Using it
+
+Agents and scripts use the client commands. Each one takes `--json`.
+
+```sh
+fleet run -- cargo build                      # picks the class, streams output, exits with the job's code
+fleet run --artifact out/app --out /tmp/got -- make   # fetches the named files and checks each SHA-256
+fleet run --at-most-once --class batch --no-source -- ./deploy.sh
+fleet submit --class test --key ci-42 -- cargo test   # returns at once with the job number
+fleet wait 12                                 # long poll, exits with the job's code
+fleet status 12                               # a queued job says why it waits
+fleet logs 12 --follow
+fleet explain 12                              # one line per machine: chosen, or the reason it was not
+fleet capacity                                # each machine's free room, and why not when it has none
+fleet cancel 12
+fleet resolve 12 --ran                        # or --did-not-run, for a job that needs confirmation
+```
+
+`fleet run` and `fleet wait` exit with the job's own code, or with one of these:
+
+| Code | Meaning |
+| --- | --- |
+| 65 | The files on the worker did not match the source snapshot. |
+| 70 | The client failed. |
+| 75 | The source could not be prepared on the worker. |
+| 76 | The job needs confirmation. A person runs `fleet resolve`. |
+| 125 | The job was cancelled. |
+
+To start one by hand:
+
+1. On the service machine, copy `fleet-sched.example.toml` and `classes.toml` from
+   `crates/fleet-sched/`, name the real machines, and write a token file with mode 600. Start
+   `fleet serve --config <file>`.
+2. On each machine, start
+   `fleet worker --machine <id> --server http://<service>:7480 --token-file <path> --data <folder>`.
+3. Point clients at the service with `FLEET_SERVER` and `FLEET_TOKEN_FILE`, or a `client.toml`
+   in the user's config folder.
+4. `fleet capacity` shows every machine fresh, or the reason it is not.
+
+Clients and workers share one token in the prototype. On a Mac, a worker started from an SSH
+session and left running lost its connection to a LAN address in the first real trial, so a
+Mac worker must run as a signed background job.
+
 ## Invariants and how each is proved
 
 | # | Invariant | Proof |
