@@ -261,6 +261,52 @@ pub fn unfinished_attempt_runs_again(before: &Scheduler, ran: &Ran, after: &Sche
     }
 }
 
+/// Stop orders: a machine is ordered to stop only attempts that hold a reservation there and
+/// that their job has moved on from. It is never ordered to stop the attempt its job runs, waits
+/// to confirm, or took its result from. Every stop a step asks for stays ordered while the
+/// attempt's reservation lasts.
+pub fn stops_follow_state(ran: &Ran, after: &Scheduler) -> Checked {
+    let reserved = |machine: &MachineId, attempt: AttemptId| {
+        after
+            .reservations()
+            .any(|reservation| &reservation.machine == machine && reservation.attempt == attempt)
+    };
+    for machine in after.config().machines.keys() {
+        for attempt in after.stops(machine) {
+            if !reserved(machine, attempt) {
+                return Err(format!(
+                    "{machine} was ordered to stop {attempt}, which holds no reservation there."
+                ));
+            }
+            let kept = after.job(attempt.job).map(|record| match &record.state {
+                JobState::Leased { fence, .. }
+                | JobState::Running { fence, .. }
+                | JobState::NeedsConfirmation { fence, .. }
+                | JobState::Succeeded { fence }
+                | JobState::Failed { fence, .. }
+                | JobState::RanNoResult { fence } => *fence == attempt.fence,
+                JobState::Queued { .. } | JobState::Cancelled => false,
+            });
+            if kept == Some(true) {
+                return Err(format!(
+                    "{machine} was ordered to stop {attempt}, which its job still counts on."
+                ));
+            }
+        }
+    }
+    for effect in &ran.effects {
+        if let Effect::StopAttempt { attempt, machine } = effect
+            && reserved(machine, *attempt)
+            && !after.stops(machine).contains(attempt)
+        {
+            return Err(format!(
+                "The step asked {machine} to stop {attempt}, and no stop order lists it."
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Invariant 6, second half: after a machine reports, it holds no live reservation for an
 /// attempt the report no longer lists.
 pub fn settled_on_report(ran: &Ran, after: &Scheduler) -> Checked {

@@ -197,6 +197,33 @@ impl Fleet {
         (view["exit_code"].as_i64().unwrap(), view)
     }
 
+    /// `GET /v1{path}` straight to the service. Returns the status and the JSON body.
+    fn get(&self, path: &str) -> (u16, Value) {
+        let mut stream = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
+        write!(
+            stream,
+            "GET /v1{path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer test-token\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        let (head, body) = answer.split_once("\r\n\r\n").unwrap();
+        let status = head.split(' ').nth(1).unwrap().parse().unwrap();
+        (status, serde_json::from_str(body).unwrap_or(Value::Null))
+    }
+
+    /// The stop orders a worker on `machine` would get now.
+    fn stop_orders(&self, machine: &str) -> Vec<String> {
+        let (status, orders) = self.get(&format!("/workers/{machine}/orders?wait_ms=0"));
+        assert_eq!(status, 200, "{orders}");
+        orders["stop"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|attempt| attempt.as_str().unwrap().to_owned())
+            .collect()
+    }
+
     fn reservations(&self) -> BTreeMap<String, Vec<String>> {
         self.json(&["capacity"])
             .as_array()
@@ -688,4 +715,42 @@ fn a_late_start_answer_never_starts_the_command() {
     );
     assert_eq!(code, 0, "{view}");
     assert_eq!(view["attempt"].as_str().unwrap(), format!("{job}.2"), "{view}");
+}
+
+/// Stop orders come from the scheduler's state, so neither a lost answer nor a restart of the
+/// service loses one. A cancelled `AtMostOnce` job waits for confirmation on a machine whose
+/// worker is gone. Its stop order is in every answer until the worker comes back and stops the
+/// process the attempt left running.
+#[test]
+fn stop_orders_survive_a_lost_answer_and_a_restart() {
+    let mut fleet = configure(QUICK);
+    fleet.start_service();
+    fleet.start_worker("a");
+    fleet.wait_ready(&["a"]);
+    let job = fleet.submit(&["--no-source", "--class", "pinned", "--", "sleep", "60"]);
+    let attempt = fleet.running_attempt(job);
+    fleet.kill_worker("a");
+    wait_until("the job to need confirmation", Duration::from_secs(10), || {
+        state(&fleet.status(job)) == "needs-confirmation"
+    });
+    fleet.json(&["cancel", &job.to_string()]);
+    assert_eq!(fleet.stop_orders("a"), [attempt.as_str()]);
+    assert_eq!(
+        fleet.stop_orders("a"),
+        [attempt.as_str()],
+        "a second read lost the stop order"
+    );
+    fleet.stop_service();
+    fleet.start_service();
+    assert_eq!(
+        fleet.stop_orders("a"),
+        [attempt.as_str()],
+        "the restart lost the stop order"
+    );
+    fleet.start_worker("a");
+    wait_until(
+        "the worker to stop what the attempt left",
+        Duration::from_secs(15),
+        || !fleet.reservations().values().flatten().any(|held| *held == attempt),
+    );
 }

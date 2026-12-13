@@ -446,6 +446,16 @@ struct OrdersQuery {
     /// Attempts the worker already holds, as `job.fence` joined by commas.
     #[serde(default)]
     have: String,
+    /// Attempts the worker is already stopping, in the same form.
+    #[serde(default)]
+    stopping: String,
+}
+
+fn attempt_list(text: &str) -> Result<BTreeSet<AttemptId>> {
+    text.split(',')
+        .filter(|part| !part.is_empty())
+        .map(parse_attempt)
+        .collect()
 }
 
 async fn orders(
@@ -454,21 +464,21 @@ async fn orders(
     Query(query): Query<OrdersQuery>,
 ) -> Result<Json<Orders>> {
     let machine = MachineId(machine);
-    let have: BTreeSet<AttemptId> = query
-        .have
-        .split(',')
-        .filter(|part| !part.is_empty())
-        .map(parse_attempt)
-        .collect::<Result<_>>()?;
+    let have = attempt_list(&query.have)?;
+    let stopping = attempt_list(&query.stopping)?;
     let deadline = Instant::now() + Duration::from_millis(query.wait_ms).min(MAX_WAIT);
     let mut versions = watch_all(&app);
     loop {
-        let stop: Vec<AttemptId> = app.owner.take_stops(&machine).into_iter().collect();
         let lookup = machine.clone();
-        let known = have.clone();
-        let assign = app
+        let (known, told) = (have.clone(), stopping.clone());
+        let (assign, stop) = app
             .owner
-            .read(move |scheduler, _| assignments(scheduler, &lookup, &known))
+            .read(move |scheduler, _| {
+                let assign = assignments(scheduler, &lookup, &known)?;
+                let mut stop = scheduler.stops(&lookup);
+                stop.retain(|attempt| !told.contains(attempt));
+                Some((assign, stop))
+            })
             .await?
             .ok_or_else(|| {
                 ApiError::not_found(format!("There is no machine {machine} in the service's configuration."))

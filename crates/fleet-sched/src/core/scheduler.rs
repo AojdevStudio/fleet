@@ -162,6 +162,29 @@ impl Scheduler {
         }
     }
 
+    /// The attempts the worker on `machine` must stop. Each still holds a reservation there, and
+    /// its job has moved on from it: the job was cancelled, went back to the queue, or has a newer
+    /// attempt. The orders come from the state, so a lost answer or a restart loses none.
+    #[must_use]
+    pub fn stops(&self, machine: &MachineId) -> Vec<AttemptId> {
+        self.reservations
+            .values()
+            .filter(|reservation| &reservation.machine == machine)
+            .map(|reservation| reservation.attempt)
+            .filter(|attempt| {
+                self.jobs.get(&attempt.job).is_none_or(|record| match &record.state {
+                    JobState::Queued { .. } | JobState::Cancelled => true,
+                    JobState::Leased { fence, .. }
+                    | JobState::Running { fence, .. }
+                    | JobState::NeedsConfirmation { fence, .. }
+                    | JobState::Succeeded { fence }
+                    | JobState::Failed { fence, .. }
+                    | JobState::RanNoResult { fence } => *fence != attempt.fence,
+                })
+            })
+            .collect()
+    }
+
     /// Queued jobs in the order `Tick` places them: highest priority first, where a job gains one
     /// step for each aging interval it has waited, then longest wait, then lowest id.
     #[must_use]

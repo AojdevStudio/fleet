@@ -24,6 +24,7 @@ proptest! {
             check::old_result_changes_nothing(before, ran, after)?;
             check::settled_on_report(ran, after)?;
             check::unfinished_attempt_runs_again(before, ran, after)?;
+            check::stops_follow_state(ran, after)?;
             if ran.event == Event::Tick {
                 check::progress(after, ran.now)?;
             }

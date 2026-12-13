@@ -86,6 +86,7 @@ It checks the design and the steps above, not every line of the Rust. Property t
 `crates/fleet-sched/tests/invariants` must cover what the model leaves out: compatibility and
 permission (invariant 3), health, foreign load, memory and disk readings, VM host budgets, the
 completion-time estimate, Cancel, priorities other than age, explain replay (invariant 10), and
-source state and artifacts (invariant 9). The model treats Leased and Running as one state, so it
+source state and artifacts (invariant 9), and stop orders, which `Scheduler::stops` derives
+from the reservations and which `stops_follow_state` checks. The model treats Leased and Running as one state, so it
 leaves out `start_within`, `requeue_margin` and the `POST /started` handshake. Safety configs
 leave ageing off, because a hold only ever removes placements.

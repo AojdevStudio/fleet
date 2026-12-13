@@ -318,6 +318,22 @@ fn the_failure_table_catches_a_lease_stop_taken_for_the_result() {
 }
 
 #[test]
+fn stop_orders_catch_a_stop_that_no_order_lists() {
+    // A cancel stops running attempt 1.1. A service that kept stop orders only in memory would
+    // forget it, which is what a step whose stop no order lists looks like.
+    let (mut scheduler, _) = running(RetryClass::Idempotent);
+    let cancel = Event::Cancel(JobId(1));
+    let ran = Ran {
+        now: EPOCH,
+        event: cancel.clone(),
+        effects: scheduler.apply(EPOCH, cancel),
+    };
+    check::stops_follow_state(&ran, &scheduler).expect("the real scheduler lists the stop");
+    let (still_running, _) = running(RetryClass::Idempotent);
+    assert!(check::stops_follow_state(&ran, &still_running).is_err());
+}
+
+#[test]
 fn invariant_6_catches_a_report_that_left_a_reservation_behind() {
     // The machine reports that attempt 1.1 is gone. A scheduler that ignores the report keeps
     // the reservation.

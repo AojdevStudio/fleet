@@ -54,6 +54,9 @@ struct Worker {
     running: Mutex<BTreeMap<AttemptId, watch::Sender<bool>>>,
     /// Every attempt this worker has taken, so a repeated order does not run it twice.
     seen: Mutex<BTreeSet<AttemptId>>,
+    /// Every attempt the service ordered this worker to stop. The service leaves them out of
+    /// later orders. A new worker process starts empty, so it hears every stop order again.
+    stopping: Mutex<BTreeSet<AttemptId>>,
     /// Serializes changes to the source caches.
     cache: tokio::sync::Mutex<()>,
 }
@@ -132,6 +135,7 @@ pub async fn run(options: WorkerOptions) -> anyhow::Result<()> {
         observing: tokio::sync::Mutex::default(),
         running: Mutex::default(),
         seen: Mutex::default(),
+        stopping: Mutex::default(),
         cache: tokio::sync::Mutex::default(),
     });
     tracing::info!(machine = %worker.machine, server = worker.api.base(), "fleet worker started");
@@ -194,18 +198,22 @@ async fn observe_loop(worker: Arc<Worker>) {
 /// Long-polls for orders and starts or stops attempts.
 async fn orders_loop(worker: Arc<Worker>) {
     loop {
-        // The newest attempts this worker took. An order for one of them is not sent again.
-        let have: Vec<String> = lock(&worker.seen)
-            .iter()
-            .rev()
-            .take(200)
-            .map(ToString::to_string)
-            .collect();
+        // The newest attempts this worker took or stops. Orders for them are not sent again.
+        let newest = |attempts: &BTreeSet<AttemptId>| -> String {
+            let newest: Vec<String> = attempts.iter().rev().take(200).map(ToString::to_string).collect();
+            newest.join(",")
+        };
+        let have = newest(&lock(&worker.seen));
+        let stopping = newest(&lock(&worker.stopping));
         let wait = Duration::from_secs(20);
         let request = worker
             .api
             .request(Method::GET, &format!("/workers/{}/orders", worker.machine), wait)
-            .query(&[("wait_ms", wait.as_millis().to_string()), ("have", have.join(","))]);
+            .query(&[
+                ("wait_ms", wait.as_millis().to_string()),
+                ("have", have),
+                ("stopping", stopping),
+            ]);
         let orders: Orders = match worker.api.json(request).await {
             Ok(orders) => orders,
             Err(error) => {
@@ -215,6 +223,9 @@ async fn orders_loop(worker: Arc<Worker>) {
             }
         };
         for attempt in orders.stop {
+            if !lock(&worker.stopping).insert(attempt) {
+                continue;
+            }
             let signal = lock(&worker.running).get(&attempt).cloned();
             match signal {
                 Some(signal) => {
