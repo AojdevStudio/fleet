@@ -22,6 +22,11 @@ pub enum SnapshotError {
     /// The named remote does not exist.
     #[error("The repository has no remote named {0}. Workers fetch the repository from that remote.")]
     NoRemote(String),
+    /// The remote's address starts with a dash, so Git would read it as an option.
+    #[error(
+        "The repository address {0} starts with a dash, so Git would read it as an option. Change the remote's address."
+    )]
+    OptionLikeRemote(String),
     /// A submodule has uncommitted changes.
     #[error(
         "The submodule {0} has uncommitted changes. Fleet does not ship submodule changes. Commit and push them first."
@@ -116,9 +121,12 @@ pub fn snapshot(
             .map_err(|_| SnapshotError::NoCommit)?,
     );
     let remote = text(
-        &git(&root, ["remote", "get-url", remote_name], None, &[])
+        &git(&root, ["remote", "get-url", "--", remote_name], None, &[])
             .map_err(|_| SnapshotError::NoRemote(remote_name.to_owned()))?,
     );
+    if remote.starts_with('-') {
+        return Err(SnapshotError::OptionLikeRemote(remote));
+    }
     // A remote given as a relative folder means a folder next to this repository. The worker
     // fetches from its own folder, so it gets the absolute path.
     let is_local_relative = !remote.contains("://") && !remote.contains(':') && Path::new(&remote).is_relative();
@@ -191,6 +199,7 @@ pub fn snapshot(
             OsStr::new("init"),
             OsStr::new("--bare"),
             OsStr::new("-q"),
+            OsStr::new("--"),
             temporary.as_os_str(),
         ],
         None,

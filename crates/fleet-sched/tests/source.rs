@@ -355,3 +355,60 @@ fn names_that_differ_only_by_case_fail_the_round_trip_check() {
         "{paths:?}"
     );
 }
+
+/// The job's source for a snapshot, with the remote the snapshot found.
+fn source_of(snapshot: &fleet_sched::source::Snapshot) -> SourceRef {
+    SourceRef {
+        repo: snapshot.remote.clone(),
+        commit: snapshot.commit.clone(),
+        tree: snapshot.tree.clone(),
+        bundle: Bytes(snapshot.bundle_size),
+    }
+}
+
+#[test]
+fn an_address_that_starts_with_a_dash_never_reaches_git_as_an_option() {
+    let folder = tempfile::tempdir().unwrap();
+    let work = repository(folder.path());
+    let snapshot = snapshot(&work, "origin", &[], BundleKind::Complete).unwrap();
+    let marker = folder.path().join("injected");
+
+    // The worker side: a job's address is a Git option that runs a command.
+    let mut source = source_of(&snapshot);
+    source.repo = RepoUrl(format!("--upload-pack=touch {}", marker.display()));
+    let attempt = AttemptId {
+        job: JobId(4),
+        fence: Fence(1),
+    };
+    let result = checkout(
+        &folder.path().join("cache"),
+        &source,
+        &snapshot.bundle,
+        &folder.path().join("job"),
+        attempt,
+    );
+    assert!(!marker.exists(), "git ran the address as an option");
+    let message = result.unwrap_err().to_string();
+    assert!(
+        message.starts_with("The repository address --upload-pack="),
+        "{message}"
+    );
+
+    // The submitter side: the remote's own address is such an option.
+    git(
+        &work,
+        &[
+            "config",
+            "remote.origin.url",
+            &format!("--upload-pack=touch {}", marker.display()),
+        ],
+    );
+    let message = fleet_sched::source::snapshot(&work, "origin", &[], BundleKind::Thin)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        message.starts_with("The repository address --upload-pack="),
+        "{message}"
+    );
+    assert!(!marker.exists(), "git ran the address as an option");
+}

@@ -48,6 +48,17 @@ pub fn checkout(
     attempt: AttemptId,
 ) -> Result<(), CheckoutError> {
     let failed = |error: super::GitError| CheckoutError::Failed(error.to_string());
+    for (what, value) in [
+        ("repository address", &source.repo.0),
+        ("commit", &source.commit.0),
+        ("tree", &source.tree.0),
+    ] {
+        if value.starts_with('-') {
+            return Err(CheckoutError::Failed(format!(
+                "The {what} {value} starts with a dash, so Git would read it as an option. The worker refuses it."
+            )));
+        }
+    }
     let cache = cache_for(caches, &source.repo.0);
     if !cache.join("HEAD").exists() {
         std::fs::create_dir_all(caches).map_err(|error| CheckoutError::Failed(error.to_string()))?;
@@ -57,6 +68,7 @@ pub fn checkout(
                 OsStr::new("init"),
                 OsStr::new("--bare"),
                 OsStr::new("-q"),
+                OsStr::new("--"),
                 cache.as_os_str(),
             ],
             None,
@@ -75,13 +87,14 @@ pub fn checkout(
         "fetch".as_ref(),
         "--quiet".as_ref(),
         "--no-tags".as_ref(),
+        "--".as_ref(),
         source.repo.0.as_ref(),
         "+refs/heads/*:refs/remotes/origin/*".as_ref(),
     ]) {
         // The bundle may carry everything, so a failed fetch is not the end. Verify decides.
         tracing::warn!(%error, "could not fetch the remote into the cache");
     }
-    in_cache(&["bundle".as_ref(), "verify".as_ref(), bundle.as_os_str()]).map_err(|error| {
+    in_cache(&["bundle".as_ref(), "verify".as_ref(), "--".as_ref(), bundle.as_os_str()]).map_err(|error| {
         CheckoutError::Unavailable(format!(
             "The worker's cache lacks a commit the bundle builds on. {error}"
         ))
@@ -90,6 +103,8 @@ pub fn checkout(
     in_cache(&[
         "fetch".as_ref(),
         "--quiet".as_ref(),
+        "--no-tags".as_ref(),
+        "--".as_ref(),
         bundle.as_os_str(),
         format!("+refs/fleet/snapshot:{attempt_ref}").as_ref(),
     ])
@@ -106,6 +121,7 @@ pub fn checkout(
         "add".as_ref(),
         "--quiet".as_ref(),
         "--detach".as_ref(),
+        "--".as_ref(),
         folder.as_os_str(),
         source.commit.0.as_ref(),
     ])
@@ -116,6 +132,7 @@ pub fn checkout(
         "-r".as_ref(),
         "-z".as_ref(),
         "--full-tree".as_ref(),
+        "--end-of-options".as_ref(),
         source.tree.0.as_ref(),
     ])
     .map_err(failed)?;
@@ -172,6 +189,7 @@ pub fn remove_worktree(caches: &Path, source: &SourceRef, folder: &Path, attempt
             "worktree".as_ref(),
             "remove".as_ref(),
             "--force".as_ref(),
+            "--".as_ref(),
             folder.as_os_str(),
         ])?;
     }
