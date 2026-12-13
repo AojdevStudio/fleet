@@ -1,0 +1,720 @@
+//! The HTTP routes under `/v1`.
+
+use std::collections::BTreeSet;
+use std::path::{Path as FsPath, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::{Body, Bytes};
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post, put};
+use axum::{Json, Router};
+use futures::StreamExt;
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use tokio::io::AsyncWriteExt;
+use tokio::sync::watch;
+use tokio::time::Instant;
+
+use super::{ApiError, App, views};
+use crate::api::{
+    self, ArtifactManifest, ArtifactsView, AssignOrder, AttemptAnswer, ClassList, Explanation, FinishedRequest,
+    JobView, MachineCapacity, Orders, SubmitRequest, SubmitResponse, WorkerSettings,
+};
+use crate::core::{
+    AttemptId, Effect, Event, ExitStatus, Ignored, JobId, JobState, MachineId, Observation, Scheduler, Timestamp,
+};
+
+type Result<T> = std::result::Result<T, ApiError>;
+type AppState = State<Arc<App>>;
+
+/// The longest any long poll waits.
+const MAX_WAIT: Duration = Duration::from_secs(600);
+/// The most log bytes one answer carries.
+const LOG_CHUNK: u64 = 1024 * 1024;
+
+pub(super) fn router() -> Router<Arc<App>> {
+    Router::new()
+        .route("/jobs", post(submit).get(list_jobs))
+        .route("/jobs/{id}", get(job))
+        .route("/jobs/{id}/wait", get(wait_job))
+        .route("/jobs/{id}/cancel", post(cancel))
+        .route("/jobs/{id}/resolve", post(resolve))
+        .route("/jobs/{id}/explain", get(explain))
+        .route("/jobs/{id}/logs", get(logs))
+        .route("/jobs/{id}/artifacts", get(artifacts))
+        .route("/jobs/{id}/artifacts/{index}", get(artifact_file))
+        .route("/capacity", get(capacity))
+        .route("/classes", get(classes))
+        .route("/bundles/{commit}", put(put_bundle).get(get_bundle))
+        .route("/workers/{machine}/settings", get(settings))
+        .route("/workers/{machine}/observe", post(observe))
+        .route("/workers/{machine}/orders", get(orders))
+        .route("/attempts/{attempt}/started", post(started))
+        .route("/attempts/{attempt}/heartbeat", post(heartbeat))
+        .route("/attempts/{attempt}/finished", post(finished))
+        .route("/attempts/{attempt}/log", post(append_log))
+        .route("/attempts/{attempt}/artifacts", post(put_manifest))
+        .route("/attempts/{attempt}/artifacts/{index}", put(put_artifact))
+}
+
+#[derive(Debug, Deserialize)]
+struct WaitQuery {
+    #[serde(default)]
+    wait_ms: u64,
+}
+
+impl WaitQuery {
+    fn deadline(&self) -> Instant {
+        Instant::now() + Duration::from_millis(self.wait_ms).min(MAX_WAIT)
+    }
+}
+
+/// Waits until the scheduler or the stored files change, or the deadline passes. Returns false
+/// at the deadline.
+async fn changed(versions: &mut (watch::Receiver<u64>, watch::Receiver<u64>), deadline: Instant) -> bool {
+    tokio::select! {
+        result = versions.0.changed() => result.is_ok(),
+        result = versions.1.changed() => result.is_ok(),
+        () = tokio::time::sleep_until(deadline) => false,
+    }
+}
+
+fn watch_all(app: &App) -> (watch::Receiver<u64>, watch::Receiver<u64>) {
+    let mut version = app.owner.version();
+    version.mark_unchanged();
+    (version, app.files.subscribe())
+}
+
+fn parse_attempt(text: &str) -> Result<AttemptId> {
+    text.parse().map_err(|error| ApiError::bad_request(format!("{error}")))
+}
+
+async fn job_view(app: &App, id: JobId) -> Result<JobView> {
+    app.owner
+        .read(move |scheduler, _| scheduler.job(id).map(views::job))
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("There is no job {id}.")))
+}
+
+async fn submit(State(app): AppState, Json(request): Json<SubmitRequest>) -> Result<Json<SubmitResponse>> {
+    let spec = request.spec;
+    if spec.key.0.is_empty() || spec.key.0.len() > 200 {
+        return Err(ApiError::bad_request(
+            "The idempotency key must have 1 to 200 characters.",
+        ));
+    }
+    if spec.command.is_empty() {
+        return Err(ApiError::bad_request("The job has no command."));
+    }
+    if let Some(bad) = spec.artifacts.iter().find(|path| !api::is_relative_path(path)) {
+        return Err(ApiError::bad_request(format!(
+            "The artifact path {bad} is not allowed. Name a path inside the job's folder, without \".\" or \"..\"."
+        )));
+    }
+    if let Some(source) = &spec.source {
+        if !is_commit(&source.commit.0) {
+            return Err(ApiError::bad_request(format!(
+                "{} is not a commit hash.",
+                source.commit
+            )));
+        }
+        if !bundle_path(&app.data, &source.commit.0).exists() {
+            return Err(ApiError::bad_request(format!(
+                "Upload the bundle for commit {} before you submit the job.",
+                source.commit
+            )));
+        }
+    }
+    let key = spec.key.clone();
+    let applied = app.owner.apply(Event::Submit(spec)).await?;
+    for effect in applied.effects {
+        match effect {
+            Effect::Accepted {
+                key: accepted,
+                job,
+                admission,
+            } if accepted == key => return Ok(Json(SubmitResponse { job, admission })),
+            Effect::Rejected { key: rejected, reason } if rejected == key => {
+                return Err(ApiError::bad_request(reason.to_string()));
+            }
+            _ => {}
+        }
+    }
+    Err(ApiError::from(anyhow::anyhow!(
+        "The scheduler gave no answer to the submission."
+    )))
+}
+
+#[derive(Debug, Deserialize)]
+struct ListQuery {
+    #[serde(default)]
+    all: bool,
+}
+
+async fn list_jobs(State(app): AppState, Query(query): Query<ListQuery>) -> Result<Json<Vec<JobView>>> {
+    let jobs = app
+        .owner
+        .read(move |scheduler, _| {
+            let mut views: Vec<JobView> = scheduler.jobs().map(views::job).collect();
+            if !query.all {
+                let done: Vec<JobId> = views.iter().filter(|view| view.done).map(|view| view.id).collect();
+                let keep: BTreeSet<JobId> = done.iter().rev().take(20).copied().collect();
+                views.retain(|view| !view.done || keep.contains(&view.id));
+            }
+            views
+        })
+        .await?;
+    Ok(Json(jobs))
+}
+
+async fn job(State(app): AppState, Path(id): Path<u64>) -> Result<Json<JobView>> {
+    Ok(Json(job_view(&app, JobId(id)).await?))
+}
+
+async fn wait_job(State(app): AppState, Path(id): Path<u64>, Query(query): Query<WaitQuery>) -> Result<Json<JobView>> {
+    let deadline = query.deadline();
+    let mut versions = watch_all(&app);
+    loop {
+        let view = job_view(&app, JobId(id)).await?;
+        let waiting_on_person = matches!(view.state, JobState::NeedsConfirmation { .. });
+        if view.done || waiting_on_person || !changed(&mut versions, deadline).await {
+            return Ok(Json(view));
+        }
+    }
+}
+
+async fn cancel(State(app): AppState, Path(id): Path<u64>) -> Result<Json<JobView>> {
+    let job = JobId(id);
+    let applied = app.owner.apply(Event::Cancel(job)).await?;
+    ignored(&applied.effects)?;
+    Ok(Json(job_view(&app, job).await?))
+}
+
+#[derive(Debug, Deserialize, serde::Serialize)]
+struct ResolveRequest {
+    ran: bool,
+    who: String,
+}
+
+async fn resolve(
+    State(app): AppState,
+    Path(id): Path<u64>,
+    Json(request): Json<ResolveRequest>,
+) -> Result<Json<JobView>> {
+    let job = JobId(id);
+    let applied = app.owner.apply(Event::Resolve { job, ran: request.ran }).await?;
+    ignored(&applied.effects)?;
+    // The statement is a person's word, so the service records who made it. It records only a
+    // statement the scheduler accepted. The event log already holds the statement itself.
+    let mut audit = tokio::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(app.data.join("resolutions.jsonl"))
+        .await?;
+    let line = serde_json::json!({ "job": job, "ran": request.ran, "who": request.who });
+    audit.write_all(format!("{line}\n").as_bytes()).await?;
+    Ok(Json(job_view(&app, job).await?))
+}
+
+/// Turns an `Ignored` effect into an error answer.
+fn ignored(effects: &[Effect]) -> Result<()> {
+    for effect in effects {
+        if let Effect::Ignored(ignored) = effect {
+            return Err(match ignored {
+                Ignored::UnknownMachine(machine) => ApiError::not_found(format!("There is no machine {machine}.")),
+                Ignored::UnknownJob(job) => ApiError::not_found(format!("There is no job {job}.")),
+                Ignored::JobEnded(job) => ApiError::new(StatusCode::CONFLICT, format!("Job {job} has already ended.")),
+                Ignored::NothingToResolve(job) => {
+                    ApiError::new(StatusCode::CONFLICT, format!("Job {job} does not need confirmation."))
+                }
+            });
+        }
+    }
+    Ok(())
+}
+
+async fn explain(State(app): AppState, Path(id): Path<u64>) -> Result<Json<Explanation>> {
+    let job = JobId(id);
+    app.owner
+        .read(move |scheduler, _| views::explain(scheduler, job))
+        .await?
+        .map(Json)
+        .ok_or_else(|| ApiError::not_found(format!("There is no job {job}.")))
+}
+
+async fn capacity(State(app): AppState) -> Result<Json<Vec<MachineCapacity>>> {
+    Ok(Json(app.owner.read(views::capacity).await?))
+}
+
+async fn classes(State(app): AppState) -> Json<ClassList> {
+    Json(app.classes.clone())
+}
+
+#[derive(Debug, Deserialize)]
+struct LogQuery {
+    #[serde(default)]
+    offset: u64,
+    #[serde(default)]
+    wait_ms: u64,
+    attempt: Option<String>,
+}
+
+async fn logs(State(app): AppState, Path(id): Path<u64>, Query(query): Query<LogQuery>) -> Result<Response> {
+    let job = JobId(id);
+    let asked = query.attempt.as_deref().map(parse_attempt).transpose()?;
+    if let Some(asked) = asked
+        && asked.job != job
+    {
+        return Err(ApiError::not_found(format!("Job {job} has no attempt {asked}.")));
+    }
+    let deadline = Instant::now() + Duration::from_millis(query.wait_ms).min(MAX_WAIT);
+    let mut versions = watch_all(&app);
+    loop {
+        let view = job_view(&app, job).await?;
+        // A job that waits for a person gets no more output until someone answers, so the
+        // answer comes at once, as `wait` gives it.
+        let waiting_on_person = matches!(view.state, JobState::NeedsConfirmation { .. });
+        let attempt = asked.or(view.attempt);
+        let Some(attempt) = attempt else {
+            if view.done || !changed(&mut versions, deadline).await {
+                return Ok(log_answer(None, query.offset, view.done, Vec::new()));
+            }
+            continue;
+        };
+        let superseded = view.attempt.is_some_and(|newest| newest != attempt);
+        let done = view.done || superseded;
+        let path = log_path(&app.data, attempt);
+        let length = tokio::fs::metadata(&path).await.map_or(0, |metadata| metadata.len());
+        if query.offset < length {
+            let bytes = read_range(&path, query.offset, LOG_CHUNK.min(length - query.offset)).await?;
+            let next = query.offset + u64::try_from(bytes.len()).unwrap_or(0);
+            return Ok(log_answer(Some(attempt), next, done && next >= length, bytes));
+        }
+        if done || waiting_on_person || !changed(&mut versions, deadline).await {
+            return Ok(log_answer(Some(attempt), query.offset, done, Vec::new()));
+        }
+    }
+}
+
+fn log_answer(attempt: Option<AttemptId>, next: u64, done: bool, bytes: Vec<u8>) -> Response {
+    let mut headers = HeaderMap::new();
+    let attempt = attempt.map(|attempt| attempt.to_string()).unwrap_or_default();
+    for (name, value) in [
+        ("x-fleet-attempt", attempt),
+        ("x-fleet-next-offset", next.to_string()),
+        ("x-fleet-done", done.to_string()),
+    ] {
+        if let Ok(value) = HeaderValue::from_str(&value) {
+            headers.insert(name, value);
+        }
+    }
+    (StatusCode::OK, headers, bytes).into_response()
+}
+
+async fn read_range(path: &FsPath, offset: u64, length: u64) -> std::io::Result<Vec<u8>> {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+    let mut file = tokio::fs::File::open(path).await?;
+    file.seek(std::io::SeekFrom::Start(offset)).await?;
+    let mut bytes = Vec::with_capacity(usize::try_from(length).unwrap_or(0));
+    file.take(length).read_to_end(&mut bytes).await?;
+    Ok(bytes)
+}
+
+/// Where a job's artifacts are, from its state and the stored manifest.
+async fn artifacts_view(app: &App, job: JobId) -> Result<ArtifactsView> {
+    let view = job_view(app, job).await?;
+    if view.spec.artifacts.is_empty() {
+        return Ok(ArtifactsView::None);
+    }
+    let accepted = match view.state {
+        JobState::Succeeded { fence }
+        | JobState::Failed {
+            fence,
+            exit: ExitStatus::Code(_) | ExitStatus::Signal(_) | ExitStatus::LeaseLost,
+        } => AttemptId { job, fence },
+        state if state.is_final() => return Ok(ArtifactsView::None),
+        _ => return Ok(ArtifactsView::Pending),
+    };
+    match tokio::fs::read(manifest_path(&app.data, accepted)).await {
+        Ok(bytes) => Ok(ArtifactsView::Ready {
+            attempt: accepted,
+            manifest: serde_json::from_slice(&bytes).map_err(anyhow::Error::from)?,
+        }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(ArtifactsView::Pending),
+        Err(error) => Err(error.into()),
+    }
+}
+
+async fn artifacts(
+    State(app): AppState,
+    Path(id): Path<u64>,
+    Query(query): Query<WaitQuery>,
+) -> Result<Json<ArtifactsView>> {
+    let deadline = query.deadline();
+    let mut versions = watch_all(&app);
+    loop {
+        let view = artifacts_view(&app, JobId(id)).await?;
+        if !matches!(view, ArtifactsView::Pending) || !changed(&mut versions, deadline).await {
+            return Ok(Json(view));
+        }
+    }
+}
+
+async fn artifact_file(State(app): AppState, Path((id, index)): Path<(u64, usize)>) -> Result<Response> {
+    let ArtifactsView::Ready { attempt, manifest } = artifacts_view(&app, JobId(id)).await? else {
+        return Err(ApiError::not_found(format!("Job {id} has no artifacts ready.")));
+    };
+    let Some(file) = manifest.files.get(index) else {
+        return Err(ApiError::not_found(format!("Job {id} has no artifact number {index}.")));
+    };
+    let mut headers = HeaderMap::new();
+    if let Ok(value) = HeaderValue::from_str(&file.sha256) {
+        headers.insert("x-fleet-sha256", value);
+    }
+    let body = file_body(&artifact_dir(&app.data, attempt).join(index.to_string())).await?;
+    Ok((headers, body).into_response())
+}
+
+#[derive(Debug, Deserialize)]
+struct BundleQuery {
+    #[serde(default)]
+    complete: bool,
+}
+
+async fn put_bundle(
+    State(app): AppState,
+    Path(commit): Path<String>,
+    Query(query): Query<BundleQuery>,
+    body: Body,
+) -> Result<StatusCode> {
+    if !is_commit(&commit) {
+        return Err(ApiError::bad_request(format!("{commit} is not a commit hash.")));
+    }
+    let target = bundle_path(&app.data, &commit);
+    let (temporary, _) = receive(&app.data.join("bundles"), body).await?;
+    // A complete bundle replaces a thin one. A thin bundle never replaces what is there.
+    if query.complete || !target.exists() {
+        tokio::fs::rename(&temporary, &target).await?;
+    } else {
+        tokio::fs::remove_file(&temporary).await?;
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn get_bundle(State(app): AppState, Path(commit): Path<String>) -> Result<Body> {
+    if !is_commit(&commit) {
+        return Err(ApiError::bad_request(format!("{commit} is not a commit hash.")));
+    }
+    let path = bundle_path(&app.data, &commit);
+    if !path.exists() {
+        return Err(ApiError::not_found(format!(
+            "The service has no bundle for commit {commit}."
+        )));
+    }
+    file_body(&path).await
+}
+
+async fn settings(State(app): AppState, Path(machine): Path<String>) -> Result<Json<WorkerSettings>> {
+    let machine = MachineId(machine);
+    let lookup = machine.clone();
+    let volumes = app
+        .owner
+        .read(move |scheduler, _| {
+            scheduler.config().machines.get(&lookup).map(|spec| {
+                let mut volumes: BTreeSet<_> = spec.limits.disk_floors.keys().cloned().collect();
+                volumes.insert(spec.work_volume.clone());
+                volumes
+            })
+        })
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("There is no machine {machine} in the service's configuration.")))?;
+    Ok(Json(WorkerSettings {
+        observe_every: app.cadence.observe_every,
+        heartbeat_every: app.cadence.heartbeat_every,
+        volumes,
+    }))
+}
+
+async fn observe(
+    State(app): AppState,
+    Path(machine): Path<String>,
+    Json(observation): Json<Observation>,
+) -> Result<StatusCode> {
+    let applied = app.owner.apply(Event::Observe(MachineId(machine), observation)).await?;
+    ignored(&applied.effects)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Debug, Deserialize)]
+struct OrdersQuery {
+    #[serde(default)]
+    wait_ms: u64,
+    /// Attempts the worker already holds, as `job.fence` joined by commas.
+    #[serde(default)]
+    have: String,
+    /// Attempts the worker is already stopping, in the same form.
+    #[serde(default)]
+    stopping: String,
+}
+
+fn attempt_list(text: &str) -> Result<BTreeSet<AttemptId>> {
+    text.split(',')
+        .filter(|part| !part.is_empty())
+        .map(parse_attempt)
+        .collect()
+}
+
+async fn orders(
+    State(app): AppState,
+    Path(machine): Path<String>,
+    Query(query): Query<OrdersQuery>,
+) -> Result<Json<Orders>> {
+    let machine = MachineId(machine);
+    let have = attempt_list(&query.have)?;
+    let stopping = attempt_list(&query.stopping)?;
+    let deadline = Instant::now() + Duration::from_millis(query.wait_ms).min(MAX_WAIT);
+    let mut versions = watch_all(&app);
+    loop {
+        let lookup = machine.clone();
+        let (known, told) = (have.clone(), stopping.clone());
+        let (assign, stop) = app
+            .owner
+            .read(move |scheduler, _| {
+                let assign = assignments(scheduler, &lookup, &known)?;
+                let mut stop = scheduler.stops(&lookup);
+                stop.retain(|attempt| !told.contains(attempt));
+                Some((assign, stop))
+            })
+            .await?
+            .ok_or_else(|| {
+                ApiError::not_found(format!("There is no machine {machine} in the service's configuration."))
+            })?;
+        if !stop.is_empty() || !assign.is_empty() || !changed(&mut versions, deadline).await {
+            return Ok(Json(Orders { assign, stop }));
+        }
+    }
+}
+
+/// The attempts assigned to `machine` that have not started and that the worker does not hold.
+/// Orders come from the state, not from stored effects, so a restart loses none.
+fn assignments(scheduler: &Scheduler, machine: &MachineId, have: &BTreeSet<AttemptId>) -> Option<Vec<AssignOrder>> {
+    scheduler.config().machines.get(machine)?;
+    Some(
+        scheduler
+            .jobs()
+            .filter_map(|record| match &record.state {
+                JobState::Leased { machine: on, fence, .. } if on == machine => {
+                    let attempt = AttemptId {
+                        job: record.id,
+                        fence: *fence,
+                    };
+                    (!have.contains(&attempt)).then(|| AssignOrder {
+                        attempt,
+                        spec: record.spec.clone(),
+                        probe: record.class.probe.clone(),
+                    })
+                }
+                _ => None,
+            })
+            .collect(),
+    )
+}
+
+async fn attempt_event(app: &App, attempt: AttemptId, event: Event) -> Result<Json<AttemptAnswer>> {
+    let applied = app.owner.apply(event).await?;
+    answer(attempt, &applied.effects, applied.at)
+        .map(Json)
+        .ok_or_else(|| ApiError::from(anyhow::anyhow!("The scheduler gave no answer about attempt {attempt}.")))
+}
+
+fn answer(attempt: AttemptId, effects: &[Effect], now: Timestamp) -> Option<AttemptAnswer> {
+    effects.iter().find_map(|effect| match effect {
+        Effect::StartAccepted {
+            attempt: answered,
+            lease_until,
+        } if *answered == attempt => Some(AttemptAnswer::Run {
+            lease_until: *lease_until,
+            now,
+        }),
+        Effect::LeaseRenewed {
+            attempt: answered,
+            lease_until,
+        } if *answered == attempt => Some(AttemptAnswer::Renewed {
+            lease_until: *lease_until,
+            now,
+        }),
+        Effect::ResultAccepted {
+            attempt: answered,
+            outcome,
+        } if *answered == attempt => Some(AttemptAnswer::Accepted { outcome: *outcome }),
+        Effect::Requeued { job, .. } if *job == attempt.job => Some(AttemptAnswer::Requeued),
+        Effect::Refused {
+            attempt: answered,
+            refusal,
+        } if *answered == attempt => Some(AttemptAnswer::Refused { refusal: *refusal }),
+        _ => None,
+    })
+}
+
+async fn started(State(app): AppState, Path(attempt): Path<String>) -> Result<Json<AttemptAnswer>> {
+    let attempt = parse_attempt(&attempt)?;
+    attempt_event(&app, attempt, Event::Started(attempt)).await
+}
+
+async fn heartbeat(State(app): AppState, Path(attempt): Path<String>) -> Result<Json<AttemptAnswer>> {
+    let attempt = parse_attempt(&attempt)?;
+    attempt_event(&app, attempt, Event::Heartbeat(attempt)).await
+}
+
+async fn finished(
+    State(app): AppState,
+    Path(attempt): Path<String>,
+    Json(request): Json<FinishedRequest>,
+) -> Result<Json<AttemptAnswer>> {
+    let attempt = parse_attempt(&attempt)?;
+    attempt_event(
+        &app,
+        attempt,
+        Event::Finished {
+            attempt,
+            exit: request.exit,
+        },
+    )
+    .await
+}
+
+/// Checks that the attempt is one the job has had, so a stray upload cannot make a folder.
+async fn known_attempt(app: &App, attempt: AttemptId) -> Result<()> {
+    let known = app
+        .owner
+        .read(move |scheduler, _| {
+            scheduler
+                .job(attempt.job)
+                .is_some_and(|record| attempt.fence.0 > 0 && attempt.fence <= record.last_fence)
+        })
+        .await?;
+    if known {
+        Ok(())
+    } else {
+        Err(ApiError::not_found(format!("There is no attempt {attempt}.")))
+    }
+}
+
+async fn append_log(State(app): AppState, Path(attempt): Path<String>, body: Bytes) -> Result<StatusCode> {
+    let attempt = parse_attempt(&attempt)?;
+    known_attempt(&app, attempt).await?;
+    let mut file = tokio::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path(&app.data, attempt))
+        .await?;
+    file.write_all(&body).await?;
+    file.flush().await?;
+    app.files.send_modify(|version| *version += 1);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Debug, Deserialize)]
+struct ArtifactQuery {
+    sha256: String,
+}
+
+async fn put_artifact(
+    State(app): AppState,
+    Path((attempt, index)): Path<(String, usize)>,
+    Query(query): Query<ArtifactQuery>,
+    body: Body,
+) -> Result<StatusCode> {
+    let attempt = parse_attempt(&attempt)?;
+    known_attempt(&app, attempt).await?;
+    let folder = artifact_dir(&app.data, attempt);
+    tokio::fs::create_dir_all(&folder).await?;
+    let (temporary, digest) = receive(&folder, body).await?;
+    if digest != query.sha256 {
+        tokio::fs::remove_file(&temporary).await?;
+        return Err(ApiError::bad_request(format!(
+            "Artifact {index} of attempt {attempt} arrived with SHA-256 {digest}, and the worker sent {}.",
+            query.sha256
+        )));
+    }
+    tokio::fs::rename(&temporary, folder.join(index.to_string())).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn put_manifest(
+    State(app): AppState,
+    Path(attempt): Path<String>,
+    Json(manifest): Json<ArtifactManifest>,
+) -> Result<StatusCode> {
+    let attempt = parse_attempt(&attempt)?;
+    known_attempt(&app, attempt).await?;
+    let folder = artifact_dir(&app.data, attempt);
+    for (index, file) in manifest.files.iter().enumerate() {
+        let size = tokio::fs::metadata(folder.join(index.to_string()))
+            .await
+            .map(|metadata| metadata.len())
+            .ok();
+        if size != Some(file.size) {
+            return Err(ApiError::bad_request(format!(
+                "Artifact {index} ({}) of attempt {attempt} was not uploaded in full.",
+                file.path
+            )));
+        }
+    }
+    tokio::fs::create_dir_all(&folder).await?;
+    let temporary = folder.join("manifest.json.part");
+    tokio::fs::write(&temporary, serde_json::to_vec(&manifest).map_err(anyhow::Error::from)?).await?;
+    tokio::fs::rename(&temporary, manifest_path(&app.data, attempt)).await?;
+    app.files.send_modify(|version| *version += 1);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Streams a request body into a new file in `folder`. Returns the file and its SHA-256.
+async fn receive(folder: &FsPath, body: Body) -> Result<(PathBuf, String)> {
+    let temporary = folder.join(format!("upload-{}.part", uuid::Uuid::new_v4()));
+    let mut file = tokio::fs::File::create(&temporary).await?;
+    let mut hasher = Sha256::new();
+    let mut stream = body.into_data_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = match chunk {
+            Ok(chunk) => chunk,
+            Err(error) => {
+                drop(file);
+                tokio::fs::remove_file(&temporary).await?;
+                return Err(ApiError::bad_request(format!("The upload broke off: {error}.")));
+            }
+        };
+        hasher.update(&chunk);
+        file.write_all(&chunk).await?;
+    }
+    file.sync_all().await?;
+    Ok((temporary, hex::encode(hasher.finalize())))
+}
+
+async fn file_body(path: &FsPath) -> Result<Body> {
+    let file = tokio::fs::File::open(path).await?;
+    Ok(Body::from_stream(tokio_util::io::ReaderStream::new(file)))
+}
+
+fn bundle_path(data: &FsPath, commit: &str) -> PathBuf {
+    data.join("bundles").join(format!("{commit}.bundle"))
+}
+
+fn log_path(data: &FsPath, attempt: AttemptId) -> PathBuf {
+    data.join("logs").join(format!("{attempt}.log"))
+}
+
+fn artifact_dir(data: &FsPath, attempt: AttemptId) -> PathBuf {
+    data.join("artifacts").join(attempt.to_string())
+}
+
+fn manifest_path(data: &FsPath, attempt: AttemptId) -> PathBuf {
+    artifact_dir(data, attempt).join("manifest.json")
+}
+
+fn is_commit(text: &str) -> bool {
+    matches!(text.len(), 40 | 64) && text.bytes().all(|byte| byte.is_ascii_hexdigit())
+}

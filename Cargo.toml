@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/fleet", "src-tauri"]
+members = ["crates/fleet", "crates/fleet-sched", "src-tauri"]
 
 [workspace.package]
 version = "0.1.0"

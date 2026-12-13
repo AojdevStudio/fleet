@@ -2,7 +2,7 @@
 # Runs the checked-in TLA+ models with the pinned everystate, so a change that breaks a modelled
 # property fails the verify loop (no PR description involved). Each model also has a config that
 # plants a known bug and must keep failing on its named property, so a model that lost the
-# ability to fail fails here too.
+# ability to fail fails here too. Models in .agents/skills/verify-runner-dashboard/model:
 #   VerifyRuns.cfg                     must pass                      (exit 0)
 #   VerifyRunsPortRace.cfg             must violate NoSharedPort      (exit 12)
 #   AlertLifecycleOffline.cfg          must pass, safety and liveness (exit 0)
@@ -11,9 +11,20 @@
 #   AlertLifecycleStaleResolve.cfg     must violate StaleNeverResolves         (exit 12)
 #   AlertLifecycleForgetAnnounced.cfg  must violate NoDuplicateAfterRestart    (exit 12)
 #   AlertLifecyclePauseDrop.cfg        must violate KeepsFailingIsAnnounced    (exit 13, liveness)
+# Models in .agents/skills/verify-fleet-scheduler/model:
+#   FleetScheduler.cfg                 must pass, safety              (exit 0)
+#   FleetSchedulerLive.cfg             must pass, safety and liveness (exit 0)
+#   FleetSchedulerSplitReserve.cfg     must violate NoOvercommit           (exit 12)
+#   FleetSchedulerStalePlace.cfg       must violate NoAssignToStale        (exit 12)
+#   FleetSchedulerMemQueue.cfg         must violate AcceptedNeverLost      (exit 12)
+#   FleetSchedulerNoFence.cfg          must violate OneAcceptedAttempt     (exit 12)
+#   FleetSchedulerAmoRequeue.cfg       must violate AtMostOnceNeverRepeats (exit 12)
+#   FleetSchedulerStarve.cfg           must violate QueuedEventuallyRuns   (exit 13, liveness)
+#   FleetSchedulerLeaseStop.cfg        must violate LeaseStopIsNoResult    (exit 12)
 # Any tool or config error fails the script.
 set -eu
 CDPATH='' cd -- "$(dirname "$0")/.."
+root=$(pwd)
 
 version=0.4.3
 case "$(uname -s)-$(uname -m)" in
@@ -73,4 +84,15 @@ fails AlertLifecycleRenotify.cfg AlertLifecycle.tla 12 OneNotificationPerInciden
 fails AlertLifecycleStaleResolve.cfg AlertLifecycle.tla 12 StaleNeverResolves
 fails AlertLifecycleForgetAnnounced.cfg AlertLifecycle.tla 12 NoDuplicateAfterRestart
 fails AlertLifecyclePauseDrop.cfg AlertLifecycle.tla 13 KeepsFailingIsAnnounced
+
+cd "$root/.agents/skills/verify-fleet-scheduler/model"
+pass FleetScheduler.cfg FleetScheduler.tla
+pass FleetSchedulerLive.cfg FleetScheduler.tla
+fails FleetSchedulerSplitReserve.cfg FleetScheduler.tla 12 NoOvercommit
+fails FleetSchedulerStalePlace.cfg FleetScheduler.tla 12 NoAssignToStale
+fails FleetSchedulerMemQueue.cfg FleetScheduler.tla 12 AcceptedNeverLost
+fails FleetSchedulerNoFence.cfg FleetScheduler.tla 12 OneAcceptedAttempt
+fails FleetSchedulerAmoRequeue.cfg FleetScheduler.tla 12 AtMostOnceNeverRepeats
+fails FleetSchedulerStarve.cfg FleetScheduler.tla 13 QueuedEventuallyRuns
+fails FleetSchedulerLeaseStop.cfg FleetScheduler.tla 12 LeaseStopIsNoResult
 echo "verify-models: ok"

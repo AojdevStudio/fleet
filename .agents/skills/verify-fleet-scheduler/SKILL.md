@@ -1,0 +1,96 @@
+---
+name: verify-fleet-scheduler
+description: Model-check the Fleet workload scheduler protocol (docs/SCHEDULER.md) with TLA+ - racing submitters, placement and reservations, stale observations, leases and fences, cut-off workers, AtMostOnce jobs and NeedsConfirmation, scheduler restarts, and the age hold against starvation. Use whenever changing the scheduler design, its invariant table, or crates/fleet-sched's Scheduler::apply, place, lease expiry, Resolve, restart reload or the worker's lease handling.
+---
+
+# Verify Fleet Scheduler
+
+`model/FleetScheduler.tla` models the scheduler protocol from `docs/SCHEDULER.md`. The model
+has submitters, the scheduler and its SQLite ledger, and one worker per machine. It checks the
+design's invariants 1, 2 and 4 to 8, and the failure table's rule that a worker's stop for a lost
+lease is not a result, over every order of steps in a small fleet.
+
+- **Harm prevented:** a machine reserved past its protected share, work sent to a machine
+  nobody has heard from, an accepted job lost on restart, a stale attempt's result accepted,
+  an AtMostOnce job (a deploy, a message, a payment) run twice, and a large job starved by a
+  stream of small ones.
+- **Bounds:** 2 machines with 3 core units each (1 protected), 3 jobs (j1 1 unit Idempotent,
+  j2 1 unit AtMostOnce and sent by both submitters, j3 2 units Idempotent), 2 submitters. The
+  safety config allows 2 cut-offs and 1 restart. The liveness config allows 1 of each, and j1
+  and j2 come back as new work after they finish, so small jobs never stop.
+
+## Run it
+
+```sh
+sh scripts/verify-models.sh
+```
+
+That runs every model in the repo with the pinned everystate 0.4.3, in the verify loop and in
+CI. To run one config by hand, from `.agents/skills/verify-fleet-scheduler/model/`:
+`everystate -config FleetSchedulerLive.cfg FleetScheduler.tla`. Exit 0 passes, 12 is a broken
+invariant, 13 a broken liveness property. Read a counterexample with the pstack `/statechart`
+skill, which tells the shortest failing path in plain words.
+
+## What each config proves
+
+| Config | Result | Meaning |
+| --- | --- | --- |
+| `FleetScheduler.cfg` | passes | Every safety invariant holds: `NoOvercommit`, `NoAssignToStale`, `AcceptedNeverLost`, `OneAcceptedAttempt`, `LeaseHasReservation`, `AtMostOnceNeverRepeats`, `LeaseStopIsNoResult`. |
+| `FleetSchedulerLive.cfg` | passes | Under fairness, every queued job is assigned (`QueuedEventuallyRuns`), including j3 while small jobs keep arriving. |
+| `FleetSchedulerSplitReserve.cfg` | fails `NoOvercommit` | Checking free capacity and reserving in two transactions lets two placements share the same free units. |
+| `FleetSchedulerStalePlace.cfg` | fails `NoAssignToStale` | Placement that ignores observation age sends work to a cut-off machine. |
+| `FleetSchedulerMemQueue.cfg` | fails `AcceptedNeverLost` | A queue kept only in memory loses an acked job on restart. |
+| `FleetSchedulerNoFence.cfg` | fails `OneAcceptedAttempt` | Without the fence check, a cut-off worker's old result is accepted while the retry is live. |
+| `FleetSchedulerAmoRequeue.cfg` | fails `AtMostOnceNeverRepeats` | Queuing an expired AtMostOnce job again runs it a second time beside the cut-off copy. |
+| `FleetSchedulerStarve.cfg` | fails `QueuedEventuallyRuns` | Without the age hold, small jobs keep one unit busy on each machine and j3 never fits. |
+| `FleetSchedulerLeaseStop.cfg` | fails `LeaseStopIsNoResult` | A scheduler that takes the worker's report of a stop for a lost lease as the job's result ends an Idempotent job that should run again. |
+
+The fairness assumption: the scheduler keeps placing and ageing jobs, workers keep receiving,
+starting, finishing and reporting that nothing of an attempt is left, a cut link comes back, a connected worker keeps reporting
+observations, and someone answers NeedsConfirmation. All of it is weak fairness. Submitters,
+cut-offs, crashes and record collection get none. Cut-offs and crashes are bounded, so the
+liveness property says "once failures stop".
+
+## Timing assumptions the model relies on
+
+The model has no clock. It assumes the following, and the Rust must make them true:
+
+- A connected worker heartbeats and observes faster than the lease limit and the stale limit.
+- The stale limit is shorter than the lease limit, so a retry never goes back to the cut-off
+  machine during the same cut-off.
+- A worker's copy of a lease runs out no later than the scheduler's, so a cut-off worker never
+  starts an attempt the scheduler has already expired.
+
+`run_attempt` in `crates/fleet-sched/src/worker/attempt.rs` makes the third one true at the
+start: it never starts the command after its local deadline, and reports `NotStarted` instead.
+`config::check_timing` refuses timing values that break the first two.
+
+## What the Rust must match
+
+The model was last synced with `crates/fleet-sched` on the branch `feat/distributed-workload-scheduler`.
+Mirror every change to these by hand, then rerun the models.
+
+| Model step | Rust |
+| --- | --- |
+| `Submit` | `Scheduler::submit` in `src/core/scheduler.rs` |
+| `Place`, `Admits`, `Assign` | `Scheduler::place_queue` and `place` in `src/core/place.rs` |
+| `Age` (fits on the machine when empty) | the hold in `place_queue`, placed with `FleetView::without_fleet_work`, which drops the claims and gives back the CPU and memory Fleet's own processes use |
+| `Start` | `start` and `run_attempt` in `src/worker/attempt.rs`, after `Scheduler::start` |
+| `Finish`, fence check | `Scheduler::finish` |
+| `LeaseRunsOut`, `ReportLeaseLost` | `supervise` in `src/worker/attempt.rs` (reports `ExitStatus::LeaseLost`) and `Scheduler::finish` |
+| `Refused` | the heartbeat answer in `supervise` |
+| `Release`, `Reconcile` | `Scheduler::observe`, with `live` from `observe_loop` in `src/worker/mod.rs` |
+| `Expire` | `Scheduler::expire_pending` and `Scheduler::expire_leases` |
+| `Resolve` | `Scheduler::resolve`, and `Scheduler::finish` with `NotStarted` from the worker |
+| `Restart` | `Owner::start` in `src/service/owner.rs` and `Scheduler::restart` |
+
+## What it does not cover
+
+It checks the design and the steps above, not every line of the Rust. Property tests in
+`crates/fleet-sched/tests/invariants` must cover what the model leaves out: compatibility and
+permission (invariant 3), health, foreign load, memory and disk readings, VM host budgets, the
+completion-time estimate, Cancel, priorities other than age, explain replay (invariant 10), and
+source state and artifacts (invariant 9), and stop orders, which `Scheduler::stops` derives
+from the reservations and which `stops_follow_state` checks. The model treats Leased and Running as one state, so it
+leaves out `start_within`, `requeue_margin` and the `POST /started` handshake. Safety configs
+leave ageing off, because a hold only ever removes placements.
