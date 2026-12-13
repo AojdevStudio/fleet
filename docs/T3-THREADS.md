@@ -1,0 +1,111 @@
+# Place a T3 child before it starts
+
+Use this opt-in path for independent, read-only research or review. The parent
+calls Fleet, passes the returned target to T3's `delegate_task`, and confirms
+completion. Fleet never sees the prompt. No T3 setting changes. Direct launches,
+scheduled tasks, ordinary drafts, native subagents and existing threads stay
+outside this path. A separate `fleet run` still places an expensive command.
+
+## Configure a test
+
+Add this to the service TOML. The names below are fictional. Use the environment
+IDs from `t3_environment_links`. Only list projects the machine may handle. Set
+the environment limit to zero for an offline or protected machine. Group guests
+on one physical machine under the same host. The host limit bounds grants made
+through this service, independent of how much capacity the guests report.
+
+```toml
+[threads]
+cores_per_thread = 1
+mb_per_thread = 1500
+
+[threads.hosts.rack]
+limit = 2
+
+[threads.hosts.rack.environments.east]
+limit = 3
+protect_cores = 2
+protect_mb = 3000
+projects = ["example.org/team/project", "scratch"]
+```
+
+These are trial budgets for light work. Measure them before rollout. To disable
+new grants, set limits to zero. Keep the same data directory and finish pending
+holds before removing the section. Use one service for all participating parents.
+
+## Reserve
+
+Send one JSON request to `fleet thread` on stdin, or POST it to `/v1/threads`
+with the existing Fleet client credentials. This example uses a live timestamp
+with fictional sample values for a local test only.
+
+```sh
+fleet thread <<JSON
+{
+  "op": "reserve", "key": "parent-42/research-1",
+  "project": "example.org/team/project", "model": "provider/model",
+  "samples": {
+    "east": {
+      "at_ms": $(date +%s)000, "healthy": true, "active": 1,
+      "cpu_count": 8, "cpu_used_percent": 20, "available_mb": 9000,
+      "projects": {"example.org/team/project": "project-id"},
+      "models": ["provider/model"]
+    }
+  }
+}
+JSON
+```
+
+The trusted parent builds the samples. Read the following in parallel for each
+reachable environment. Omit the machine on a failed, incomplete or ambiguous read.
+
+1. Record the read start in Unix milliseconds. Use `t3_environment_read` for CPU
+   count, CPU used (round up), and available GB (multiply by 1000 and round down).
+   Require healthy pressure readings, adequate disk, and any required physical
+   host health checks. Never substitute a VM ceiling or unallocated host resources.
+2. Count preparing, queued, starting, running and waiting threads in
+   `t3_thread_list` across all projects, including subagents. Read all pages.
+3. Read all pages of `t3_project_list`. Match exactly one active project by
+   `repositoryIdentity.canonicalKey`. For independent work without a checkout,
+   use the designated scratch project. Never substitute scratch for a missing repo.
+   Locally, only offer the parent's project. Check that the requested provider and
+   model can run on the destination. Only include confirmed choices in `models`.
+4. For work tied to local edits, an exact revision or a tool, omit every target
+   where that requirement is unverified. A repository key alone cannot prove it.
+
+The service rejects stale or future samples at admission. It subtracts protected
+CPU and memory from idle cores and available memory, divides by the per-thread
+budgets and subtracts holds. It also checks active threads plus holds against
+the environment limit. A visible child may count twice. The largest remaining
+slot count wins, capped by the physical host budget. Ties use sorted host then
+environment IDs. Inspect each machine's verdict in the response.
+
+## Act on the reply
+
+- `launch` returns a single-use `target` with `environmentId`, `projectId`,
+  `providerInstanceId` and `model`. Immediately pass it to `delegate_task` with
+  the same key as `clientRequestId`, role research or review, and shared
+  isolation. Keep the original model options. Do not launch on another machine
+  if T3 refuses. Linked delegates run in the destination project's checkout.
+- `waiting` has no target. On a completion or capacity change, repeat reserve
+  with fresh samples and the same key. The parent drives retries. No background
+  process launches waiting work, and no ordering guarantee applies.
+- `held` or `finished` means do not launch. Query the last decision with
+  `echo '{"op":"status","key":"parent-42/research-1"}' | fleet thread`.
+  Stored targets in evidence are historical.
+
+After T3 delivers a terminal result, verify the environment, project, child
+ID and executed model. Then send the actual child ID.
+
+```sh
+echo '{"op":"finish","key":"parent-42/research-1","child":"child-id"}' | fleet thread
+```
+
+Only the parent can attest completion. A timeout, disconnected peer, question,
+or missing reply leaves the hold intact. Reconcile with T3 before releasing it.
+If no launch happened and that cannot be proved, leave the slot held. There is
+no automatic reclamation. SQLite stores the last decision per key and the
+completion ID across restarts. Use unique keys across parents. A trusted
+caller could submit wrong inputs or release a hold early. Neither this
+protocol nor T3 guarantees that all subprocesses have stopped. Worker jobs
+and thread grants have separate budgets. They share no atomic resource limit.

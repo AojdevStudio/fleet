@@ -94,3 +94,15 @@ source state and artifacts (invariant 9), and stop orders, which `Scheduler::sto
 from the reservations and which `stops_follow_state` checks. The model treats Leased and Running as one state, so it
 leaves out `start_within`, `requeue_margin` and the `POST /started` handshake. Safety configs
 leave ageing off, because a hold only ever removes placements.
+
+## T3 delegate reservations
+
+ThreadPlacement.tla tracks two distinct keys racing for one host slot in
+`core/threads.rs` and `service/threads.rs`. Grant is the SQLite immediate transaction.
+A repeated key or a refused request stutters. Finish assumes a trusted parent has
+confirmed the terminal child. Restart preserves the ledger. ChangeCapacity includes
+stale reads, loss of a link, and a VM shrinking below its last free slot.
+The model checks HostBound, FreshOnly and OneGrant. The Split, Stale and Lost
+configs break each one respectively. Run the same verify-models command above.
+This is a safety check. It assumes no automatic retry and makes no progress claim
+if the parent disappears. Property tests check the numerical admission rule.

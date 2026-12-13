@@ -62,6 +62,8 @@ pub struct ServiceConfig {
     pub cadence: Cadence,
     /// Every class with its command prefixes, in name order.
     pub classes: Vec<ClassListing>,
+    /// Opt-in placement limits for T3 delegates.
+    pub threads: Option<crate::core::threads::ThreadPolicy>,
 }
 
 impl ServiceConfig {
@@ -132,7 +134,11 @@ fn build(file: ServiceFile, classes: Vec<ClassListing>) -> Result<ServiceConfig,
             .map(|class| (class.name.clone(), class.spec.clone()))
             .collect(),
     );
+    if file.threads.as_ref().is_some_and(|t| !t.unique_environments()) {
+        return fail("Each T3 environment needs a unique, nonempty id.");
+    }
     Ok(ServiceConfig {
+        threads: file.threads,
         listen: file.listen,
         data: file.data,
         token_file: file.token_file,
@@ -193,6 +199,7 @@ struct ServiceFile {
     token_file: PathBuf,
     classes: PathBuf,
     policy: PolicyFile,
+    threads: Option<crate::core::threads::ThreadPolicy>,
     #[serde(default)]
     machines: Vec<MachineFile>,
     #[serde(default)]

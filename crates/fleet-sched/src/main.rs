@@ -126,6 +126,8 @@ impl SubmitArgs {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Reserve, inspect or finish a T3 delegate. Reads a JSON request from stdin.
+    Thread,
     /// Run the scheduler service.
     Serve {
         /// The service's configuration file.
@@ -245,6 +247,12 @@ async fn dispatch(cli: Cli) -> anyhow::Result<i32> {
     let connection = cli.connection;
     let client = |json: bool| -> anyhow::Result<Client> { Ok(Client::new(connection.api()?, json)) };
     match cli.command {
+        Command::Thread => {
+            let request: fleet_sched::core::threads::Request = serde_json::from_reader(std::io::stdin().lock())?;
+            let reply: serde_json::Value = connection.api()?.post("/threads", &request).await?;
+            println!("{reply}");
+            Ok(0)
+        }
         Command::Serve { config } => {
             let config = ServiceConfig::load(&config)?;
             fleet_sched::service::serve(config).await?;

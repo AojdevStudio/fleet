@@ -37,6 +37,7 @@ const LOG_CHUNK: u64 = 1024 * 1024;
 
 pub(super) fn router() -> Router<Arc<App>> {
     Router::new()
+        .route("/threads", post(super::threads::handle))
         .route("/jobs", post(submit).get(list_jobs))
         .route("/jobs/{id}", get(job))
         .route("/jobs/{id}/wait", get(wait_job))

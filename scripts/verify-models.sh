@@ -95,4 +95,8 @@ fails FleetSchedulerNoFence.cfg FleetScheduler.tla 12 OneAcceptedAttempt
 fails FleetSchedulerAmoRequeue.cfg FleetScheduler.tla 12 AtMostOnceNeverRepeats
 fails FleetSchedulerStarve.cfg FleetScheduler.tla 13 QueuedEventuallyRuns
 fails FleetSchedulerLeaseStop.cfg FleetScheduler.tla 12 LeaseStopIsNoResult
+pass ThreadPlacement.cfg ThreadPlacement.tla
+fails ThreadPlacementSplit.cfg ThreadPlacement.tla 12 HostBound
+fails ThreadPlacementStale.cfg ThreadPlacement.tla 12 FreshOnly
+fails ThreadPlacementLost.cfg ThreadPlacement.tla 12 OneGrant
 echo "verify-models: ok"

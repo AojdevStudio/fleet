@@ -17,6 +17,7 @@ mod machine;
 mod place;
 mod policy;
 mod scheduler;
+pub mod threads;
 mod units;
 
 pub use class::{ClassSpec, ClassTable, Needs, ProbeCommand, Split};
