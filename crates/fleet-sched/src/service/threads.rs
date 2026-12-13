@@ -57,11 +57,12 @@ impl Broker {
             "CREATE TABLE IF NOT EXISTS requests (
             key TEXT PRIMARY KEY, project TEXT NOT NULL, model TEXT NOT NULL,
             environment TEXT, child TEXT UNIQUE, evidence TEXT NOT NULL
-        )",
+        );
+        CREATE TABLE IF NOT EXISTS withdrawn (key TEXT PRIMARY KEY REFERENCES requests(key))",
         )?;
         let record = tx
             .query_row(
-                "SELECT project,model,environment,child FROM requests WHERE key=?1",
+                "SELECT project,model,environment,child,EXISTS(SELECT 1 FROM withdrawn WHERE key=?1) FROM requests WHERE key=?1",
                 [key],
                 |r| {
                     Ok(Record {
@@ -69,6 +70,7 @@ impl Broker {
                         model: r.get(1)?,
                         environment: r.get(2)?,
                         child: r.get(3)?,
+                        withdrawn: r.get(4)?,
                     })
                 },
             )
@@ -84,7 +86,8 @@ impl Broker {
         let held = tx
             .prepare(
                 "SELECT environment, count(*) FROM requests
-             WHERE environment IS NOT NULL AND child IS NULL GROUP BY environment",
+             WHERE environment IS NOT NULL AND child IS NULL
+               AND NOT EXISTS (SELECT 1 FROM withdrawn WHERE withdrawn.key=requests.key) GROUP BY environment",
             )?
             .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?)))?
             .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
@@ -101,6 +104,10 @@ impl Broker {
             .map_err(ApiError::bad_request)?;
         let reply = match transition {
             Transition::Read(reply) => reply,
+            Transition::Withdraw => {
+                tx.execute("INSERT INTO withdrawn (key) VALUES (?1)", [key])?;
+                Reply::Withdrawn
+            }
             Transition::Release { environment, child } => {
                 tx.execute("UPDATE requests SET child=?1 WHERE key=?2", params![child, key])?;
                 Reply::Finished {
