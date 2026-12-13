@@ -943,3 +943,39 @@ fn an_artifact_path_must_name_something_inside_the_folder() {
         assert!(said.contains("is not allowed"), "{said}");
     }
 }
+
+/// A worker that crashed while it checked out an attempt leaves that attempt's folder behind.
+/// The worker that takes the attempt next clears the folder and runs the job.
+#[test]
+fn a_folder_left_by_a_crashed_checkout_is_cleared() {
+    let mut fleet = configure(QUICK);
+    let remote = fleet.path("remote.git");
+    let work = fleet.path("work");
+    git(
+        fleet.root.path(),
+        &["init", "-q", "--bare", "-b", "main", remote.to_str().unwrap()],
+    );
+    git(fleet.root.path(), &["init", "-q", "-b", "main", work.to_str().unwrap()]);
+    std::fs::write(work.join("a.txt"), "committed\n").unwrap();
+    git(&work, &["add", "-A"]);
+    git(&work, &["commit", "-q", "-m", "first"]);
+    git(&work, &["remote", "add", "origin", remote.to_str().unwrap()]);
+    git(&work, &["push", "-q", "origin", "main"]);
+    // The first job of a new service is attempt 1.1, and only machine a runs.
+    let leftover = fleet.path("worker-a").join("jobs").join("1.1");
+    std::fs::create_dir_all(&leftover).unwrap();
+    std::fs::write(leftover.join("half-written.txt"), "partial\n").unwrap();
+    fleet.start_service();
+    fleet.start_worker("a");
+    fleet.wait_ready(&["a"]);
+    let output = fleet.fleet(&work, &["run", "--class", "work", "--", "cat", "a.txt"]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let first = fleet.status(1);
+    assert_eq!(state(&first), "succeeded", "{first}");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "committed\n");
+}

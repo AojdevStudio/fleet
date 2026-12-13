@@ -175,6 +175,21 @@ async fn prepare(worker: &Worker, order: &AssignOrder, folder: &Path, log: &LogS
         }
         return Ok(());
     };
+    if tokio::fs::try_exists(folder).await.unwrap_or(false) {
+        // A worker that crashed while it checked this attempt out left the folder, and perhaps
+        // its worktree entry, behind. Nothing of the attempt runs yet: it has not started.
+        if let Err(error) = tokio::fs::remove_dir_all(folder).await {
+            tracing::warn!(%attempt, %error, "could not remove a leftover job folder");
+        }
+        let _cache = worker.cache.lock().await;
+        let (caches, leftover, source) = (worker.data.join("cache"), folder.to_owned(), source.clone());
+        let pruned =
+            tokio::task::spawn_blocking(move || crate::source::remove_worktree(&caches, &source, &leftover, attempt))
+                .await;
+        if let Ok(Err(error)) = pruned {
+            tracing::info!(%attempt, error = %format!("{error:#}"), "no leftover worktree to prune");
+        }
+    }
     let bundles = worker.data.join("bundles");
     let bundle = bundles.join(format!("{attempt}.bundle"));
     let downloaded = match tokio::fs::create_dir_all(&bundles).await {
