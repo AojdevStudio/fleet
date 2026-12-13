@@ -61,6 +61,10 @@ The model has no clock. It assumes the following, and the Rust must make them tr
 - A worker's copy of a lease runs out no later than the scheduler's, so a cut-off worker never
   starts an attempt the scheduler has already expired.
 
+`run_attempt` in `crates/fleet-sched/src/worker/attempt.rs` makes the third one true at the
+start: it never starts the command after its local deadline, and reports `NotStarted` instead.
+`config::check_timing` refuses timing values that break the first two.
+
 ## What the Rust must match
 
 The model was last synced with `crates/fleet-sched` on the branch `feat/distributed-workload-scheduler`.
