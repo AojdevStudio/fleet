@@ -1,4 +1,6 @@
 @import "tailwindcss";
+/* Server patches and proof fixtures do not contain dashboard classes. */
+@source not "../integrations/t3";
 
 /*
  * Semantic tokens; light first, dark via prefers-color-scheme (follows macOS).
