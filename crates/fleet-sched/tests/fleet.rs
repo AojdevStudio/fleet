@@ -87,9 +87,11 @@ impl Fleet {
             .append(true)
             .open(self.path(&format!("worker-{machine}.log")))
             .unwrap();
+        // A relative data folder, as a person would type it. Git runs in other folders, so the
+        // worker must make it absolute.
         let child = Command::new(FLEET)
-            .args(["worker", "--machine", machine, "--data"])
-            .arg(self.path(&format!("worker-{machine}")))
+            .current_dir(self.root.path())
+            .args(["worker", "--machine", machine, "--data", &format!("worker-{machine}")])
             .args(["--server", &self.server(), "--token-file"])
             .arg(self.path("token"))
             .env("FLEET_LOG", "info")

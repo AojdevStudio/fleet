@@ -115,15 +115,18 @@ pub async fn run(options: WorkerOptions) -> anyhow::Result<()> {
             }
         }
     };
-    let jobs = options.data.join("jobs");
-    let tags = options.data.join("tags");
+    // Git runs in other folders, so every path the worker hands it must be absolute.
+    std::fs::create_dir_all(&options.data)?;
+    let data = options.data.canonicalize()?;
+    let jobs = data.join("jobs");
+    let tags = data.join("tags");
     std::fs::create_dir_all(&jobs)?;
     std::fs::create_dir_all(&tags)?;
     let worker = Arc::new(Worker {
         readings: Arc::new(Mutex::new(Readings::new(settings.volumes.clone(), &jobs, &tags)?)),
         api: options.api,
         machine: options.machine,
-        data: options.data,
+        data,
         settings,
         live: Mutex::default(),
         observing: tokio::sync::Mutex::default(),

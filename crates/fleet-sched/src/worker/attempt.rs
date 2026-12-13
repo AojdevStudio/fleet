@@ -28,6 +28,9 @@ use crate::source::CheckoutError;
 
 /// How long the worker keeps asking to start an attempt while the service is unreachable.
 const START_PATIENCE: Duration = Duration::from_secs(60);
+/// How long the worker waits before it reports that an attempt never started because the
+/// service could not be reached. It keeps a lost connection from becoming a fast retry loop.
+const NOT_STARTED_PAUSE: Duration = Duration::from_secs(5);
 /// How long the stop waits after the polite signal before it forces the processes to end.
 const STOP_GRACE: Duration = Duration::from_secs(5);
 
@@ -126,13 +129,18 @@ async fn run_attempt(worker: &Arc<Worker>, order: &AssignOrder, folder: &Path, m
 
 /// Prepares the job's folder: an empty folder, or a checkout of the job's source that matches
 /// the snapshot. Returns the exit status to report when the command cannot run.
+///
+/// A failure on this machine fails the job as `SourceUnavailable`, with the cause in the job's
+/// log. Reporting it as `NotStarted` would queue the job again, and placement would most likely
+/// pick this machine again, without end. Only a broken connection to the service is reported as
+/// `NotStarted`, after a pause.
 async fn prepare(worker: &Worker, order: &AssignOrder, folder: &Path, log: &LogSink) -> Result<(), ExitStatus> {
     let attempt = order.attempt;
     let Some(source) = order.spec.source.clone() else {
         if let Err(error) = tokio::fs::create_dir_all(folder).await {
             log.write(format!("Fleet could not create {}: {error}.\n", folder.display()).into_bytes())
                 .await;
-            return Err(ExitStatus::NotStarted);
+            return Err(ExitStatus::SourceUnavailable);
         }
         return Ok(());
     };
@@ -153,10 +161,11 @@ async fn prepare(worker: &Worker, order: &AssignOrder, folder: &Path, log: &LogS
         let _ = tokio::fs::remove_file(&bundle).await;
         log.write(format!("The worker could not get the bundle: {error}\n").into_bytes())
             .await;
-        return Err(if error.is_not_found() {
-            ExitStatus::SourceUnavailable
-        } else {
+        return Err(if crate::http::is_transient(&error) {
+            tokio::time::sleep(NOT_STARTED_PAUSE).await;
             ExitStatus::NotStarted
+        } else {
+            ExitStatus::SourceUnavailable
         });
     }
     let result = {
@@ -175,9 +184,8 @@ async fn prepare(worker: &Worker, order: &AssignOrder, folder: &Path, log: &LogS
     };
     log.write(format!("{error}\n").into_bytes()).await;
     Err(match error {
-        CheckoutError::Unavailable(_) => ExitStatus::SourceUnavailable,
+        CheckoutError::Unavailable(_) | CheckoutError::Failed(_) => ExitStatus::SourceUnavailable,
         CheckoutError::Mismatch(_) => ExitStatus::SourceMismatch,
-        CheckoutError::Failed(_) => ExitStatus::NotStarted,
     })
 }
 
