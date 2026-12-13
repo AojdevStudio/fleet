@@ -29,6 +29,27 @@ pub use snapshot::{BundleKind, Snapshot, SnapshotError, snapshot};
 /// the repository's own `.gitattributes`.
 const RAW_ATTRIBUTES: &str = "* -text -eol -filter -ident -working-tree-encoding\n";
 
+/// The variables that point Git at another repository, index or object store, as
+/// `git rev-parse --local-env-vars` lists them. A Git hook sets some of them for the real
+/// repository, so every command here starts without them.
+const REPOSITORY_VARIABLES: [&str; 15] = [
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CONFIG",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_GRAFT_FILE",
+    "GIT_INDEX_FILE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_PREFIX",
+    "GIT_SHALLOW_FILE",
+    "GIT_COMMON_DIR",
+];
+
 /// A Git command failed.
 #[derive(Debug, Clone, thiserror::Error)]
 #[error("git {command} failed: {message}")]
@@ -51,6 +72,9 @@ where
             .join(" ")
     };
     let mut command = Command::new("git");
+    for variable in REPOSITORY_VARIABLES {
+        command.env_remove(variable);
+    }
     command
         .current_dir(folder)
         .args(["-c", "core.hooksPath=/dev/null", "--no-optional-locks"])

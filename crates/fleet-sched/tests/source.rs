@@ -412,3 +412,40 @@ fn an_address_that_starts_with_a_dash_never_reaches_git_as_an_option() {
     );
     assert!(!marker.exists(), "git ran the address as an option");
 }
+
+#[test]
+fn a_submit_from_a_git_hook_leaves_the_repository_unchanged() {
+    const NAME: &str = "a_submit_from_a_git_hook_leaves_the_repository_unchanged";
+    // The child copy of this test: it takes the snapshot inside the hook's environment.
+    if let Some(work) = std::env::var_os("FLEET_TEST_SNAPSHOT_IN_HOOK") {
+        snapshot(Path::new(&work), "origin", &[], BundleKind::Thin).unwrap();
+        return;
+    }
+    let folder = tempfile::tempdir().unwrap();
+    let work = repository(folder.path());
+    write(&work.join("tracked.txt"), b"unstaged\n");
+    write(&work.join("untracked.txt"), b"untracked\n");
+    let git_dir = work.join(".git");
+    let before = (files(&git_dir), git(&work, &["status", "--porcelain"]));
+    // A pre-commit or pre-push hook runs with these set to the real repository.
+    let child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", NAME, "--nocapture"])
+        .env("FLEET_TEST_SNAPSHOT_IN_HOOK", &work)
+        .env("GIT_DIR", &git_dir)
+        .env("GIT_INDEX_FILE", git_dir.join("index"))
+        .env("GIT_OBJECT_DIRECTORY", git_dir.join("objects"))
+        .output()
+        .unwrap();
+    assert!(
+        child.status.success(),
+        "the snapshot failed inside the hook:\n{}",
+        String::from_utf8_lossy(&child.stderr)
+    );
+    let after = (files(&git_dir), git(&work, &["status", "--porcelain"]));
+    assert!(
+        before == after,
+        "the snapshot changed the repository: {:?} became {:?}",
+        before.1,
+        after.1
+    );
+}
