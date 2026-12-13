@@ -410,10 +410,17 @@ Each property test and model has a planted-bug variant that must fail, checked i
 
 - Fleet controls only work that goes through it. Work started another way is seen as outside
   load and slows new admissions, but Fleet cannot stop or move it.
-- Admission does not cap a job once it runs. On 2026-12-12 one iOS test job took that Mac
-  from 2 to 44 load per core in under three minutes. Fleet prevents that by sending the job
-  to a machine with room and by sizing the class from measurement, not by limiting the job.
-  A hard limit per job is possible on Linux with cgroups and is not possible on macOS.
+- Admission does not cap a job once it runs. On 2026-12-12 that Mac went from 2 to 44 load
+  per core within three minutes of an iOS test starting. The records do not say how much of
+  that the test caused. Fleet guards against it by sending a job to a machine with room and
+  by sizing the class from measurement, not by limiting the job. A hard limit per job is
+  possible on Linux with cgroups and is not possible on macOS.
+- A worker that reports a result and then dies before it uploads the artifacts leaves the
+  artifacts pending. `fleet run` with `--artifact` then waits with no end. This is an open
+  defect in the prototype.
+- The capacity checker in the property tests adds reservations and protected shares against
+  total cores and memory. It does not check outside CPU, memory available, swap or disk on
+  its own, and the progress checker calls the placement function it tests.
 - After a lease runs out, the old attempt and the new attempt of a retry-safe job can both be
   alive for a short time, for example when the old worker is frozen. Fleet guarantees that it
   accepts one result. It cannot guarantee a cut-off process has stopped.

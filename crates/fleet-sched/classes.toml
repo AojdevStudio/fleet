@@ -31,7 +31,9 @@ memory_mib = 2700
 disk_mib = 4096 # Starting guess for a fresh target folder.
 retry = "idempotent"
 baseline_s = 23.0
-match = ["cargo build", "cargo check", "cargo clippy", "cargo doc", "cargo run"]
+# `cargo run` is left out on purpose. It runs the program it builds, and that program may do
+# work that must not happen twice, while this class is safe to run again.
+match = ["cargo build", "cargo check", "cargo clippy", "cargo doc"]
 
 [ts-build]
 # Starting guess.
@@ -72,8 +74,9 @@ baseline_s = 180.0
 match = ["xcodebuild build", "xcodebuild archive"]
 
 [ios-simulator]
-# Starting guess. On 2026-12-12 one iOS test job took a 10-core Mac from 2 to 44 load per
-# core in under three minutes, so this class reserves a large share.
+# Starting guess. On 2026-12-12 a 10-core Mac went from 2 to 44 load per core within three
+# minutes of an iOS test starting. The records do not say how much of that the test caused,
+# so this class reserves a large share until a measurement replaces the guess.
 cpu = 6.0
 memory_mib = 8192
 disk_mib = 10240
