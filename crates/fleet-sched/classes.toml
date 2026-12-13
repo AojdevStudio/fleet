@@ -1,0 +1,128 @@
+# Workload classes for `fleet serve`. See docs/SCHEDULER.md, "Workload classes".
+#
+# Each class gives a default demand, what a machine needs, a retry class, an optional probe,
+# and a baseline run time on the reference machine (speed 1.0). `match` lists command prefixes
+# that let `fleet run` pick the class on its own. The longest matching prefix wins.
+#
+# Where a number comes from a measurement, the comment cites it. The measurements are in the
+# scheduler research notes, file b1-benchmarks.md, taken on 2026-12-12 with the reference
+# machine as an 18-core M5 Pro. Every other number is marked as a starting guess.
+
+[agent-light]
+# Measured: an idle agent process tree used 459 MiB (b1, "Agent cost"). Rounded up.
+memory_mib = 460
+cpu = 0.25 # Starting guess. Idle trees showed 0% CPU, and a turn uses a little.
+retry = "at-most-once"
+baseline_s = 60.0 # Starting guess.
+
+[agent-coordination]
+# Starting guess: an agent that drives other agents, with tool servers.
+cpu = 0.5
+memory_mib = 1024
+retry = "at-most-once"
+baseline_s = 300.0
+
+[rust-build]
+# Measured on the reference machine, one clean `cargo test -p fleet --no-run`:
+# 22.95 s wall and about 100 CPU seconds (4.34 cores on average), b1 "Clean builds".
+cpu = 4.4
+# Measured: the largest sampled process tree peak was 2697 MiB, b1 "Clean builds".
+memory_mib = 2700
+disk_mib = 4096 # Starting guess for a fresh target folder.
+retry = "idempotent"
+baseline_s = 23.0
+match = ["cargo build", "cargo check", "cargo clippy", "cargo doc", "cargo run"]
+
+[ts-build]
+# Starting guess.
+cpu = 2.0
+memory_mib = 2048
+disk_mib = 1024
+retry = "idempotent"
+baseline_s = 30.0
+match = ["bun run build", "bunx tsc", "pnpm build", "pnpm typecheck", "tsc"]
+
+[test]
+# Starting guess. A Rust test run builds first, so it starts from the rust-build numbers.
+cpu = 4.4
+memory_mib = 3072
+disk_mib = 4096
+retry = "idempotent"
+baseline_s = 60.0
+match = ["cargo test", "cargo nextest", "bun test", "pnpm test"]
+
+[review-gate]
+# Starting guess. A review gate fans out to four test suites at once.
+cpu = 8.0
+memory_mib = 8192
+disk_mib = 8192
+retry = "idempotent"
+baseline_s = 300.0
+match = ["sh scripts/verify.sh"]
+
+[xcode-build]
+# Starting guess.
+cpu = 8.0
+memory_mib = 8192
+disk_mib = 10240
+os = ["macos"]
+capabilities = ["xcode"]
+retry = "idempotent"
+baseline_s = 180.0
+match = ["xcodebuild build", "xcodebuild archive"]
+
+[ios-simulator]
+# Starting guess. On 2026-12-12 one iOS test job took a 10-core Mac from 2 to 44 load per
+# core in under three minutes, so this class reserves a large share.
+cpu = 6.0
+memory_mib = 8192
+disk_mib = 10240
+os = ["macos"]
+capabilities = ["xcode", "ios-simulator"]
+retry = "idempotent"
+baseline_s = 300.0
+match = ["xcodebuild test"]
+# Prints the id of each booted simulator. The worker holds the reservation while a simulator
+# that was not booted before the attempt started is still booted.
+probe = ["sh", "-c", "xcrun simctl list devices booted | sed -n 's/.*(\\([0-9A-F-]\\{36\\}\\)) (Booted).*/\\1/p'"]
+
+[gpu-render]
+# Measured: a Blender Cycles frame on the M5's Metal GPU had a peak footprint of 6977 MiB
+# and rendered in 1.04 s, b1 "One Cycles frame". The GPU draws from the same memory.
+memory_mib = 7000
+cpu = 2.0 # Starting guess. Rendering ran on the GPU with the CPU device turned off.
+gpu = "metal"
+retry = "idempotent"
+baseline_s = 2.0
+match = ["blender"]
+
+[video-encode]
+# Starting guess.
+cpu = 6.0
+memory_mib = 4096
+disk_mib = 20480
+retry = "idempotent"
+baseline_s = 120.0
+match = ["ffmpeg"]
+
+[tts]
+# Starting guess.
+cpu = 2.0
+memory_mib = 4096
+retry = "idempotent"
+baseline_s = 30.0
+
+[ai-inference]
+# Starting guess.
+cpu = 4.0
+memory_mib = 16384
+retry = "idempotent"
+baseline_s = 60.0
+
+[batch]
+# Starting guess for anything else.
+cpu = 1.0
+memory_mib = 1024
+disk_mib = 1024
+retry = "idempotent"
+baseline_s = 60.0

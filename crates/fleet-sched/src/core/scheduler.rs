@@ -483,7 +483,10 @@ impl Scheduler {
         let current = match &record.state {
             JobState::Running { fence, .. } | JobState::NeedsConfirmation { fence, .. } => *fence == attempt.fence,
             JobState::Leased { fence, machine, .. } => {
-                let never_ran = matches!(exit, ExitStatus::NotStarted | ExitStatus::SourceUnavailable);
+                let never_ran = matches!(
+                    exit,
+                    ExitStatus::NotStarted | ExitStatus::SourceUnavailable | ExitStatus::SourceMismatch
+                );
                 if *fence == attempt.fence && never_ran && self.reservations.remove(&attempt).is_some() {
                     effects.push(Effect::Released {
                         attempt,
@@ -520,7 +523,10 @@ impl Scheduler {
                 return;
             }
             ExitStatus::Code(0) => (JobState::Succeeded { fence: attempt.fence }, Outcome::Succeeded),
-            ExitStatus::Code(_) | ExitStatus::Signal(_) | ExitStatus::SourceUnavailable => (
+            ExitStatus::Code(_)
+            | ExitStatus::Signal(_)
+            | ExitStatus::SourceUnavailable
+            | ExitStatus::SourceMismatch => (
                 JobState::Failed {
                     fence: attempt.fence,
                     exit,

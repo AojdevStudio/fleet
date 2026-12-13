@@ -80,6 +80,9 @@ pub enum ExitStatus {
     Signal(i32),
     /// The worker's cache lacked a commit the bundle builds on, so the command never ran.
     SourceUnavailable,
+    /// The files checked out on the worker did not match the snapshot's tree, so the command
+    /// never ran. Sending the source again would not help.
+    SourceMismatch,
     /// The worker never started the command. The job is queued again.
     NotStarted,
 }

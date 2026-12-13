@@ -1,0 +1,92 @@
+# Example configuration for `fleet serve`. Every machine here is fictional.
+# Copy it, name your own machines, and start the service with `fleet serve --config <file>`.
+# Relative paths are read from the folder that holds this file.
+
+listen = "0.0.0.0:7480"
+data = "fleet-sched-data"
+token_file = "fleet-sched.token"
+classes = "classes.toml"
+
+[policy]
+# A machine with no observation younger than this gets no new work. It must be shorter than
+# the lease, or a cut-off machine still looks fresh when its lease runs out.
+stale_after_ms = 15000
+# A started attempt's lease. Each heartbeat renews it.
+lease_ms = 30000
+# After an Idempotent attempt's lease runs out, wait this much longer before queueing it again,
+# so the worker can stop it first.
+requeue_margin_ms = 10000
+# An assigned attempt must start within this time. It covers source transfer and checkout.
+start_within_ms = 120000
+# A waiting job gains one priority step for each interval it waits.
+aging_interval_ms = 60000
+# A job that has waited this long holds its own demand on its best machine.
+hold_after_ms = 600000
+# Machines whose estimate is within this percentage of the best count as equally fast.
+near_best_percent = 20
+# The service places jobs and expires leases this often.
+tick_ms = 1000
+# Each worker reports an observation this often. It must be shorter than stale_after_ms.
+observe_every_ms = 3000
+# Each worker renews a running lease this often. It must be shorter than lease_ms.
+heartbeat_every_ms = 5000
+
+# One [[machines]] entry per machine that runs `fleet worker`. The id is the name the worker
+# registers with (`fleet worker --machine <id>`).
+[[machines]]
+id = "mac-build-01"
+os = "macos"
+arch = "arm64"
+cores = 18
+# Kept free for services and the person at the keyboard.
+protected = { cpu = 2, memory_mib = 8192 }
+# Load per core at or over this knee stops new admissions.
+load_knee = 1.5
+swap_limit_mib = 2048
+disk_floors_mib = { "/" = 20480 }
+# The volume where job folders and the source cache live.
+work_volume = "/"
+gpu = "metal-unified"
+capabilities = ["xcode", "ios-simulator"]
+# Speed relative to the reference machine. 1.0 is the reference.
+speed = 1.0
+# Measured link speed from the service's machine, in MiB per second.
+link_mib_per_s = 100
+
+[[machines]]
+id = "linux-build-01"
+os = "linux"
+arch = "x86-64"
+cores = 8
+protected = { cpu = 1, memory_mib = 2048 }
+load_knee = 1.5
+swap_limit_mib = 512
+disk_floors_mib = { "/" = 10240 }
+work_volume = "/"
+capabilities = ["docker"]
+# Leave this machine to builds and tests.
+classes = ["rust-build", "ts-build", "test", "batch"]
+speed = 0.35
+link_mib_per_s = 100
+
+[[machines]]
+id = "linux-vm-01"
+os = "linux"
+arch = "x86-64"
+cores = 8
+protected = { cpu = 1, memory_mib = 1024 }
+load_knee = 1.2
+swap_limit_mib = 256
+disk_floors_mib = { "/" = 10240 }
+work_volume = "/"
+classes = ["agent-light", "batch"]
+physical_host = "hypervisor-01"
+speed = 0.57
+link_mib_per_s = 100
+
+# A physical computer that runs Fleet machines as VMs. The reservations of all its Fleet
+# guests together stay within this budget.
+[[hosts]]
+id = "hypervisor-01"
+cpu = 12
+memory_mib = 24576
