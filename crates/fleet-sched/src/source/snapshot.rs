@@ -236,6 +236,13 @@ pub fn snapshot(
         &[],
     )?;
     in_temporary(&["add".as_ref(), "-A".as_ref()], None, &[])?;
+    // The copied index trusts its stat cache, which holds the filtered blob of a file under a
+    // content filter. This hashes every tracked file again from its bytes on disk.
+    in_temporary(
+        &["add".as_ref(), "--renormalize".as_ref(), "--".as_ref(), ".".as_ref()],
+        None,
+        &[],
+    )?;
     for include in &include_paths {
         in_temporary(
             &["add".as_ref(), "-f".as_ref(), "--".as_ref(), include.as_os_str()],

@@ -96,10 +96,12 @@ fn the_snapshot_leaves_the_repository_unchanged_and_round_trips_exact_bytes() {
     git(&work, &["commit", "-q", "-m", "attributes"]);
     // A commit the remote does not have, so the bundle must carry it.
     write(&work.join("local.txt"), b"not pushed\n");
-    git(&work, &["add", "local.txt"]);
+    write(&work.join("deleted.txt"), b"deleted on disk\n");
+    git(&work, &["add", "local.txt", "deleted.txt"]);
     git(&work, &["commit", "-q", "-m", "local"]);
-    // A staged change, then an unstaged change on top, an untracked file, a file with Windows
-    // line endings, and ignored files.
+    std::fs::remove_file(work.join("deleted.txt")).unwrap();
+    // A tracked file deleted on disk, a staged change, then an unstaged change on top, an
+    // untracked file, a file with Windows line endings, and ignored files.
     write(&work.join("tracked.txt"), b"staged\n");
     git(&work, &["add", "tracked.txt"]);
     write(&work.join("tracked.txt"), b"on disk\n");
@@ -447,5 +449,43 @@ fn a_submit_from_a_git_hook_leaves_the_repository_unchanged() {
         "the snapshot changed the repository: {:?} became {:?}",
         before.1,
         after.1
+    );
+}
+
+#[test]
+fn a_tracked_file_under_a_content_filter_arrives_with_its_bytes_on_disk() {
+    let folder = tempfile::tempdir().unwrap();
+    let work = repository(folder.path());
+    // Git stores this file with LF and keeps CRLF on disk.
+    write(&work.join(".gitattributes"), b"*.txt text eol=crlf\n");
+    write(&work.join("crlf.txt"), b"hello\r\nworld\r\n");
+    // An older modification time than the index, so Git trusts its stat cache for the file.
+    std::fs::File::options()
+        .write(true)
+        .open(work.join("crlf.txt"))
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(60))
+        .unwrap();
+    git(&work, &["add", "-A"]);
+    git(&work, &["commit", "-q", "-m", "filtered"]);
+    git(&work, &["push", "-q", "origin", "main"]);
+
+    let snapshot = snapshot(&work, "origin", &[], BundleKind::Thin).unwrap();
+    let job = folder.path().join("job");
+    let attempt = AttemptId {
+        job: JobId(5),
+        fence: Fence(1),
+    };
+    checkout(
+        &folder.path().join("worker").join("cache"),
+        &source_of(&snapshot),
+        &snapshot.bundle,
+        &job,
+        attempt,
+    )
+    .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&std::fs::read(job.join("crlf.txt")).unwrap()),
+        "hello\r\nworld\r\n"
     );
 }
