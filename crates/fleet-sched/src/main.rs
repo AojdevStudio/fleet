@@ -145,9 +145,11 @@ enum Command {
     Run {
         #[command(flatten)]
         submit: SubmitArgs,
-        /// The folder that receives artifacts, in a folder named for the job.
-        #[arg(long, default_value = "fleet-artifacts")]
-        out: PathBuf,
+        /// The folder that receives artifacts, in a folder named for the job. The default is
+        /// `fleet-artifacts` in the system's temporary folder, outside the repository, so the
+        /// next source snapshot does not pick the files up.
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
     /// Submit a job and print its number.
     Submit(SubmitArgs),
@@ -192,9 +194,10 @@ enum Command {
     Artifacts {
         #[command(flatten)]
         job: JobArgs,
-        /// The folder that receives them, in a folder named for the job.
-        #[arg(long, default_value = "fleet-artifacts")]
-        out: PathBuf,
+        /// The folder that receives them, in a folder named for the job. The default is
+        /// `fleet-artifacts` in the system's temporary folder.
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
     /// Submit an ended job again with a new key.
     Retry(JobArgs),
@@ -264,7 +267,11 @@ async fn dispatch(cli: Cli) -> anyhow::Result<i32> {
             .await?;
             Ok(0)
         }
-        Command::Run { submit, out } => client(submit.output.json)?.run(&submit.options(), &out).await,
+        Command::Run { submit, out } => {
+            client(submit.output.json)?
+                .run(&submit.options(), &artifact_folder(out))
+                .await
+        }
         Command::Submit(submit) => client(submit.output.json)?.submit(&submit.options()).await,
         Command::Wait { job, timeout } => {
             client(job.output.json)?
@@ -278,7 +285,11 @@ async fn dispatch(cli: Cli) -> anyhow::Result<i32> {
         Command::Capacity(output) => client(output.json)?.capacity().await,
         Command::Jobs { all, output } => client(output.json)?.jobs(all).await,
         Command::Classes(output) => client(output.json)?.classes().await,
-        Command::Artifacts { job, out } => client(job.output.json)?.artifacts(JobId(job.job), &out).await,
+        Command::Artifacts { job, out } => {
+            client(job.output.json)?
+                .artifacts(JobId(job.job), &artifact_folder(out))
+                .await
+        }
         Command::Retry(job) => client(job.output.json)?.retry(JobId(job.job)).await,
         Command::Resolve { job, ran, .. } => client(job.output.json)?.resolve(JobId(job.job), ran).await,
     }
@@ -298,4 +309,9 @@ fn default_worker_data() -> anyhow::Result<PathBuf> {
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local").join("share")))
         .ok_or_else(|| anyhow::anyhow!("Fleet could not find a data folder. Pass --data."))?;
     Ok(folder.join("fleet-worker"))
+}
+
+/// Where artifacts go when `--out` is left out: outside any repository.
+fn artifact_folder(out: Option<PathBuf>) -> PathBuf {
+    out.unwrap_or_else(|| std::env::temp_dir().join("fleet-artifacts"))
 }
