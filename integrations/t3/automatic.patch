@@ -820,7 +820,7 @@ index 00000000..9491fa7d
 +    ),
 +  );
 diff --git a/apps/server/src/peer/RemoteDelegation.ts b/apps/server/src/peer/RemoteDelegation.ts
-index b9a1eb18..d6b66dc0 100644
+index b9a1eb18..48d902ac 100644
 --- a/apps/server/src/peer/RemoteDelegation.ts
 +++ b/apps/server/src/peer/RemoteDelegation.ts
 @@ -1,8 +1,24 @@
@@ -960,10 +960,7 @@ index b9a1eb18..d6b66dc0 100644
 +      const local = yield* projects.getById(parent.thread.projectId).pipe(
 +        Effect.map(Option.getOrUndefined),
 +        Effect.mapError(() => failure("Could not read this project.")),
-       );
--      const parentRun = parent.runs
--        .filter(ThreadManagement.isActiveRun)
--        .toSorted((left, right) => right.ordinal - left.ordinal)[0];
++      );
 +      if (local === undefined) return;
 +      const cwd = parent.thread.worktreePath ?? local.workspaceRoot;
 +      const project = (yield* repositoryIdentities.resolve(cwd))?.canonicalKey;
@@ -996,7 +993,10 @@ index b9a1eb18..d6b66dc0 100644
 +      const interactionMode = yield* resolveInteractionMode(
 +        parent.thread.interactionMode,
 +        input.interactionMode,
-+      );
+       );
+-      const parentRun = parent.runs
+-        .filter(ThreadManagement.isActiveRun)
+-        .toSorted((left, right) => right.ordinal - left.ordinal)[0];
 +      const encoded = yield* encodeKey([
 +        hereId,
 +        parent.thread.id,
@@ -1250,7 +1250,7 @@ index b9a1eb18..d6b66dc0 100644
    /**
     * One wait on the task's thread there; true once the task here is done.
     * A task completed here first (cancelled, or its parent stopped) is
-@@ -852,6 +1153,175 @@ const make = Effect.gen(function* () {
+@@ -852,6 +1153,190 @@ const make = Effect.gen(function* () {
    ) {
      const sequence = yield* threads.getThreadEventSequence(parentThreadId);
      const { thread, task } = yield* readTask(parentThreadId, taskId);
@@ -1361,7 +1361,22 @@ index b9a1eb18..d6b66dc0 100644
 +        target.model !== selection.model
 +      )
 +        return yield* new Cause.UnknownError(null, "Fleet returned an unknown target.");
-+      const unused = fleetRequest({ op: "not_started", key: intent.key, environment: match.id });
++      // Only this frame knows the permit was never sent. Retrying the whole
++      // follower would see the cancellation and lose the withdrawal.
++      const unused = fleetRequest({
++        op: "not_started",
++        key: intent.key,
++        environment: match.id,
++      }).pipe(
++        Effect.filterOrFail(
++          (r) => r.state === "withdrawn",
++          () => new Cause.UnknownError(null, "Fleet did not confirm the unused permit."),
++        ),
++        Effect.retry({
++          schedule: followRetry,
++          while: (error) => error._tag !== "OrchestratorMcpFailure",
++        }),
++      );
 +      const current = yield* readTask(parentThreadId, taskId);
 +      if (
 +        current.task?.result !== null ||
@@ -1426,7 +1441,7 @@ index b9a1eb18..d6b66dc0 100644
      if (task?.remoteChild === undefined) return true;
      const remote = task.remoteChild;
      const scope = followScope(
-@@ -862,6 +1332,31 @@ const make = Effect.gen(function* () {
+@@ -862,6 +1347,31 @@ const make = Effect.gen(function* () {
      // machine or before a restart: it still has to be stopped there. So
      // does one its parent here was stopped after, for what followed there.
      if (task.result !== null) {
@@ -1458,7 +1473,7 @@ index b9a1eb18..d6b66dc0 100644
        if (
          remote.stoppedThere === false ||
          ((task.status === "cancelled" || task.status === "interrupted") &&
-@@ -880,6 +1375,18 @@ const make = Effect.gen(function* () {
+@@ -880,6 +1390,18 @@ const make = Effect.gen(function* () {
              }),
            ),
          );
@@ -1477,7 +1492,7 @@ index b9a1eb18..d6b66dc0 100644
          yield* complete(
            parentThreadId,
            taskId,
-@@ -950,6 +1457,12 @@ const make = Effect.gen(function* () {
+@@ -950,6 +1472,12 @@ const make = Effect.gen(function* () {
      // A task recorded without its run waits on the thread's latest; a
      // thread there with none has nothing left to wait for.
      if (waited.runId === null) {
@@ -1490,7 +1505,7 @@ index b9a1eb18..d6b66dc0 100644
        const reply = yield* lastReply(scope, remote, null);
        yield* complete(
          parentThreadId,
-@@ -997,12 +1510,21 @@ const make = Effect.gen(function* () {
+@@ -997,12 +1525,21 @@ const make = Effect.gen(function* () {
        resultRun.status === "failed",
        resultRun.status === "completed",
      );
@@ -1513,7 +1528,7 @@ index b9a1eb18..d6b66dc0 100644
        undefined,
        result.executedModel,
      );
-@@ -1058,6 +1580,25 @@ const make = Effect.gen(function* () {
+@@ -1058,6 +1595,25 @@ const make = Effect.gen(function* () {
 
    const cancel: RemoteDelegation["Service"]["cancel"] = Effect.fn("RemoteDelegation.cancel")(
      function* (scope, task, input) {
@@ -1539,7 +1554,35 @@ index b9a1eb18..d6b66dc0 100644
        const remote = task.remoteChild;
        if (remote === undefined) {
          return yield* new OrchestratorMcpFailure({
-@@ -1108,7 +1649,7 @@ const make = Effect.gen(function* () {
+@@ -1074,15 +1630,19 @@ const make = Effect.gen(function* () {
+       if (task.result !== null) {
+         // Best effort: the result stands whether or not the stop gets there.
+         yield* stopThere(there, remote, key, reason).pipe(
++          // A successful stop request says nothing about a pending Fleet
++          // release. Only the follower can settle it after terminal evidence.
+           Effect.andThen(
+-            complete(
+-              task.threadId,
+-              task.id,
+-              terminalStatus(task.status),
+-              task.result,
+-              "stopped",
+-              remote.stopCount,
+-            ),
++            task.fleet
++              ? Effect.void
++              : complete(
++                  task.threadId,
++                  task.id,
++                  terminalStatus(task.status),
++                  task.result,
++                  "stopped",
++                  remote.stopCount,
++                ),
+           ),
+           Effect.ignoreCause({ log: true }),
+         );
+@@ -1108,7 +1668,7 @@ const make = Effect.gen(function* () {
          unstopped === undefined
            ? cancelled
            : `${cancelled} It could not be stopped in ${remote.label} and may still run there: ${unstopped}`,
@@ -1548,7 +1591,7 @@ index b9a1eb18..d6b66dc0 100644
          remote.stopCount,
        ).pipe(
          Effect.tapError((cause) =>
-@@ -1169,7 +1710,7 @@ const make = Effect.gen(function* () {
+@@ -1169,7 +1729,7 @@ const make = Effect.gen(function* () {
        }).pipe(Effect.ignoreCause({ log: true })),
      );
 

@@ -12,8 +12,8 @@ if [ -z "${T3_SOURCE:-}" ]; then
 fi
 test "$(git -C "$T3_SOURCE" rev-parse HEAD)" = 96c6ba208955336e6b230b75474db45d8db8ac05
 git -C "$T3_SOURCE" apply --reverse --check "$PWD/integrations/t3/automatic.patch"
-unset FLEET_HOLDOUT FLEET_NO_RESTART FLEET_LOST_REPLY PYTHONOPTIMIZE
-for variant in default FLEET_HOLDOUT FLEET_NO_RESTART FLEET_LOST_REPLY; do
+unset FLEET_HOLDOUT FLEET_NO_RESTART FLEET_LOST_REPLY FLEET_CANCEL FLEET_WITHDRAW PYTHONOPTIMIZE
+for variant in default FLEET_HOLDOUT FLEET_NO_RESTART FLEET_LOST_REPLY FLEET_CANCEL FLEET_WITHDRAW; do
   echo "Running T3 proof ($variant)"
   result=$(env "$variant=1" python3 integrations/t3/proof/run.py)
   printf '%s\n' "$result"

@@ -77,7 +77,10 @@ child each. The third waited and started on the released peer without another
 agent call. The runner also reverses the release order with review tasks,
 keeps the parent alive, and drops one accepted launch response. It checks
 three distinct terminal child IDs in Fleet. Queue cancellation, parent Stop
-and duplicate submission use T3's normal interfaces.
+and duplicate submission use T3's normal interfaces. Two more runs cancel a
+running task twice before a parent restart and inject HTTP 503 on the first
+return of an unused permit. The checks require the waiting child to start
+after the cancelled run ends and the unused permit to reach the ledger.
 
 Ten local three-request bursts on 2026-12-13 took a median 22.2 ms to return
 all three task IDs and 82.8 ms to reach both simulated launches from submission.
@@ -115,7 +118,9 @@ message. An unconfirmed launch keeps its slot for investigation. A cancellation
 or crash during an uncertain send may need manual reconciliation. Check T3
 on the named machine before taking any action. A timeout never proves that
 nothing ran. Only a trusted caller with proof of no start may return a permit
-using `not_started`. Fleet cannot verify that attestation independently.
+using `not_started`. T3 retries a temporary refusal in the same follower.
+If that process dies during withdrawal, the operator must reconcile the hold.
+Fleet cannot verify that attestation independently.
 
 T3 gives a normal release 250 ms before returning the result and retrying
 the pending release separately. If the link fails permanently, inspect the

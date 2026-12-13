@@ -68,7 +68,14 @@ it.live("Fleet spreads a burst, survives a restart and starts waiting work witho
       expect(tasks.filter(t=>t.remoteChild).map(t=>t.remoteChild?.runId)).toEqual([boxRunId,boxRunId]);
       expect(tasks.filter(t=>t.status==="pending")).toHaveLength(1);
       expect(yield* Queue.size(launches)).toBe(0);
-      return {ids,free:tasks.find(t=>t.remoteChild?.environmentId==="environment-east")!.id,
+      const free = tasks.find(t=>t.remoteChild?.environmentId==="environment-east")!.id;
+      if (process.env.FLEET_CANCEL) {
+        expect((yield* a.call("task_cancel",{taskId:free})).structuredContent).toMatchObject({status:"cancel_requested"});
+        expect((yield* a.call("task_cancel",{taskId:free})).structuredContent).toMatchObject({status:"cancelled"});
+        // Restart before the peer confirms a terminal run. The slot still needs a release.
+        expect((yield* a.projections.getOpenRemoteDelegatedTasks).map(t=>t.taskId)).toContain(free);
+      }
+      return {ids,free,
         remaining:tasks.find(t=>t.status==="pending")!.id};
     }));
     yield* Ref.set(first.reply,"Confirmed terminal result");
@@ -77,11 +84,12 @@ it.live("Fleet spreads a burst, survives a restart and starts waiting work witho
     const after = yield* makeLaptop(db,offers,linking);
     yield* after.remote.start();
     expect(yield* Queue.take(launches)).toBe("east");
-    expect(yield* taskResult(after,free)).toMatchObject({status:"completed"});
+    const status = process.env.FLEET_CANCEL ? "cancelled" : "completed";
+    expect(yield* taskResult(after,free)).toMatchObject({status});
     expect(yield* taskResult(after,remaining)).toMatchObject({status:"completed"});
     yield* Ref.set(second.status,"completed");
     yield* Deferred.succeed(second.finished,undefined);
-    for(const id of ids) expect((yield* taskResult(after,id))?.status).toBe("completed");
+    for(const id of ids) expect((yield* taskResult(after,id))?.status).toBe(id===free ? status : "completed");
     expect(yield* Queue.size(launches)).toBe(0);
     expect(yield* after.projections.getOpenRemoteDelegatedTasks).toEqual([]);
   }).pipe(Effect.provide(NodeHttpServer.layerTest))), 20000,

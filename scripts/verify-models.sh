@@ -102,5 +102,7 @@ fails ThreadPlacementLost.cfg ThreadPlacement.tla 12 OneGrant
 pass AutomaticDispatch.cfg AutomaticDispatch.tla
 fails AutomaticDuplicate.cfg AutomaticDispatch.tla 12 Once
 fails AutomaticEarly.cfg AutomaticDispatch.tla 12 NoEarlyRelease
+fails AutomaticForgetStop.cfg AutomaticDispatch.tla 12 ReleaseRemembered
+fails AutomaticForgetReturn.cfg AutomaticDispatch.tla 12 ReleaseRemembered
 fails AutomaticDrop.cfg AutomaticDispatch.tla 13 Progress
 echo "verify-models: ok"

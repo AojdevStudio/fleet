@@ -63,7 +63,8 @@ projects = ["github.com/acme/app"]
                 print(line)
         results=json.loads(report.read_text())
         tests=[r for suite in results["testResults"] for r in suite["assertionResults"] if r["status"]!="pending" and r["status"]!="skipped"]
-        assert len(tests)==3, [(r["title"],r["status"]) for r in tests]
+        withdraw = bool(os.getenv("FLEET_WITHDRAW"))
+        assert len(tests)==3 + withdraw, [(r["title"],r["status"]) for r in tests]
         failed=[t for t in tests if t["status"]!="passed"]
         for t in tests:
             print(t["title"], t["status"],t["duration"],t["failureMessages"][:1])
@@ -73,7 +74,8 @@ projects = ["github.com/acme/app"]
             import sqlite3
             with sqlite3.connect(d/"state/threads.sqlite3") as db:
                 rows=db.execute("SELECT environment,child,evidence FROM requests WHERE environment IS NOT NULL").fetchall()
-                assert len(rows)==3 and len({r[1] for r in rows if r[1]})==3
+                assert db.execute("SELECT count(*) FROM withdrawn").fetchone()[0] == int(withdraw)
+                assert len(rows)==3+withdraw and len({r[1] for r in rows if r[1]})==3
                 assert {r[0] for r in rows}=={"environment-east","environment-west"}
                 assert all("Read the repository" not in r[2] for r in rows)
         print(len(failed))
