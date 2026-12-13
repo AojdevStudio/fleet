@@ -489,3 +489,85 @@ fn a_tracked_file_under_a_content_filter_arrives_with_its_bytes_on_disk() {
         "hello\r\nworld\r\n"
     );
 }
+
+#[test]
+fn a_commit_whose_tree_is_not_the_jobs_tree_is_a_source_mismatch() {
+    let folder = tempfile::tempdir().unwrap();
+    let source = folder.path().join("source.git");
+    git(folder.path(), &["init", "-q", "--bare", source.to_str().unwrap()]);
+    // Builds a tree from `mode,id,path` entries with a fresh index.
+    let tree_of = |name: &str, entries: &[String]| {
+        let index = folder.path().join(name);
+        for entry in entries {
+            let output = Command::new("git")
+                .current_dir(&source)
+                .env("GIT_INDEX_FILE", &index)
+                .args(["update-index", "--add", "--cacheinfo", entry])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        }
+        let output = Command::new("git")
+            .current_dir(&source)
+            .env("GIT_INDEX_FILE", &index)
+            .arg("write-tree")
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    };
+    let file = folder.path().join("evil.txt");
+    std::fs::write(&file, b"not in the job's tree\n").unwrap();
+    let blob = git(&source, &["hash-object", "-w", file.to_str().unwrap()]);
+    // The job's tree has a submodule at `sub`. The commit has a plain file there instead.
+    let named = tree_of("named", &[format!("160000,{},sub", "1".repeat(40))]);
+    let actual = tree_of("actual", &[format!("100644,{blob},sub/evil.txt")]);
+    let commit_tree = |tree: &str, parent: Option<&str>| {
+        let mut args = vec![
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=t@e.invalid",
+            "commit-tree",
+            tree,
+        ];
+        if let Some(parent) = parent {
+            args.extend(["-p", parent]);
+        }
+        args.extend(["-m", "tree"]);
+        git(&source, &args)
+    };
+    // The parent carries the job's tree, so the worker's cache has it.
+    let parent = commit_tree(&named, None);
+    let commit = commit_tree(&actual, Some(&parent));
+    git(&source, &["update-ref", "refs/fleet/snapshot", &commit]);
+    let bundle = folder.path().join("tree.bundle");
+    git(
+        &source,
+        &[
+            "bundle",
+            "create",
+            "-q",
+            bundle.to_str().unwrap(),
+            "refs/fleet/snapshot",
+        ],
+    );
+
+    let job = folder.path().join("job");
+    let error = checkout(
+        &folder.path().join("cache"),
+        &SourceRef {
+            repo: RepoUrl(source.display().to_string()),
+            commit: CommitHash(commit),
+            tree: TreeHash(named),
+            bundle: Bytes(0),
+        },
+        &bundle,
+        &job,
+        AttemptId {
+            job: JobId(6),
+            fence: Fence(1),
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(error, CheckoutError::Mismatch(_)), "{error}");
+}

@@ -116,6 +116,22 @@ pub fn checkout(
             source.commit
         )));
     }
+    // The round-trip check reads the job's tree, so that tree must be the commit's own.
+    let committed = text(
+        &in_cache(&[
+            "rev-parse".as_ref(),
+            "--verify".as_ref(),
+            "--end-of-options".as_ref(),
+            format!("{}^{{tree}}", source.commit.0).as_ref(),
+        ])
+        .map_err(failed)?,
+    );
+    if committed != source.tree.0 {
+        return Err(CheckoutError::Mismatch(vec![format!(
+            "The commit {} holds tree {committed}, and the job names tree {}.",
+            source.commit.0, source.tree.0
+        )]));
+    }
     in_cache(&[
         "worktree".as_ref(),
         "add".as_ref(),
