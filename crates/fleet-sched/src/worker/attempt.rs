@@ -584,12 +584,18 @@ async fn probe(probe: &ProbeCommand, attempt: AttemptId, folder: &Path) -> anyho
         .collect())
 }
 
-/// Stops every process that carries the attempt's tag: a polite signal first, then a forced
-/// end after [`STOP_GRACE`]. It touches no process without the tag.
+/// Stops every process that carries the attempt's tag or holds its marker file: a polite signal
+/// first, then a forced end after [`STOP_GRACE`]. It touches no other process, not even one whose
+/// working folder is inside the job's folder, because Fleet did not start that one.
 pub(super) async fn stop_tagged(worker: Arc<Worker>, attempt: AttemptId) {
     let started = Instant::now();
     loop {
-        let Some(tagged) = worker.scan(Scan::Full).await.remove(&attempt) else {
+        let Some(tagged) = worker
+            .scan(Scan::Full)
+            .await
+            .remove(&attempt)
+            .filter(|tagged| !tagged.marked.is_empty())
+        else {
             return;
         };
         let signal = if started.elapsed() < STOP_GRACE {
@@ -597,7 +603,7 @@ pub(super) async fn stop_tagged(worker: Arc<Worker>, attempt: AttemptId) {
         } else {
             rustix::process::Signal::KILL
         };
-        for pid in tagged.pids {
+        for pid in tagged.marked {
             let raw = i32::try_from(pid.as_u32()).ok();
             if let Some(pid) = raw.and_then(rustix::process::Pid::from_raw) {
                 // The process may have ended since the scan. That is the goal, so the error is fine.

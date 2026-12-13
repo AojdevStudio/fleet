@@ -852,3 +852,29 @@ fn jobs_and_probes_never_see_the_worker_token() {
         assert!(!seen.contains("test-token"), "{who} saw the token");
     }
 }
+
+/// Fleet never stops a process it did not start. A process someone else left in a job's folder
+/// may keep the reservation, but cancelling the job does not signal it.
+#[test]
+fn a_stop_leaves_processes_fleet_did_not_start() {
+    let mut fleet = configure(QUICK);
+    fleet.start_service();
+    fleet.start_worker("a");
+    fleet.wait_ready(&["a"]);
+    let job = fleet.submit(&["--no-source", "--class", "work", "--", "sleep", "30"]);
+    let attempt = fleet.running_attempt(job);
+    let mut stranger = Command::new("sleep")
+        .arg("30")
+        .current_dir(fleet.path("worker-a").join("jobs").join(&attempt))
+        .env_remove("FLEET_ATTEMPT")
+        .stdin(Stdio::null())
+        .spawn()
+        .unwrap();
+    fleet.json(&["cancel", &job.to_string()]);
+    // A stop sends SIGTERM, then SIGKILL after 5 seconds.
+    std::thread::sleep(Duration::from_secs(7));
+    let ended = stranger.try_wait().unwrap();
+    let _ = stranger.kill();
+    stranger.wait().unwrap();
+    assert!(ended.is_none(), "Fleet stopped a process it did not start: {ended:?}");
+}

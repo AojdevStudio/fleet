@@ -6,8 +6,11 @@
 //! A process belongs to an attempt when any of these hold:
 //!
 //! - it carries `FLEET_ATTEMPT=<job>.<fence>` in its environment (readable on Linux),
-//! - its working folder is inside the attempt's job folder,
-//! - it holds the attempt's marker file open (read on macOS, see [`super::marker`]).
+//! - it holds the attempt's marker file open (read on macOS, see [`super::marker`]),
+//! - its working folder is inside the attempt's job folder.
+//!
+//! Only the first two show that Fleet started the process. A process found by its working folder
+//! alone keeps the attempt's reservation, but Fleet never signals it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -40,12 +43,13 @@ pub struct Reading {
     pub disk_free: BTreeMap<Volume, Mib>,
 }
 
-/// The processes that carry one attempt's tag.
+/// The processes that belong to one attempt.
 #[derive(Debug, Clone, Default)]
 pub struct Tagged {
-    /// Their process ids.
-    pub pids: Vec<Pid>,
-    /// Their summed CPU and resident memory.
+    /// The ones that carry the tag or hold the marker file, so Fleet started them. Only these
+    /// may be signalled.
+    pub marked: Vec<Pid>,
+    /// The summed CPU and resident memory of every process that belongs to the attempt.
     pub usage: Usage,
 }
 
@@ -130,30 +134,30 @@ impl Readings {
             if Some(*pid) == self.own_pid {
                 continue;
             }
-            let mut attempts: BTreeSet<AttemptId> = process
+            let mut marked: BTreeSet<AttemptId> = process
                 .environ()
                 .iter()
                 .filter_map(|entry| entry.to_str()?.strip_prefix(&prefix)?.parse().ok())
                 .collect();
-            if let Some(attempt) = process
-                .cwd()
-                .and_then(|cwd| cwd.strip_prefix(&self.jobs).ok())
-                .and_then(|inside| inside.components().next())
-                .and_then(|folder| folder.as_os_str().to_str()?.parse().ok())
-            {
-                attempts.insert(attempt);
-            }
             #[cfg(target_os = "macos")]
             if process.start_time() >= since
                 && let Ok(raw) = i32::try_from(pid.as_u32())
             {
-                attempts.extend(super::marker::held(raw, &self.tags));
+                marked.extend(super::marker::held(raw, &self.tags));
             }
             #[cfg(not(target_os = "macos"))]
             let _ = (since, &self.tags);
-            for attempt in attempts {
+            let inside: Option<AttemptId> = process
+                .cwd()
+                .and_then(|cwd| cwd.strip_prefix(&self.jobs).ok())
+                .and_then(|inside| inside.components().next())
+                .and_then(|folder| folder.as_os_str().to_str()?.parse().ok());
+            let belongs: BTreeSet<AttemptId> = marked.iter().copied().chain(inside).collect();
+            for attempt in belongs {
                 let entry = found.entry(attempt).or_default();
-                entry.pids.push(*pid);
+                if marked.contains(&attempt) {
+                    entry.marked.push(*pid);
+                }
                 entry.usage.cpu = entry.usage.cpu + MilliCores(thousandths(f64::from(process.cpu_usage()) / 100.0));
                 entry.usage.memory = entry.usage.memory + Mib(process.memory() / MIB);
             }
