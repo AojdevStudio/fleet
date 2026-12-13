@@ -7,6 +7,7 @@
 mod log;
 mod owner;
 mod routes;
+mod threads;
 mod views;
 
 use std::fs::OpenOptions;
@@ -33,6 +34,7 @@ use owner::Owner;
 #[derive(Debug)]
 struct App {
     owner: Owner,
+    threads: Option<threads::Broker>,
     data: PathBuf,
     token: String,
     cadence: Cadence,
@@ -125,6 +127,10 @@ pub async fn serve(config: ServiceConfig) -> anyhow::Result<()> {
 
     let app = Arc::new(App {
         owner,
+        threads: config.threads.map(|policy| threads::Broker {
+            policy,
+            stale_ms: config.core.policy.stale_after.0,
+        }),
         data: config.data.clone(),
         token,
         cadence: config.cadence,

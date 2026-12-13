@@ -9,13 +9,17 @@ the result, and records why it chose that machine.
 Revision 2 folds in three adversarial reviews of revision 1. Each fix below came from a run
 that broke the first design.
 
+For T3 research and review children, [thread placement](T3-THREADS.md) reserves a
+destination before the parent calls T3. It has a separate budget from worker jobs.
+
 ## Why
 
 On 2026-12-12 one 10-core Mac in the fleet reached a one-minute load of 440 while five other
 machines sat near idle. The measurements behind this design:
 
-- T3 Code's load balancer runs only for a thread a person starts in the composer. In seven
-  days, agents started 780 of that Mac's 811 threads, and each one ran where its parent ran.
+- T3's composer can balance eligible drafts. Delegated children default to the parent's
+  machine unless the caller specifies a destination. On December 12 UTC that Mac recorded
+  162 delegated children among 201 threads with a first run requested that day.
 - The peak had zero GitHub Actions jobs. Agents started the heavy work: iOS simulators, review
   gates that fan out to four test suites, and Git sweeps.
 - Work kept running after its turn ended. Nine agent sessions still held test trees while only
