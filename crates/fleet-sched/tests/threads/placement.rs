@@ -29,7 +29,7 @@ projects = ["example/repo"]
         .unwrap();
     let server = fleet.server();
     let token = fleet.path("token");
-    let call = |body: Value| {
+    let invoke = |body: Value| {
         let mut client = Command::new(FLEET)
             .args(["thread", "--server", &server, "--token-file"])
             .arg(&token)
@@ -39,7 +39,10 @@ projects = ["example/repo"]
             .spawn()
             .unwrap();
         serde_json::to_writer(client.stdin.take().unwrap(), &body).unwrap();
-        let out = client.wait_with_output().unwrap();
+        client.wait_with_output().unwrap()
+    };
+    let call = |body: Value| {
+        let out = invoke(body);
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         serde_json::from_slice::<Value>(&out.stdout).unwrap()
     };
@@ -72,4 +75,12 @@ projects = ["example/repo"]
     call(serde_json::json!({"op":"finish","key":winner,"child":"finished-child"}));
     assert_eq!(claim(&waiting)["state"], "launch");
     assert_eq!(claim(&winner)["state"], "finished");
+    for child in ["finished-child", " finished-child "] {
+        let out = invoke(serde_json::json!({"op":"finish","key":waiting,"child":child}));
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("child ID"));
+    }
+    let status = call(serde_json::json!({"op":"status","key":waiting}));
+    assert_eq!(status["state"], "held");
+    assert_eq!(status["evidence"]["decision"]["target"]["projectId"], "remote");
 }

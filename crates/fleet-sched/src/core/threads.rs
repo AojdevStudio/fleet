@@ -106,10 +106,10 @@ pub struct Inputs<'a> {
 impl ThreadPolicy {
     pub fn unique_environments(&self) -> bool {
         let mut seen = BTreeSet::new();
-        self.hosts
-            .values()
-            .flat_map(|h| h.environments.keys())
-            .all(|id| !id.trim().is_empty() && seen.insert(id))
+        self.hosts.keys().all(|name| !name.trim().is_empty())
+            && self.hosts.values().flat_map(|h| h.environments.iter()).all(|(id, e)| {
+                !id.trim().is_empty() && seen.insert(id) && e.projects.iter().all(|p| !p.trim().is_empty())
+            })
     }
 
     /// Count live T3 activity conservatively. A launch visible in both sources can
@@ -182,6 +182,127 @@ impl ThreadPolicy {
             return Verdict::Memory;
         }
         Verdict::Free(room.min(host_free).min(cpu).min(mem))
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct Record {
+    pub project: String,
+    pub model: String,
+    pub environment: Option<String>,
+    pub child: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub(crate) enum Reply {
+    Waiting {
+        verdicts: BTreeMap<String, Verdict>,
+    },
+    Launch {
+        target: Target,
+        verdicts: BTreeMap<String, Verdict>,
+    },
+    Held {
+        environment: String,
+    },
+    Finished {
+        environment: String,
+        child: String,
+    },
+    #[serde(rename = "waiting")]
+    Pending,
+}
+
+#[derive(Debug)]
+pub(crate) enum Transition<'a> {
+    Save {
+        project: &'a str,
+        model: &'a str,
+        decision: Decision,
+    },
+    Release {
+        environment: String,
+        child: &'a str,
+    },
+    Read(Reply),
+}
+
+impl Request {
+    pub(crate) fn key(&self) -> &str {
+        match self {
+            Self::Reserve { key, .. } | Self::Finish { key, .. } | Self::Status { key } => key,
+        }
+    }
+}
+
+impl ThreadPolicy {
+    pub(crate) fn transition<'a>(
+        &self,
+        request: &'a Request,
+        record: Option<Record>,
+        child_owner: Option<&str>,
+        held: &BTreeMap<String, u32>,
+        now: u64,
+        stale_ms: u64,
+    ) -> Result<Transition<'a>, &'static str> {
+        let key = request.key();
+        if key.is_empty() || key.trim() != key || key.len() > 200 {
+            return Err("Supply a stable request key of 1 to 200 bytes without surrounding whitespace.");
+        }
+        if let Some(saved) = record {
+            if let Request::Reserve { project, model, .. } = request
+                && (project != &saved.project || model != &saved.model)
+            {
+                return Err("This key belongs to a different project or model.");
+            }
+            if let Request::Finish { child, .. } = request {
+                let environment = saved.environment.ok_or("A waiting request has no child to finish.")?;
+                if child.trim() != child
+                    || child.is_empty()
+                    || child_owner.is_some_and(|owner| owner != key)
+                    || saved.child.as_ref().is_some_and(|prior| prior != child)
+                {
+                    return Err("Supply a unique terminal child ID without surrounding whitespace.");
+                }
+                return Ok(Transition::Release { environment, child });
+            }
+            if let Some(environment) = saved.environment {
+                return Ok(Transition::Read(match saved.child {
+                    Some(child) => Reply::Finished { environment, child },
+                    None => Reply::Held { environment },
+                }));
+            }
+            if matches!(request, Request::Status { .. }) {
+                return Ok(Transition::Read(Reply::Pending));
+            }
+        }
+        let Request::Reserve {
+            project,
+            model,
+            samples,
+            ..
+        } = request
+        else {
+            return Err("Unknown thread key.");
+        };
+        let (provider, slug) = model
+            .split_once('/')
+            .filter(|(p, s)| !p.is_empty() && !s.is_empty())
+            .ok_or("Name the provider and model as provider/model.")?;
+        Ok(Transition::Save {
+            project,
+            model,
+            decision: self.decide(&Inputs {
+                project,
+                provider,
+                model: slug,
+                samples,
+                held,
+                now,
+                stale_ms,
+            }),
+        })
     }
 }
 

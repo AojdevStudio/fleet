@@ -135,7 +135,7 @@ fn build(file: ServiceFile, classes: Vec<ClassListing>) -> Result<ServiceConfig,
             .collect(),
     );
     if file.threads.as_ref().is_some_and(|t| !t.unique_environments()) {
-        return fail("Each T3 environment needs a unique, nonempty id.");
+        return fail("Supply unique T3 environment ids and nonempty host, environment and project names.");
     }
     Ok(ServiceConfig {
         threads: file.threads,
