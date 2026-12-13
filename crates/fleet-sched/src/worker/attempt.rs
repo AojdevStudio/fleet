@@ -89,8 +89,25 @@ async fn run_attempt(worker: &Arc<Worker>, order: &AssignOrder, folder: &Path, m
     };
 
     worker.hold(attempt).await;
-    let Some(deadline) = start(worker, attempt).await else {
-        return;
+    let deadline = match start(worker, attempt).await {
+        Start::Run(deadline) if deadline > Instant::now() => deadline,
+        Start::Refused => return,
+        // The service may already treat the attempt as started, so it must hear that the
+        // command never ran. An `AtMostOnce` job that needs confirmation is then queued again.
+        Start::Run(_) => {
+            log.write(
+                b"The answer to the start request arrived after the lease ran out, so the worker did not start the command.\n"
+                    .to_vec(),
+            )
+            .await;
+            log.flush().await;
+            report(worker, attempt, ExitStatus::NotStarted).await;
+            return;
+        }
+        Start::Unreachable => {
+            report(worker, attempt, ExitStatus::NotStarted).await;
+            return;
+        }
     };
 
     let exit = match spawn(worker, order, folder) {
@@ -298,10 +315,19 @@ fn sha256_file(path: &Path) -> std::io::Result<String> {
     }
 }
 
-/// Asks the service to start the attempt. Returns the local lease deadline when the answer is
-/// `Run`. The deadline counts from when the request was sent, so it is never later than the
-/// service's own deadline.
-async fn start(worker: &Worker, attempt: AttemptId) -> Option<Instant> {
+/// What came of asking the service to start an attempt.
+enum Start {
+    /// Run the command until this local deadline. It may already have passed.
+    Run(Instant),
+    /// The service refused. It already knows the attempt does not run.
+    Refused,
+    /// The worker gave up asking. The service may have accepted a start it never heard back.
+    Unreachable,
+}
+
+/// Asks the service to start the attempt. The local lease deadline counts from when the request
+/// was sent, so it is never later than the service's own deadline.
+async fn start(worker: &Worker, attempt: AttemptId) -> Start {
     let first = Instant::now();
     loop {
         let sent = Instant::now();
@@ -310,10 +336,10 @@ async fn start(worker: &Worker, attempt: AttemptId) -> Option<Instant> {
             .post::<_, AttemptAnswer>(&format!("/attempts/{attempt}/started"), &())
             .await
         {
-            Ok(AttemptAnswer::Run { lease_until, now }) => return Some(lease_deadline(sent, lease_until, now)),
+            Ok(AttemptAnswer::Run { lease_until, now }) => return Start::Run(lease_deadline(sent, lease_until, now)),
             Ok(answer) => {
                 tracing::info!(%attempt, ?answer, "the service did not start the attempt");
-                return None;
+                return Start::Refused;
             }
             Err(error) if is_transient(&error) && first.elapsed() < START_PATIENCE => {
                 tracing::warn!(%attempt, %error, "could not ask to start the attempt");
@@ -321,7 +347,7 @@ async fn start(worker: &Worker, attempt: AttemptId) -> Option<Instant> {
             }
             Err(error) => {
                 tracing::warn!(%attempt, %error, "gave up asking to start the attempt");
-                return None;
+                return Start::Unreachable;
             }
         }
     }

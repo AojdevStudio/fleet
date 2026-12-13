@@ -305,7 +305,7 @@ fn the_failure_table_catches_a_lease_stop_taken_for_the_result() {
         event: stopped.clone(),
         effects: after.apply(EPOCH, stopped),
     };
-    check::lease_lost_runs_again(&before, &ran, &after).expect("the real scheduler queues it again");
+    check::unfinished_attempt_runs_again(&before, &ran, &after).expect("the real scheduler queues it again");
     let mut buggy = before.clone();
     buggy.apply(
         EPOCH,
@@ -314,7 +314,7 @@ fn the_failure_table_catches_a_lease_stop_taken_for_the_result() {
             exit: ExitStatus::Signal(15),
         },
     );
-    assert!(check::lease_lost_runs_again(&before, &ran, &buggy).is_err());
+    assert!(check::unfinished_attempt_runs_again(&before, &ran, &buggy).is_err());
 }
 
 #[test]

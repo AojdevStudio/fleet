@@ -225,27 +225,38 @@ pub fn old_result_changes_nothing(before: &Scheduler, ran: &Ran, after: &Schedul
     Ok(())
 }
 
-/// Failure table: the worker stopped an `Idempotent` attempt because its own lease ran out. That
-/// stop is not a result. While the scheduler still holds the attempt, the job is queued again.
-pub fn lease_lost_runs_again(before: &Scheduler, ran: &Ran, after: &Scheduler) -> Checked {
-    let Event::Finished {
-        attempt,
-        exit: ExitStatus::LeaseLost,
-    } = &ran.event
-    else {
+/// Failure table: two reports about the current attempt are not results. The worker never
+/// started the command, in any state the job can be in by the time that report arrives (leased,
+/// running, or needing confirmation). Or the worker stopped an `Idempotent` attempt because its
+/// own lease ran out. Either way the job is queued again.
+pub fn unfinished_attempt_runs_again(before: &Scheduler, ran: &Ran, after: &Scheduler) -> Checked {
+    let Event::Finished { attempt, exit } = &ran.event else {
         return Ok(());
     };
     let Some(record) = before.job(attempt.job) else {
         return Ok(());
     };
-    let held = matches!(record.state, JobState::Running { fence, .. } if fence == attempt.fence);
-    if !held || record.spec.retry != RetryClass::Idempotent {
+    let current = match &record.state {
+        JobState::Leased { fence, .. }
+        | JobState::Running { fence, .. }
+        | JobState::NeedsConfirmation { fence, .. } => *fence == attempt.fence,
+        _ => false,
+    };
+    let unfinished = match exit {
+        ExitStatus::NotStarted => true,
+        ExitStatus::LeaseLost => {
+            record.spec.retry == RetryClass::Idempotent && matches!(record.state, JobState::Running { .. })
+        }
+        _ => false,
+    };
+    if !current || !unfinished {
         return Ok(());
     }
     match after.job(attempt.job).map(|record| &record.state) {
         Some(JobState::Queued { .. }) => Ok(()),
         state => Err(format!(
-            "The worker stopped {attempt} for its lease, and the job ended up {state:?} instead of queued again."
+            "{attempt} reported {exit:?} from {:?}, and the job ended up {state:?} instead of queued again.",
+            record.state
         )),
     }
 }

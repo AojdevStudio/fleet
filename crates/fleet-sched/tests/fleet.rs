@@ -24,8 +24,12 @@
 #![expect(clippy::unwrap_used, reason = "a test fails loudly on a broken fixture")]
 
 use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -183,6 +187,16 @@ impl Fleet {
         (output.status.code().unwrap(), view)
     }
 
+    /// Waits until a job has ended for good and returns its exit code and view. Unlike
+    /// `fleet wait`, it does not stop at `NeedsConfirmation`.
+    fn wait_done(&self, job: u64) -> (i64, Value) {
+        wait_until("the job to end", Duration::from_secs(30), || {
+            self.status(job)["done"] == Value::Bool(true)
+        });
+        let view = self.status(job);
+        (view["exit_code"].as_i64().unwrap(), view)
+    }
+
     fn reservations(&self) -> BTreeMap<String, Vec<String>> {
         self.json(&["capacity"])
             .as_array()
@@ -198,6 +212,67 @@ impl Fleet {
                 (machine["machine"].as_str().unwrap().to_owned(), attempts)
             })
             .collect()
+    }
+}
+
+/// A TCP relay between a worker and the service, as a slow network. Once armed, it holds back
+/// the service's answer to the next start request for the armed time.
+struct SlowStart {
+    port: u16,
+    delay_ms: Arc<AtomicU64>,
+}
+
+impl SlowStart {
+    fn start(service: u16) -> SlowStart {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let delay_ms = Arc::new(AtomicU64::new(0));
+        let armed = Arc::clone(&delay_ms);
+        std::thread::spawn(move || {
+            for client in listener.incoming().flatten() {
+                let server = TcpStream::connect(("127.0.0.1", service)).unwrap();
+                // The delay for the answer to the request just sent on this connection.
+                let hold = Arc::new(AtomicU64::new(0));
+                let (mut from_client, mut to_server) = (client.try_clone().unwrap(), server.try_clone().unwrap());
+                let (armed, held) = (Arc::clone(&armed), Arc::clone(&hold));
+                std::thread::spawn(move || {
+                    let mut buffer = vec![0_u8; 64 * 1024];
+                    while let Ok(read @ 1..) = from_client.read(&mut buffer) {
+                        let chunk = &buffer[..read];
+                        let needle = b"/started HTTP/1.1";
+                        if chunk.windows(needle.len()).any(|part| part == needle) {
+                            held.store(armed.swap(0, Ordering::SeqCst), Ordering::SeqCst);
+                        }
+                        if to_server.write_all(chunk).is_err() {
+                            break;
+                        }
+                    }
+                    let _ = to_server.shutdown(Shutdown::Write);
+                });
+                let (mut from_server, mut to_client) = (server, client);
+                std::thread::spawn(move || {
+                    let mut buffer = vec![0_u8; 64 * 1024];
+                    while let Ok(read @ 1..) = from_server.read(&mut buffer) {
+                        std::thread::sleep(Duration::from_millis(hold.swap(0, Ordering::SeqCst)));
+                        if to_client.write_all(&buffer[..read]).is_err() {
+                            break;
+                        }
+                    }
+                    let _ = to_client.shutdown(Shutdown::Write);
+                });
+            }
+        });
+        SlowStart { port, delay_ms }
+    }
+
+    fn server(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+
+    /// Holds back the answer to the next start request for `delay`.
+    fn arm(&self, delay: Duration) {
+        self.delay_ms
+            .store(u64::try_from(delay.as_millis()).unwrap(), Ordering::SeqCst);
     }
 }
 
@@ -587,6 +662,30 @@ fn a_job_stopped_for_its_lease_runs_again() {
     std::thread::sleep(Duration::from_millis(2500));
     fleet.start_service();
     let (code, view) = fleet.wait(job);
+    assert_eq!(code, 0, "{view}");
+    assert_eq!(view["attempt"].as_str().unwrap(), format!("{job}.2"), "{view}");
+}
+
+/// The answer to a start request arrives after the lease it grants has run out. The worker must
+/// not run the command then. It reports that the attempt never started, so the `AtMostOnce` job,
+/// which needs confirmation by then, is queued again and runs exactly once.
+#[test]
+fn a_late_start_answer_never_starts_the_command() {
+    let mut fleet = configure(QUICK);
+    fleet.start_service();
+    let relay = SlowStart::start(fleet.port);
+    fleet.start_worker_via("a", &relay.server());
+    fleet.wait_ready(&["a"]);
+    let ran = fleet.path("ran");
+    std::fs::create_dir_all(&ran).unwrap();
+    let script = format!("touch {}/$FLEET_ATTEMPT", ran.display());
+    relay.arm(Duration::from_millis(2500));
+    let job = fleet.submit(&["--no-source", "--class", "pinned", "--", "sh", "-c", &script]);
+    let (code, view) = fleet.wait_done(job);
+    assert!(
+        !ran.join(format!("{job}.1")).exists(),
+        "attempt {job}.1 ran after its lease had run out: {view}"
+    );
     assert_eq!(code, 0, "{view}");
     assert_eq!(view["attempt"].as_str().unwrap(), format!("{job}.2"), "{view}");
 }
