@@ -264,6 +264,11 @@ struct LogQuery {
 async fn logs(State(app): AppState, Path(id): Path<u64>, Query(query): Query<LogQuery>) -> Result<Response> {
     let job = JobId(id);
     let asked = query.attempt.as_deref().map(parse_attempt).transpose()?;
+    if let Some(asked) = asked
+        && asked.job != job
+    {
+        return Err(ApiError::not_found(format!("Job {job} has no attempt {asked}.")));
+    }
     let deadline = Instant::now() + Duration::from_millis(query.wait_ms).min(MAX_WAIT);
     let mut versions = watch_all(&app);
     loop {

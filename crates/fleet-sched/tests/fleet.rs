@@ -903,3 +903,18 @@ fn a_stop_during_the_start_request_never_starts_the_command() {
         "attempt {attempt} ran after it was cancelled"
     );
 }
+
+/// The logs of a job come only from that job's own attempts.
+#[test]
+fn logs_of_a_job_never_come_from_another_job() {
+    let mut fleet = configure(QUICK);
+    fleet.start_service();
+    fleet.start_worker("a");
+    fleet.wait_ready(&["a"]);
+    let first = fleet.submit(&["--no-source", "--class", "work", "--", "echo", "first"]);
+    assert_eq!(fleet.wait(first).0, 0);
+    let second = fleet.submit(&["--no-source", "--class", "work", "--", "true"]);
+    assert_eq!(fleet.wait(second).0, 0);
+    let (status, answer) = fleet.get(&format!("/jobs/{second}/logs?attempt={first}.1"));
+    assert_eq!(status, 404, "job {second} served the log of job {first}: {answer}");
+}
