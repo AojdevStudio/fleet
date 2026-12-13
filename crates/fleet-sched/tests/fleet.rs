@@ -878,3 +878,28 @@ fn a_stop_leaves_processes_fleet_did_not_start() {
     stranger.wait().unwrap();
     assert!(ended.is_none(), "Fleet stopped a process it did not start: {ended:?}");
 }
+
+/// A job is cancelled while the worker's start request is on its way back. The worker hears the
+/// stop before the answer, so it never starts the command.
+#[test]
+fn a_stop_during_the_start_request_never_starts_the_command() {
+    let mut fleet = configure(QUICK);
+    fleet.start_service();
+    let relay = SlowStart::start(fleet.port);
+    fleet.start_worker_via("a", &relay.server());
+    fleet.wait_ready(&["a"]);
+    let ran = fleet.path("ran");
+    std::fs::create_dir_all(&ran).unwrap();
+    let script = format!("touch {}/$FLEET_ATTEMPT", ran.display());
+    relay.arm(Duration::from_millis(1200));
+    let job = fleet.submit(&["--no-source", "--class", "work", "--", "sh", "-c", &script]);
+    let attempt = fleet.running_attempt(job);
+    fleet.json(&["cancel", &job.to_string()]);
+    wait_until("the attempt's reservation to end", Duration::from_secs(10), || {
+        !fleet.reservations().values().flatten().any(|held| *held == attempt)
+    });
+    assert!(
+        !ran.join(&attempt).exists(),
+        "attempt {attempt} ran after it was cancelled"
+    );
+}

@@ -118,6 +118,10 @@ async fn run_attempt(worker: &Arc<Worker>, order: &AssignOrder, folder: &Path, m
             return;
         }
     };
+    // A stop order that arrived while the start request was on its way back wins.
+    if *stop.borrow() {
+        return;
+    }
 
     let exit = match spawn(worker, order, folder) {
         Ok((mut child, marker)) => {
