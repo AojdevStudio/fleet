@@ -268,6 +268,9 @@ async fn logs(State(app): AppState, Path(id): Path<u64>, Query(query): Query<Log
     let mut versions = watch_all(&app);
     loop {
         let view = job_view(&app, job).await?;
+        // A job that waits for a person gets no more output until someone answers, so the
+        // answer comes at once, as `wait` gives it.
+        let waiting_on_person = matches!(view.state, JobState::NeedsConfirmation { .. });
         let attempt = asked.or(view.attempt);
         let Some(attempt) = attempt else {
             if view.done || !changed(&mut versions, deadline).await {
@@ -284,7 +287,7 @@ async fn logs(State(app): AppState, Path(id): Path<u64>, Query(query): Query<Log
             let next = query.offset + u64::try_from(bytes.len()).unwrap_or(0);
             return Ok(log_answer(Some(attempt), next, done && next >= length, bytes));
         }
-        if done || !changed(&mut versions, deadline).await {
+        if done || waiting_on_person || !changed(&mut versions, deadline).await {
             return Ok(log_answer(Some(attempt), query.offset, done, Vec::new()));
         }
     }

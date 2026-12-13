@@ -754,3 +754,51 @@ fn stop_orders_survive_a_lost_answer_and_a_restart() {
         || !fleet.reservations().values().flatten().any(|held| *held == attempt),
     );
 }
+
+/// `fleet run` with an artifact, on an `AtMostOnce` job whose worker is lost, exits 76 like
+/// `fleet wait`. It does not wait for artifacts that only a person's answer can settle.
+#[test]
+fn run_with_an_artifact_exits_76_when_the_job_needs_confirmation() {
+    let mut fleet = configure(QUICK);
+    fleet.start_service();
+    fleet.start_worker("a");
+    fleet.wait_ready(&["a"]);
+    let mut run = Command::new(FLEET)
+        .current_dir(fleet.root.path())
+        .args(["--server", &fleet.server(), "--token-file"])
+        .arg(fleet.path("token"))
+        .args([
+            "run",
+            "--no-source",
+            "--class",
+            "pinned",
+            "--artifact",
+            "out.txt",
+            "--",
+            "sleep",
+            "20",
+        ])
+        .env("XDG_CONFIG_HOME", fleet.path("config"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_until("fleet run to submit", Duration::from_secs(10), || {
+        !fleet.json(&["jobs"]).as_array().unwrap().is_empty()
+    });
+    fleet.running_attempt(1);
+    fleet.kill_worker("a");
+    let lost = Instant::now();
+    let code = loop {
+        if let Some(status) = run.try_wait().unwrap() {
+            break status.code();
+        }
+        if lost.elapsed() > Duration::from_secs(10) {
+            run.kill().unwrap();
+            run.wait().unwrap();
+            panic!("fleet run was still waiting 10 s after the worker was lost");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(code, Some(76));
+}

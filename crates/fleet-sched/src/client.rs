@@ -125,7 +125,13 @@ impl Client {
             note(&format!("Fleet job {} submitted.", again.job));
             view = self.follow(again.job).await?;
         }
-        let (manifest, saved_to) = match self.artifacts_ready(&view).await? {
+        // A job that waits for a person to confirm whether it ran has no artifacts to wait for.
+        let ready = if view.done {
+            self.artifacts_ready(&view).await?
+        } else {
+            None
+        };
+        let (manifest, saved_to) = match ready {
             Some(manifest) => {
                 let folder = out.join(view.id.to_string());
                 self.save_artifacts(view.id, &manifest, &folder).await?;
