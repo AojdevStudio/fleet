@@ -1,0 +1,1681 @@
+diff --git a/apps/server/src/mcp/McpHttpServer.ts b/apps/server/src/mcp/McpHttpServer.ts
+index e1a10919..d46404df 100644
+--- a/apps/server/src/mcp/McpHttpServer.ts
++++ b/apps/server/src/mcp/McpHttpServer.ts
+@@ -1084,6 +1084,7 @@ const HANDOFF_TOOLS: ReadonlySet<string> = new Set([
+   "delegate_task",
+   "create_threads",
+   "t3_thread_launch",
++  "t3_fleet_launch",
+   "t3_thread_send",
+   "t3_thread_send_attachments",
+   "schedule_task",
+@@ -1587,7 +1588,7 @@ const layerPreviewControlsRegistration = toolkitRegistration(
+   PreviewControlsHandlers.layer,
+ );
+
+-const layerEnvironmentToolkit = toolkitRegistration(
++export const layerEnvironmentToolkit = toolkitRegistration(
+   EnvironmentToolkit,
+   EnvironmentHandlers.layer,
+ ).pipe(Layer.provide(ThreadCommandExecutor.layer));
+diff --git a/apps/server/src/mcp/OrchestratorMcpService.ts b/apps/server/src/mcp/OrchestratorMcpService.ts
+index be28ad47..29594b32 100644
+--- a/apps/server/src/mcp/OrchestratorMcpService.ts
++++ b/apps/server/src/mcp/OrchestratorMcpService.ts
+@@ -1,3 +1,6 @@
++import { launchCommandId } from "./threadAccess.ts";
++import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
++import { cleanRevision, fleetProjects } from "../peer/FleetPlacement.ts";
+ import {
+   CommandId,
+   ProviderDriverKind,
+@@ -1531,6 +1534,7 @@ const make = Effect.gen(function* () {
+   const gitDriver = yield* GitVcsDriver.GitVcsDriver;
+   const serverSettings = yield* ServerSettings.ServerSettingsService;
+   const remoteDelegation = yield* RemoteDelegation.RemoteDelegation;
++  const automatic = (yield* fleetProjects).size > 0;
+
+   const requireProject = (projectId: ProjectId) =>
+     projects.getById(projectId).pipe(
+@@ -2088,7 +2092,7 @@ const make = Effect.gen(function* () {
+     const open = subagents.filter(
+       (task) =>
+         task.origin === "app_owned" &&
+-        (task.childThreadId !== null || task.remoteChild !== undefined),
++        (task.childThreadId !== null || task.remoteChild !== undefined || task.fleet !== undefined),
+     );
+     const listed = open
+       .slice(0, MAX_LISTED_TASKS)
+@@ -2119,7 +2123,10 @@ const make = Effect.gen(function* () {
+         candidate.origin === "app_owned" &&
+         candidate.threadId === scope.thread.threadId,
+     );
+-    if (task === undefined || (task.childThreadId === null && task.remoteChild === undefined)) {
++    if (
++      task === undefined ||
++      (task.childThreadId === null && task.remoteChild === undefined && task.fleet === undefined)
++    ) {
+       return yield* taskNotFound(scope, taskId);
+     }
+     if (task.childThreadId === null) {
+@@ -2416,9 +2423,11 @@ const make = Effect.gen(function* () {
+   ): Effect.fn.Return<OrchestratorMcpDelegateTaskResult, OrchestratorMcpFailure> {
+     const status: OrchestratorMcpDelegateTaskResult["status"] =
+       task.result === null
+-        ? (yield* remoteDelegation.runStatus(scope, task)) === "starting"
+-          ? "starting"
+-          : "running"
++        ? task.remoteChild === undefined
++          ? "queued"
++          : (yield* remoteDelegation.runStatus(scope, task)) === "starting"
++            ? "starting"
++            : "running"
+         : task.status === "completed" ||
+             task.status === "failed" ||
+             task.status === "cancelled" ||
+@@ -2461,6 +2470,7 @@ const make = Effect.gen(function* () {
+     }
+     return {
+       taskId: task.id,
++      ...(task.fleet ? { placementKey: task.fleet.key } : {}),
+       childThreadId: null,
+       ...(task.remoteChild === undefined
+         ? {}
+@@ -3072,16 +3082,48 @@ const make = Effect.gen(function* () {
+
+     capabilities: Effect.fn("OrchestratorMcpService.capabilities")(function* (scope, input = {}) {
+       const { parent, limits } = yield* loadCaller(scope, []);
+-      const cwd = parent === undefined ? undefined : yield* parentWorkspaceCwd(parent);
++      const priorId =
++        input.clientRequestId === undefined
++          ? undefined
++          : ThreadId.make(
++              yield* launchCommandId(scope.requestNamespace, input.clientRequestId).pipe(
++                Effect.provide(NodeCrypto.layer),
++              ),
++            );
++      const prior =
++        priorId === undefined
++          ? null
++          : yield* threadManagement
++              .getThreadShell(priorId)
++              .pipe(
++                Effect.mapError((error) => failure("orchestration_error", errorMessage(error))),
++              );
++      // A follow-up may already have changed latestRunId. The launch handler
++      // derives both the thread and its initial message from the same command.
++      const initialRun =
++        prior && prior.deletedAt === null
++          ? (yield* threadManagement
++              .getThreadRecords(prior.id, ["runs"])
++              .pipe(
++                Effect.mapError((error) => failure("orchestration_error", errorMessage(error))),
++              )).runs.find((run) => run.userMessageId === MessageId.make(prior.id))
++          : undefined;
++      const fleetProject =
++        input.fleetProjectId === undefined
++          ? undefined
++          : yield* requireProject(input.fleetProjectId);
++      const cwd =
++        fleetProject?.workspaceRoot ??
++        (parent === undefined ? undefined : yield* parentWorkspaceCwd(parent));
+       const orchestrationCapableInstanceIds = yield* loadOrchestrationCapableInstanceIds();
+       const settings = yield* serverSettings.getSettings.pipe(
+         Effect.mapError(() => failure("orchestration_error", "Unable to read server settings.")),
+       );
+       const enabledForCaller = (provider: ServerProvider) =>
+-        parent === undefined ||
++        (fleetProject === undefined && parent === undefined) ||
+         resolveProjectProviderInstanceEnabled(
+           settings,
+-          parent.thread.projectId,
++          fleetProject?.id ?? parent!.thread.projectId,
+           provider.instanceId,
+         );
+       const providerInstances = yield* Effect.serviceOption(
+@@ -3177,6 +3219,12 @@ const make = Effect.gen(function* () {
+       const searchTerms =
+         input.search?.normalize("NFD").toLowerCase().split(/\s+/).filter(Boolean) ?? [];
+       return {
++        ...(prior && initialRun
++          ? { priorLaunch: { threadId: prior.id, runId: initialRun.id } }
++          : {}),
++        ...(fleetProject
++          ? { fleetRevision: yield* cleanRevision(fleetProject.workspaceRoot) }
++          : {}),
+         parentThreadId: parent?.thread.id ?? null,
+         inheritedProviderInstanceId: inherited?.instanceId ?? null,
+         inheritedModel: inherited?.model ?? null,
+@@ -3202,15 +3250,22 @@ const make = Effect.gen(function* () {
+                 favorite.provider === provider.instanceId &&
+                 resolveModelFavoriteSlug([provider], favorite) === model.slug,
+             );
+-          const { listed, omitted } = listCapabilityModels({
+-            provider,
+-            preferences: settings.providerModelPreferences?.[provider.instanceId],
+-            searchTerms,
+-            isPinned: (model) =>
+-              model.isCustom ||
+-              (inherited?.instanceId === provider.instanceId && inherited.model === model.slug) ||
+-              isFavorite(model),
+-          });
++          const { listed, omitted } =
++            fleetProject && input.search
++              ? {
++                  listed: provider.models.filter((model) => model.slug === input.search),
++                  omitted: 0,
++                }
++              : listCapabilityModels({
++                  provider,
++                  preferences: settings.providerModelPreferences?.[provider.instanceId],
++                  searchTerms,
++                  isPinned: (model) =>
++                    model.isCustom ||
++                    (inherited?.instanceId === provider.instanceId &&
++                      inherited.model === model.slug) ||
++                    isFavorite(model),
++                });
+           return {
+             providerInstanceId: provider.instanceId,
+             driverKind: provider.driver,
+@@ -3250,6 +3305,26 @@ const make = Effect.gen(function* () {
+     }),
+     delegateTask: Effect.fn("OrchestratorMcpService.delegateTask")(function* (callerScope, input) {
+       const title = firstLineTitle(input.title);
++      if (
++        automatic &&
++        callerScope.linkedEnvironments !== false &&
++        callerScope.client === undefined &&
++        input.target?.environmentId === undefined &&
++        input.target?.projectId === undefined &&
++        input.isolation !== "worktree" &&
++        (input.role === "research" || input.role === "review")
++      ) {
++        yield* requireCapability(callerScope);
++        const scope = yield* requireThreadScope(callerScope, "delegate_task");
++        const taskId = yield* remoteDelegation.enqueue(scope, {
++          ...input,
++          ...(title === undefined ? {} : { title }),
++        });
++        if (taskId !== undefined)
++          return yield* input.mode === "wait"
++            ? awaitTask(scope, taskId, taskId, input.timeoutMs)
++            : readTask(scope, taskId, false, true);
++      }
+       const environmentId =
+         input.target === undefined
+           ? undefined
+@@ -3472,7 +3547,7 @@ const make = Effect.gen(function* () {
+           (task) =>
+             task.id === input.taskId &&
+             task.origin === "app_owned" &&
+-            task.remoteChild !== undefined,
++            (task.remoteChild !== undefined || task.fleet !== undefined),
+         );
+         if (remoteTask === undefined) {
+           return yield* taskNotFound(scope, input.taskId);
+diff --git a/apps/server/src/mcp/threadAccess.ts b/apps/server/src/mcp/threadAccess.ts
+index 684c6c8e..ae67808d 100644
+--- a/apps/server/src/mcp/threadAccess.ts
++++ b/apps/server/src/mcp/threadAccess.ts
+@@ -1,3 +1,5 @@
++import * as Hex from "effect/encoding/Hex";
++import * as Digest from "effect/crypto/Digest";
+ import type {
+   ProjectionRecordField,
+   ProjectionRecordFilter,
+@@ -409,3 +411,15 @@ export const newCommandId = Effect.fn("mcp.newCommandId")(function* () {
+   const random = yield* SecureRandom.SecureRandom;
+   return CommandId.make(`mcp:${yield* random.uuidV4()}`);
+ });
++
++/** A fixed-length id, so a long key fits in the scratch folder name derived from it. */
++export const launchCommandId = Effect.fn("mcp.launchCommandId")(function* (
++  namespace: string,
++  key: string,
++) {
++  const crypto = yield* Digest.Digest;
++  // oxlint-disable-next-line effecttsgo/global-json-in-effect -- a JSON pair keeps the caller apart from the key.
++  const bytes = new TextEncoder().encode(JSON.stringify([namespace, key]));
++  const digest = yield* crypto.digest(Digest.sha256, bytes).pipe(Effect.mapError(unavailable));
++  return CommandId.make(`mcp:launch:${Hex.encode(digest)}`);
++});
+diff --git a/apps/server/src/mcp/toolkits/orchestrator/handlers.ts b/apps/server/src/mcp/toolkits/orchestrator/handlers.ts
+index 0c939eba..1576834c 100644
+--- a/apps/server/src/mcp/toolkits/orchestrator/handlers.ts
++++ b/apps/server/src/mcp/toolkits/orchestrator/handlers.ts
+@@ -1,4 +1,4 @@
+-import { OrchestratorMcpFailure } from "@t3tools/contracts";
++import { OrchestratorMcpFailure, type OrchestratorMcpCapabilitiesInput } from "@t3tools/contracts";
+ import { OrchestratorToolkit } from "./tools.ts";
+ import * as Effect from "effect/Effect";
+
+@@ -26,14 +26,22 @@ const UNMATCHED_WAIT_CODES = {
+   never_listed: "task_not_found_never_listed",
+ } as const;
+
+-const handlers = {
+-  orchestrator_capabilities: McpToolAccess.reads((input) =>
++const capabilities = (linkedOnly: boolean) =>
++  McpToolAccess.reads((input: OrchestratorMcpCapabilitiesInput) =>
+     Effect.gen(function* () {
+       const scope = yield* McpInvocationContext.McpInvocationContext;
++      if (linkedOnly && scope.client?.linked !== true)
++        return yield* new OrchestratorMcpFailure({
++          code: "capability_denied",
++          message: "Only a linked environment can inspect Fleet placement.",
++        });
+       const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+       return yield* service.capabilities(scope, input);
+     }),
+-  ),
++  );
++const handlers = {
++  orchestrator_capabilities: capabilities(false),
++  t3_fleet_inspect: capabilities(true),
+   delegate_task: McpToolAccess.actsAsCaller((input) =>
+     Effect.gen(function* () {
+       const scope = yield* McpInvocationContext.McpInvocationContext;
+diff --git a/apps/server/src/mcp/toolkits/orchestrator/tools.ts b/apps/server/src/mcp/toolkits/orchestrator/tools.ts
+index 45cc6687..2817f5cf 100644
+--- a/apps/server/src/mcp/toolkits/orchestrator/tools.ts
++++ b/apps/server/src/mcp/toolkits/orchestrator/tools.ts
+@@ -77,10 +77,25 @@ const threadMetadataDependencies = [
+   ThreadMetadataMcpService.ThreadMetadataMcpService,
+ ];
+
++const FleetInspectTool = Tool.make("t3_fleet_inspect", {
++  description: "Check a linked project or a prior launch before placement.",
++  parameters: OrchestratorMcpCapabilitiesInput.mapFields(
++    ({ environmentId: _, ...fields }) => fields,
++  ),
++  success: OrchestratorMcpCapabilitiesResult,
++  failure: OrchestratorMcpFailure,
++  failureMode: "return",
++  dependencies,
++})
++  .annotate(Tool.Readonly, true)
++  .annotate(McpSchema.EnabledWhen, McpInvocationContext.linkedCallersOnly);
++
+ const OrchestratorCapabilitiesTool = Tool.make("orchestrator_capabilities", {
+   description:
+     "List providers, models, options, and runtime modes for `delegate_task`. Short list. `search` finds others. Any catalog model works.",
+-  parameters: OrchestratorMcpCapabilitiesInput,
++  parameters: OrchestratorMcpCapabilitiesInput.mapFields(
++    ({ clientRequestId: _, fleetProjectId: __, ...fields }) => fields,
++  ),
+   success: OrchestratorMcpCapabilitiesResult,
+   failure: OrchestratorMcpFailure,
+   failureMode: "return",
+@@ -399,6 +414,7 @@ const EnvironmentUnlinkTool = Tool.make("t3_environment_unlink", {
+
+ export const OrchestratorToolkit = Toolkit.make(
+   OrchestratorCapabilitiesTool,
++  FleetInspectTool,
+   DelegateTaskTool,
+   TaskStatusTool,
+   TaskCancelTool,
+diff --git a/apps/server/src/mcp/toolkits/project/handlers.ts b/apps/server/src/mcp/toolkits/project/handlers.ts
+index 624a07cb..64178c57 100644
+--- a/apps/server/src/mcp/toolkits/project/handlers.ts
++++ b/apps/server/src/mcp/toolkits/project/handlers.ts
+@@ -1,3 +1,4 @@
++import { cleanRevision } from "../../../peer/FleetPlacement.ts";
+ import {
+   CommandId,
+   type EnvironmentId,
+@@ -16,9 +17,7 @@ import {
+   T3_PROJECT_FILE_NAME,
+ } from "@t3tools/contracts";
+ import type { Tool } from "effect/ai";
+-import * as Digest from "effect/crypto/Digest";
+ import * as Effect from "effect/Effect";
+-import * as Hex from "effect/encoding/Hex";
+ import * as FileSystem from "effect/FileSystem";
+ import * as Option from "effect/Option";
+ import * as Schedule from "effect/Schedule";
+@@ -61,6 +60,7 @@ import * as SpawnGroup from "../../spawnGroup.ts";
+ import {
+   loadCaller,
+   newCommandId,
++  launchCommandId,
+   readCaller,
+   resolveProjectId,
+   unavailable,
+@@ -202,18 +202,6 @@ const defaultWorktreeStrategy = Effect.fn("mcp.defaultWorktreeStrategy")(functio
+   return { type: "worktree" as const, baseRef: branch };
+ });
+
+-/** A fixed-length id, so a long key fits in the scratch folder name derived from it. */
+-const launchCommandId = Effect.fn("mcp.launchCommandId")(function* (
+-  namespace: string,
+-  key: string,
+-) {
+-  const crypto = yield* Digest.Digest;
+-  // oxlint-disable-next-line effecttsgo/global-json-in-effect -- a JSON pair keeps the caller apart from the key.
+-  const bytes = new TextEncoder().encode(JSON.stringify([namespace, key]));
+-  const digest = yield* crypto.digest(Digest.sha256, bytes).pipe(Effect.mapError(unavailable));
+-  return CommandId.make(`mcp:launch:${Hex.encode(digest)}`);
+-});
+-
+ const access = Effect.gen(function* () {
+   yield* readCaller();
+   return yield* Project.ProjectService;
+@@ -332,10 +320,19 @@ const notifyWhenLaunchEnds = Effect.fn("mcp.notifyWhenLaunchEnds")(
+ );
+
+ const launchesThread = McpToolAccess.startsThreads(
+-  (input: Tool.Parameters<typeof ProjectToolkit.tools.t3_thread_launch>) => input,
++  (
++    input: Tool.Parameters<typeof ProjectToolkit.tools.t3_thread_launch> & {
++      readonly expectedRevision?: string;
++    },
++  ) => input,
+   (input, { runtimeMode, interactionMode, linkOrigin }) =>
+     Effect.gen(function* () {
+       const scope = yield* McpInvocationContext.McpInvocationContext;
++      if (input.expectedRevision !== undefined && scope.client?.linked !== true)
++        return yield* new OrchestratorMcpFailure({
++          code: "capability_denied",
++          message: "Only a linked environment can request a Fleet launch.",
++        });
+       const context = yield* readCaller();
+       const { caller } = context;
+       // A retry with the same key replays the first launch: the ids derive
+@@ -426,6 +423,20 @@ const launchesThread = McpToolAccess.startsThreads(
+                 }),
+               ),
+             );
++      if (
++        !replaying &&
++        input.expectedRevision !== undefined &&
++        (!project ||
++          input.workspaceStrategy?.type !== "root" ||
++          (yield* cleanRevision(project.workspaceRoot).pipe(
++            Effect.orElseSucceed(() => undefined),
++          )) !== input.expectedRevision)
++      ) {
++        return yield* new OrchestratorMcpFailure({
++          code: "invalid_request",
++          message: "The requested checkout changed before launch.",
++        });
++      }
+       let workspaceStrategy: OrchestrationV2ThreadLaunchWorkspaceStrategy | undefined;
+       if (project !== undefined && input.workspaceStrategy?.type === "existing_worktree") {
+         workspaceStrategy = {
+@@ -714,6 +725,7 @@ const launchesThread = McpToolAccess.startsThreads(
+ );
+
+ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
++  t3_fleet_launch: launchesThread,
+   t3_thread_launch: McpToolAccess.afterForwarding(
+     launchesThread,
+     (input, environmentId, launched) =>
+diff --git a/apps/server/src/mcp/toolkits/project/tools.ts b/apps/server/src/mcp/toolkits/project/tools.ts
+index f15088da..107339d6 100644
+--- a/apps/server/src/mcp/toolkits/project/tools.ts
++++ b/apps/server/src/mcp/toolkits/project/tools.ts
+@@ -160,7 +160,7 @@ const ThreadLaunchWorkspaceStrategy = Schema.Union([
+     ),
+   }),
+ ]);
+-const ThreadLaunchTool = Tool.make("t3_thread_launch", {
++const launchOptions = {
+   ...shared,
+   description:
+     "Create a top-level thread in its workspace before starting. Task in `message`. Omit `projectId`, model and modes to inherit yours (outside a thread, pass `projectId` or `scratch`); modes cannot exceed yours. On error or lost reply, reuse `clientRequestId`. Follow it with `t3_thread_read` or `t3_thread_wait`. Mention it with its `link`.",
+@@ -227,7 +227,20 @@ const ThreadLaunchTool = Tool.make("t3_thread_launch", {
+     DocumentText.DocumentText,
+     Digest.Digest,
+   ],
++};
++
++const FleetLaunchTool = Tool.make("t3_fleet_launch", {
++  ...launchOptions,
++  parameters: Schema.Struct({
++    ...launchOptions.parameters.mapFields(({ environmentId: _, ...fields }) => fields).fields,
++    expectedRevision: TrimmedNonEmptyString,
++  }),
+ })
++  .annotate(Tool.Destructive, true)
++  .annotate(Tool.OpenWorld, true)
++  .annotate(McpSchema.EnabledWhen, McpInvocationContext.linkedCallersOnly);
++
++const ThreadLaunchTool = Tool.make("t3_thread_launch", launchOptions)
+   .annotate(Tool.Destructive, true)
+   .annotate(Tool.OpenWorld, true);
+
+@@ -253,6 +266,7 @@ const ThreadImportTool = Tool.make("t3_thread_import", {
+
+ export const ProjectToolkit = Toolkit.make(
+   ThreadLaunchTool,
++  FleetLaunchTool,
+   ThreadImportTool,
+   ProjectListTool,
+   ProjectReadTool,
+diff --git a/apps/server/src/orchestration-v2/Orchestrator.ts b/apps/server/src/orchestration-v2/Orchestrator.ts
+index fc4542ea..8fb15f43 100644
+--- a/apps/server/src/orchestration-v2/Orchestrator.ts
++++ b/apps/server/src/orchestration-v2/Orchestrator.ts
+@@ -11594,8 +11594,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+       (candidate) => candidate.id === command.parentRunId,
+     );
+     // A follow-up to a finished task there binds as one to a child here does.
++    if (
++      command.fleet === undefined
++        ? command.remoteChild === undefined
++        : command.remoteChild !== undefined || !command.queued
++    ) {
++      return yield* new OrchestratorDispatchError({
++        commandId: command.commandId,
++        commandType: command.type,
++        cause: "A remote task requires either a child or a pending placement.",
++      });
++    }
+     const followsUp = parentProjection.subagents.some(
+       (task) =>
++        command.remoteChild !== undefined &&
+         task.result !== null &&
+         task.remoteChild?.environmentId === command.remoteChild.environmentId &&
+         task.remoteChild.threadId === command.remoteChild.threadId,
+@@ -11676,6 +11688,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+         providerInstanceId: command.modelSelection.instanceId,
+         providerThreadId: null,
+         childThreadId: null,
++        fleet: command.fleet,
+         remoteChild: command.remoteChild,
+         nativeTaskRef: null,
+         prompt: command.task,
+@@ -11714,6 +11727,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+         driver: command.driver,
+         providerInstanceId: command.modelSelection.instanceId,
+         childThreadId: null,
++        ...(command.fleet === undefined ? {} : { fleetPending: true }),
+         remoteChild: command.remoteChild,
+         prompt: command.task,
+         result: null,
+@@ -11759,7 +11773,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+       (candidate) =>
+         candidate.id === command.taskId &&
+         candidate.origin === "app_owned" &&
+-        candidate.remoteChild !== undefined,
++        (candidate.remoteChild !== undefined ||
++          (candidate.fleet !== undefined && command.stoppedThere === undefined)),
+     );
+     if (task === undefined) {
+       return yield* new OrchestratorDispatchError({
+@@ -11783,6 +11798,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+     if (task.result !== null) {
+       // A Stop or cancel here that lost the race to the result still owes its stop.
+       if (command.stoppedThere === undefined) {
++        if (task.remoteChild === undefined) return;
+         return yield* emitRemoteStopOwed(events, command, task, task.remoteChild!);
+       }
+       const owesStop =
+@@ -11908,9 +11924,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+       (candidate) =>
+         candidate.id === command.taskId &&
+         candidate.origin === "app_owned" &&
+-        candidate.remoteChild !== undefined &&
+-        candidate.status === "pending" &&
+-        candidate.result === null,
++        (candidate.remoteChild !== undefined
++          ? command.remoteChild === undefined
++          : candidate.fleet !== undefined && command.remoteChild !== undefined) &&
++        ((candidate.status === "pending" && candidate.result === null) ||
++          (candidate.fleet !== undefined &&
++            command.remoteChild !== undefined &&
++            (candidate.status === "cancelled" || candidate.status === "interrupted"))),
+     );
+     if (task === undefined) {
+       return yield* new OrchestratorDispatchError({
+@@ -11928,8 +11948,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+       nodeId: task.id,
+       driver: task.driver,
+       occurredAt: now,
+-      payload: { ...task, status: "running", updatedAt: now },
++      payload: {
++        ...task,
++        remoteChild:
++          task.result === null
++            ? (command.remoteChild ?? task.remoteChild)
++            : { ...command.remoteChild!, stoppedThere: false },
++        status: task.result === null ? "running" : task.status,
++        updatedAt: now,
++      },
+     });
++    // A cancel while launch was in flight still needs a durable stop on that child.
++    if (task.result !== null) return;
+     const node = parentProjection.nodes.find((candidate) => candidate.id === task.id);
+     if (node !== undefined) {
+       yield* emitEvent({
+@@ -11953,7 +11983,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+         ...(item.nodeId === null ? {} : { nodeId: item.nodeId }),
+         driver: task.driver,
+         occurredAt: now,
+-        payload: { ...item, status: "running", updatedAt: now } as OrchestrationV2TurnItem,
++        payload: {
++          ...item,
++          ...(task.fleet === undefined ? {} : { fleetPending: false }),
++          remoteChild: command.remoteChild ?? task.remoteChild,
++          status: "running",
++          updatedAt: now,
++        } as OrchestrationV2TurnItem,
+       });
+     }
+   });
+@@ -16206,7 +16242,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+       !projection.subagents.some(
+         (task) =>
+           task.origin === "app_owned" &&
+-          (task.childThreadId !== null || task.remoteChild !== undefined),
++          (task.childThreadId !== null ||
++            task.remoteChild !== undefined ||
++            task.fleet !== undefined),
+       )
+         ? Effect.void
+         : Ref.update(effects, (existing) => [...existing, delegatedTasksStopEffect(command)]);
+diff --git a/apps/server/src/orchestration-v2/ProjectionStore.ts b/apps/server/src/orchestration-v2/ProjectionStore.ts
+index 6183ba9a..ee955fb2 100644
+--- a/apps/server/src/orchestration-v2/ProjectionStore.ts
++++ b/apps/server/src/orchestration-v2/ProjectionStore.ts
+@@ -11369,13 +11369,15 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
+       SELECT thread_id, subagent_id FROM orchestration_v2_projection_subagents
+       WHERE origin = 'app_owned'
+         AND child_thread_id IS NULL
+-        AND json_type(payload_json, '$.remoteChild') = 'object'
++        AND (json_type(payload_json, '$.remoteChild') = 'object' OR (json_type(payload_json, '$.fleet') = 'object' AND json_type(payload_json, '$.result') = 'null'))
+         AND (
+           json_type(payload_json, '$.result') = 'null'
+           OR (
+             json_extract(payload_json, '$.status') IN ('cancelled', 'interrupted')
+             AND json_type(payload_json, '$.remoteChild.stoppedThere') IS NOT 'true'
+           )
++          OR (json_type(payload_json, '$.fleet') = 'object'
++              AND json_type(payload_json, '$.remoteChild.stoppedThere') IS NULL)
+           OR json_type(payload_json, '$.remoteChild.stoppedThere') = 'false'
+         )
+     `.pipe(
+@@ -12108,7 +12110,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
+             SELECT subagent.thread_id FROM orchestration_v2_projection_subagents subagent
+             WHERE subagent.origin = 'app_owned'
+               AND subagent.child_thread_id IS NULL
+-              AND json_type(subagent.payload_json, '$.remoteChild') = 'object'
++              AND (json_type(subagent.payload_json, '$.remoteChild') = 'object'
++                OR json_type(subagent.payload_json, '$.fleet') = 'object')
+           ) AS has_remote_tasks
+         FROM orchestration_v2_projection_threads t
+         WHERE t.deleted_at IS NULL
+diff --git a/apps/server/src/orchestration-v2/ProviderRuntimeRecoveryService.ts b/apps/server/src/orchestration-v2/ProviderRuntimeRecoveryService.ts
+index 7cad3e02..5e2a82cf 100644
+--- a/apps/server/src/orchestration-v2/ProviderRuntimeRecoveryService.ts
++++ b/apps/server/src/orchestration-v2/ProviderRuntimeRecoveryService.ts
+@@ -117,9 +117,15 @@ function isAppOwnedDelegation(task: {
+   readonly origin: OrchestrationV2Subagent["origin"];
+   readonly childThreadId: ThreadId | null;
+   readonly remoteChild?: OrchestrationV2Subagent["remoteChild"];
++  readonly fleet?: OrchestrationV2Subagent["fleet"];
++  readonly fleetPending?: boolean | undefined;
+ }): boolean {
+   return (
+-    task.origin === "app_owned" && (task.childThreadId !== null || task.remoteChild !== undefined)
++    task.origin === "app_owned" &&
++    (task.childThreadId !== null ||
++      task.remoteChild !== undefined ||
++      task.fleet !== undefined ||
++      task.fleetPending === true)
+   );
+ }
+
+diff --git a/apps/server/src/orchestration-v2/RestartContinuation.ts b/apps/server/src/orchestration-v2/RestartContinuation.ts
+index 68f840c0..9d92efcd 100644
+--- a/apps/server/src/orchestration-v2/RestartContinuation.ts
++++ b/apps/server/src/orchestration-v2/RestartContinuation.ts
+@@ -149,7 +149,7 @@ function hasOpenAwaitedWork(
+     if (
+       item.type === "subagent" &&
+       item.origin === "app_owned" &&
+-      (item.childThreadId !== null || item.remoteChild !== undefined)
++      (item.childThreadId !== null || item.remoteChild !== undefined || item.fleetPending)
+     )
+       return false;
+     const work = cancelledTurnItemWork(item);
+diff --git a/apps/server/src/orchestration-v2/ThreadManagementService.ts b/apps/server/src/orchestration-v2/ThreadManagementService.ts
+index 0189e92e..e8316613 100644
+--- a/apps/server/src/orchestration-v2/ThreadManagementService.ts
++++ b/apps/server/src/orchestration-v2/ThreadManagementService.ts
+@@ -2047,7 +2047,7 @@ const make = Effect.gen(function* () {
+       if (task.childThreadId === null) {
+         // A task in a linked environment ends here; its follower then stops it there.
+         // One with its result keeps it, but its thread there may run follow-up work.
+-        if (task.remoteChild === undefined) continue;
++        if (task.remoteChild === undefined && (!task.fleet || task.result !== null)) continue;
+         const commandId = CommandId.make(`${input.commandId}:stop:${task.id}`);
+         yield* (input.remoteDispatch ?? dispatch)(
+           task.result === null
+diff --git a/apps/server/src/peer/FleetPlacement.ts b/apps/server/src/peer/FleetPlacement.ts
+new file mode 100644
+index 00000000..9491fa7d
+--- /dev/null
++++ b/apps/server/src/peer/FleetPlacement.ts
+@@ -0,0 +1,159 @@
++import * as NodeServices from "@effect/platform-node/NodeServices";
++import {
++  EnvironmentId,
++  ProjectId,
++  ProviderInstanceId,
++  OrchestratorMcpFailure,
++} from "@t3tools/contracts";
++import * as Cause from "effect/Cause";
++import * as Config from "effect/Config";
++import * as Effect from "effect/Effect";
++import * as FileSystem from "effect/FileSystem";
++import * as Schema from "effect/Schema";
++import * as Stream from "effect/Stream";
++import { FetchHttpClient, HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
++import { ChildProcess, ChildProcessSpawner } from "effect/process";
++
++export const fleetProjects = Config.String("T3_FLEET_PROJECTS").pipe(
++  Config.withDefault(""),
++  Effect.map(
++    (raw) =>
++      new Set(
++        raw
++          .split(",")
++          .map((s) => s.trim())
++          .filter(Boolean),
++      ),
++  ),
++  Effect.orDie,
++);
++
++const git = Effect.fn("FleetPlacement.git")(function* (cwd: string, args: string[]) {
++  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
++  const handle = yield* spawner.spawn(
++    ChildProcess.make("git", args, { cwd, stdin: "ignore", stderr: "ignore" }),
++  );
++  const [stdout, status] = yield* Effect.all(
++    [handle.stdout.pipe(Stream.decodeText(), Stream.mkString), handle.exitCode],
++    { concurrency: "unbounded" },
++  );
++  if (status !== 0) return yield* new Cause.UnknownError(status, "Git failed.");
++  return stdout.trim();
++}, Effect.scoped);
++
++export const cleanRevision = Effect.fn("FleetPlacement.cleanRevision")(
++  function* (cwd: string) {
++    const head = yield* git(cwd, ["rev-parse", "--verify", "HEAD"]);
++    if (
++      yield* git(cwd, [
++        "--no-optional-locks",
++        "status",
++        "--porcelain",
++        "--untracked-files=normal",
++        "--ignore-submodules=none",
++      ])
++    )
++      return yield* new Cause.UnknownError(null, "Dirty checkout.");
++    return head;
++  },
++  Effect.provide(NodeServices.layer),
++  Effect.timeout("3 seconds"),
++
++  Effect.mapError(
++    (error) =>
++      new OrchestratorMcpFailure({
++        code: "invalid_request",
++        message:
++          error._tag === "TimeoutError"
++            ? "The checkout check timed out."
++            : "Automatic placement requires a clean Git checkout.",
++      }),
++  ),
++);
++
++const Reply = Schema.Union([
++  Schema.Struct({
++    state: Schema.Literal("launch"),
++    target: Schema.Struct({
++      environmentId: EnvironmentId,
++      projectId: ProjectId,
++      providerInstanceId: ProviderInstanceId,
++      model: Schema.String,
++    }),
++  }),
++  Schema.Struct({ state: Schema.Literal("held"), environment: EnvironmentId }),
++  Schema.Struct({ state: Schema.Literal("finished"), child: Schema.String }),
++  Schema.Struct({ state: Schema.Literal("waiting") }),
++  Schema.Struct({ state: Schema.Literal("withdrawn") }),
++]);
++
++type Request =
++  | { op: "reserve"; key: string; project: string; model: string; samples: Record<string, unknown> }
++  | { op: "not_started"; key: string; environment: EnvironmentId }
++  | { op: "finish"; key: string; child: string };
++
++const decodeReply = HttpClientResponse.schemaBodyJson(Reply);
++
++const configurationError = (message: string) =>
++  new OrchestratorMcpFailure({ code: "invalid_request", message });
++const connection = Effect.gen(function* () {
++  const server = yield* Config.String("T3_FLEET_SERVER");
++  const file = yield* Config.String("T3_FLEET_TOKEN_FILE");
++  const endpoint = yield* Effect.try({
++    try: () => new URL("/v1/threads", server),
++    catch: (cause) => new Cause.UnknownError(cause, "Invalid Fleet URL."),
++  });
++  if (!(
++    endpoint.protocol === "https:" ||
++    (endpoint.protocol === "http:" && ["127.0.0.1", "[::1]"].includes(endpoint.hostname))
++  ))
++    return yield* new Cause.UnknownError(null, "Invalid Fleet configuration.");
++  const fs = yield* FileSystem.FileSystem;
++  const token = (yield* fs.readFileString(file)).trim();
++  if (!token) return yield* new Cause.UnknownError(null, "Empty file.");
++  return { endpoint, token };
++}).pipe(
++  Effect.provide(NodeServices.layer),
++  Effect.tapError(() => Effect.logWarning("Fleet configuration is unavailable.")),
++  Effect.mapError(() => configurationError("Check the Fleet URL and token file.")),
++);
++export const checkConnection = Effect.asVoid(connection);
++
++export const fleetRequest = Effect.fn("FleetPlacement.fleetRequest")(
++  function* (request: Request) {
++    const { endpoint, token } = yield* connection;
++    const client = yield* HttpClient.HttpClient;
++    const post = yield* HttpClientRequest.post(endpoint).pipe(
++      HttpClientRequest.bearerToken(token),
++      HttpClientRequest.bodyJson(request),
++    );
++    const response = yield* client.execute(post);
++    if (
++      response.status >= 400 &&
++      response.status < 500 &&
++      response.status !== 429 &&
++      response.status !== 408
++    )
++      return yield* configurationError(
++        "Fleet refused the placement request (HTTP " + response.status + ").",
++      );
++    return yield* HttpClientResponse.filterStatusOk(response).pipe(Effect.flatMap(decodeReply));
++  },
++  Effect.provideService(FetchHttpClient.RequestInit, { redirect: "error" }),
++  Effect.provideService(HttpClient.TracerPropagationEnabled, false),
++  Effect.provide(FetchHttpClient.layer),
++  Effect.timeout("3 seconds"),
++  Effect.mapError((cause) =>
++    cause._tag === "OrchestratorMcpFailure"
++      ? cause
++      : new Cause.UnknownError(cause, "Could not confirm placement with Fleet."),
++  ),
++);
++
++export const finishPlacement = (key: string, child: string) =>
++  fleetRequest({ op: "finish", key, child }).pipe(
++    Effect.filterOrFail(
++      (r) => r.state === "finished" && r.child === child,
++      () => new Cause.UnknownError(null, "Fleet did not confirm this child."),
++    ),
++  );
+diff --git a/apps/server/src/peer/RemoteDelegation.ts b/apps/server/src/peer/RemoteDelegation.ts
+index b9a1eb18..48d902ac 100644
+--- a/apps/server/src/peer/RemoteDelegation.ts
++++ b/apps/server/src/peer/RemoteDelegation.ts
+@@ -1,8 +1,24 @@
++import * as Clock from "effect/Clock";
++import * as Deferred from "effect/Deferred";
++import * as Digest from "effect/crypto/Digest";
++import * as Hex from "effect/encoding/Hex";
++import * as Schema from "effect/Schema";
++import { EnvironmentToolkit } from "../mcp/toolkits/environment/tools.ts";
++
++import {
++  checkConnection,
++  cleanRevision,
++  fleetRequest,
++  finishPlacement,
++  fleetProjects,
++} from "./FleetPlacement.ts";
+ import {
+   CommandId,
+   type EnvironmentId,
+   NodeId,
+   OrchestratorMcpCapabilitiesInput,
++  OrchestratorMcpThreadListInput,
++  OrchestratorMcpThreadListResult,
+   OrchestratorMcpCapabilitiesResult,
+   OrchestratorMcpFailure,
+   type OrchestratorMcpDelegateTaskInput,
+@@ -76,6 +92,19 @@ export const FollowRetrySchedule = Context.Reference<Schedule.Schedule<unknown>>
+ type ThreadScope = McpInvocationContext.McpThreadInvocationScope;
+
+ /** `orchestrator_capabilities` there. Its toolkit imports this module, so it is described here. */
++const ThreadListTool = Tool.make("t3_thread_list", {
++  parameters: OrchestratorMcpThreadListInput,
++  success: OrchestratorMcpThreadListResult,
++  failure: OrchestratorMcpFailure,
++  failureMode: "return",
++});
++const FleetInspectTool = Tool.make("t3_fleet_inspect", {
++  parameters: OrchestratorMcpCapabilitiesInput,
++  success: OrchestratorMcpCapabilitiesResult,
++  failure: OrchestratorMcpFailure,
++  failureMode: "return",
++});
++
+ const RemoteCapabilitiesTool = Tool.make("orchestrator_capabilities", {
+   parameters: OrchestratorMcpCapabilitiesInput,
+   success: OrchestratorMcpCapabilitiesResult,
+@@ -92,6 +121,10 @@ const RemoteCapabilitiesTool = Tool.make("orchestrator_capabilities", {
+ export class RemoteDelegation extends Context.Service<
+   RemoteDelegation,
+   {
++    readonly enqueue: (
++      scope: ThreadScope,
++      input: OrchestratorMcpDelegateTaskInput,
++    ) => Effect.Effect<NodeId | undefined, OrchestratorMcpFailure>;
+     readonly delegate: (
+       scope: ThreadScope,
+       input: OrchestratorMcpDelegateTaskInput & {
+@@ -156,7 +189,11 @@ const isFinal = (error: OrchestratorMcpFailure) =>
+   error.code === "thread_not_found" ||
+   error.code === "run_not_found";
+
++const encodeKey = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
+ const make = Effect.gen(function* () {
++  const enabledProjects = yield* fleetProjects;
++  const digest = yield* Digest.Digest;
++  let capacityChanged = yield* Deferred.make<void>();
+   const followRetry = yield* FollowRetrySchedule;
+   const forwarding = yield* PeerForwarding.PeerForwarding;
+   const links = yield* PeerLinks.PeerLinks;
+@@ -187,6 +224,7 @@ const make = Effect.gen(function* () {
+     environmentId: EnvironmentId,
+     parentProjectId: ProjectId,
+     requested: ProjectId | undefined,
++    expectedProject?: string,
+   ) {
+     if (requested !== undefined) return requested;
+     const here = yield* projects.getById(parentProjectId).pipe(
+@@ -199,7 +237,7 @@ const make = Effect.gen(function* () {
+       here === undefined
+         ? undefined
+         : (yield* repositoryIdentities.resolve(here.workspaceRoot))?.canonicalKey;
+-    if (key === undefined) {
++    if (key === undefined || (expectedProject !== undefined && key !== expectedProject)) {
+       return yield* new OrchestratorMcpFailure({
+         code: "target_required",
+         message: "Pass target.projectId: this thread's project has no repository to match there.",
+@@ -267,32 +305,171 @@ const make = Effect.gen(function* () {
+     return chosen.providerInstanceId;
+   });
+
+-  const delegate: RemoteDelegation["Service"]["delegate"] = Effect.fn("RemoteDelegation.delegate")(
++  const activeParent = Effect.fn("RemoteDelegation.activeParent")(function* (scope: ThreadScope) {
++    const parent = yield* threads.getThreadRecords(scope.thread.threadId, ["runs"]).pipe(
++      Effect.mapError(
++        () =>
++          // oxlint-disable-next-line t3code/require-error-cause -- MCP wire failure with no cause field; any failed read is reported as thread not found
++          new OrchestratorMcpFailure({
++            code: "thread_not_found",
++            message: "The calling thread was not found.",
++          }),
++      ),
++    );
++    const parentRun = parent.runs
++      .filter(ThreadManagement.isActiveRun)
++      .toSorted((left, right) => right.ordinal - left.ordinal)[0];
++    if (
++      parentRun === undefined ||
++      parentRun.rootNodeId === null ||
++      parentRun.providerInstanceId !== scope.thread.providerInstanceId
++    ) {
++      return yield* new OrchestratorMcpFailure({
++        code: "parent_not_active",
++        message: "Delegated tasks require an active run owned by this MCP provider session.",
++      });
++    }
++    const parentNodeId = parentRun.rootNodeId;
++    return { parent, parentRun, parentNodeId };
++  });
++
++  const enqueue: RemoteDelegation["Service"]["enqueue"] = Effect.fn("RemoteDelegation.enqueue")(
+     function* (scope, input) {
+-      const parent = yield* threads.getThreadRecords(scope.thread.threadId, ["runs"]).pipe(
+-        Effect.mapError(
+-          () =>
+-            // oxlint-disable-next-line t3code/require-error-cause -- MCP wire failure with no cause field; any failed read is reported as thread not found
+-            new OrchestratorMcpFailure({
+-              code: "thread_not_found",
+-              message: "The calling thread was not found.",
+-            }),
+-        ),
++      const { parent, parentRun, parentNodeId } = yield* activeParent(scope);
++      if (parent.thread.linkOrigin !== undefined || parent.thread.toolOverrides !== undefined)
++        return;
++      const failure = (message: string) =>
++        new OrchestratorMcpFailure({ code: "invalid_request", message });
++      const local = yield* projects.getById(parent.thread.projectId).pipe(
++        Effect.map(Option.getOrUndefined),
++        Effect.mapError(() => failure("Could not read this project.")),
++      );
++      if (local === undefined) return;
++      const cwd = parent.thread.worktreePath ?? local.workspaceRoot;
++      const project = (yield* repositoryIdentities.resolve(cwd))?.canonicalKey;
++      if (!project || !enabledProjects.has(project)) return;
++      const inherited = parent.thread.modelSelection;
++      const target = input.target;
++      if (target?.driverKind !== undefined) return;
++      const instanceId = target?.providerInstanceId ?? inherited.instanceId;
++      const model =
++        target?.model ?? (instanceId === inherited.instanceId ? inherited.model : undefined);
++      if (!model) return yield* failure("Select a model for this provider.");
++      const inheritedOptions =
++        instanceId === inherited.instanceId && model === inherited.model
++          ? inherited.options
++          : undefined;
++      const options =
++        target?.options ??
++        (inheritedOptions === undefined || parent.thread.runtimeMode === "full-access"
++          ? inheritedOptions
++          : withoutAgentModePicks(
++              inheritedOptions,
++              providerOptionDescriptors(
++                (yield* providerRegistry.getProviders).find(
++                  (provider) => provider.instanceId === instanceId,
++                ),
++              ),
++            ));
++      const modelSelection = { instanceId, model, ...(options === undefined ? {} : { options }) };
++      const runtimeMode = yield* resolveRuntimeMode(parent.thread.runtimeMode, input.runtimeMode);
++      const interactionMode = yield* resolveInteractionMode(
++        parent.thread.interactionMode,
++        input.interactionMode,
+       );
+-      const parentRun = parent.runs
+-        .filter(ThreadManagement.isActiveRun)
+-        .toSorted((left, right) => right.ordinal - left.ordinal)[0];
++      const encoded = yield* encodeKey([
++        hereId,
++        parent.thread.id,
++        scope.requestNamespace,
++        input.clientRequestId ?? (yield* random.uuidV4()),
++      ]).pipe(Effect.orDie);
++      const key = yield* digest
++        .digest(Digest.sha256, new TextEncoder().encode(encoded))
++        .pipe(Effect.map(Hex.encode), Effect.orDie);
++      const task = taskPrompt(input);
++      const revision = yield* cleanRevision(cwd).pipe(Effect.orElseSucceed(() => undefined));
++      const commandId = CommandId.make("command:fleet:" + key);
+       if (
+-        parentRun === undefined ||
+-        parentRun.rootNodeId === null ||
+-        parentRun.providerInstanceId !== scope.thread.providerInstanceId
++        input.clientRequestId &&
++        (yield* threads
++          .hasReceipt(commandId)
++          .pipe(Effect.mapError(() => failure("Could not confirm the prior delegation."))))
+       ) {
+-        return yield* new OrchestratorMcpFailure({
+-          code: "parent_not_active",
+-          message: "Delegated tasks require an active run owned by this MCP provider session.",
+-        });
++        const previous = (yield* threads
++          .getThreadRecords(parent.thread.id, ["subagents"])
++          .pipe(Effect.mapError(() => failure("Unable to read this delegation.")))).subagents.find(
++          (t) => t.fleet?.key === key,
++        );
++        if (
++          !previous ||
++          previous.prompt !== task ||
++          previous.fleet?.project !== project ||
++          previous.fleet.runtimeMode !== runtimeMode ||
++          previous.fleet.interactionMode !== interactionMode ||
++          previous.providerInstanceId !== instanceId ||
++          previous.model !== model ||
++          (yield* encodeKey(previous.modelSelection?.options ?? []).pipe(Effect.orDie)) !==
++            (yield* encodeKey(options ?? []).pipe(Effect.orDie))
++        )
++          return yield* failure("The request ID did not match the saved delegation.");
++        return previous.id;
+       }
+-      const parentNodeId = parentRun.rootNodeId;
++      if (revision === undefined) return;
++      yield* checkConnection;
++      const fleet = {
++        key,
++        project,
++        revision,
++        runtimeMode,
++        interactionMode,
++        caller: scope.thread.providerInstanceId,
++      };
++      const record = yield* threads
++        .dispatch({
++          type: "delegated_task.remote.request",
++          commandId,
++          parentThreadId: parent.thread.id,
++          parentRunId: parentRun.id,
++          parentNodeId,
++          task,
++          ...(input.title === undefined ? {} : { title: input.title }),
++          driver: ProviderDriverKind.make("remote"),
++          modelSelection,
++          fleet,
++          queued: true,
++          completionWake: input.mode === "wait" ? "settled_only" : "always",
++        })
++        .pipe(Effect.mapError(() => failure("Unable to persist this delegation.")));
++      const updated = record.storedEvents.find((e) => e.event.type === "subagent.updated")?.event;
++      const saved =
++        updated?.type === "subagent.updated"
++          ? updated.payload
++          : (yield* threads
++              .getThreadRecords(parent.thread.id, ["subagents"])
++              .pipe(
++                Effect.mapError(() => failure("Unable to read this delegation.")),
++              )).subagents.find((t) => t.fleet?.key === key);
++      if (
++        !saved ||
++        saved.prompt !== task ||
++        saved.model !== model ||
++        saved.providerInstanceId !== instanceId ||
++        saved.fleet?.runtimeMode !== runtimeMode ||
++        saved.fleet.interactionMode !== interactionMode ||
++        saved.fleet.project !== project ||
++        saved.fleet.revision !== revision ||
++        (yield* encodeKey(saved.modelSelection?.options ?? []).pipe(Effect.orDie)) !==
++          (yield* encodeKey(options ?? []).pipe(Effect.orDie))
++      )
++        return yield* failure("The request ID did not match the saved delegation.");
++      yield* followOne(parent.thread.id, saved.id).pipe(Effect.forkIn(followers));
++      return saved.id;
++    },
++  );
++
++  const delegate: RemoteDelegation["Service"]["delegate"] = Effect.fn("RemoteDelegation.delegate")(
++    function* (scope, input) {
++      const { parent, parentRun, parentNodeId } = yield* activeParent(scope);
+       const { target } = input;
+       // The provider and model inherit as they do for a task here. Another
+       // provider there has no model to inherit, so the caller names one.
+@@ -775,7 +952,7 @@ const make = Effect.gen(function* () {
+    */
+   const finalReason = Effect.fn("RemoteDelegation.finalReason")(
+     function* (parentThreadId: ThreadId, taskId: NodeId, error: OrchestratorMcpFailure) {
+-      if (isFinal(error)) return error.message;
++      if (isFinal(error) || isModeRefusal(error)) return error.message;
+       if (error.code !== "invalid_request") return undefined;
+       const { task } = yield* readTask(parentThreadId, taskId);
+       const environmentId = task?.remoteChild?.environmentId;
+@@ -812,7 +989,14 @@ const make = Effect.gen(function* () {
+             // Gone there, or no link to reach it by: nothing left to stop there.
+             const { task } = yield* readTask(parentThreadId, taskId);
+             const stopCount = task?.remoteChild?.stopCount;
+-            yield* complete(parentThreadId, taskId, "failed", reason, "stopped", stopCount);
++            yield* complete(
++              parentThreadId,
++              taskId,
++              "failed",
++              reason,
++              task?.remoteChild ? "stopped" : undefined,
++              stopCount,
++            );
+           }),
+         }),
+         Effect.tapError(() => noDefect),
+@@ -841,6 +1025,123 @@ const make = Effect.gen(function* () {
+       );
+     });
+
++  const observe = Effect.fn("RemoteDelegation.observe")(function* (
++    scope: ThreadScope,
++    projectId: ProjectId,
++    intent: NonNullable<OrchestrationV2Subagent["fleet"]>,
++    selection: NonNullable<OrchestrationV2Subagent["modelSelection"]>,
++  ) {
++    const { links: peers } = yield* forwarding.links(scope);
++    const reads = yield* Effect.forEach(
++      peers.filter((p) => p.access === "full-access" && p.status === "reachable"),
++      (peer) =>
++        Effect.gen(function* () {
++          const id = peer.environmentId;
++
++          const project = yield* resolveRemoteProject(
++            scope,
++            id,
++            projectId,
++            undefined,
++            intent.project,
++          );
++          const caps = yield* forwarding.call(scope, FleetInspectTool, id, {
++            fleetProjectId: project,
++            search: selection.model,
++          });
++          const at_ms = yield* Clock.currentTimeMillis;
++          const [env, list] = yield* Effect.all(
++            [
++              forwarding.call(scope, EnvironmentToolkit.tools.t3_environment_read, id, {}),
++              forwarding.call(scope, ThreadListTool, id, {
++                allProjects: true,
++                includeSubagents: true,
++                statuses: ["preparing", "queued", "starting", "running", "waiting"],
++                limit: 1,
++              }),
++            ],
++            { concurrency: "unbounded" },
++          );
++          const m = env.machine;
++          if (
++            env.environmentId !== id ||
++            !m ||
++            m.cpuUsedPercent === null ||
++            caps.fleetRevision !== intent.revision
++          )
++            return;
++          const provider = caps.providers.find(
++            (p) => p.providerInstanceId === selection.instanceId,
++          );
++          const eligible =
++            provider?.canRunChildTask &&
++            provider.models.some((model) => model.id === selection.model) &&
++            (!provider.runtimeModes?.length || provider.runtimeModes.includes(intent.runtimeMode));
++          return {
++            id,
++            project,
++            label: peer.label,
++            sample: {
++              at_ms,
++              active: list.total,
++              cpu_count: m.cpuCount,
++              cpu_used_percent: Math.ceil(m.cpuUsedPercent),
++              // The wire value rounds GB to the nearest tenth. Use its lower bound.
++              available_mb: Math.max(0, Math.floor(m.memoryAvailableGb * 1000) - 50),
++              healthy:
++                m.diskFreeGb !== null &&
++                m.diskFreeGb > 0 &&
++                Object.values(m.pressure).every((p) => p === "none"),
++              projects: { [intent.project]: project },
++              models: eligible ? [selection.instanceId + "/" + selection.model] : [],
++            },
++          };
++        }).pipe(
++          Effect.timeout("8 seconds"),
++          Effect.orElseSucceed(() => undefined),
++        ),
++      { concurrency: 4 },
++    );
++    return reads.filter((r) => r !== undefined);
++  });
++
++  // One short-lived, shared read per parent and workload. Reservations are never cached.
++  const snapshots = new Map<string, ReturnType<typeof observe>>();
++  const snapshot = Effect.fn("RemoteDelegation.snapshot")(function* (
++    ...args: Parameters<typeof observe>
++  ) {
++    const [scope, projectId, intent, selection] = args;
++    const k = yield* encodeKey([
++      scope.thread.threadId,
++      projectId,
++      intent.project,
++      intent.revision,
++      intent.runtimeMode,
++      selection,
++    ]).pipe(Effect.orDie);
++    const existing = snapshots.get(k);
++    if (existing) return yield* existing;
++    const read = yield* Effect.cached(observe(...args));
++    snapshots.set(k, read);
++    yield* Effect.sleep("500 millis").pipe(
++      Effect.andThen(
++        Effect.sync(() => {
++          if (snapshots.get(k) === read) snapshots.delete(k);
++        }),
++      ),
++      Effect.forkIn(followers),
++    );
++    return yield* read;
++  });
++
++  const release = Effect.fn("RemoteDelegation.release")(function* (key: string, child: ThreadId) {
++    yield* finishPlacement(key, child);
++    snapshots.clear();
++    const signal = capacityChanged;
++    capacityChanged = yield* Deferred.make<void>();
++    yield* Deferred.succeed(signal, undefined);
++  });
++
+   /**
+    * One wait on the task's thread there; true once the task here is done.
+    * A task completed here first (cancelled, or its parent stopped) is
+@@ -852,6 +1153,190 @@ const make = Effect.gen(function* () {
+   ) {
+     const sequence = yield* threads.getThreadEventSequence(parentThreadId);
+     const { thread, task } = yield* readTask(parentThreadId, taskId);
++    if (task?.fleet && !task.remoteChild && task.result === null) {
++      const intent = task.fleet;
++      const selection = task.modelSelection;
++      if (!selection || !enabledProjects.has(intent.project))
++        return yield* new OrchestratorMcpFailure({
++          code: "invalid_request",
++          message: "Fleet placement is disabled for this project.",
++        });
++      if (
++        thread.archivedAt !== null ||
++        thread.deletedAt !== null ||
++        thread.linkOrigin ||
++        thread.toolOverrides
++      )
++        return yield* new OrchestratorMcpFailure({
++          code: "invalid_request",
++          message: "This parent no longer permits automatic delegation.",
++        });
++      yield* resolveRuntimeMode(thread.runtimeMode, intent.runtimeMode);
++      yield* resolveInteractionMode(thread.interactionMode, intent.interactionMode);
++      const namespace = "fleet:" + intent.key;
++      const scope: ThreadScope = {
++        environmentId: hereId,
++        requestNamespace: namespace,
++        thread: {
++          threadId: parentThreadId,
++          providerInstanceId: intent.caller,
++          providerSessionId: namespace,
++        },
++        client: undefined,
++        capabilities: new Set(["orchestration"]),
++        issuedAt: 0,
++      };
++      const signal = capacityChanged;
++      const candidates = yield* snapshot(scope, thread.projectId, intent, selection);
++      if ((yield* readTask(parentThreadId, taskId)).task?.result !== null) return true;
++      const reply = yield* fleetRequest({
++        op: "reserve",
++        key: intent.key,
++        project: intent.project,
++        model: selection.instanceId + "/" + selection.model,
++        samples: Object.fromEntries(candidates.map((c) => [c.id, c.sample])),
++      });
++      if (reply.state === "waiting") {
++        yield* Deferred.await(signal).pipe(
++          Effect.timeoutOrElse({ duration: "5 seconds", orElse: () => Effect.void }),
++        );
++        return false;
++      }
++      const title = task.title ?? thread.title;
++      const bind = (remoteChild: OrchestrationV2RemoteTaskChild) =>
++        threads.dispatch({
++          type: "delegated_task.remote.start",
++          commandId: CommandId.make("command:fleet-start:" + intent.key),
++          parentThreadId,
++          taskId,
++          remoteChild,
++        });
++      if (reply.state === "held") {
++        // The peer derives its own thread ID in its authenticated request namespace.
++        // Never replay a launch across a lost response or a replacement link.
++        const { priorLaunch } = yield* forwarding.call(scope, FleetInspectTool, reply.environment, {
++          clientRequestId: intent.key,
++        });
++        if (priorLaunch) {
++          yield* bind({
++            environmentId: reply.environment,
++            threadId: priorLaunch.threadId,
++            label: reply.environment,
++            title,
++            ...(priorLaunch.runId ? { runId: priorLaunch.runId } : {}),
++          });
++          return false;
++        }
++        yield* complete(
++          parentThreadId,
++          taskId,
++          "failed",
++          "Launch unconfirmed on " +
++            reply.environment +
++            ". Fleet kept the slot. Check placement " +
++            intent.key +
++            " before retrying.",
++          undefined,
++        );
++        return true;
++      }
++      if (reply.state !== "launch") {
++        yield* complete(
++          parentThreadId,
++          taskId,
++          "failed",
++          "This placement has already closed.",
++          undefined,
++        );
++        return true;
++      }
++      const target = reply.target;
++      const match = candidates.find(
++        (c) => c.id === target.environmentId && c.project === target.projectId,
++      );
++      if (
++        !match ||
++        target.providerInstanceId !== selection.instanceId ||
++        target.model !== selection.model
++      )
++        return yield* new Cause.UnknownError(null, "Fleet returned an unknown target.");
++      // Only this frame knows the permit was never sent. Retrying the whole
++      // follower would see the cancellation and lose the withdrawal.
++      const unused = fleetRequest({
++        op: "not_started",
++        key: intent.key,
++        environment: match.id,
++      }).pipe(
++        Effect.filterOrFail(
++          (r) => r.state === "withdrawn",
++          () => new Cause.UnknownError(null, "Fleet did not confirm the unused permit."),
++        ),
++        Effect.retry({
++          schedule: followRetry,
++          while: (error) => error._tag !== "OrchestratorMcpFailure",
++        }),
++      );
++      const current = yield* readTask(parentThreadId, taskId);
++      if (
++        current.task?.result !== null ||
++        current.thread.archivedAt !== null ||
++        current.thread.deletedAt !== null ||
++        current.thread.runtimeMode !== thread.runtimeMode ||
++        current.thread.interactionMode !== thread.interactionMode ||
++        current.thread.toolOverrides ||
++        current.thread.linkOrigin
++      ) {
++        yield* unused;
++        if (current.task?.result === null)
++          yield* complete(
++            parentThreadId,
++            taskId,
++            "failed",
++            "The parent changed while waiting for capacity.",
++            undefined,
++          );
++        return true;
++      }
++      const launched = yield* forwarding
++        .call(scope, ProjectToolkit.tools.t3_fleet_launch, match.id, {
++          projectId: match.project,
++          expectedRevision: intent.revision,
++          workspaceStrategy: { type: "root" },
++          title,
++          modelSelection: selection,
++          runtimeMode: intent.runtimeMode,
++          interactionMode: intent.interactionMode,
++          message: task.prompt,
++          clientRequestId: intent.key,
++          delegatedFrom: { environmentId: hereId, threadId: thread.id, title: thread.title },
++        })
++        .pipe(
++          Effect.catch((error) =>
++            Effect.gen(function* () {
++              if (
++                isModeRefusal(error) ||
++                (error.code === "invalid_request" &&
++                  error.message === "The requested checkout changed before launch.")
++              ) {
++                yield* unused;
++                yield* complete(parentThreadId, taskId, "failed", error.message, undefined);
++                return undefined;
++              }
++              return yield* new Cause.UnknownError(error, "Could not confirm the child launch.");
++            }),
++          ),
++        );
++      if (!launched) return true;
++      const remoteChild = {
++        environmentId: match.id,
++        threadId: launched.threadId,
++        label: match.label,
++        title,
++        ...(launched.runId === null ? {} : { runId: launched.runId }),
++      };
++      yield* bind(remoteChild);
++      return false;
++    }
+     if (task?.remoteChild === undefined) return true;
+     const remote = task.remoteChild;
+     const scope = followScope(
+@@ -862,6 +1347,31 @@ const make = Effect.gen(function* () {
+     // machine or before a restart: it still has to be stopped there. So
+     // does one its parent here was stopped after, for what followed there.
+     if (task.result !== null) {
++      if (
++        task.fleet &&
++        remote.stoppedThere === undefined &&
++        (task.status === "completed" || task.status === "failed")
++      ) {
++        // A follower failure alone is not terminal evidence. Recheck the run on recovery.
++        const end = yield* forwarding.waitForThread(scope, remote.environmentId, {
++          threadId: remote.threadId,
++          runId: remote.runId,
++          timeoutMs: FOLLOW_WAIT_MS,
++          untilDelegatedWorkSettled: true,
++        });
++        if (end.timedOut) return false;
++        if (!end.runId || !isTerminal(end.status))
++          return yield* new Cause.UnknownError(null, "End unconfirmed.");
++        yield* release(task.fleet.key, remote.threadId);
++        yield* complete(
++          parentThreadId,
++          taskId,
++          terminalStatus(task.status),
++          task.result,
++          "ran-out",
++        );
++        return true;
++      }
+       if (
+         remote.stoppedThere === false ||
+         ((task.status === "cancelled" || task.status === "interrupted") &&
+@@ -880,6 +1390,18 @@ const make = Effect.gen(function* () {
+             }),
+           ),
+         );
++        if (task.fleet) {
++          const end = yield* forwarding.waitForThread(scope, remote.environmentId, {
++            threadId: remote.threadId,
++            runId: remote.runId,
++            timeoutMs: FOLLOW_WAIT_MS,
++            untilDelegatedWorkSettled: true,
++          });
++          if (end.timedOut) return false;
++          if (!end.runId || !isTerminal(end.status))
++            return yield* new Cause.UnknownError(null, "Stop is unconfirmed.");
++          yield* release(task.fleet.key, remote.threadId);
++        }
+         yield* complete(
+           parentThreadId,
+           taskId,
+@@ -950,6 +1472,12 @@ const make = Effect.gen(function* () {
+     // A task recorded without its run waits on the thread's latest; a
+     // thread there with none has nothing left to wait for.
+     if (waited.runId === null) {
++      if (task.fleet)
++        return yield* new OrchestratorMcpFailure({
++          code: "run_not_found",
++          message:
++            "The peer returned no run. Check placement " + task.fleet.key + " before releasing it.",
++        });
+       const reply = yield* lastReply(scope, remote, null);
+       yield* complete(
+         parentThreadId,
+@@ -997,12 +1525,21 @@ const make = Effect.gen(function* () {
+       resultRun.status === "failed",
+       resultRun.status === "completed",
+     );
++    // A broker outage must not keep a verified result from the parent. If the
++    // fast attempt fails, stoppedThere remains absent and recovery owes a release.
++    const released =
++      !task.fleet ||
++      (yield* release(task.fleet.key, remote.threadId).pipe(
++        Effect.timeout("250 millis"),
++        Effect.as(true),
++        Effect.orElseSucceed(() => false),
++      ));
+     yield* complete(
+       parentThreadId,
+       taskId,
+       terminalStatus(resultRun.status),
+       result.text ?? noReply,
+-      "ran-out",
++      released ? "ran-out" : undefined,
+       undefined,
+       result.executedModel,
+     );
+@@ -1058,6 +1595,25 @@ const make = Effect.gen(function* () {
+
+   const cancel: RemoteDelegation["Service"]["cancel"] = Effect.fn("RemoteDelegation.cancel")(
+     function* (scope, task, input) {
++      if (task.fleet && !task.remoteChild) {
++        yield* complete(
++          task.threadId,
++          task.id,
++          "cancelled",
++          input.reason ?? "Cancelled.",
++          undefined,
++        ).pipe(
++          Effect.tapError((cause) => Effect.logWarning("fleet.cancel-failed", { cause })),
++          Effect.mapError(
++            () =>
++              new OrchestratorMcpFailure({
++                code: "orchestration_error",
++                message: "Could not cancel the waiting task.",
++              }),
++          ),
++        );
++        return { taskId: task.id, status: "cancelled" as const };
++      }
+       const remote = task.remoteChild;
+       if (remote === undefined) {
+         return yield* new OrchestratorMcpFailure({
+@@ -1074,15 +1630,19 @@ const make = Effect.gen(function* () {
+       if (task.result !== null) {
+         // Best effort: the result stands whether or not the stop gets there.
+         yield* stopThere(there, remote, key, reason).pipe(
++          // A successful stop request says nothing about a pending Fleet
++          // release. Only the follower can settle it after terminal evidence.
+           Effect.andThen(
+-            complete(
+-              task.threadId,
+-              task.id,
+-              terminalStatus(task.status),
+-              task.result,
+-              "stopped",
+-              remote.stopCount,
+-            ),
++            task.fleet
++              ? Effect.void
++              : complete(
++                  task.threadId,
++                  task.id,
++                  terminalStatus(task.status),
++                  task.result,
++                  "stopped",
++                  remote.stopCount,
++                ),
+           ),
+           Effect.ignoreCause({ log: true }),
+         );
+@@ -1108,7 +1668,7 @@ const make = Effect.gen(function* () {
+         unstopped === undefined
+           ? cancelled
+           : `${cancelled} It could not be stopped in ${remote.label} and may still run there: ${unstopped}`,
+-        unstopped === undefined ? "stopped" : undefined,
++        unstopped === undefined && !task.fleet ? "stopped" : undefined,
+         remote.stopCount,
+       ).pipe(
+         Effect.tapError((cause) =>
+@@ -1169,7 +1729,7 @@ const make = Effect.gen(function* () {
+       }).pipe(Effect.ignoreCause({ log: true })),
+     );
+
+-  return RemoteDelegation.of({ delegate, followUp, cancel, runStatus, start });
++  return RemoteDelegation.of({ enqueue, delegate, followUp, cancel, runStatus, start });
+ });
+
+ /** A defect, logged, as a failure, so a retry covers it. */
+diff --git a/packages/contracts/src/orchestrationV2.ts b/packages/contracts/src/orchestrationV2.ts
+index b65e09cb..f4e2a186 100644
+--- a/packages/contracts/src/orchestrationV2.ts
++++ b/packages/contracts/src/orchestrationV2.ts
+@@ -1130,7 +1130,17 @@ export const OrchestrationV2RemoteTaskChild = Schema.Struct({
+ });
+ export type OrchestrationV2RemoteTaskChild = typeof OrchestrationV2RemoteTaskChild.Type;
+
++const FleetIntent = Schema.Struct({
++  key: TrimmedNonEmptyString,
++  project: TrimmedNonEmptyString,
++  revision: TrimmedNonEmptyString,
++  runtimeMode: RuntimeMode,
++  interactionMode: ProviderInteractionMode,
++  caller: ProviderInstanceId,
++});
++
+ export const OrchestrationV2Subagent = Schema.Struct({
++  fleet: Schema.optional(FleetIntent),
+   id: NodeId,
+   threadId: ThreadId,
+   runId: Schema.NullOr(RunId),
+@@ -2346,6 +2356,7 @@ function turnItemSchema<T extends Schema.DateTimeUtc | Schema.DateTimeUtcFromStr
+       driver: ProviderDriverKind,
+       providerInstanceId: ProviderInstanceId,
+       childThreadId: Schema.NullOr(ThreadId),
++      fleetPending: Schema.optional(Schema.Boolean),
+       remoteChild: Schema.optional(OrchestrationV2RemoteTaskChild),
+       prompt: Schema.String,
+       progress: Schema.optional(Schema.String),
+@@ -4155,7 +4166,8 @@ const OrchestrationV2InternalCommand = Schema.Union([
+     title: Schema.optional(TrimmedNonEmptyString),
+     driver: ProviderDriverKind,
+     modelSelection: ModelSelection,
+-    remoteChild: OrchestrationV2RemoteTaskChild,
++    remoteChild: Schema.optional(OrchestrationV2RemoteTaskChild),
++    fleet: Schema.optional(FleetIntent),
+     completionWake: Schema.optional(Schema.Literals(["always", "settled_only"])),
+     /** Its run there is queued: the task is pending until `delegated_task.remote.start`. */
+     queued: Schema.optional(Schema.Boolean),
+@@ -4163,6 +4175,7 @@ const OrchestrationV2InternalCommand = Schema.Union([
+   /** The queued run there of a pending remote task started: the task runs. */
+   Schema.Struct({
+     type: Schema.Literal("delegated_task.remote.start"),
++    remoteChild: Schema.optional(OrchestrationV2RemoteTaskChild),
+     commandId: CommandId,
+     parentThreadId: ThreadId,
+     taskId: NodeId,
+diff --git a/packages/contracts/src/orchestratorMcp.ts b/packages/contracts/src/orchestratorMcp.ts
+index cb2c8a16..20bb8ab7 100644
+--- a/packages/contracts/src/orchestratorMcp.ts
++++ b/packages/contracts/src/orchestratorMcp.ts
+@@ -268,6 +268,7 @@ const OrchestratorMcpExecutedModel = Schema.NullOr(Schema.String).annotate({
+ });
+
+ export const OrchestratorMcpDelegateTaskResult = Schema.Struct({
++  placementKey: Schema.optional(Schema.String),
+   taskId: NodeId,
+   /** Null for a task that runs in a linked environment; see `remoteChild`. */
+   childThreadId: Schema.NullOr(ThreadId),
+@@ -720,6 +721,9 @@ export const OrchestratorMcpThreadForceStopInput = Schema.Struct({
+ export type OrchestratorMcpThreadForceStopInput = typeof OrchestratorMcpThreadForceStopInput.Type;
+
+ export const OrchestratorMcpCapabilitiesInput = Schema.Struct({
++  fleetProjectId: Schema.optional(ProjectId),
++  /** Read back this caller's launch receipt after a lost reply. Never creates a thread. */
++  clientRequestId: Schema.optional(OrchestratorMcpClientRequestId),
+   environmentId: OrchestratorMcpEnvironmentTarget,
+   search: Schema.optional(
+     TrimmedNonEmptyString.check(Schema.isMaxLength(200)).annotate({
+@@ -891,6 +895,8 @@ export type OrchestratorMcpEnvironmentLinksResult =
+   typeof OrchestratorMcpEnvironmentLinksResult.Type;
+
+ export const OrchestratorMcpCapabilitiesResult = Schema.Struct({
++  fleetRevision: Schema.optional(Schema.String),
++  priorLaunch: Schema.optional(Schema.Struct({ threadId: ThreadId, runId: Schema.NullOr(RunId) })),
+   parentThreadId: Schema.NullOr(ThreadId),
+   inheritedProviderInstanceId: Schema.NullOr(ProviderInstanceId),
+   inheritedModel: Schema.NullOr(Schema.String),

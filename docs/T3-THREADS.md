@@ -1,8 +1,13 @@
 # Place a T3 child before it starts
 
-Use this opt-in path for independent, read-only research or review. The parent
-calls Fleet, passes the returned target to T3's `delegate_task`, and confirms
-completion. Fleet never sees the prompt. No T3 setting changes. Direct launches,
+The [automatic T3 prototype](../integrations/t3/README.md) lets an agent use
+ordinary `delegate_task` for shared research and review. T3 records the task,
+asks Fleet for a machine in the background, launches the child through T3 and
+returns the result. It needs a patched parent and patched peers. It is off by
+default. An unmodified T3 installation does not call Fleet automatically.
+
+The rest of this page describes the lower-level protocol for a trusted caller
+that drives each step itself. Fleet never sees the prompt. Direct launches,
 scheduled tasks, ordinary drafts, native subagents and existing threads stay
 outside this path. A separate `fleet run` still places an expensive command.
 
@@ -109,3 +114,9 @@ completion ID across restarts. Use unique keys across parents. A trusted
 caller could submit wrong inputs or release a hold early. Neither this
 protocol nor T3 guarantees that all subprocesses have stopped. Worker jobs
 and thread grants have separate budgets. They share no atomic resource limit.
+
+A trusted dispatcher that can prove it never started the child may send
+`{"op":"not_started","key":"parent-42/research-1","environment":"east"}`.
+The named environment must match the hold. The key stays `withdrawn` across
+restarts and can never launch again. Never infer this from a timeout, a missing
+thread or an empty result. A withdrawn key has no child to finish.

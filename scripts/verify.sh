@@ -13,3 +13,4 @@ pnpm test
 pnpm exec vite build --logLevel warn
 node scripts/bundle-size.mjs --check
 sh scripts/verify-models.sh
+sh integrations/t3/verify.sh

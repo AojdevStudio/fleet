@@ -55,6 +55,11 @@ pub enum Request {
         key: String,
         child: String,
     },
+    /// The trusted caller has proof the launch was never sent or was refused before creation.
+    NotStarted {
+        key: String,
+        environment: String,
+    },
     Status {
         key: String,
     },
@@ -191,11 +196,13 @@ pub(crate) struct Record {
     pub model: String,
     pub environment: Option<String>,
     pub child: Option<String>,
+    pub withdrawn: bool,
 }
 
 #[derive(Debug, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub(crate) enum Reply {
+    Withdrawn,
     Waiting {
         verdicts: BTreeMap<String, Verdict>,
     },
@@ -216,6 +223,7 @@ pub(crate) enum Reply {
 
 #[derive(Debug)]
 pub(crate) enum Transition<'a> {
+    Withdraw,
     Save {
         project: &'a str,
         model: &'a str,
@@ -231,7 +239,10 @@ pub(crate) enum Transition<'a> {
 impl Request {
     pub(crate) fn key(&self) -> &str {
         match self {
-            Self::Reserve { key, .. } | Self::Finish { key, .. } | Self::Status { key } => key,
+            Self::Reserve { key, .. }
+            | Self::Finish { key, .. }
+            | Self::Status { key }
+            | Self::NotStarted { key, .. } => key,
         }
     }
 }
@@ -255,6 +266,23 @@ impl ThreadPolicy {
                 && (project != &saved.project || model != &saved.model)
             {
                 return Err("This key belongs to a different project or model.");
+            }
+            if let Request::NotStarted { environment, .. } = request {
+                if saved.environment.as_ref() != Some(environment) || saved.child.is_some() {
+                    return Err("Only the assigned machine can return an unused permit.");
+                }
+                return Ok(if saved.withdrawn {
+                    Transition::Read(Reply::Withdrawn)
+                } else {
+                    Transition::Withdraw
+                });
+            }
+            if saved.withdrawn {
+                return if matches!(request, Request::Finish { .. }) {
+                    Err("A withdrawn permit has no child.")
+                } else {
+                    Ok(Transition::Read(Reply::Withdrawn))
+                };
             }
             if let Request::Finish { child, .. } = request {
                 let environment = saved.environment.ok_or("A waiting request has no child to finish.")?;

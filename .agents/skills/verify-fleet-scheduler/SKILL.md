@@ -106,3 +106,19 @@ The model checks HostBound, FreshOnly and OneGrant. The Split, Stale and Lost
 configs break each one respectively. Run the same verify-models command above.
 This is a safety check. It assumes no automatic retry and makes no progress claim
 if the parent disappears. Property tests check the numerical admission rule.
+
+AutomaticDispatch.tla models the handoff in integrations/t3/automatic.patch.
+The T3 event log stores queued and bound tasks. Only a fresh Fleet grant permits
+one launch. Restart before binding loses that permit. The follower reports an
+uncertain launch and keeps the hold. Finish requires terminal evidence. The
+model allows one restart and assumes capacity returns and a fair follower.
+It checks the first launch or a visible exception, not eventual completion.
+It does not model Git, timers, peer access or repair of an ambiguous hold.
+The Duplicate, Early and Drop configs replay a grant, free a live slot and
+lose queued work respectively. The linked peer proof exercises the adapters.
+
+Cancel before send leaves a pending withdrawal. A transient broker failure
+preserves it while the follower lives. A restart during withdrawal leaves an
+uncertain hold for investigation. Cancel during a run still needs a terminal
+check, even after another cancel. ForgetStop and ForgetReturn check that
+neither path can declare cancellation settled with a held permit.

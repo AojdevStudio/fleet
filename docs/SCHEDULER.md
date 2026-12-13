@@ -10,7 +10,8 @@ Revision 2 folds in three adversarial reviews of revision 1. Each fix below came
 that broke the first design.
 
 For T3 research and review children, [thread placement](T3-THREADS.md) reserves a
-destination before the parent calls T3. It has a separate budget from worker jobs.
+destination before T3 starts a child. The [opt-in T3 integration](../integrations/t3/README.md)
+does this inside ordinary delegation. Thread and worker budgets remain separate.
 
 ## Why
 

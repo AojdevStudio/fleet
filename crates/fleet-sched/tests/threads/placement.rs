@@ -83,4 +83,28 @@ projects = ["example/repo"]
     let status = call(serde_json::json!({"op":"status","key":waiting}));
     assert_eq!(status["state"], "held");
     assert_eq!(status["evidence"]["decision"]["target"]["projectId"], "remote");
+
+    // A trusted parent can relinquish a permit it never sent. The key stays spent.
+    let withdraw = serde_json::json!({"op":"not_started","key":waiting,"environment":status["environment"]});
+    assert!(
+        !invoke(serde_json::json!({"op":"not_started","key":waiting,"environment":"elsewhere"}))
+            .status
+            .success()
+    );
+    assert!(
+        !invoke(serde_json::json!({"op":"not_started","key":winner,"environment":"east"}))
+            .status
+            .success()
+    );
+    assert_eq!(call(withdraw.clone())["state"], "withdrawn");
+    fleet.stop_service();
+    fleet.start_service();
+    assert_eq!(call(withdraw)["state"], "withdrawn");
+    assert_eq!(claim(&waiting)["state"], "withdrawn");
+    assert!(
+        !invoke(serde_json::json!({"op":"finish","key":waiting,"child":"later"}))
+            .status
+            .success()
+    );
+    assert_eq!(claim("replacement")["state"], "launch");
 }
