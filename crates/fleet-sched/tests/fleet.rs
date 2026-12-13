@@ -1,0 +1,521 @@
+//! The real service and two real workers on localhost, driven through the `fleet` command.
+//!
+//! Everything runs from temporary folders, with a temporary Git repository as the remote. The
+//! two workers report this machine's real readings. Their configured core count is large, and
+//! each job reserves 400 cores, so exactly two jobs fit on each machine whatever else this
+//! machine is doing.
+//!
+//! One test runs the phases in order, because they share the service and the workers:
+//!
+//! 1. A job from a dirty working tree runs on that exact tree, and its artifact comes back with
+//!    a matching hash.
+//! 2. The same idempotency key twice gives one job.
+//! 3. A burst of submits never runs more at once than a machine's capacity allows. The rest
+//!    queue, then start.
+//! 4. A child that detaches keeps the reservation until it exits, and the artifact it writes
+//!    late comes back.
+//! 5. Restarting the service with jobs queued and running loses none.
+//! 6. Stopping a worker mid-job gets an `Idempotent` job queued again and finished on the other
+//!    machine, and moves an `AtMostOnce` job to `NeedsConfirmation`.
+
+#![expect(clippy::unwrap_used, reason = "a test fails loudly on a broken fixture")]
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+
+const FLEET: &str = env!("CARGO_BIN_EXE_fleet");
+
+/// The processes the test started. Dropping it stops them.
+struct Fleet {
+    root: tempfile::TempDir,
+    port: u16,
+    service: Option<Child>,
+    workers: BTreeMap<&'static str, Child>,
+}
+
+impl Drop for Fleet {
+    fn drop(&mut self) {
+        for child in self.service.iter_mut().chain(self.workers.values_mut()) {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Fleet {
+    fn path(&self, name: &str) -> PathBuf {
+        self.root.path().join(name)
+    }
+
+    fn server(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+
+    fn start_service(&mut self) {
+        let log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.path("service.log"))
+            .unwrap();
+        let child = Command::new(FLEET)
+            .args(["serve", "--config"])
+            .arg(self.path("service.toml"))
+            .env("FLEET_LOG", "info")
+            .stdout(Stdio::null())
+            .stderr(log)
+            .spawn()
+            .unwrap();
+        self.service = Some(child);
+        wait_until("the service to listen", Duration::from_secs(10), || {
+            std::net::TcpStream::connect(("127.0.0.1", self.port)).is_ok()
+        });
+    }
+
+    fn stop_service(&mut self) {
+        let mut child = self.service.take().unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
+    fn start_worker(&mut self, machine: &'static str) {
+        let log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.path(&format!("worker-{machine}.log")))
+            .unwrap();
+        let child = Command::new(FLEET)
+            .args(["worker", "--machine", machine, "--data"])
+            .arg(self.path(&format!("worker-{machine}")))
+            .args(["--server", &self.server(), "--token-file"])
+            .arg(self.path("token"))
+            .env("FLEET_LOG", "info")
+            .stdout(Stdio::null())
+            .stderr(log)
+            .spawn()
+            .unwrap();
+        self.workers.insert(machine, child);
+    }
+
+    /// Stops a worker as a crash would: no chance to clean up.
+    fn kill_worker(&mut self, machine: &'static str) {
+        let mut child = self.workers.remove(machine).unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
+    /// Runs `fleet <args>` in `folder`.
+    fn fleet(&self, folder: &Path, args: &[&str]) -> Output {
+        Command::new(FLEET)
+            .current_dir(folder)
+            .args(["--server", &self.server(), "--token-file"])
+            .arg(self.path("token"))
+            .args(args)
+            .env("XDG_CONFIG_HOME", self.path("config"))
+            .output()
+            .unwrap()
+    }
+
+    /// Runs a `fleet` command that must succeed and returns its standard output as JSON.
+    fn json(&self, args: &[&str]) -> Value {
+        // The flag goes right after the subcommand, ahead of any `--` and the job's command.
+        let mut args = args.to_vec();
+        args.insert(1, "--json");
+        let output = self.fleet(self.root.path(), &args);
+        assert!(
+            output.status.success(),
+            "fleet {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
+
+    fn submit(&self, args: &[&str]) -> u64 {
+        let mut full = vec!["submit"];
+        full.extend_from_slice(args);
+        self.json(&full)["job"].as_u64().unwrap()
+    }
+
+    fn status(&self, job: u64) -> Value {
+        self.json(&["status", &job.to_string()])
+    }
+
+    /// Waits for a job to settle and returns `fleet wait`'s exit code and the view.
+    fn wait(&self, job: u64) -> (i32, Value) {
+        let output = self.fleet(
+            self.root.path(),
+            &["wait", &job.to_string(), "--timeout", "60", "--json"],
+        );
+        let view: Value = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
+        (output.status.code().unwrap(), view)
+    }
+
+    fn reservations(&self) -> BTreeMap<String, Vec<String>> {
+        self.json(&["capacity"])
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|machine| {
+                let attempts = machine["reservations"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|attempt| attempt.as_str().unwrap().to_owned())
+                    .collect();
+                (machine["machine"].as_str().unwrap().to_owned(), attempts)
+            })
+            .collect()
+    }
+}
+
+fn state(view: &Value) -> &str {
+    match &view["state"] {
+        Value::String(name) => name,
+        Value::Object(map) => map.keys().next().unwrap(),
+        _ => "",
+    }
+}
+
+fn wait_until(what: &str, limit: Duration, mut done: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !done() {
+        assert!(start.elapsed() < limit, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn git(folder: &Path, args: &[&str]) {
+    let output = Command::new("git")
+        .current_dir(folder)
+        .args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn setup() -> Fleet {
+    let root = tempfile::tempdir().unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let os = if cfg!(target_os = "macos") { "macos" } else { "linux" };
+    let arch = if cfg!(target_arch = "aarch64") {
+        "arm64"
+    } else {
+        "x86-64"
+    };
+    std::fs::write(root.path().join("token"), "test-token\n").unwrap();
+    std::fs::write(
+        root.path().join("classes.toml"),
+        r#"
+[work]
+cpu = 400
+memory_mib = 64
+retry = "idempotent"
+baseline_s = 1.0
+
+[pinned]
+cpu = 400
+memory_mib = 64
+capabilities = ["slot-a"]
+retry = "at-most-once"
+baseline_s = 1.0
+"#,
+    )
+    .unwrap();
+    // Machine a is twice as fast, so it is chosen whenever it has room. Only a offers slot-a.
+    let machine = |id: &str, speed: f64, capabilities: &str| {
+        format!(
+            r#"
+[[machines]]
+id = "{id}"
+os = "{os}"
+arch = "{arch}"
+cores = 1000
+load_knee = 1000
+swap_limit_mib = 100000000
+work_volume = "/"
+capabilities = [{capabilities}]
+speed = {speed}
+link_mib_per_s = 100
+"#
+        )
+    };
+    std::fs::write(
+        root.path().join("service.toml"),
+        format!(
+            r#"
+listen = "127.0.0.1:{port}"
+data = "service-data"
+token_file = "token"
+classes = "classes.toml"
+
+[policy]
+stale_after_ms = 2000
+lease_ms = 4000
+requeue_margin_ms = 1000
+start_within_ms = 20000
+aging_interval_ms = 60000
+hold_after_ms = 600000
+near_best_percent = 20
+tick_ms = 200
+observe_every_ms = 300
+heartbeat_every_ms = 500
+{}{}"#,
+            machine("a", 2.0, "\"slot-a\""),
+            machine("b", 1.0, "")
+        ),
+    )
+    .unwrap();
+    let mut fleet = Fleet {
+        root,
+        port,
+        service: None,
+        workers: BTreeMap::new(),
+    };
+    fleet.start_service();
+    fleet.start_worker("a");
+    fleet.start_worker("b");
+    wait_until("both machines to be ready", Duration::from_secs(20), || {
+        fleet
+            .json(&["capacity"])
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|machine| machine["ready"] == Value::Bool(true))
+    });
+    fleet
+}
+
+#[test]
+fn the_fleet_schedules_runs_and_recovers() {
+    let mut fleet = setup();
+
+    // 1. A dirty working tree: an unpushed commit, a changed file and an untracked file.
+    let remote = fleet.path("remote.git");
+    let work = fleet.path("work");
+    git(
+        fleet.root.path(),
+        &["init", "-q", "--bare", "-b", "main", remote.to_str().unwrap()],
+    );
+    git(fleet.root.path(), &["init", "-q", "-b", "main", work.to_str().unwrap()]);
+    std::fs::write(work.join("a.txt"), "committed\n").unwrap();
+    git(&work, &["add", "-A"]);
+    git(&work, &["commit", "-q", "-m", "first"]);
+    git(&work, &["remote", "add", "origin", remote.to_str().unwrap()]);
+    git(&work, &["push", "-q", "origin", "main"]);
+    std::fs::write(work.join("c.txt"), "local\n").unwrap();
+    git(&work, &["add", "c.txt"]);
+    git(&work, &["commit", "-q", "-m", "local"]);
+    std::fs::write(work.join("a.txt"), "changed\n").unwrap();
+    std::fs::write(work.join("b.txt"), "untracked\n").unwrap();
+    let out = fleet.path("artifacts");
+    let output = fleet.fleet(
+        &work,
+        &[
+            "run",
+            "--class",
+            "work",
+            "--artifact",
+            "out.txt",
+            "--out",
+            out.to_str().unwrap(),
+            "--json",
+            "--",
+            "sh",
+            "-c",
+            "cat a.txt b.txt c.txt > out.txt",
+        ],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let job = report["job"]["id"].as_u64().unwrap();
+    let returned = std::fs::read(out.join(job.to_string()).join("out.txt")).unwrap();
+    assert_eq!(returned, b"changed\nuntracked\nlocal\n");
+    let recorded = report["artifacts"]["files"][0]["sha256"].as_str().unwrap();
+    let digest = {
+        use sha2::Digest;
+        hex::encode(sha2::Sha256::digest(&returned))
+    };
+    assert_eq!(recorded, digest);
+
+    // 2. One key, one job.
+    let first = fleet.submit(&["--no-source", "--class", "work", "--key", "same-key", "--", "true"]);
+    let second = fleet.submit(&["--no-source", "--class", "work", "--key", "same-key", "--", "true"]);
+    assert_eq!(first, second);
+    assert_eq!(fleet.wait(first).0, 0);
+
+    // 3. A burst of six submits. Two fit on each machine, so two must queue.
+    let running = fleet.path("running");
+    std::fs::create_dir_all(&running).unwrap();
+    let script = format!(
+        "mkdir -p {r}/$FLEET_MACHINE && touch {r}/$FLEET_MACHINE/$FLEET_ATTEMPT && ls {r}/$FLEET_MACHINE | wc -l >> {r}/counts-$FLEET_MACHINE && sleep 2 && rm {r}/$FLEET_MACHINE/$FLEET_ATTEMPT",
+        r = running.display()
+    );
+    let burst: Vec<u64> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..6)
+            .map(|_| scope.spawn(|| fleet.submit(&["--no-source", "--class", "work", "--", "sh", "-c", &script])))
+            .collect();
+        handles.into_iter().map(|handle| handle.join().unwrap()).collect()
+    });
+    wait_until("the burst to be placed", Duration::from_secs(5), || {
+        burst
+            .iter()
+            .filter(|job| state(&fleet.status(**job)) == "running")
+            .count()
+            == 4
+    });
+    let queued: Vec<Value> = burst
+        .iter()
+        .map(|job| fleet.status(*job))
+        .filter(|view| state(view) == "queued")
+        .collect();
+    assert_eq!(queued.len(), 2);
+    for view in &queued {
+        let summary = view["summary"].as_str().unwrap();
+        assert!(summary.contains("are free after reservations"), "{summary}");
+    }
+    for job in &burst {
+        assert_eq!(fleet.wait(*job).0, 0);
+    }
+    for machine in ["a", "b"] {
+        let counts = std::fs::read_to_string(running.join(format!("counts-{machine}"))).unwrap();
+        let most = counts
+            .lines()
+            .map(|line| line.trim().parse::<u32>().unwrap())
+            .max()
+            .unwrap();
+        assert!(most <= 2, "machine {machine} ran {most} burst jobs at once");
+    }
+
+    // 4. A child that detaches: it forks twice, starts a new session, leaves the job folder and
+    //    closes its output. It writes its artifact three seconds after the command exits.
+    let detach = "use POSIX; use Cwd; my $d = getcwd(); exit 0 if fork; POSIX::setsid(); exit 0 if fork; chdir q{/}; close STDIN; close STDOUT; close STDERR; sleep 3; open my $f, q{>}, qq{$d/late.txt}; print $f qq{late\\n}; close $f;";
+    let job = fleet.submit(&[
+        "--no-source",
+        "--class",
+        "work",
+        "--artifact",
+        "late.txt",
+        "--",
+        "perl",
+        "-e",
+        detach,
+    ]);
+    let (code, view) = fleet.wait(job);
+    assert_eq!(code, 0);
+    let attempt = view["attempt"].as_str().unwrap().to_owned();
+    // Several observations arrive in this second. The child sleeps three.
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(
+        fleet.reservations().values().flatten().any(|held| *held == attempt),
+        "the reservation ended while the detached child still ran"
+    );
+    let saved = fleet.path("late");
+    let output = fleet.fleet(
+        fleet.root.path(),
+        &["artifacts", &job.to_string(), "--out", saved.to_str().unwrap()],
+    );
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(
+        std::fs::read_to_string(saved.join(job.to_string()).join("late.txt")).unwrap(),
+        "late\n"
+    );
+    wait_until(
+        "the detached child's reservation to end",
+        Duration::from_secs(5),
+        || !fleet.reservations().values().flatten().any(|held| *held == attempt),
+    );
+
+    // 5. Restart the service with jobs queued and running.
+    let restart: Vec<u64> = (0..6)
+        .map(|_| fleet.submit(&["--no-source", "--class", "work", "--", "sleep", "2"]))
+        .collect();
+    wait_until("four restart jobs to run", Duration::from_secs(5), || {
+        restart
+            .iter()
+            .filter(|job| state(&fleet.status(**job)) == "running")
+            .count()
+            == 4
+    });
+    let before = fleet.json(&["jobs", "--all"]).as_array().unwrap().len();
+    fleet.stop_service();
+    fleet.start_service();
+    assert_eq!(fleet.json(&["jobs", "--all"]).as_array().unwrap().len(), before);
+    for job in &restart {
+        assert_eq!(fleet.wait(*job).0, 0, "job {job} after the restart");
+    }
+
+    // 6. Stop worker a while it runs an AtMostOnce job and an Idempotent job. A finished job
+    //    holds its reservation until the next observation, so start from an empty fleet.
+    wait_until("every reservation to end", Duration::from_secs(10), || {
+        fleet.reservations().values().all(Vec::is_empty)
+    });
+    let once = fleet.submit(&["--no-source", "--class", "pinned", "--", "sleep", "6"]);
+    let twice = fleet.submit(&["--no-source", "--class", "work", "--", "sleep", "6"]);
+    let start = Instant::now();
+    loop {
+        let views = [fleet.status(once), fleet.status(twice)];
+        if views
+            .iter()
+            .all(|view| state(view) == "running" && view["machine"] == "a")
+        {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "both jobs should run on a: {} / {}",
+            views[0]["summary"],
+            views[1]["summary"]
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    fleet.kill_worker("a");
+    let (code, view) = fleet.wait(twice);
+    assert_eq!(code, 0, "{view}");
+    assert_eq!(view["machine"], "b");
+    assert_eq!(view["attempt"].as_str().unwrap(), format!("{twice}.2"));
+    let explained = fleet.json(&["explain", &twice.to_string()]);
+    let lines: Vec<&str> = explained["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|line| line.as_str().unwrap())
+        .collect();
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.starts_with("a: excluded. Its newest observation is")),
+        "{lines:?}"
+    );
+    assert_eq!(explained["replay_matches"], Value::Bool(true));
+    let (code, view) = fleet.wait(once);
+    assert_eq!(code, 76, "{view}");
+    assert_eq!(state(&view), "needs-confirmation");
+    let resolved = fleet.json(&["resolve", &once.to_string(), "--ran"]);
+    assert_eq!(state(&resolved), "ran-no-result");
+}

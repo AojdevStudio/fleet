@@ -5,6 +5,7 @@
 //! is `docs/SCHEDULER.md`.
 
 pub mod api;
+pub mod client;
 pub mod config;
 pub mod core;
 pub mod http;
