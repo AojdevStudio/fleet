@@ -108,6 +108,11 @@ impl Fleet {
             .args(["--server", server, "--token-file"])
             .arg(self.path("token"))
             .env("FLEET_LOG", "info")
+            // The variables a person may start a worker with instead of the flags.
+            .env("FLEET_TOKEN", "test-token")
+            .env("FLEET_TOKEN_FILE", self.path("token"))
+            .env("FLEET_SERVER", server)
+            .env("FLEET_WORKER_DATA", self.path(&format!("worker-{machine}")))
             .stdout(Stdio::null())
             .stderr(log)
             .spawn()
@@ -395,9 +400,11 @@ fn configure(policy: &str) -> Fleet {
         "x86-64"
     };
     std::fs::write(root.path().join("token"), "test-token\n").unwrap();
+    let probe_env = root.path().join("probe-env");
     std::fs::write(
         root.path().join("classes.toml"),
-        r#"
+        format!(
+            r#"
 [work]
 cpu = 400
 memory_mib = 64
@@ -410,7 +417,16 @@ memory_mib = 64
 capabilities = ["slot-a"]
 retry = "at-most-once"
 baseline_s = 1.0
+
+[probed]
+cpu = 400
+memory_mib = 64
+retry = "idempotent"
+baseline_s = 1.0
+probe = ["sh", "-c", "env > {}"]
 "#,
+            probe_env.display()
+        ),
     )
     .unwrap();
     // Machine a is twice as fast, so it is chosen whenever it has room. Only a offers slot-a.
@@ -801,4 +817,38 @@ fn run_with_an_artifact_exits_76_when_the_job_needs_confirmation() {
         std::thread::sleep(Duration::from_millis(100));
     };
     assert_eq!(code, Some(76));
+}
+
+/// A job and a class probe never see the variables that carry the worker's token or its own
+/// configuration.
+#[test]
+fn jobs_and_probes_never_see_the_worker_token() {
+    let mut fleet = configure(QUICK);
+    fleet.start_service();
+    fleet.start_worker("a");
+    fleet.wait_ready(&["a"]);
+    let output = fleet.fleet(
+        fleet.root.path(),
+        &["run", "--no-source", "--class", "probed", "--", "env"],
+    );
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let job = String::from_utf8_lossy(&output.stdout).into_owned();
+    let probe = std::fs::read_to_string(fleet.path("probe-env")).unwrap();
+    for (who, seen) in [("the job", &job), ("the probe", &probe)] {
+        assert!(
+            seen.contains("FLEET_ATTEMPT=") || who == "the probe",
+            "{who} ran without its tag"
+        );
+        for name in [
+            "FLEET_TOKEN",
+            "FLEET_TOKEN_FILE",
+            "FLEET_SERVER",
+            "FLEET_WORKER_DATA",
+            "FLEET_LOG",
+        ] {
+            let leaked = seen.lines().find(|line| line.starts_with(&format!("{name}=")));
+            assert!(leaked.is_none(), "{who} saw {leaked:?}");
+        }
+        assert!(!seen.contains("test-token"), "{who} saw the token");
+    }
 }

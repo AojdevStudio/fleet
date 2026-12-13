@@ -34,6 +34,15 @@ const START_PATIENCE: Duration = Duration::from_secs(60);
 const NOT_STARTED_PAUSE: Duration = Duration::from_secs(5);
 /// How long the stop waits after the polite signal before it forces the processes to end.
 const STOP_GRACE: Duration = Duration::from_secs(5);
+/// Variables that carry the worker's token or its own configuration. No job or probe gets them.
+const WORKER_ONLY: [&str; 6] = [
+    "FLEET_TOKEN",
+    "FLEET_TOKEN_FILE",
+    "FLEET_SERVER",
+    "FLEET_MACHINE",
+    "FLEET_WORKER_DATA",
+    "FLEET_LOG",
+];
 
 /// Runs one attempt and cleans up after it.
 pub(super) async fn run(worker: Arc<Worker>, order: AssignOrder) {
@@ -379,6 +388,9 @@ fn spawn(
     let marker = std::fs::File::create(marker_path(worker, order.attempt))?;
     let marker_fd = marker.as_raw_fd();
     let mut command = tokio::process::Command::new(program);
+    for name in WORKER_ONLY {
+        command.env_remove(name);
+    }
     command
         .args(arguments)
         .current_dir(folder)
@@ -547,6 +559,9 @@ async fn probe(probe: &ProbeCommand, attempt: AttemptId, folder: &Path) -> anyho
         .split_first()
         .ok_or_else(|| anyhow::anyhow!("The class probe is empty."))?;
     let mut command = tokio::process::Command::new(program);
+    for name in WORKER_ONLY {
+        command.env_remove(name);
+    }
     command
         .args(arguments)
         .env("FLEET_PROBE_ATTEMPT", attempt.to_string())
