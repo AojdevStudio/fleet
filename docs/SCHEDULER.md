@@ -201,6 +201,9 @@ attempt in `live`. There is one rule, with no separate release message. It cover
 - The machine is cut off: its reservations stay. A stale machine gets no new work anyway.
   `Forget` drops them when the operator removes the machine.
 
+The service derives stop orders from the reservations, the way it derives assignments, so a
+lost answer or a restart loses none.
+
 The worker decides what is "left" of an attempt in two ways:
 
 1. **By tag.** The worker marks the command in three ways, and every process the job starts
@@ -210,7 +213,11 @@ The worker decides what is "left" of an attempt in two ways:
    - An open marker file named for the attempt. macOS 27 hides another process's
      environment, even from its parent, so on a Mac the worker looks for this file among a
      process's open files.
-   - A working folder inside the attempt's job folder.
+   - A working folder inside the attempt's job folder. This keeps the reservation, but
+     Fleet signals only a process that carries the variable or holds the marker file.
+
+   A job and a class probe never get the worker's own settings, such as its token. The worker
+   removes them from every command it starts.
 2. **By class probe.** Some work never becomes a child of the job. An iOS simulator runs under
    a system launcher, and a Docker container runs under the Docker service. A class can name
    a probe command that reports whether the attempt still holds such a resource. The
@@ -327,7 +334,7 @@ A job must run on exactly the source the submitter had.
 
 | Event | What Fleet does |
 | --- | --- |
-| Worker cannot renew a lease | The worker stops a retry-safe (`Idempotent`) attempt before the lease runs out. It lets an `AtMostOnce` attempt finish and reports later. |
+| Worker cannot renew a lease | The worker stops a retry-safe (`Idempotent`) attempt before the lease runs out. It reports that it stopped the attempt for a lost lease, and the scheduler queues the job again. It lets an `AtMostOnce` attempt finish and reports later. A worker never starts a command after its own lease deadline has passed. It reports that the attempt never started. |
 | Lease runs out at the scheduler | An `Idempotent` job is queued again with a higher fence, after a margin that lets the worker stop first. An `AtMostOnce` job moves to `NeedsConfirmation`. |
 | `NeedsConfirmation` | The job leaves this state in three ways. The worker returns and reports the attempt's result, which is accepted because no other attempt exists. The worker returns and reports the attempt never started, and the job is queued again. A person runs `fleet resolve` and states whether it ran. |
 | Lost worker comes back | Its observation lists what is left, and reservations settle. A result with an old fence is refused. |
