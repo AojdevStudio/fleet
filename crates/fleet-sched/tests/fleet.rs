@@ -918,3 +918,28 @@ fn logs_of_a_job_never_come_from_another_job() {
     let (status, answer) = fleet.get(&format!("/jobs/{second}/logs?attempt={first}.1"));
     assert_eq!(status, 404, "job {second} served the log of job {first}: {answer}");
 }
+
+/// An artifact path names something inside the job's folder, never the folder itself.
+#[test]
+fn an_artifact_path_must_name_something_inside_the_folder() {
+    let mut fleet = configure(QUICK);
+    fleet.start_service();
+    for path in [".", "./out", "out/./x"] {
+        let output = fleet.fleet(
+            fleet.root.path(),
+            &[
+                "submit",
+                "--no-source",
+                "--class",
+                "work",
+                "--artifact",
+                path,
+                "--",
+                "true",
+            ],
+        );
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "the service took the artifact path {path}");
+        assert!(said.contains("is not allowed"), "{said}");
+    }
+}

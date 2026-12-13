@@ -240,11 +240,12 @@ pub const EXIT_NEEDS_CONFIRMATION: i32 = 76;
 /// The exit code when the client itself failed.
 pub const EXIT_CLIENT_ERROR: i32 = 70;
 
-/// Whether `path` stays inside the job's folder: relative, with no `..` and no empty parts.
+/// Whether `path` names something inside the job's folder: relative, with no `.`, no `..` and
+/// no empty parts.
 #[must_use]
 pub fn is_relative_path(path: &str) -> bool {
     !path.is_empty()
         && !path.starts_with('/')
         && !path.contains('\\')
-        && path.split('/').all(|part| !part.is_empty() && part != "..")
+        && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
 }

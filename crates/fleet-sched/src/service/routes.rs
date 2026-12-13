@@ -111,7 +111,7 @@ async fn submit(State(app): AppState, Json(request): Json<SubmitRequest>) -> Res
     }
     if let Some(bad) = spec.artifacts.iter().find(|path| !api::is_relative_path(path)) {
         return Err(ApiError::bad_request(format!(
-            "The artifact path {bad} is not allowed. Name a path inside the job's folder, without \"..\"."
+            "The artifact path {bad} is not allowed. Name a path inside the job's folder, without \".\" or \"..\"."
         )));
     }
     if let Some(source) = &spec.source {
