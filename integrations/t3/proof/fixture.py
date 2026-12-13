@@ -1,22 +1,74 @@
-"""Extend upstream's linked-environment fixture in a disposable T3 checkout."""
-import os, pathlib, sys
+"""Extend T3's real linked MCP fixture in a disposable checkout."""
+import os
+import pathlib
+import sys
+
 root = pathlib.Path(__file__).parent
 source = pathlib.Path(sys.argv[1]) / 'apps/server/src/peer/RemoteDelegation.test.ts'
-s = source.read_text().replace('"/home/me/app"', 'process.env.FLEET_FIXTURE!').replace('"/srv/app"', 'process.env.FLEET_FIXTURE!')
-s = s.replace('getProviders: Effect.succeed([boxClaude])','getProviders: Effect.succeed([boxClaude, {...boxClaude, instanceId, driver, models:[{...boxClaude.models[0]!,slug:modelSelection.model}]}])').replace('Effect.succeed([boxClaude.instanceId])','Effect.succeed([boxClaude.instanceId, instanceId])')
-s = s.replace('Layer.provideMerge(PeerForwarding.layer),','''Layer.provideMerge(Layer.effect(PeerForwarding.PeerForwarding, Effect.gen(function* () {
-            const real = yield* PeerForwarding.PeerForwarding;
-            return PeerForwarding.PeerForwarding.of({...real,call: (scope,tool,id,args) => {
-              if (tool.name==="t3_environment_read") return Effect.succeed({environmentId:id, machine:{
-                cpuCount:8,cpuUsedPercent:10,memoryAvailableGb:12,diskFreeGb:100,
-                pressure:{cpu:"none",io:"none",disk:"none",memory:"none"}
-              }} as never);
-              if (tool.name==="t3_thread_list") return Effect.succeed({threads:[],nextCursor:null,total:0} as never);
-              return real.call(scope,tool,id,args);
-            }});
-          })).pipe(Layer.provide(PeerForwarding.layer))),''')
-s = s.replace('getById: (id) =>','workspaceScanDirectory: Effect.succeed, getById: (id) =>', 1).replace('getProviders: Effect.succeed([boxClaude,', 'refreshWorkspaceSnapshot: () => Effect.succeed([]), getProviders: Effect.succeed([boxClaude,',1)
+s = source.read_text()
+
+
+def replace(before, after):
+    global s
+    assert before in s, before
+    s = s.replace(before, after, 1)
+
+
+s = '''import { CALM_HOST_PRESSURE, OrchestratorMcpFailure } from "@t3tools/contracts";
+import * as HostResources from "../resourceTelemetry/HostResources.ts";
+import * as McpSignIn from "../mcpApps/McpSignIn.ts";
+let failReply = false;
+let machineReads = 0;
+''' + s
+s = s.replace('"/home/me/app"', 'process.env.FLEET_FIXTURE!')
+replace('"/srv/app"', 'process.env.FLEET_PEER!')
+replace('getProviders: Effect.succeed([boxClaude])', '''
+  refreshWorkspaceSnapshot: () => Effect.succeed([]),
+  getProviders: Effect.succeed([boxClaude, {...boxClaude, instanceId, driver,
+    models:[{...boxClaude.models[0]!,slug:modelSelection.model}]}])''')
+replace('Effect.succeed([boxClaude.instanceId])', 'Effect.succeed([boxClaude.instanceId, instanceId])')
+replace('getById: (id) =>', 'workspaceScanDirectory: Effect.succeed, getById: (id) =>')
+replace('const layerBoxThreads = Layer.mock(ThreadManagement.ThreadManagementService)({', '''
+  const layerBoxThreads = Layer.mock(ThreadManagement.ThreadManagementService)({
+    listProjectThreads: () => Effect.succeed([]),
+    listActiveShellIndex: () => Effect.succeed([]),''')
+replace('    McpHttpServer.layerProjectRegistration,', '''
+    McpHttpServer.layerProjectRegistration,
+    (McpHttpServer.layerEnvironmentToolkit ?? Layer.empty).pipe(
+      Layer.provide(Layer.mock(McpSignIn.McpSignIn)({})),
+      Layer.provide(Layer.mock(HostResources.HostResources)({
+        read: Effect.sync(() => {
+          machineReads++;
+          return { sampledAt: Date.now(), cpuUtilization:0.1, cpuCount:8, availableMemoryBytes:12e9,
+            totalMemoryBytes:16e9, diskFreeBytes:100e9, diskTotalBytes:200e9 };
+        }),
+        readPressure: Effect.succeed(CALM_HOST_PRESSURE),
+      })),
+    ),''')
+# Only inject a lost response after the real peer accepts the launch.
+replace('Layer.provideMerge(PeerForwarding.layer),', '''
+  Layer.provideMerge(Layer.effect(PeerForwarding.PeerForwarding, Effect.gen(function* () {
+    const real = yield* PeerForwarding.PeerForwarding;
+    return PeerForwarding.PeerForwarding.of({...real,call: (scope,tool,id,args) =>
+      real.call(scope,tool,id,args).pipe(Effect.tap(() => {
+        if (!failReply || tool.name!=="t3_thread_launch") return Effect.void;
+        failReply=false;
+        return Effect.fail(new OrchestratorMcpFailure({code:"orchestration_error",message:"Lost launch response."}));
+      }))
+    });
+  })).pipe(Layer.provide(PeerForwarding.layer))),''')
 cases = (root / 'placement.inc').read_text()
 if os.getenv("FLEET_HOLDOUT"):
-    cases = cases.replace('role: "research"', 'role: "review"').replace('==="environment-east"', '==="environment-west"').replace('Ref.set(first.', 'Ref.set(placeholder.').replace('Ref.set(second.', 'Ref.set(first.').replace('Ref.set(placeholder.', 'Ref.set(second.').replace('Deferred.succeed(first.finished','Deferred.succeed(placeholder.finished').replace('Deferred.succeed(second.finished','Deferred.succeed(first.finished').replace('Deferred.succeed(placeholder.finished','Deferred.succeed(second.finished').replace('toBe("east")','toBe("west")')
-source.with_name('FleetProof.test.ts').write_text(s + cases)
+    for old, new in [('role: "research"', 'role: "review"'), ('==="environment-east"', '==="environment-west"'),
+                     ('Ref.set(first.', 'Ref.set(placeholder.'), ('Ref.set(second.', 'Ref.set(first.'),
+                     ('Ref.set(placeholder.', 'Ref.set(second.'), ('Deferred.succeed(first.finished', 'Deferred.succeed(placeholder.finished'),
+                     ('Deferred.succeed(second.finished', 'Deferred.succeed(first.finished'),
+                     ('Deferred.succeed(placeholder.finished', 'Deferred.succeed(second.finished'), ('toBe("east")', 'toBe("west")')]:
+        cases = cases.replace(old, new)
+if os.getenv("FLEET_NO_RESTART"):
+    cases = cases.replace('const {ids, free, remaining} = yield* Effect.scoped(Effect.gen(function* () {', 'const {ids, free, remaining, after} = yield* Effect.gen(function* () {').replace('return {ids,free:', 'return {ids,after:a,free:').replace('    }));\n    yield* Ref.set', '    });\n    yield* Ref.set').replace('    const after = yield* makeLaptop(db,offers,linking);', '')
+output = source.with_name('FleetProof.test.ts')
+marker = '// Generated by Fleet in a disposable T3 checkout.\n'
+if output.exists() and not output.read_text().startswith(marker):
+    sys.exit(f"Refusing to overwrite {output}")
+output.write_text(marker + s + cases)

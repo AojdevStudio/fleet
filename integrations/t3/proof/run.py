@@ -46,14 +46,19 @@ projects = ["github.com/acme/app"]
     fixture=d/"checkout"
     subprocess.run(["git","init","-q",fixture],check=True)
     subprocess.run(["git","commit","-qm","fixture","--allow-empty"],cwd=fixture,check=True)
-    env=dict(os.environ,T3_FLEET_PROJECTS="github.com/acme/app",FLEET_FIXTURE=str(fixture),
+    peer=d/"peer"
+    subprocess.run(["git","clone","-q","--local",fixture,peer],check=True)
+    env=dict(os.environ,FLEET_PEER=str(peer),T3_FLEET_PROJECTS="github.com/acme/app",FLEET_FIXTURE=str(fixture),
              T3_FLEET_SERVER="http://"+addr,T3_FLEET_TOKEN_FILE=str(d/"token"))
     server=subprocess.Popen([repo/"target/debug/fleet","serve","--config",d/"config.toml"],cwd=d)
     try:
         report=d/"results.json"
         command=[t3/"node_modules/.bin/vp","test","run","apps/server/src/peer/FleetProof.test.ts",
-                 "-t","^Fleet |wakes the laptop's parent","--reporter=json","--outputFile",report]
-        run=subprocess.run(command,cwd=t3,env=env,timeout=60)
+                 "-t","^Fleet |wakes the laptop's parent","--reporter=verbose","--reporter=json","--outputFile.json",report]
+        run=subprocess.run(command,cwd=t3,env=env,timeout=60,stdout=subprocess.PIPE,text=True)
+        for line in run.stdout.splitlines():
+            if "acknowledgements (ms)" in line or "remote launches (ms)" in line:
+                print(line)
         results=json.loads(report.read_text())
         tests=[r for suite in results["testResults"] for r in suite["assertionResults"] if r["status"]!="pending" and r["status"]!="skipped"]
         assert len(tests)==3, [(r["title"],r["status"]) for r in tests]

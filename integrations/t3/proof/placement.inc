@@ -23,12 +23,18 @@ it.live("Fleet accepts an untargeted task without a peer, deduplicates and cance
     expect(subagents[0]).toMatchObject({status:"pending", childThreadId:null, result:null});
     expect((yield* a.call("task_cancel",{ taskId:first })).structuredContent).toMatchObject({status:"cancelled"});
     expect((yield* a.call("task_status",{ taskId:first })).structuredContent).toMatchObject({status:"cancelled"});
+    const stopped=yield* submit(a,crypto.randomUUID());
+    yield* a.threads.stopDelegatedTasks({threadId:parentThreadId,commandId:CommandId.make("command:stop:fleet-parent")});
+    expect(yield* taskResult(a,stopped)).toMatchObject({status:"interrupted"});
+    expect(yield* a.projections.getOpenRemoteDelegatedTasks).toEqual([]);
   }).pipe(Effect.provide(NodeHttpServer.layerTest))),
 );
 
 it.live("Fleet spreads a burst, survives a restart and starts waiting work without a parent retry", () =>
   Effect.scoped(Effect.gen(function* () {
     const first = yield* makeBoxThread;
+    machineReads=0;
+    failReply=process.env.FLEET_LOST_REPLY==="1";
     const second = yield* makeBoxThread;
     const worker = (id: string, thread: BoxThread) =>
       Layer.build(Layer.fresh(NodeHttpServer.layerTest)).pipe(Effect.flatMap(ctx => servePeer(descriptorOf(id, id, {runScopedThreadWait:true}), boxToolkitLayer(thread)).pipe(Effect.provide(ctx))));
@@ -49,11 +55,14 @@ it.live("Fleet spreads a burst, survives a restart and starts waiting work witho
       const ids = yield* Effect.forEach([1,2,3], () => submit(a,crypto.randomUUID()), {concurrency:"unbounded"});
       console.info("Three durable acknowledgements (ms)",performance.now()-start);
       const hosts = [yield* Queue.take(launches), yield* Queue.take(launches)];
+      console.info("Two remote launches (ms)", performance.now()-start,"peer samples", machineReads);
+      expect(machineReads).toBe(2);
       expect(hosts.sort()).toEqual(["east","west"]);
       const settled = yield* a.orchestrator.streamStoredEventsFrom({threadId:parentThreadId,afterSequence:0,eventType:"subagent.updated"}).pipe(
         Stream.filter(s=>s.event.type==="subagent.updated" && s.event.payload.remoteChild!==undefined),
         Stream.take(2),Stream.runCollect);
       expect(settled.length).toBe(2);
+      expect(failReply).toBe(false);
       const tasks = (yield* a.orchestrator.getThreadProjection(parentThreadId)).subagents;
       expect(tasks).toHaveLength(3);
       expect(tasks.filter(t=>t.status==="pending")).toHaveLength(1);
