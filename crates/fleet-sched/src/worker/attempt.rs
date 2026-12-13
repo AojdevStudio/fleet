@@ -10,6 +10,7 @@
 //! 6. Return the named artifacts with a SHA-256 each, and remove the worktree.
 
 use std::collections::BTreeSet;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -268,6 +269,7 @@ fn collect_artifacts(root: &Path, named: &[String]) -> (Vec<(ArtifactFile, PathB
                         path: relative,
                         size: metadata.len(),
                         sha256,
+                        executable: metadata.permissions().mode() & 0o111 != 0,
                     },
                     path,
                 )),

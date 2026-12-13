@@ -6,6 +6,7 @@
 //! the JSON.
 
 use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -360,6 +361,9 @@ impl Client {
                     file.path,
                     file.sha256
                 );
+            }
+            if file.executable {
+                tokio::fs::set_permissions(&partial, std::fs::Permissions::from_mode(0o755)).await?;
             }
             tokio::fs::rename(&partial, &target).await?;
         }

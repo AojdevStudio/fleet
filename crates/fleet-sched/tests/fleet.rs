@@ -345,7 +345,7 @@ fn the_fleet_schedules_runs_and_recovers() {
             "--",
             "sh",
             "-c",
-            "cat a.txt b.txt c.txt > out.txt",
+            "cat a.txt b.txt c.txt > out.txt && chmod +x out.txt",
         ],
     );
     assert_eq!(
@@ -356,8 +356,14 @@ fn the_fleet_schedules_runs_and_recovers() {
     );
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
     let job = report["job"]["id"].as_u64().unwrap();
-    let returned = std::fs::read(out.join(job.to_string()).join("out.txt")).unwrap();
+    let returned_path = out.join(job.to_string()).join("out.txt");
+    let returned = std::fs::read(&returned_path).unwrap();
     assert_eq!(returned, b"changed\nuntracked\nlocal\n");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&returned_path).unwrap().permissions().mode();
+        assert_ne!(mode & 0o111, 0, "an executable artifact comes back executable");
+    }
     let recorded = report["artifacts"]["files"][0]["sha256"].as_str().unwrap();
     let digest = {
         use sha2::Digest;

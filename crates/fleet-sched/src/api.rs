@@ -172,6 +172,9 @@ pub struct ArtifactFile {
     pub size: u64,
     /// Its SHA-256, in hex.
     pub sha256: String,
+    /// Whether the file was executable on the worker. The client restores that.
+    #[serde(default)]
+    pub executable: bool,
 }
 
 /// Everything one attempt returned.
