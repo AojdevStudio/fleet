@@ -60,7 +60,8 @@ fn repository(folder: &Path) -> PathBuf {
     write(&work.join(".gitignore"), b"ignored.txt\nbuild/\n");
     git(&work, &["add", "-A"]);
     git(&work, &["commit", "-q", "-m", "first"]);
-    git(&work, &["remote", "add", "origin", remote.to_str().unwrap()]);
+    // A relative remote, as `git remote add origin ../remote.git` makes it.
+    git(&work, &["remote", "add", "origin", "../remote.git"]);
     git(&work, &["push", "-q", "origin", "main"]);
     work
 }
@@ -123,7 +124,8 @@ fn the_snapshot_leaves_the_repository_unchanged_and_round_trips_exact_bytes() {
     );
     assert!(before == after, "the snapshot changed the repository");
 
-    let caches = folder.path().join("worker-cache");
+    // One level deeper than the work folder, so a relative remote cannot resolve by chance.
+    let caches = folder.path().join("worker").join("cache");
     let checkout_folder = folder.path().join("job");
     let source = SourceRef {
         repo: snapshot.remote.clone(),

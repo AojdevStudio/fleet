@@ -119,6 +119,14 @@ pub fn snapshot(
         &git(&root, ["remote", "get-url", remote_name], None, &[])
             .map_err(|_| SnapshotError::NoRemote(remote_name.to_owned()))?,
     );
+    // A remote given as a relative folder means a folder next to this repository. The worker
+    // fetches from its own folder, so it gets the absolute path.
+    let is_local_relative = !remote.contains("://") && !remote.contains(':') && Path::new(&remote).is_relative();
+    let remote = if is_local_relative {
+        root.join(&remote).canonicalize()?.display().to_string()
+    } else {
+        remote
+    };
 
     let staged = git(&root, ["ls-files", "-z", "--stage"], None, &[])?;
     let mut tracked: Vec<(String, String, Vec<u8>)> = Vec::new();

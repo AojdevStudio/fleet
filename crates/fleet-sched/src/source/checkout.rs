@@ -81,7 +81,7 @@ pub fn checkout(
         // The bundle may carry everything, so a failed fetch is not the end. Verify decides.
         tracing::warn!(%error, "could not fetch the remote into the cache");
     }
-    in_cache(&["bundle".as_ref(), "verify".as_ref(), "-q".as_ref(), bundle.as_os_str()]).map_err(|error| {
+    in_cache(&["bundle".as_ref(), "verify".as_ref(), bundle.as_os_str()]).map_err(|error| {
         CheckoutError::Unavailable(format!(
             "The worker's cache lacks a commit the bundle builds on. {error}"
         ))
