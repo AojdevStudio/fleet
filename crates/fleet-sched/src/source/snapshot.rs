@@ -171,7 +171,7 @@ pub fn snapshot(
             check_submodule(&root, &String::from_utf8_lossy(path))?;
         }
     }
-    let kept_pointers = check_lfs(&root, &tracked, &untracked)?;
+    let kept_pointers = check_lfs(&root, remote_name, &tracked, &untracked)?;
 
     let include_paths: Vec<PathBuf> = includes
         .iter()
@@ -350,10 +350,12 @@ fn check_submodule(root: &Path, path: &str) -> Result<(), SnapshotError> {
     Ok(())
 }
 
-/// Refuses a Git LFS file that is new or changed. Returns the unchanged ones, whose pointer
-/// files stay in the snapshot in place of their content.
+/// Refuses a Git LFS file whose pointer the remote does not have, so a new file, a changed
+/// file, and a staged or committed change that is not pushed are all refused. Returns the
+/// others, whose pointer files stay in the snapshot in place of their content.
 fn check_lfs(
     root: &Path,
+    remote_name: &str,
     tracked: &[(String, String, Vec<u8>)],
     untracked: &[Vec<u8>],
 ) -> Result<Vec<(String, String, Vec<u8>)>, SnapshotError> {
@@ -372,22 +374,63 @@ fn check_lfs(
         .filter(|chunk| chunk.len() == 3 && chunk[2] == b"lfs")
         .map(|chunk| chunk[0])
         .collect();
+    if lfs.is_empty() {
+        return Ok(Vec::new());
+    }
+    // The newest commits the remote has under HEAD: HEAD itself when the remote has it, else
+    // the edge of the commits the remote lacks.
+    let lacking = text(&git(
+        root,
+        [
+            "rev-list",
+            "--boundary",
+            "HEAD",
+            "--not",
+            &format!("--remotes={remote_name}"),
+        ],
+        None,
+        &[],
+    )?);
+    let bases: Vec<&str> = if lacking.is_empty() {
+        vec!["HEAD"]
+    } else {
+        lacking.lines().filter_map(|line| line.strip_prefix('-')).collect()
+    };
     let mut kept = Vec::new();
     for path in &lfs {
         let name = String::from_utf8_lossy(path).into_owned();
-        let Some((mode, id, _)) = tracked.iter().find(|(_, _, tracked)| tracked.as_slice() == *path) else {
+        let Some((mode, _, _)) = tracked.iter().find(|(_, _, tracked)| tracked.as_slice() == *path) else {
             return Err(SnapshotError::ChangedLfsFile(name));
         };
-        let pointer = git(root, ["cat-file", "blob", id], None, &[])?;
         let Ok(on_disk) = std::fs::read(root.join(OsStr::from_bytes(path))) else {
             return Err(SnapshotError::ChangedLfsFile(name));
         };
         let digest = format!("oid sha256:{}", hex::encode(Sha256::digest(&on_disk)));
-        let unchanged = on_disk == pointer || String::from_utf8_lossy(&pointer).lines().any(|line| line == digest);
-        if !unchanged {
-            return Err(SnapshotError::ChangedLfsFile(name));
+        let mut query = Vec::new();
+        for base in &bases {
+            query.extend_from_slice(base.as_bytes());
+            query.push(b':');
+            query.extend_from_slice(path);
+            query.push(b'\n');
         }
-        kept.push((mode.clone(), id.clone(), path.to_vec()));
+        let found = git(
+            root,
+            ["cat-file", "--batch-check=%(objectname) %(objecttype)"],
+            Some(&query),
+            &[],
+        )?;
+        let mut pushed = None;
+        for id in text(&found).lines().filter_map(|line| line.strip_suffix(" blob")) {
+            let pointer = git(root, ["cat-file", "blob", id], None, &[])?;
+            if on_disk == pointer || String::from_utf8_lossy(&pointer).lines().any(|line| line == digest) {
+                pushed = Some(id.to_owned());
+                break;
+            }
+        }
+        let Some(id) = pushed else {
+            return Err(SnapshotError::ChangedLfsFile(name));
+        };
+        kept.push((mode.clone(), id, path.to_vec()));
     }
     Ok(kept)
 }

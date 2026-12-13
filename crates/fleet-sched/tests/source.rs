@@ -202,29 +202,6 @@ fn each_refusal_names_its_path() {
         "{message}"
     );
 
-    // A changed Git LFS file. Git LFS itself is not needed: the attribute is what counts.
-    let work = repository(&folder.path().join("lfs"));
-    write(
-        &work.join(".gitattributes"),
-        b"*.bin filter=lfs diff=lfs merge=lfs -text\n",
-    );
-    write(
-        &work.join("assets/model.bin"),
-        b"version https://git-lfs.github.com/spec/v1\noid sha256:0000000000000000000000000000000000000000000000000000000000000000\nsize 4\n",
-    );
-    git(&work, &["add", "-A"]);
-    git(&work, &["commit", "-q", "-m", "lfs"]);
-    assert!(
-        snapshot(&work, "origin", &[], BundleKind::Thin).is_ok(),
-        "an unchanged LFS pointer is fine"
-    );
-    write(&work.join("assets/model.bin"), b"real content\n");
-    let message = refusal(&work);
-    assert!(
-        message.starts_with("assets/model.bin is a Git LFS file with changes."),
-        "{message}"
-    );
-
     // A submodule with uncommitted changes, then with a commit its remote lacks.
     let base = folder.path().join("submodule");
     let child_remote = base.join("child.git");
@@ -570,4 +547,54 @@ fn a_commit_whose_tree_is_not_the_jobs_tree_is_a_source_mismatch() {
     )
     .unwrap_err();
     assert!(matches!(error, CheckoutError::Mismatch(_)), "{error}");
+}
+
+#[test]
+fn a_git_lfs_change_the_remote_lacks_is_refused_when_staged_or_committed() {
+    let folder = tempfile::tempdir().unwrap();
+    let work = repository(folder.path());
+    // Git LFS itself is not needed: the attribute is what counts.
+    write(
+        &work.join(".gitattributes"),
+        b"*.bin filter=lfs diff=lfs merge=lfs -text\n",
+    );
+    write(
+        &work.join("assets/model.bin"),
+        b"version https://git-lfs.github.com/spec/v1\noid sha256:0000000000000000000000000000000000000000000000000000000000000000\nsize 4\n",
+    );
+    git(&work, &["add", "-A"]);
+    git(&work, &["commit", "-q", "-m", "lfs"]);
+    git(&work, &["push", "-q", "origin", "main"]);
+    // A later commit the remote lacks, which does not touch the Git LFS file.
+    write(&work.join("notes.txt"), b"local\n");
+    git(&work, &["add", "notes.txt"]);
+    git(&work, &["commit", "-q", "-m", "local"]);
+    assert!(
+        snapshot(&work, "origin", &[], BundleKind::Thin).is_ok(),
+        "a pointer the remote has is fine"
+    );
+    let refusal = || {
+        snapshot(&work, "origin", &[], BundleKind::Thin)
+            .unwrap_err()
+            .to_string()
+    };
+
+    write(&work.join("assets/model.bin"), b"real content\n");
+    let message = refusal();
+    assert!(
+        message.starts_with("assets/model.bin is a Git LFS file with changes."),
+        "changed on disk: {message}"
+    );
+    git(&work, &["add", "assets/model.bin"]);
+    let message = refusal();
+    assert!(
+        message.starts_with("assets/model.bin is a Git LFS file with changes."),
+        "staged: {message}"
+    );
+    git(&work, &["commit", "-q", "-m", "not pushed"]);
+    let message = refusal();
+    assert!(
+        message.starts_with("assets/model.bin is a Git LFS file with changes."),
+        "committed: {message}"
+    );
 }
