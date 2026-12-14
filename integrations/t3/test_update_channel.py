@@ -139,8 +139,15 @@ class TestT3ChannelPromotion(unittest.TestCase):
             channel = root / "channel"
             spec = PLATFORMS["darwin-arm64"]
             first, second, *_ = commits
+            for bad_host in ("0.0.0.0", "::", "", "192.168.1.5", "example.com"):
+                with self.assertRaises(UpdateError):
+                    make_feed_server(channel, bad_host, 0)
+            for bad_port in (-1, 65536, 99999):
+                with self.assertRaises(UpdateError):
+                    make_feed_server(channel, "127.0.0.1", bad_port)
             server = make_feed_server(channel, "127.0.0.1", 0)
             port = server.server_address[1]
+            self.assertGreater(port, 0)
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
             base = f"http://127.0.0.1:{port}"

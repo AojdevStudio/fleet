@@ -45,7 +45,9 @@ def main() -> int:
         channel = args.channel_dir.resolve() / spec.key
         if args.command == "serve":
             server = make_feed_server(channel, args.host, args.port)
-            print(f"Serving {channel / 'current'} on http://{args.host}:{args.port}", flush=True)
+            bound_host, bound_port = server.server_address[:2]
+            display_host = f"[{bound_host}]" if ":" in str(bound_host) else bound_host
+            print(f"Serving {channel / 'current'} on http://{display_host}:{bound_port}", flush=True)
             try:
                 server.serve_forever()
             except KeyboardInterrupt:

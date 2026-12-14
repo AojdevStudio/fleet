@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import fcntl
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import ipaddress
 import json
 import os
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import tempfile
 from urllib.parse import unquote, urlsplit
@@ -232,7 +234,24 @@ def _content_type(path: Path) -> str:
     return "application/octet-stream"
 
 
+def _validate_loopback_bind(host: str, port: int) -> tuple[str, int]:
+    if not isinstance(port, int) or isinstance(port, bool) or not (0 <= port <= 65535):
+        raise UpdateError("serve", f"Port must be between 0 and 65535, got {port!r}.")
+    if host == "localhost":
+        return "127.0.0.1", port
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError as exc:
+        raise UpdateError("serve", f"Feed server only binds to loopback addresses, got {host!r}.") from exc
+    if not addr.is_loopback:
+        raise UpdateError("serve", f"Feed server only binds to loopback addresses, got {host!r}.")
+    return str(addr), port
+
+
 def make_feed_server(channel: Path, host: str = "127.0.0.1", port: int = 18451) -> ThreadingHTTPServer:
+    bind_host, bind_port = _validate_loopback_bind(host, port)
+    family = socket.AF_INET6 if ":" in bind_host else socket.AF_INET
+
     class FeedHandler(BaseHTTPRequestHandler):
         def _handle(self, send_body: bool) -> None:
             target = resolve_feed_file(channel, self.path)
@@ -264,7 +283,8 @@ def make_feed_server(channel: Path, host: str = "127.0.0.1", port: int = 18451) 
             self._handle(False)
 
     class Server(ThreadingHTTPServer):
+        address_family = family
         allow_reuse_address = True
         daemon_threads = True
 
-    return Server((host, port), FeedHandler)
+    return Server((bind_host, bind_port), FeedHandler)
