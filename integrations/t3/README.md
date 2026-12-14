@@ -45,6 +45,8 @@ The revision check is a point-in-time check. There is no checkout lock.
 
 ## Isolated verification
 
+This checks placement alone. For both patches and the native update tests,
+use [the nightly builder](#nightly-updates-for-participating-t3-servers).
 Start at the Fleet repository root. Use an empty scratch directory and the
 toolchain pinned by T3. The proof creates its own disposable configuration,
 loopback servers, Git copies and SQLite state. It writes one generated test
@@ -61,7 +63,7 @@ sh integrations/t3/verify.sh
 ```
 
 The full Fleet verify loop also runs this proof when T3_SOURCE is set.
-Without it, CI parses the patch and Python scripts and runs the Rust tests
+Without it, CI runs the offline update tests, checks the patch and Python syntax, and runs the Rust tests
 and sequence models. It does not fetch or compile another repository.
 
 The proof uses T3's real v2 parent, in-memory SQLite projections, authenticated
@@ -133,3 +135,152 @@ reconcile holds first. Clear the allowlist and restart the isolated parent.
 Keep the broker data and a version that understands withdrawn keys. The old
 broker would count withdrawn permits as held. Discard the disposable checkout
 only after the experiment ends. Production services remain unchanged.
+
+## Nightly updates for participating T3 servers
+
+The optional builder produces a private **server** feed for T3's managed
+updater. It never writes a machine's service state, CLI, database or policy.
+T3 owns the update, including its compatibility check, database backup and
+trial restart. Fleet still chooses the machine for an eligible delegate.
+
+### Build and publish
+
+Use a native builder per platform (Apple silicon macOS or Linux x64/arm64).
+Use the Node and pnpm versions pinned in the T3 release, plus Git, Python
+3.10+, Cargo and the native T3 release prerequisites. Linux needs the Ubuntu
+archive tools, patchelf, dpkg-query and libatomic1. Run from a trusted Fleet checkout on a dedicated
+builder with no credentials for deployment. The upstream build runs code.
+On macOS local builds are ad hoc signed.
+
+```sh
+python3 -B integrations/t3/update.py detect
+python3 -B integrations/t3/update.py promote --channel-dir /path/to/private/builds
+python3 -B integrations/t3/update.py verify --channel-dir /path/to/private/builds
+```
+
+For unattended checks, run the following foreground job on each builder
+under its service manager. It checks immediately, then one hour after each
+attempt. A failed build leaves the existing feed in place and logs the error.
+
+```sh
+python3 -B integrations/t3/update.py watch --channel-dir /path/to/private/builds
+```
+
+Each check runs `promote`.
+It reads the public GitHub releases index and selects the newest published
+nightly by version. An unchanged release needs no rebuild. Missing commit
+IDs, tag mismatches, patch conflicts, failed proofs and broken packages stop
+the update. If the patch no longer applies, review it against the new source
+before retrying. Never change the bytes of a published version.
+
+Promotion applies both `automatic.patch` and `nightly.patch`. It runs the linked Fleet proof, T3's update and recovery tests, the
+native build and T3's archive smoke test. It sets the exact nightly version
+before packaging, checks the archive and writes its SHA-256 checksum.
+One atomic link change exposes the complete release. Concurrent runs on
+one builder serialize. Give each platform one local writer.
+
+Serve **only** the platform's `current` directory over private HTTPS, for
+example `/path/to/private/builds/darwin-arm64/current`. The web server must
+follow the link on each request and allow links to older validated archives.
+Keep the parent build directory private. The feed contains the platform's `nightly-*.yml`, a manifest and
+`v<version>/SHA256SUMS` beside the native archive. Compare each platform's
+manifest commit and patch digests before enabling an update across machines.
+Each snapshot links earlier validated versions so a download already in
+progress can finish. T3's **Update server** button requests the desktop's
+exact version. That version must still be available in the feed.
+
+### Let T3 install and recover
+
+For dedicated background servers, merge the following update settings into
+the existing [T3 managed policy](https://github.com/pingdotgg/t3code/blob/main/docs/user/managed-policy.md).
+Use the HTTPS endpoint for that server's platform. This example is a complete
+minimal document for a machine without a policy.
+
+```json
+{
+  "schemaVersion": 1,
+  "organization": "Fleet",
+  "limits": {
+    "updates": { "mode": "auto", "feedUrl": "https://updates.example.test/t3/darwin-arm64/" }
+  }
+}
+```
+
+Validate with `t3 policy check <file>`. On a dedicated service machine use
+the existing policy source, or the admin-owned policy file at
+`/Library/Application Support/T3Code/policy.json` on macOS or
+`/etc/t3code/policy.json` on Linux. After a planned restart, confirm the
+loaded policy with `t3 policy show`. T3 now checks the mirror for ordinary
+updates. An unpublished target must fail instead of downloading stock T3.
+
+### Enroll a background server once
+
+Use a fresh service home for a trial. A service unit belongs to one user,
+so never install a second unit over an existing service for that user.
+Local builds support direct LAN or Tailscale connections. They lose T3
+Connect unless you supply the correct public settings for your deployment
+at build time or in `service.env` before switching. Those settings are
+`T3CODE_RELAY_URL`, `T3CODE_CLERK_PUBLISHABLE_KEY` and
+`T3CODE_CLERK_CLI_OAUTH_CLIENT_ID`. Verify connectivity before rollout.
+
+1. Start with a newer, uncached version from the private feed. A cached
+   stock executable can have the same version. On a fresh home, use the
+   validated native archive or `t3 update --channel nightly` with the loaded
+   policy. Moving from stable requires an explicit track change.
+2. Compare the staged executable's SHA-256 with `executableSha256` in the
+   versioned manifest. Run `t3 service install` with that verified binary.
+   The Fleet installer uses the managed policy mirror first, then
+   `T3CODE_RELEASE_BASE_URL` in the process environment or in `service.env`.
+   The stock installer can fetch stock T3 even when a policy is set.
+   On Linux, an install started inside T3 can move to a separate systemd
+   process. Set the mirror in policy or save the matching URL in `service.env`
+   so that process can find the same feed without inheriting the shell.
+3. Put the literal values in `<T3CODE_HOME>/service.env` before the first
+   start. On parents include the three `T3_FLEET_*` settings from
+   [Configuration and recovery](#configuration-and-recovery). Launch agents
+   and systemd services do not inherit shell exports. On every participating
+   service without a policy mirror, include the release URL. Automatic
+   installs require both the managed policy mirror and a UTC maintenance
+   time. A service can also use the same URL for repairs.
+
+   ```dotenv
+   T3CODE_RELEASE_BASE_URL=https://updates.example.test/t3/darwin-arm64/
+   T3_FLEET_UPDATE_UTC=03:15
+   ```
+
+4. Check the running version, policy, project, placement and returned result
+   on one drained server before enrolling others. Keep both ends compatible.
+   Stagger maintenance times. A successful update restarts T3 and can pause
+   active work. Omit the time to leave restarts manual. The scheduler uses
+   the next UTC occurrence, never an immediate update at startup.
+
+At the scheduled minute each enrolled nightly background server reads the
+platform manifest over HTTPS. It requests only a newer nightly through
+T3's own update service. The service checks the exact version, platform and
+executable hash even on cache hits, then runs T3's database preflight and
+hands off to its service launcher. A failure retries at the next window.
+The builder and the per-service schedule are separate opt-ins. In a Fleet
+nightly, manual server updates, CLI updates and service installation use the
+same manifest and executable checks even without a scheduled time. A cached
+stock executable blocks that version. Wait for a newer verified build in
+that case. A stock CLI does not include these checks.
+
+The managed policy is machine-wide. This feed has no desktop installers.
+Keep the stock nightly desktop on its own update channel and connect it
+to a managed background server. Do not redirect a desktop machine's global
+policy to this server feed.
+
+### Withdraw a bad release
+
+```sh
+python3 -B integrations/t3/update.py channel-rollback --channel-dir /path/to/private/builds
+```
+
+This switches the feed back to its validated predecessor. The next scheduled
+check refuses to republish the withdrawn build. A newer release can proceed.
+This command leaves installed servers alone. T3's service launcher backs up
+the database before a trial and restores it if the trial fails. After a
+successful migration an older binary may refuse the database. For example,
+nightly 6171 cannot open migration 137 written by 6183. Preserve any newer
+work and roll forward with a corrected build in that case. Never swap a live
+binary or overwrite the database to match the feed.

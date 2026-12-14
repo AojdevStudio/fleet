@@ -1,0 +1,539 @@
+diff --git a/apps/server/src/cloud/bootService.test.ts b/apps/server/src/cloud/bootService.test.ts
+index 77062381..f42b50d1 100644
+--- a/apps/server/src/cloud/bootService.test.ts
++++ b/apps/server/src/cloud/bootService.test.ts
+@@ -12,10 +12,13 @@ import * as Fiber from "effect/Fiber";
+ import * as Layer from "effect/Layer";
+ import * as Path from "effect/Path";
+ import { CliError } from "effect/cli";
+-import { HttpClient } from "effect/http";
++import { HttpClient, HttpClientResponse } from "effect/http";
+ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+ import { vi } from "vite-plus/test";
+
++import packageJson from "../../package.json" with { type: "json" };
++import { runUpdate } from "../cli/update.ts";
++import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
+ import * as ProcessRunner from "../processRunner.ts";
+ import { serviceLauncherLockPath } from "../serviceLauncher.ts";
+ import * as BootService from "./bootService.ts";
+@@ -350,6 +353,7 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
+   return {
+     service,
+     makeService,
++    runner,
+     fs,
+     home,
+     baseDir,
+@@ -842,6 +846,103 @@ it.layer(NodeServices.layer)("boot service install", (it) => {
+     }),
+   );
+
++  it.effect.skipIf(!packageJson.version.includes("-nightly."))(
++    "Fleet nightly CLI and detached Linux installer resolve the same mirror without forwarding its URL",
++    () =>
++      Effect.gen(function* () {
++        const { baseDir, home, runner, fs, invocations, statePath } = yield* makeHarness();
++        const path = yield* Path.Path;
++        const next = "99.0.0-nightly.20990101.1";
++        const feedUrl = "https://updates.example.test/linux/";
++        const digest = "a8076d3d28d21e02012b20eaf7dbf75409a6277134439025f282e368e3305abf";
++        const logsDir = path.join(baseDir, "userdata", "logs");
++        const policyPath = path.join(home, "policy.json");
++        const policy = {
++          schemaVersion: 1 as const,
++          organization: "Fleet",
++          limits: { updates: { mode: "auto" as const, feedUrl } },
++        };
++        yield* fs.writeFileString(policyPath, JSON.stringify(policy));
++        const setup = (inside: boolean, managed: boolean) =>
++          Layer.mergeAll(
++            Layer.succeed(HostProcess.Platform, "linux"),
++            Layer.succeed(HostProcess.Architecture, "x64"),
++            Layer.succeed(HostProcess.UserId, 501),
++            Layer.succeed(HostProcess.ExecutablePath, "/usr/bin/t3"),
++            Layer.succeed(HostProcess.Environment, { PATH: "/usr/bin" }),
++            Layer.succeed(ProcessRunner.ProcessRunner, runner),
++            ManagedPolicy.layerTest(managed ? policy : undefined),
++            ConfigProvider.layer(
++              ConfigProvider.fromEnv({
++                env: {
++                  HOME: home,
++                  T3CODE_DEV_MANAGED_POLICY_PATH: managed
++                    ? policyPath
++                    : path.join(home, "absent.json"),
++                  PATH: "/usr/bin",
++                  ...(inside
++                    ? {
++                        T3_BOOT_SERVICE_UNIT: "t3code.service",
++                        T3CODE_RELEASE_BASE_URL: "https://ignored.example.test/",
++                      }
++                    : {}),
++                },
++              }),
++            ),
++            Layer.succeed(
++              HttpClient.HttpClient,
++              HttpClient.make((request) => {
++                expect(request.url.startsWith(feedUrl)).toBe(true);
++                const version = request.url.includes(next) ? next : packageJson.version;
++                const response = request.url.endsWith("/manifest.json")
++                  ? Response.json({ version, platform: "linux-x64", executableSha256: digest })
++                  : new Response(`${digest}  t3-${version}-linux-x64.tar.gz\n`);
++                return Effect.succeed(HttpClientResponse.fromWeb(request, response));
++              }),
++            ),
++          );
++        for (const version of [packageJson.version, next]) {
++          const paths = pinnedRuntimePaths(path, baseDir, version, "linux");
++          yield* fs.makeDirectory(paths.versionDir, { recursive: true });
++          yield* fs.writeFileString(paths.entryPath, "#!/bin/sh\n");
++          yield* fs.writeFileString(paths.sentinelPath, version);
++        }
++        const service = (cliVersion: string) => BootService.make({ baseDir, logsDir, cliVersion });
++        const install = (version: string, managed: boolean) =>
++          service(version).pipe(
++            Effect.flatMap((instance) => instance.install()),
++            Effect.provide(setup(false, managed)),
++          );
++        yield* install(packageJson.version, true);
++        yield* Effect.gen(function* () {
++          const active = yield* service(packageJson.version);
++          yield* runUpdate({
++            baseDir,
++            logsDir,
++            databasePath: path.join(baseDir, "userdata", "statev2.sqlite"),
++            serverRuntimeStatePath: path.join(baseDir, "server-runtime.json"),
++            channel: "nightly",
++            requestedVersion: next,
++            allowDowngrade: false,
++            assumeYes: true,
++          }).pipe(Effect.provideService(BootService.BootService, active));
++        }).pipe(Effect.provide(setup(true, true)));
++        const transient = invocations.find(({ command }) => command === "systemd-run");
++        expect(transient?.args).toContain("install");
++        expect(transient?.args.join(" ")).not.toContain("https://");
++        expect(parseServiceState(yield* fs.readFileString(statePath))?.activeVersion).toBe(
++          packageJson.version,
++        );
++        yield* install(next, true);
++        expect(parseServiceState(yield* fs.readFileString(statePath))?.activeVersion).toBe(next);
++        yield* fs.writeFileString(
++          path.join(baseDir, SERVICE_ENV_FILE),
++          `T3CODE_RELEASE_BASE_URL=${feedUrl}\n`,
++        );
++        yield* install(next, false);
++      }),
++  );
++
+   it.effect("hands the whole install to systemd without changing the running service", () =>
+     Effect.gen(function* () {
+       const { fs, commands, invocations, control, makeService } = yield* makeHarness();
+diff --git a/apps/server/src/cloud/bootService.ts b/apps/server/src/cloud/bootService.ts
+index 2544d96d..0d80db2c 100644
+--- a/apps/server/src/cloud/bootService.ts
++++ b/apps/server/src/cloud/bootService.ts
+@@ -10,19 +10,24 @@ import * as FileSystem from "effect/FileSystem";
+ import * as Layer from "effect/Layer";
+ import * as Option from "effect/Option";
+ import * as Path from "effect/Path";
++import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
++import * as References from "effect/References";
+ import * as Schedule from "effect/Schedule";
+ import { CliError } from "effect/cli";
+ import { HttpClient } from "effect/http";
+ import * as Schema from "effect/Schema";
+
+-import { CLI_RELEASE_BASE_URL_ENV } from "@t3tools/shared/cliRelease";
++import { CLI_RELEASE_BASE_URL_ENV, cliReleaseChannelOf } from "@t3tools/shared/cliRelease";
+
++import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
++import { managedUpdateMirror } from "../policy/managedUpdates.ts";
+ import * as ServerConfig from "../config.ts";
+ import * as ProcessRunner from "../processRunner.ts";
+ import { runStagedServicePreflight } from "./servicePreflight.ts";
+ import { acquireServiceSelectionLock } from "./serviceSelectionLock.ts";
+ import { RESTORE_OOMD_WATCH_SCRIPT } from "./userManagerOom.ts";
+ import {
++  readServiceEnvironment,
+   serviceLauncherIsRunning,
+   serviceLauncherLockPath,
+   serviceTaskName,
+@@ -845,6 +850,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
+   );
+   const fs = yield* FileSystem.FileSystem;
+   const path = yield* Path.Path;
++  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+   const processRunner = yield* ProcessRunner.ProcessRunner;
+   // Without a login session nothing sets this, so `--user` commands cannot find the user bus.
+   // The directory only appears once lingering starts the manager, so it need not exist yet.
+@@ -1358,6 +1364,39 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
+       }
+     }
+
++    // Only installs need a feed. A new systemd process must resolve it
++    // independently without putting the private URL on the command line.
++    let feed = releaseBaseUrl?.trim();
++    if (cliReleaseChannelOf(input.cliVersion) === "nightly") {
++      const policy = yield* ManagedPolicy.ManagedPolicy.pipe(
++        Effect.provide(ManagedPolicy.layer),
++        Effect.provideService(References.MinimumLogLevel, "Warn"),
++        Effect.provideService(FileSystem.FileSystem, fs),
++        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
++        Effect.mapError((cause) => new BootServiceInstallError({ cause })),
++      );
++      const mirror = managedUpdateMirror(policy.document);
++      if (mirror) {
++        feed = mirror.feedUrl;
++      } else {
++        const saved = (yield* Effect.tryPromise({
++          try: () => readServiceEnvironment(input.baseDir, {}),
++          catch: (cause) => new BootServiceInstallError({ cause }),
++        }))[CLI_RELEASE_BASE_URL_ENV]?.trim();
++        if (
++          manager.kind === "systemd" &&
++          runningInsideService &&
++          options?.start !== false &&
++          feed &&
++          feed !== saved
++        ) {
++          return yield* new BootServiceCommandError({
++            step: "finding a matching nightly feed in managed policy or service.env for the detached installer",
++          });
++        }
++        feed ||= saved;
++      }
++    }
+     yield* ensurePinnedRuntimeInstalled({
+       baseDir: input.baseDir,
+       version: input.cliVersion,
+@@ -1367,7 +1406,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
+       httpClient,
+       platform,
+       arch,
+-      releaseBaseUrl,
++      releaseBaseUrl: feed,
+       validate: (runtime) =>
+         runStagedServicePreflight({
+           runner,
+diff --git a/apps/server/src/cloud/pinnedRuntime.ts b/apps/server/src/cloud/pinnedRuntime.ts
+index e3a6e148..3578c978 100644
+--- a/apps/server/src/cloud/pinnedRuntime.ts
++++ b/apps/server/src/cloud/pinnedRuntime.ts
+@@ -18,6 +18,7 @@ import {
+   cliArchivePlatformKey,
+   cliArchiveTarCommand,
+   cliReleaseAssetUrl,
++  releaseAssetUrl,
+   cliReleaseChannelOf,
+   cliReleaseIndexPageUrl,
+   type CliArchivePlatformKey,
+@@ -27,6 +28,7 @@ import {
+ import * as HostProcess from "@t3tools/shared/HostProcess";
+ import * as HttpObservability from "@t3tools/shared/httpObservability";
+
++import packageJson from "../../package.json" with { type: "json" };
+ import * as ProcessRunner from "../processRunner.ts";
+ import { windowsPowerShellPath } from "@t3tools/shared/windowsSystem";
+ import {
+@@ -687,8 +689,80 @@ const installPinnedRuntime = Effect.fn("cloud.pinned_runtime.ensure_installed")(
+   );
+ });
+
+-export const ensurePinnedRuntimeInstalled = (input: PinnedRuntimeInstallInput) =>
+-  pinnedRuntimeInstallLock.withPermit(installPinnedRuntime(input));
++export const readFleetRelease = (client: HttpClient.HttpClient, url: string, version?: string) => {
++  // The request URL can include private mirror parameters. Keep it out of RPC errors.
++  const unreadable = new PinnedRuntimeInstallError({ step: "reading the Fleet nightly manifest" });
++  return client
++    .get(
++      version
++        ? cliReleaseAssetUrl(version, "manifest.json", url)
++        : releaseAssetUrl(url, "manifest.json"),
++    )
++    .pipe(
++      Effect.flatMap(HttpClientResponse.filterStatusOk),
++      Effect.flatMap(
++        HttpClientResponse.schemaBodyJson(
++          Schema.Struct({
++            version: Schema.String,
++            platform: Schema.String,
++            executableSha256: Schema.String,
++          }),
++        ),
++      ),
++      Effect.timeout("30 seconds"),
++      HttpObservability.redactingEveryUrlParam,
++      Effect.mapError(() => unreadable),
++    );
++};
++
++// Fleet builds keep the upstream version. A published archive alone says nothing about
++// a cached executable. Verify every path, including a concurrent install and CLI repair.
++export const ensurePinnedRuntimeInstalled = Effect.fn("cloud.pinned_runtime.verify_fleet")(
++  function* (input: PinnedRuntimeInstallInput) {
++    if (cliReleaseChannelOf(packageJson.version) !== "nightly") {
++      return yield* pinnedRuntimeInstallLock.withPermit(installPinnedRuntime(input));
++    }
++    const url = input.releaseBaseUrl;
++    if (
++      !url ||
++      URL.parse(url)?.protocol !== "https:" ||
++      cliReleaseChannelOf(input.version) !== "nightly"
++    ) {
++      return yield* new PinnedRuntimePreflightBlockedError({
++        version: input.version,
++        reason: "Fleet builds require a nightly from a private HTTPS feed.",
++      });
++    }
++    const release = yield* readFleetRelease(input.httpClient, url, input.version);
++    if (
++      release.version !== input.version ||
++      release.platform !== `${input.platform}-${input.arch}`
++    ) {
++      return yield* new PinnedRuntimePreflightBlockedError({
++        version: input.version,
++        reason: "Fleet has not approved this nightly for this platform.",
++      });
++    }
++    const validate = Effect.fn("cloud.pinned_runtime.validate_fleet")(function* (
++      runtime: PinnedRuntimePaths,
++    ) {
++      const refused = new PinnedRuntimePreflightBlockedError({
++        version: input.version,
++        reason: "The staged T3 executable does not match the Fleet nightly.",
++      });
++      const bytes = yield* input.fs
++        .readFile(runtime.entryPath)
++        .pipe(Effect.mapError(() => refused));
++      const digest = yield* Effect.tryPromise({
++        try: () => crypto.subtle.digest("SHA-256", bytes),
++        catch: () => refused,
++      });
++      if (Hex.encode(new Uint8Array(digest)) !== release.executableSha256) return yield* refused;
++      yield* input.validate(runtime);
++    });
++    return yield* pinnedRuntimeInstallLock.withPermit(installPinnedRuntime({ ...input, validate }));
++  },
++);
+
+ const PINNED_RUNTIME_STAGING_PREFIX = ".staging-";
+ const PINNED_RUNTIME_PRUNED_PREFIX = ".pruned-";
+diff --git a/apps/server/src/cloud/selfUpdate.test.ts b/apps/server/src/cloud/selfUpdate.test.ts
+index 4d082f4a..1d511f69 100644
+--- a/apps/server/src/cloud/selfUpdate.test.ts
++++ b/apps/server/src/cloud/selfUpdate.test.ts
+@@ -2,6 +2,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
+ import { expect, it } from "@effect/vitest";
+ import type { ManagedPolicyDocument } from "@t3tools/contracts";
+ import * as HostProcess from "@t3tools/shared/HostProcess";
++import * as ConfigProvider from "effect/ConfigProvider";
+ import * as Deferred from "effect/Deferred";
+ import * as Duration from "effect/Duration";
+ import * as Effect from "effect/Effect";
+@@ -24,6 +25,7 @@ import { SERVICE_LAUNCHER_PROTOCOL } from "./serviceProtocol.ts";
+ import * as ServerSelfUpdate from "./selfUpdate.ts";
+
+ interface HarnessOptions {
++  readonly stagedVersion?: string;
+   readonly mode?: "web" | "desktop";
+   readonly managed?: boolean;
+   readonly launcherProtocol?: 3 | typeof SERVICE_LAUNCHER_PROTOCOL;
+@@ -121,7 +123,11 @@ const makeHarness = Effect.fn("test.make_self_update_harness")(function* (
+         const result =
+           options.preflight === "blocked"
+             ? { status: "blocked", version: "1.1.0", reason: "local update required" }
+-            : { status: "ready", version: "1.1.0", launcherProtocol: Number(named) };
++            : {
++                status: "ready",
++                version: options.stagedVersion ?? "1.1.0",
++                launcherProtocol: Number(named),
++              };
+         return {
+           stdout: JSON.stringify(result),
+           stderr: "",
+@@ -340,6 +346,108 @@ it.layer(NodeServices.layer)("server self update", (it) => {
+     }),
+   );
+
++  it.effect.skipIf(!packageJson.version.includes("-nightly."))(
++    "Fleet schedules only a verified nightly on a managed server",
++    () =>
++      Effect.gen(function* () {
++        const version = "99.0.0-nightly.20990101.1";
++        const digest = "a8076d3d28d21e02012b20eaf7dbf75409a6277134439025f282e368e3305abf";
++        const fs = yield* FileSystem.FileSystem;
++        const path = yield* Path.Path;
++        const accepted = yield* Deferred.make<void>();
++        let reads = 0;
++        const managedServer = makeHarness({
++          stagedVersion: version,
++          policy: {
++            schemaVersion: 1,
++            organization: "Fleet",
++            limits: { updates: { mode: "auto", feedUrl: "https://updates.example.test/" } },
++          },
++          httpClient: HttpClient.make((request) => {
++            if (request.url.endsWith("/manifest.json")) {
++              reads++;
++              return Effect.succeed(
++                HttpClientResponse.fromWeb(
++                  request,
++                  Response.json({
++                    platform: "linux-x64",
++                    version,
++                    executableSha256: digest,
++                  }),
++                ),
++              );
++            }
++            expect(request.url.endsWith("/SHA256SUMS")).toBe(true);
++            return Effect.succeed(
++              HttpClientResponse.fromWeb(
++                request,
++                new Response(`${digest}  t3-${version}-linux-x64.tar.gz\n`),
++              ),
++            );
++          }),
++          requestUpdate: (input) =>
++            Effect.gen(function* () {
++              expect(input.targetVersion).toBe(version);
++              yield* Deferred.succeed(accepted, undefined);
++              return "test-id";
++            }),
++        });
++        const manual = yield* managedServer.pipe(
++          Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env: {} }))),
++        );
++        const unavailable = yield* makeHarness({
++          policy: {
++            schemaVersion: 1,
++            organization: "Fleet",
++            limits: {
++              updates: {
++                mode: "auto",
++                feedUrl: "https://updates.example.test/?auth=fixture-marker",
++              },
++            },
++          },
++          httpClient: HttpClient.make((request) =>
++            Effect.succeed(
++              HttpClientResponse.fromWeb(request, new Response(null, { status: 404 })),
++            ),
++          ),
++        });
++        const failed = yield* unavailable.selfUpdate
++          .update({ targetVersion: version })
++          .pipe(Effect.flip);
++        expect(failed.reason).toContain("manifest");
++        expect(JSON.stringify(failed)).not.toContain("fixture-marker");
++        const scheduled = yield* managedServer;
++        for (const { order, baseDir, selfUpdate } of [manual, scheduled]) {
++          const dir = path.join(baseDir, "runtime", "versions", version);
++          yield* fs.makeDirectory(dir, { recursive: true });
++          yield* fs.writeFileString(path.join(dir, ".install-complete"), version);
++          yield* fs.writeFileString(path.join(dir, "t3"), "old stock runtime");
++          const refused = yield* selfUpdate.update({ targetVersion: version }).pipe(Effect.flip);
++          expect(refused.reason).toContain("does not match");
++          expect(order).toEqual([]);
++        }
++        const { baseDir, order } = scheduled;
++        const dir = path.join(baseDir, "runtime", "versions", version);
++        yield* fs.writeFileString(path.join(dir, "t3"), "#!/bin/sh\n");
++        yield* TestClock.adjust("59 seconds");
++        expect(reads).toBe(2);
++        yield* TestClock.adjust("1 second");
++        yield* Deferred.await(accepted);
++        expect(order).toEqual(["preflight"]);
++        expect(manual.order).toEqual([]);
++        const manualEntry = path.join(manual.baseDir, "runtime", "versions", version, "t3");
++        yield* fs.writeFileString(manualEntry, "#!/bin/sh\n");
++        const applied = yield* manual.selfUpdate.update({ targetVersion: version });
++        expect(applied.updateId).toBe("test-id");
++        expect(manual.order).toEqual(["preflight"]);
++      }).pipe(
++        Effect.provide(
++          ConfigProvider.layer(ConfigProvider.fromEnv({ env: { T3_FLEET_UPDATE_UTC: "00:01" } })),
++        ),
++      ),
++  );
++
+   it.effect("stages the runtime without asking the launcher to restart", () =>
+     Effect.gen(function* () {
+       const { selfUpdate, order } = yield* makeHarness();
+diff --git a/apps/server/src/cloud/selfUpdate.ts b/apps/server/src/cloud/selfUpdate.ts
+index 1d1263b2..f626bc47 100644
+--- a/apps/server/src/cloud/selfUpdate.ts
++++ b/apps/server/src/cloud/selfUpdate.ts
+@@ -13,6 +13,7 @@ import * as Context from "effect/Context";
+ import * as Effect from "effect/Effect";
+ import * as Option from "effect/Option";
+ import * as Ref from "effect/Ref";
++import * as Schedule from "effect/Schedule";
+ import * as FileSystem from "effect/FileSystem";
+ import * as Layer from "effect/Layer";
+ import * as Path from "effect/Path";
+@@ -36,6 +37,7 @@ import { managedUpdateMirror, managedUpdateRefusal } from "../policy/managedUpda
+ import * as ProcessRunner from "../processRunner.ts";
+ import {
+   ensurePinnedRuntimeInstalled,
++  readFleetRelease,
+   isUnpublishedRelease,
+   pinnedRuntimePaths,
+   prunePinnedRuntimes,
+@@ -43,7 +45,11 @@ import {
+ import { bootServiceProgramOf, bootServiceUnitPath } from "./bootService.ts";
+ import { runStagedServicePreflight } from "./servicePreflight.ts";
+ import * as ServiceLauncherClient from "./serviceLauncherClient.ts";
+-import { decodeServiceUnit, isExactServiceVersion } from "./serviceProtocol.ts";
++import {
++  compareExactServiceVersions,
++  decodeServiceUnit,
++  isExactServiceVersion,
++} from "./serviceProtocol.ts";
+
+ export function resolveServerSelfUpdateCapability(input: {
+   readonly desktopManaged: boolean;
+@@ -149,7 +155,7 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
+     mirror?.feedUrl ??
+     Option.getOrUndefined(yield* Config.String(CLI_RELEASE_BASE_URL_ENV).pipe(Config.option));
+   const inFlight = yield* Ref.make(false);
+-
++  const window = yield* Config.String("T3_FLEET_UPDATE_UTC").pipe(Config.withDefault(""));
+   yield* pruneRuntimesOnStart({ baseDir: serverConfig.baseDir, managed: launcher.managed }).pipe(
+     Effect.forkScoped,
+   );
+@@ -292,6 +298,33 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
+     }).pipe(Effect.onError(() => Ref.set(inFlight, false)));
+   });
+
++  if (window && capability === "boot-service") {
++    if (!mirror || !/^([01]\d|2[0-3]):[0-5]\d$/.test(window)) {
++      yield* Effect.logError("Scheduled Fleet updates require a managed mirror and HH:MM UTC.");
++    } else if (
++      cliReleaseChannelOf(packageJson.version) === "nightly" &&
++      managedUpdateRefusal(policy.document, "nightly") === undefined
++    ) {
++      const [hour, minute] = window.split(":");
++      yield* Effect.gen(function* () {
++        const release = yield* readFleetRelease(httpClient, mirror.feedUrl);
++        if (
++          isExactServiceVersion(release.version) &&
++          cliReleaseChannelOf(release.version) === "nightly" &&
++          compareExactServiceVersions(release.version, packageJson.version) > 0
++        ) {
++          yield* update({ targetVersion: release.version });
++        }
++      }).pipe(
++        Effect.catch((error) =>
++          Effect.logError("Fleet nightly update failed. Retrying next window.", error.message),
++        ),
++        Effect.schedule(Schedule.cron(`${Number(minute)} ${Number(hour)} * * *`, "UTC")),
++        Effect.forkScoped,
++      );
++    }
++  }
++
+   return ServerSelfUpdate.of({
+     update,
+     commitDesktopUpdate: Effect.fn("ServerSelfUpdate.commitDesktopUpdate")(

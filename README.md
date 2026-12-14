@@ -23,6 +23,9 @@ Monitoring is read-only. Changes go through Runner Fleet's desired-state rules, 
 the app installs, reconciles, retires, decommissions or restarts runners only through reviewed
 plans against your inventory, `inventory/fleet.toml`.
 
+The separate [T3 Code integration](integrations/t3/README.md) covers automatic
+machine selection for delegates and [verified nightly server updates](integrations/t3/README.md#nightly-updates-for-participating-t3-servers).
+
 ## Requirements
 
 - macOS, with its built-in OpenSSH.
@@ -31,7 +34,7 @@ plans against your inventory, `inventory/fleet.toml`.
 - The GitHub CLI (`gh`), logged in as an organization owner. Monitoring can use a pasted token
   instead; changes always use the `gh` login.
 - Rust 1.93+, Node 22 and pnpm, to build.
-- python3, only for `scripts/fleet-parity.sh`.
+- Python 3.10 or newer for `scripts/verify.sh`, `scripts/fleet-parity.sh` and the T3 nightly builder.
 - Bun on `PATH`, for agents. The PR gate hook in `.claude/settings.json` runs with Bun before
   every Claude Code Bash call, and blocks the call when Bun is missing.
 
