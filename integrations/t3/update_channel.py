@@ -180,7 +180,10 @@ def rollback(channel: Path, spec: PlatformSpec) -> str:
 
 def resolve_feed_file(channel: Path, raw_path: str) -> Path | None:
     """Resolve a request path under channel/current without exposing withdrawn builds or parent state."""
-    decoded = unquote(urlsplit(raw_path).path)
+    try:
+        decoded = unquote(urlsplit(raw_path).path)
+    except ValueError:
+        return None
     if "\x00" in decoded or "\\" in decoded or decoded.endswith("/"):
         return None
     parts = [part for part in decoded.split("/") if part]

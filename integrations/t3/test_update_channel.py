@@ -174,6 +174,7 @@ class TestT3ChannelPromotion(unittest.TestCase):
 
                     for bad in ("/", "/.lock", "/../channel/.lock", "/%2e%2e/.lock", f"/v{second}/../.lock"):
                         assert_not_found(bad)
+                    self.assertIsNone(update_channel.resolve_feed_file(channel, "//["))
 
                     rollback(channel, spec)
                     with urllib.request.urlopen(f"{base}/manifest.json") as resp:
