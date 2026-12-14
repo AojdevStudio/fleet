@@ -9,14 +9,16 @@ import sys
 import time
 import urllib.request
 
-from update_channel import promote, rollback, verify_release
+from update_channel import make_feed_server, promote, rollback, verify_release
 from update_core import DEFAULT_RELEASES_URL, UpdateError, get_platform_spec, select_newest_nightly
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["detect", "promote", "watch", "verify", "channel-rollback"])
+    parser.add_argument("command", choices=["detect", "promote", "watch", "verify", "channel-rollback", "serve"])
     parser.add_argument("--channel-dir", type=Path, help="Private build directory on the native builder")
+    parser.add_argument("--host", default="127.0.0.1", help="Loopback bind host for serve")
+    parser.add_argument("--port", type=int, default=18451, help="Loopback bind port for serve")
     args = parser.parse_args()
     if args.command != "detect" and not args.channel_dir:
         parser.error("--channel-dir is required")
@@ -41,6 +43,16 @@ def main() -> int:
                 print(json.dumps(picked))
                 return 0
         channel = args.channel_dir.resolve() / spec.key
+        if args.command == "serve":
+            server = make_feed_server(channel, args.host, args.port)
+            print(f"Serving {channel / 'current'} on http://{args.host}:{args.port}", flush=True)
+            try:
+                server.serve_forever()
+            except KeyboardInterrupt:
+                pass
+            finally:
+                server.server_close()
+            return 0
         if args.command == "channel-rollback":
             print("Restored feed", rollback(channel, spec))
         elif args.command == "promote":

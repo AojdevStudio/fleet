@@ -3,16 +3,20 @@
 from __future__ import annotations
 
 import io
+import json
 import pathlib
 import random
 import subprocess
 import tarfile
 import tempfile
+import threading
 import unittest
+import urllib.error
+import urllib.request
 
 from offline_fixture import build_offline_repo_and_patch
 from update_core import PLATFORMS, UpdateError, archive_stem, select_newest_nightly
-from update_channel import promote, rollback, verify_release
+from update_channel import make_feed_server, promote, rollback, verify_release
 import update_channel
 from unittest.mock import patch
 
@@ -121,3 +125,54 @@ class TestT3ChannelPromotion(unittest.TestCase):
                     with self.assertRaises(OSError):
                         update_channel.switch(channel, channel / ("v" + second))
                 self.assertEqual(verify_release(current, spec)["version"], first)
+
+    def test_feed_server_follows_current_and_hides_withdrawn_or_parent_files(self):
+        def build(source, commit, version, spec, archive):
+            member = tarfile.TarInfo(archive_stem(version, spec) + "/t3")
+            member.size = len(commit)
+            with tarfile.open(archive, "w:gz") as bundle:
+                bundle.addfile(member, io.BytesIO(commit.encode()))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            repo, diff, commits = build_offline_repo_and_patch(root)
+            channel = root / "channel"
+            spec = PLATFORMS["darwin-arm64"]
+            first, second, *_ = commits
+            server = make_feed_server(channel, "127.0.0.1", 0)
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            base = f"http://127.0.0.1:{port}"
+            def assert_not_found(url_path: str) -> None:
+                with self.assertRaises(urllib.error.HTTPError) as raised:
+                    urllib.request.urlopen(f"{base}{url_path}")
+                self.assertEqual(raised.exception.code, 404, url_path)
+                raised.exception.close()
+
+            try:
+                assert_not_found("/manifest.json")
+
+                with patch.multiple(update_channel, DEFAULT_REPO_URL=repo.as_uri(),
+                                    PATCHES=(diff,), prove_and_build=build):
+                    promote(channel, spec, dict(version=first, tag="v" + first, commit=commits[first]))
+                    promote(channel, spec, dict(version=second, tag="v" + second, commit=commits[second]))
+
+                    with urllib.request.urlopen(f"{base}/manifest.json") as resp:
+                        self.assertEqual(json.loads(resp.read())["version"], second)
+                    with urllib.request.urlopen(f"{base}/{spec.feed_file}") as resp:
+                        self.assertEqual(resp.read().decode(), f"version: {second}\n")
+                    with urllib.request.urlopen(f"{base}/v{first}/manifest.json") as resp:
+                        self.assertEqual(json.loads(resp.read())["version"], first)
+
+                    for bad in ("/", "/.lock", "/../channel/.lock", "/%2e%2e/.lock", f"/v{second}/../.lock"):
+                        assert_not_found(bad)
+
+                    rollback(channel, spec)
+                    with urllib.request.urlopen(f"{base}/manifest.json") as resp:
+                        self.assertEqual(json.loads(resp.read())["version"], first)
+                    assert_not_found(f"/v{second}/manifest.json")
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=5)

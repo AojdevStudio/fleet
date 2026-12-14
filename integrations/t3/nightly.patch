@@ -205,8 +205,8 @@ index 2544d96d..0d80db2c 100644
 +      }
 +    }
      yield* ensurePinnedRuntimeInstalled({
+       ...(options?.onProgress === undefined ? {} : { onProgress: options.onProgress }),
        baseDir: input.baseDir,
-       version: input.cliVersion,
 @@ -1367,7 +1406,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
        httpClient,
        platform,
