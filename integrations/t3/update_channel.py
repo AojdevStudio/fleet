@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import fcntl
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import ipaddress
 import json
 import os
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import tempfile
+from urllib.parse import unquote, urlsplit
 
 from update_core import (
     DEFAULT_PATCH_PATH, DEFAULT_REPO_URL, REPO_ROOT, PlatformSpec, UpdateError,
@@ -172,3 +176,118 @@ def rollback(channel: Path, spec: PlatformSpec) -> str:
             raise UpdateError("rollback", "Unexpected rollback version.")
         switch(channel, target)
         return previous
+
+
+def resolve_feed_file(channel: Path, raw_path: str) -> Path | None:
+    """Resolve a request path under channel/current without exposing withdrawn builds or parent state."""
+    try:
+        decoded = unquote(urlsplit(raw_path).path)
+    except ValueError:
+        return None
+    if "\x00" in decoded or "\\" in decoded or decoded.endswith("/"):
+        return None
+    parts = [part for part in decoded.split("/") if part]
+    if len(parts) not in (1, 2) or any(part.startswith(".") or part in (".", "..") for part in parts):
+        return None
+    try:
+        channel_root = channel.resolve(strict=True)
+        current_dir = (channel_root / "current").resolve(strict=True)
+    except OSError:
+        return None
+    if not current_dir.is_relative_to(channel_root) or not current_dir.is_dir():
+        return None
+    if len(parts) == 1:
+        entry = current_dir / parts[0]
+        if entry.is_symlink():
+            return None
+        try:
+            target = entry.resolve(strict=True)
+        except OSError:
+            return None
+        return target if target.parent == current_dir and target.is_file() else None
+    folder_name, file_name = parts
+    if not folder_name.startswith("v") or not parse_nightly_version(folder_name):
+        return None
+    folder_entry = current_dir / folder_name
+    try:
+        folder = folder_entry.resolve(strict=True)
+    except OSError:
+        return None
+    if not folder.is_relative_to(channel_root) or not folder.is_dir():
+        return None
+    file_entry = folder / file_name
+    if file_entry.is_symlink():
+        return None
+    try:
+        target = file_entry.resolve(strict=True)
+    except OSError:
+        return None
+    return target if target.parent == folder and target.is_file() else None
+
+
+def _content_type(path: Path) -> str:
+    if path.name.endswith(".json"):
+        return "application/json"
+    if path.name.endswith(".yml"):
+        return "text/yaml; charset=utf-8"
+    if path.name == "SHA256SUMS":
+        return "text/plain; charset=utf-8"
+    if path.name.endswith(".tar.gz"):
+        return "application/gzip"
+    return "application/octet-stream"
+
+
+def _validate_loopback_bind(host: str, port: int) -> tuple[str, int]:
+    if not isinstance(port, int) or isinstance(port, bool) or not (0 <= port <= 65535):
+        raise UpdateError("serve", f"Port must be between 0 and 65535, got {port!r}.")
+    if host == "localhost":
+        return "127.0.0.1", port
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError as exc:
+        raise UpdateError("serve", f"Feed server only binds to loopback addresses, got {host!r}.") from exc
+    if not addr.is_loopback:
+        raise UpdateError("serve", f"Feed server only binds to loopback addresses, got {host!r}.")
+    return str(addr), port
+
+
+def make_feed_server(channel: Path, host: str = "127.0.0.1", port: int = 18451) -> ThreadingHTTPServer:
+    bind_host, bind_port = _validate_loopback_bind(host, port)
+    family = socket.AF_INET6 if ":" in bind_host else socket.AF_INET
+
+    class FeedHandler(BaseHTTPRequestHandler):
+        def _handle(self, send_body: bool) -> None:
+            target = resolve_feed_file(channel, self.path)
+            if target is None:
+                self.send_error(404)
+                return
+            try:
+                handle = target.open("rb")
+                size = os.fstat(handle.fileno()).st_size
+            except OSError:
+                self.send_error(404)
+                return
+            with handle:
+                self.send_response(200)
+                self.send_header("Content-Type", _content_type(target))
+                self.send_header("Content-Length", str(size))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                if send_body:
+                    try:
+                        shutil.copyfileobj(handle, self.wfile, length=1024 * 1024)
+                    except (BrokenPipeError, ConnectionResetError):
+                        pass
+
+        def do_GET(self) -> None:
+            self._handle(True)
+
+        def do_HEAD(self) -> None:
+            self._handle(False)
+
+    class Server(ThreadingHTTPServer):
+        address_family = family
+        allow_reuse_address = True
+        daemon_threads = True
+
+    return Server((bind_host, bind_port), FeedHandler)

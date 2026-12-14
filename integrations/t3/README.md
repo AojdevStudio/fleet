@@ -182,7 +182,14 @@ one builder serialize. Give each platform one local writer.
 Serve **only** the platform's `current` directory over private HTTPS, for
 example `/path/to/private/builds/darwin-arm64/current`. The web server must
 follow the link on each request and allow links to older validated archives.
-Keep the parent build directory private. The feed contains the platform's `nightly-*.yml`, a manifest and
+Keep the parent build directory private. You can run the built-in loopback
+server behind a private HTTPS reverse proxy such as Tailscale Serve:
+
+```sh
+python3 -B integrations/t3/update.py serve --channel-dir /path/to/private/builds --port 18451
+```
+
+The feed contains the platform's `nightly-*.yml`, a manifest and
 `v<version>/SHA256SUMS` beside the native archive. Compare each platform's
 manifest commit and patch digests before enabling an update across machines.
 Each snapshot links earlier validated versions so a download already in
