@@ -1,6 +1,7 @@
 import type { FleetView } from "../../bindings/FleetView";
 import { useNow } from "../../hooks";
-import { plural, timeAgo } from "../../lib/format";
+import { timeAgo } from "../../lib/format";
+import { HOST_KIND_META, HOST_KINDS, fleetCountSummary, hostsByKind } from "../../lib/hosts";
 import { sourceHealth } from "../../lib/status";
 import { isLive } from "../../lib/tauri";
 import { Section } from "../ui";
@@ -27,11 +28,15 @@ export function Overview({ view }: { view: FleetView }) {
 
   const orgs = view.orgs.map((o) => o.login).join(", ");
   const alerts = activeAlerts(view, view.monitoring.alerts);
+  const byKind = hostsByKind(machines);
+  // Machines always show, so an empty fleet says so. Every other kind shows once it has a host.
+  const kinds = HOST_KINDS.filter((k) => k === "machine" || byKind[k].length > 0);
+  const runnerLists = view.orgs.some((o) => o.runnersError !== null) ? "failed" : view.orgs.every((o) => o.runnersAsOf !== null) ? "read" : "checking";
   return (
     <div>
       <PageHeader
         title="Fleet overview"
-        subtitle={`${plural(machines.length, "machine")} · ${plural(s.runners, "runner")}${orgs ? ` · ${orgs}` : ""}`}
+        subtitle={`${fleetCountSummary(s)}${orgs ? ` · ${orgs}` : ""}`}
       />
       <PlanLine view={view} />
       <SourceLine view={view} />
@@ -49,22 +54,25 @@ export function Overview({ view }: { view: FleetView }) {
       {/* 2. Watch: jobs running, waiting and stuck. */}
       <JobBoard view={view} />
 
-      {/* 3. Check: each machine and its runners. */}
-      <Section title="Machines" count={machines.length} icon={<Icon name="machine" />} action={
-        <div className="flex items-center gap-3 text-[12px] text-ink-2">
-          <Legend color="bg-busy">Working</Legend>
-          <Legend color="bg-ok">Idle</Legend>
-          <Legend color="border border-dashed border-bad">Offline</Legend>
-          <Legend color="border border-dashed border-muted">Unknown</Legend>
-        </div>
-      }>
-        <MachineTable machines={machines} runnerLists={
-          view.orgs.some((o) => o.runnersError !== null) ? "failed" : view.orgs.every((o) => o.runnersAsOf !== null) ? "read" : "checking"
-        } />
-      </Section>
+      {/* 3. Check: each host and its runners, one table per kind, with the central pools beside the runner VMs. */}
+      {kinds.map((kind, i) => {
+        const meta = HOST_KIND_META[kind];
+        return (
+          <Section key={kind} title={meta.overviewTitle} count={byKind[kind].length} icon={<Icon name={meta.icon} />} action={i === 0 &&
+            <div className="flex items-center gap-3 text-[12px] text-ink-2">
+              <Legend color="bg-busy">Working</Legend>
+              <Legend color="bg-ok">Idle</Legend>
+              <Legend color="border border-dashed border-bad">Offline</Legend>
+              <Legend color="border border-dashed border-muted">Unknown</Legend>
+            </div>
+          }>
+            <MachineTable machines={byKind[kind]} runnerLists={runnerLists} columnLabel={meta.columnLabel} />
+          </Section>
+        );
+      })}
+      {view.pools && <Pools pools={view.pools} view={view} fold="closed" />}
 
       {/* 4. Look up: reference that waits behind one click. */}
-      {view.pools && <Pools pools={view.pools} view={view} fold="closed" />}
       {view.unmatchedRunners.length > 0 && <Unlinked view={view} fold="closed" />}
       <EventTimeline key={view.source} view={view} latest={view.monitoring.events} fold="closed" />
       {(view.plan.organization || view.plan.controlChecks.length > 0) && (

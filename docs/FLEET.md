@@ -109,6 +109,7 @@ report that there is nothing to read rather than show an empty fleet. Apply stil
 | `platform` | `darwin-arm64`, `windows-arm64`, `windows-x64`, `linux-x64` or `linux-arm64`. |
 | `ssh` | SSH target, or `${NAME}` to read it from the environment variable `NAME`. |
 | `ssh_transport` | `openssh` (default) or `tailscale`. |
+| `kind` | Optional. What the host is, so the app counts and groups each kind apart: `machine` (a physical computer, the default), `node` (a server that hosts VMs, such as Proxmox), `vps` (a server for agentic coding), `storage` (a NAS or other storage box) or `runner` (a VM that exists to run CI). The local API filters hosts with `GET /v1/machines?kind=<kind>`. |
 | `root` | The dedicated directory that holds this host's runners. |
 | `service_mode` | `launchagent` on macOS, `systemd` on Linux, `windows-service` or `windows-logon` on Windows. |
 | `service_account` | Windows only, and required for `windows-logon`. |
@@ -145,7 +146,9 @@ Windows:     C:\gh-runners\acme\runner-01
 
 ## Using the app
 
-Machines are the inventory's hosts. Each one is matched to its tailnet machine (as `ssh -G`
+Machines are the inventory's hosts. The sidebar and the overview group them by `kind`:
+`Machines`, `Nodes`, `VPS`, `Storage`, and the runner VMs under `Runners` beside the central
+pools and unlinked runners. Each host is matched to its tailnet machine (as `ssh -G`
 resolves its target) and listed with its runners: declared runners, legacy runners
 still present, runners pending decommission, and GitHub runners whose labels name it. `host-<id>`
 names a host in every account the app watches, even a host with no `labels`, such as a VM watched
@@ -158,11 +161,11 @@ A tailnet device outside the inventory is never a machine, and is never contacte
 A machine joins the fleet when you add a `[[hosts]]` entry for it, in the format described above.
 The inventory needs at least one host, so add the first one by hand.
 
-**Add machine** in the sidebar lists the other macOS, Linux and Windows devices on your tailnet
+**Add host** in the sidebar lists the other macOS, Linux and Windows devices on your tailnet
 by name and shows the `[[hosts]]` entry to paste for each. It reads only the tailnet snapshot the
 app already holds and never contacts a listed device. Tailscale doesn't report a machine's CPU,
 so check `platform` before you save: a Windows entry may need `windows-arm64`, and an Intel Mac
-can't be added, since only `darwin-arm64` is supported. Add machine needs MagicDNS. An entry
+can't be added, since only `darwin-arm64` is supported. Add host needs MagicDNS. An entry
 uses the device's MagicDNS name, and Tailscale SSH when the device offers it. A device without a
 MagicDNS name gets no entry. With MagicDNS off,
 the pane offers no entry and says to turn MagicDNS on or add the machine by hand, because no
@@ -171,7 +174,7 @@ the pane lists no devices and says why. A device that is offline and that Tailsc
 than 30 days ago is not offered: that is longer than the app keeps event history. A spare that
 stays off longer can still be added by hand.
 
-Add machine leaves out this Mac, the device each machine row shows, and a device whose MagicDNS
+Add host leaves out this Mac, the device each machine row shows, and a device whose MagicDNS
 name or tailnet IP is already a host's SSH target. For a host whose machine row shows no device,
 it also leaves out any device whose MagicDNS name, short name or tailnet IP equals the host's
 `id`, its `ssh` target, its resolved SSH hostname, or the first DNS label of either SSH name.

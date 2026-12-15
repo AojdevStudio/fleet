@@ -4,6 +4,7 @@ import type { MachineView } from "../bindings/MachineView";
 import type { OsFamily } from "../bindings/OsFamily";
 import type { RunnerView } from "../bindings/RunnerView";
 import { formatClock } from "../lib/format";
+import { HOST_KIND_META, HOST_KINDS, hostsByKind } from "../lib/hosts";
 import { ALL_OPEN, selectionId, showsAddMachine, type OpenGroups, type Selection } from "../lib/nav";
 import { machineNeedsChanges, runnerNeedsChanges } from "../lib/desired";
 import { busySince, hasWarning, machineDot, machineSummary, machineTooltip, runnerStatus, tailnetState } from "../lib/status";
@@ -29,7 +30,11 @@ export function Sidebar({ view, filtered, selection }: { view: FleetView; filter
   const isSelected = (sel: Selection) => selectionId(sel) === selectedId;
   const moving = movingRepos(view.rollout).length;
   const retiring = retiringRepos(view.rollout).length;
+  const byKind = hostsByKind(filtered.machines);
   const hasRunnerGroups = filtered.poolRunners.length > 0 || filtered.unmatchedRunners.length > 0;
+  const showRunnersGroup = byKind.runner.length > 0 || hasRunnerGroups;
+  const machineRows = (machines: MachineView[]) =>
+    machines.map((m) => <MachineRows key={m.id} m={m} open={searching || expanded.has(m.id)} searching={searching} isSelected={isSelected} />);
   const nothingMatches = searching && !filtered.machines.length && !filtered.poolRunners.length && !filtered.unmatchedRunners.length && !filtered.tailnetDevices.length;
 
   // Scroll once per selection, when its row exists: a runner's row appears only after its machine unfolds.
@@ -78,15 +83,21 @@ export function Sidebar({ view, filtered, selection }: { view: FleetView; filter
           </>}
         </Group>
 
-        <Group label="Machines" icon="machine" count={filtered.machines.length} open={open.machines} onToggle={fold("machines")}>
-          {view.machines.length === 0 && !searching && <EmptyLine>{view.plan.inventoryError ? "The inventory couldn't be loaded. The overview says why." : "Add machines to the inventory to see them here."}</EmptyLine>}
-          {filtered.machines.map((m) => <MachineRows key={m.id} m={m} open={searching || expanded.has(m.id)} searching={searching} isSelected={isSelected} />)}
-          {showsAddMachine(filtered) && (
-            <Row sel={{ kind: "add-machine" }} selected={isSelected({ kind: "add-machine" })} icon={<Icon name="plus" />} label="Add machine" title="Tailnet devices that no inventory host names" trailing={filtered.tailnetDevices.length} muted />
-          )}
-        </Group>
+        {HOST_KINDS.filter((kind) => kind !== "runner").map((kind) => {
+          const meta = HOST_KIND_META[kind];
+          const emptyFleet = kind === "machine" && view.machines.length === 0 && !searching;
+          if (byKind[kind].length === 0 && !emptyFleet) return null;
+          return (
+            <Group key={kind} label={meta.plural} icon={meta.icon} count={byKind[kind].length} open={open[meta.group]} onToggle={fold(meta.group)}>
+              {emptyFleet && <EmptyLine>{view.plan.inventoryError ? "The inventory couldn't be loaded. The overview says why." : "Add hosts to the inventory to see them here."}</EmptyLine>}
+              {machineRows(byKind[kind])}
+            </Group>
+          );
+        })}
 
-        {hasRunnerGroups && <Group label="Other runners" icon="runner">
+        {showRunnersGroup && <Group label={HOST_KIND_META.runner.plural} icon={HOST_KIND_META.runner.icon} count={byKind.runner.length || undefined} open={open.runners} onToggle={fold("runners")}>
+          {machineRows(byKind.runner)}
+          {byKind.runner.length > 0 && hasRunnerGroups && <div className="my-1 border-t border-line" />}
           {filtered.poolRunners.length > 0 && <>
             <FoldRow icon="layers" label="Central pools" count={filtered.poolRunners.length} open={open.pools} onToggle={fold("pools")} summary={busyText(filtered.poolRunners)} />
             {open.pools && <div className="tree-child">{filtered.poolRunners.map((r) => <RunnerRow key={r.key} r={r} label={r.place ?? r.name} isSelected={isSelected} />)}</div>}
@@ -97,7 +108,13 @@ export function Sidebar({ view, filtered, selection }: { view: FleetView; filter
           </>}
         </Group>}
 
-        {nothingMatches && <EmptyLine>No machines or runners match “{query}”.</EmptyLine>}
+        {showsAddMachine(filtered) && (
+          <div className="mt-3 border-t border-line pt-2">
+            <Row sel={{ kind: "add-machine" }} selected={isSelected({ kind: "add-machine" })} icon={<Icon name="plus" />} label="Add host" title="Tailnet devices that no inventory host names" trailing={filtered.tailnetDevices.length} muted />
+          </div>
+        )}
+
+        {nothingMatches && <EmptyLine>No hosts or runners match “{query}”.</EmptyLine>}
       </nav>
       <Footer view={view} />
     </aside>

@@ -793,9 +793,13 @@ fn discovery_and_demo_cover_current_stale_offline_and_failed_ssh() {
         names,
         [
             "build-linux-01",
+            "ci-vm-01",
+            "dev-box",
             "dev-laptop",
             "mac-mini-02",
             "mac-mini-03",
+            "pve-01",
+            "storage-01",
             "studio",
             "win-builder"
         ]

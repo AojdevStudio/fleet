@@ -11,6 +11,7 @@ import { Button, Callout, Card, Pill, Section } from "../ui";
 import { Icon } from "../icons";
 import { OperationCard, operationIssue, useChange } from "./changes";
 import { ChangePanel } from "./ReviewCard";
+import { HOST_KIND_META } from "../../lib/hosts";
 import { HealthMeters, PageHeader } from "./shared";
 import { MachineChanges } from "./MachineChanges";
 import { MachineDiagnostics } from "./MachineDiagnostics";
@@ -37,7 +38,9 @@ export function MachineDetail({ machine: m, view }: { machine: MachineView; view
   const hostname = m.tailnet?.hostname !== m.displayName ? m.tailnet?.hostname : null;
   const address = m.tailnet?.dnsName ?? m.host;
   const os = m.osVersion ?? (m.os ? OS_NAME[m.os] : null);
+  const meta = HOST_KIND_META[m.kind];
   const subtitle = <>
+    {m.kind !== "machine" && `${meta.singular} · `}
     {hostname && <><CopyValue value={hostname} label="Hostname" /> · </>}
     <CopyValue value={address} label="Address" />{os && ` · ${os}`}{m.thisMac && ` · ${THIS_MAC}`}
   </>;
@@ -46,7 +49,7 @@ export function MachineDetail({ machine: m, view }: { machine: MachineView; view
     <div>
       <PageHeader
         titleText={m.displayName}
-        icon={<Icon name="machine" size={18} />}
+        icon={<Icon name={meta.icon} size={18} />}
         title={<CopyValue value={m.displayName} label="Machine name" showIcon={false} />}
         status={<>
           <Pill tone={st.tone} hollow={st.hollow}>{st.label}</Pill>

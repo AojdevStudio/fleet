@@ -55,3 +55,32 @@ describe("source health line for an account that scans no jobs", () => {
     expect(html).not.toContain(`GitHub ${org.login} jobs`);
   });
 });
+
+describe("hosts by kind", () => {
+  it("gives each kind with hosts its own table, with the pools right after the runner VMs", async () => {
+    const { QueryClient, QueryClientProvider } = await import("@tanstack/react-query");
+    const { previewFleet } = await import("../../lib/preview");
+    const { Overview } = await import("./Overview");
+    const render = (view: ReturnType<typeof previewFleet>) =>
+      renderToStaticMarkup(<QueryClientProvider client={new QueryClient()}><Overview view={view} /></QueryClientProvider>);
+    const section = (title: string) => new RegExp(`<section data-section="${title}"`);
+
+    const view = previewFleet();
+    const html = render(view);
+    expect(html).toContain("6 machines, 1 node, 1 VPS, 1 storage, 1 runner VM, 11 CI runners · acme-demo");
+    const order = ["Machines", "Nodes", "VPS", "Storage", "Runner VMs", "Central pools"].map((t) => html.search(section(t)));
+    expect(order.every((i) => i >= 0)).toBe(true);
+    expect(order).toEqual([...order].sort((a, b) => a - b));
+    for (const heading of [">Machine<", ">Node<", ">VPS<", ">Storage<", ">Runner VM<"]) expect(html).toContain(heading);
+    // The legend shows once, on the first table.
+    expect(html.match(/>Working</g)).toHaveLength(1);
+
+    // A fleet of machines only shows no other kind's table.
+    const machinesOnly = { ...view, machines: view.machines.filter((m) => m.kind === "machine") };
+    machinesOnly.summary = { ...view.summary, machines: 6, hostsByKind: { machine: 6, node: 0, vps: 0, storage: 0, runner: 0 } };
+    const plain = render(machinesOnly);
+    expect(plain).toContain("6 machines, 11 runners · acme-demo");
+    for (const title of ["Nodes", "VPS", "Storage", "Runner VMs"]) expect(plain).not.toMatch(section(title));
+    expect(plain).toMatch(section("Machines"));
+  });
+});

@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use proptest::prelude::*;
 
 use super::super::inventory::load_inventory;
-use super::super::model::{Platform, ServiceMode};
+use super::super::model::{HostKind, Platform, ServiceMode};
 use super::super::remote::probe_script;
 use super::*;
 
@@ -576,6 +576,46 @@ proptest! {
             (None, Err(e)) => prop_assert!(e.0.starts_with("one: slopalytics must be one of 'macmini', "), "{}", e.0),
         }
     }
+
+    /// `kind` is optional and defaults to a machine. A string parses only as one of the five
+    /// kinds, and each kind written out reads back as itself.
+    #[test]
+    fn host_kind_defaults_to_machine_and_parses_only_known_kinds(
+        value in proptest::option::of(prop_oneof![
+            proptest::sample::select(HostKind::ALL.to_vec()).prop_map(|k| k.as_str().to_string()),
+            "[a-zA-Z0-9-]{0,10}",
+        ]),
+    ) {
+        let line = value.as_ref().map(|v| format!("kind = \"{v}\"\n")).unwrap_or_default();
+        let text = format!(
+            "{}\n[[hosts]]\nid = \"one\"\nplatform = \"linux-x64\"\nssh = \"one\"\nroot = \"~/gh-runners/acme\"\n\
+             service_mode = \"systemd\"\n{line}",
+            base()
+        );
+        match (value.as_deref().map(HostKind::parse), load(&text)) {
+            (None, Ok(inventory)) => prop_assert_eq!(inventory.find_host("one").unwrap().kind, HostKind::Machine),
+            (Some(Some(kind)), Ok(inventory)) => {
+                prop_assert_eq!(inventory.find_host("one").unwrap().kind, kind);
+                prop_assert_eq!(kind.to_string(), value.unwrap());
+            }
+            (Some(None), Err(e)) => prop_assert_eq!(
+                e.0,
+                format!("one: kind must be machine, node, vps, storage or runner, not '{}'", value.unwrap())
+            ),
+            (parsed, result) => prop_assert!(false, "{value:?} parsed as {parsed:?} but loaded as {result:?}"),
+        }
+        prop_assert_eq!(load(&base()).unwrap().find_host("test").unwrap().kind, HostKind::Machine);
+    }
+}
+
+#[test]
+fn host_kind_must_be_a_string() {
+    let text = format!(
+        "{}\n[[hosts]]\nid = \"one\"\nplatform = \"linux-x64\"\nssh = \"one\"\nroot = \"~/gh-runners/acme\"\n\
+         service_mode = \"systemd\"\nkind = 3\n",
+        base()
+    );
+    assert_eq!(load(&text).unwrap_err().0, "one: kind must be a string");
 }
 
 #[test]

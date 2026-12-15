@@ -2,20 +2,25 @@
 
 The fleet overview is the home page. It runs in the order an operator works: first what to fix
 (findings under `Needs attention`, active alerts), then what to watch (the job board of running,
-waiting and stuck jobs), then what to check (the `Machines` table). Reference sections come last
-and start folded: `Central pools`, `Not linked to a machine`, `Event history` and `Runner checks`.
+waiting and stuck jobs), then what to check (one table per host kind: `Machines`, then `Nodes`, `VPS`, `Storage` and
+`Runner VMs` when the fleet has hosts of that kind). `Central pools` follows the runner VMs,
+folded. Reference sections come last and start folded: `Not linked to a machine`,
+`Event history` and `Runner checks`.
 A folded section shows a one-line summary beside its heading, and choosing the heading opens it.
 
 ## Sub-features
 
 - `overview-open` reaches the overview from each entry point.
-- `overview-header` shows the title, the fleet's machine, runner and organization counts, and
+- `overview-header` shows the title, the fleet's host counts per kind, runner and organization
+  counts, and
   the source line (see [source health](./source-health.md)).
 - `overview-jobs` shows the job board columns `Running now`, `Up next` and `Stuck`.
 - `overview-attention` lists findings under `Needs attention`, each with its action text,
   `Fix in T3 Code` and `Clear`, and the open alerts under `Active alerts` (see
   [alerts and Needs attention](./alerts-and-attention.md)).
-- `overview-machines` lists every machine in the `Machines` table, and a row opens its machine.
+- `overview-machines` lists each host in its kind's table, whose first column names the kind
+  (`Machine`, `Node`, `VPS`, `Storage`, `Runner VM`), and a row opens its host. Only the first
+  table carries the `Working / Idle / Offline / Unknown` legend.
 - `overview-fold` opens a folded reference section from its heading and remembers it.
 - `overview-notes` folds the job board's notes under `About these jobs`, and cleared findings
   under `Cleared`.
@@ -32,7 +37,7 @@ A folded section shows a one-line summary beside its heading, and choosing the h
 Preconditions:
 
 - Baseline from the map README, with doctor passing.
-- The page shows the demo fixture (`acme-demo`, 6 machines, 11 runners).
+- The page shows the demo fixture (`acme-demo`, 10 hosts, 11 runners).
 
 - **Sidebar entry.** Choose another page, then `Fleet overview`. Run
   `$V browser click '[data-nav="queue"]'` and `$V browser click '[data-nav="overview"]'`. The
@@ -45,7 +50,8 @@ Preconditions:
   and `$V browser press Home`. `$V browser get attr '[aria-current="page"][data-nav]' data-nav`
   prints `overview`.
 - **Header.** Read the pane. Run `$V browser snapshot -c -s main`. It has
-  `heading "Fleet overview"` and the text `6 machines · 11 runners · acme-demo`.
+  `heading "Fleet overview"` and the text
+  `6 machines, 1 node, 1 VPS, 1 storage, 1 runner VM, 11 CI runners · acme-demo`.
 - **Job board.** Run `$V browser get text '[role=region][aria-label="Running now"]'`. It names
   `CI · test-unit`, `Release · build (macOS)` and `CI · test / linux`. The `Up next` region names
   `CI · integration` and `CI · ui-tests`. The `Stuck` region names `Dependabot`,
@@ -61,8 +67,10 @@ Preconditions:
   `$V browser click '[aria-label="Jobs"] details > summary'`. The text then has
   `1 queued job matches no self-hosted runner and is not shown.` and the note that starts
   `Prioritize adds the fleet-priority label`.
-- **Machine table.** The `Machines` section has one row per machine: `build-linux-01`,
-  `dev-laptop`, `mac-mini-02`, `mac-mini-03`, `studio`, `win-builder`. Choose the `studio` row.
+- **Host tables.** The `Machines` section has one row per machine: `build-linux-01`,
+  `dev-laptop`, `mac-mini-02`, `mac-mini-03`, `studio`, `win-builder`. `Nodes` has `pve-01`,
+  `VPS` has `dev-box`, `Storage` has `storage-01` and `Runner VMs` has `ci-vm-01`, in that order,
+  with `Central pools` right after. Choose the `studio` row.
   Run `$V browser scrollintoview 'main table button[title^="studio"]'` and
   `$V browser click 'main table button[title^="studio"]'`. The breadcrumb reads `Fleet` › `studio`.
 - **Folded sections.** Read the pane before opening anything. `Central pools` shows

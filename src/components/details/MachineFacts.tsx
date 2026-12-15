@@ -2,6 +2,7 @@ import type { FleetServiceMode } from "../../bindings/FleetServiceMode";
 import type { MachineView } from "../../bindings/MachineView";
 import { useNow } from "../../hooks";
 import { formatUptime, timeAgo } from "../../lib/format";
+import { HOST_KIND_META } from "../../lib/hosts";
 import { EmptyLine, KeyValuePanel, Label, Section, type KeyValueRow } from "../ui";
 import { CopyValue } from "../CopyValue";
 import { List } from "./shared";
@@ -32,6 +33,7 @@ export function MachineFacts({ m, inFleet, tailnetAsOf = null }: { m: MachineVie
   if (h) {
     inventory.push(
       ["Host", <span className="mono">{h.id}</span>, h.id],
+      ["Kind", HOST_KIND_META[m.kind].singular],
       ["Platform", h.platform, h.platform],
       ["Runners as", serviceModeLabel(h.serviceMode)],
       ["SSH", `${h.sshTarget ?? `unset ${h.sshSetting}`}${h.sshTransport === "tailscale" ? " · Tailscale SSH" : ""}`, h.sshTarget ?? undefined],

@@ -65,6 +65,10 @@ pub fn dataset(now: DateTime<Utc>) -> (AppConfig, Observations) {
         peer("nLaptop", "dev-laptop", "macOS", true, None),
         peer("nNas", "home-nas", "linux", true, None),
         peer("nPhone", "iphone", "iOS", true, None),
+        peer("nNode", "pve-01", "linux", true, None),
+        peer("nVps", "dev-box", "linux", true, None),
+        peer("nStorage", "storage-01", "linux", true, None),
+        peer("nCiVm", "ci-vm-01", "linux", true, None),
     ];
 
     let gh_runners = vec![
@@ -274,6 +278,10 @@ pub fn dataset(now: DateTime<Utc>) -> (AppConfig, Observations) {
         ("studio", OsFamily::Macos, 38.5, (64, 21), (994, 312), 6, None),
         ("mac-mini-02", OsFamily::Macos, 71.0, (16, 3), (245, 14), 4, None),
         ("dev-laptop", OsFamily::Macos, 22.0, (36, 15), (994, 410), 3, None),
+        ("pve-01", OsFamily::Linux, 18.0, (256, 141), (3800, 2100), 5, None),
+        ("dev-box", OsFamily::Linux, 46.0, (64, 30), (1000, 620), 4, None),
+        ("storage-01", OsFamily::Linux, 6.0, (32, 25), (16000, 9400), 7, None),
+        ("ci-vm-01", OsFamily::Linux, 31.0, (16, 9), (200, 120), 5, None),
         (
             "build-linux-01",
             OsFamily::Linux,

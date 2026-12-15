@@ -1,6 +1,7 @@
 import type { FleetView } from "../bindings/FleetView";
 import type { MachineView } from "../bindings/MachineView";
 import type { RunnerView } from "../bindings/RunnerView";
+import { HOST_KIND_META, HOST_KINDS, hostsByKind } from "./hosts";
 
 /** What the detail pane shows. Keys are stable across refreshes. */
 export type Selection =
@@ -37,8 +38,16 @@ interface NavItem {
 export interface OpenGroups {
   /** The Moving to central and Retiring pages. */
   rollout: boolean;
-  /** Every inventory machine, and Add machine. */
+  /** Hosts of kind `machine`: physical computers. */
   machines: boolean;
+  /** Hosts of kind `node`: servers that host VMs. */
+  nodes: boolean;
+  /** Hosts of kind `vps`. */
+  vps: boolean;
+  /** Hosts of kind `storage`. */
+  storage: boolean;
+  /** Runner VMs, then the central pools and the unlinked runners. */
+  runners: boolean;
   /** Runners GitHub lists that aren't on any machine. */
   unlinked: boolean;
   /** Runners in a runner-up pool place. */
@@ -46,7 +55,7 @@ export interface OpenGroups {
 }
 
 /** Every group open, as a search shows them. */
-export const ALL_OPEN: OpenGroups = { rollout: true, machines: true, unlinked: true, pools: true };
+export const ALL_OPEN: OpenGroups = { rollout: true, machines: true, nodes: true, vps: true, storage: true, runners: true, unlinked: true, pools: true };
 
 export function findMachine(view: FleetView, id: string | null): MachineView | undefined {
   return id ? view.machines.find((m) => m.id === id) : undefined;
@@ -66,7 +75,8 @@ export function filterNavView(view: FleetView, query: string): FleetView {
   const q = query.trim().toLowerCase();
   if (!q) return view;
   const matches = (values: (string | null | undefined)[]) => values.some((v) => v?.toLowerCase().includes(q));
-  const machineMatches = (m: MachineView) => matches([m.displayName, m.description, m.host, m.desired?.host.id, m.tailnet?.hostname, m.tailnet?.dnsName]);
+  const machineMatches = (m: MachineView) =>
+    matches([m.displayName, m.description, m.host, m.desired?.host.id, m.tailnet?.hostname, m.tailnet?.dnsName, m.kind, HOST_KIND_META[m.kind].singular, HOST_KIND_META[m.kind].plural]);
   const runnerMatches = (r: RunnerView) => matches([r.name, r.org, ...r.github?.labels ?? [], ...r.desired?.desiredLabels ?? [], r.currentJob?.repo, r.currentJob?.name]);
   return {
     ...view,
@@ -82,7 +92,7 @@ export function filterNavView(view: FleetView, query: string): FleetView {
 }
 
 /**
- * Add machine shows while it offers devices. With a loaded inventory it also shows after a failed
+ * Add host shows while it offers devices. With a loaded inventory it also shows after a failed
  * Tailscale poll, or when Tailscale reports MagicDNS off, so it can say why it offers none.
  */
 export function showsAddMachine(view: FleetView): boolean {
@@ -91,25 +101,29 @@ export function showsAddMachine(view: FleetView): boolean {
   return view.tailnet.error !== null || (view.tailnet.available && !view.tailnet.magicDns);
 }
 
-/** Sidebar rows in visual order, honoring collapsed machines and groups. */
+/**
+ * Sidebar rows in visual order, honoring collapsed machines and groups: each host kind's group in
+ * `HOST_KINDS` order, the central pools and unlinked runners inside the Runners group after the
+ * runner VMs, then Add host.
+ */
 export function flattenNav(view: FleetView, collapsed: ReadonlySet<string>, open: OpenGroups): NavItem[] {
   const items: NavItem[] = [{ selection: { kind: "overview" } }, { selection: { kind: "queue" } }];
   if (view.rollout.length > 0 && open.rollout) items.push({ selection: { kind: "moving" } }, { selection: { kind: "retiring" } });
-  if (open.machines) {
-    for (const m of view.machines) {
+  const byKind = hostsByKind(view.machines);
+  for (const kind of HOST_KINDS) {
+    if (!open[HOST_KIND_META[kind].group]) continue;
+    for (const m of byKind[kind]) {
       items.push({ selection: { kind: "machine", id: m.id } });
       if (!collapsed.has(m.id)) {
         for (const r of m.runners) items.push({ selection: { kind: "runner", key: r.key }, parent: m.id });
       }
     }
-    if (showsAddMachine(view)) items.push({ selection: { kind: "add-machine" } });
   }
-  if (open.pools) {
-    for (const r of view.poolRunners) items.push({ selection: { kind: "runner", key: r.key } });
+  if (open.runners) {
+    const runners = [...(open.pools ? view.poolRunners : []), ...(open.unlinked ? view.unmatchedRunners : [])];
+    for (const r of runners) items.push({ selection: { kind: "runner", key: r.key } });
   }
-  if (open.unlinked) {
-    for (const r of view.unmatchedRunners) items.push({ selection: { kind: "runner", key: r.key } });
-  }
+  if (showsAddMachine(view)) items.push({ selection: { kind: "add-machine" } });
   return items;
 }
 

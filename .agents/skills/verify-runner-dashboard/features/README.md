@@ -12,10 +12,12 @@ the recipe. The harness is `verify.sh` in this skill's `scripts/` folder, called
 - `VRD_RUN=<id> $V doctor` passes every line. It confirms this run's Vite, port, browser session
   and demo data.
 - The page shows the committed demo fixture, `src/fixtures/demo-fleet.json`: organization
-  `acme-demo`, 6 machines, 11 runners, 6 queued jobs, 2 tailnet devices offered by Add machine.
+  `acme-demo`, 10 hosts (6 machines, 1 node, 1 VPS, 1 storage, 1 runner VM), 11 runners, 6 queued
+  jobs, 2 tailnet devices offered by Add host.
   When a change edits Rust view code, regenerate the fixture first (see `SKILL.md`).
-- The Fleet overview is selected and the sidebar filter is empty. In the sidebar the `Machines`
-  group is open, every machine is folded (no runner rows), and `Rollout`, `Central pools` and
+- The Fleet overview is selected and the sidebar filter is empty. In the sidebar the `Machines`,
+  `Nodes`, `VPS`, `Storage` and `Runners` groups are open, every machine is folded (no runner
+  rows), and `Rollout`, `Central pools` and
   `Not linked to a machine` are closed. `$V launch` starts there, because each run has its own
   port and so its own empty local storage. To get back, launch a new run.
 - Never drive an instance this run did not start, and never the user's preview on port 5487.
@@ -74,7 +76,7 @@ state, commands, and observable proof.
 - [Machine and runner panes](./machine-and-runner-panes.md) covers a machine's sections, a
   runner's state, and the breadcrumb between them.
 - [Queued jobs](./queued-jobs.md) covers the queued-jobs page and the four stuck reasons.
-- [Add machine](./add-machine.md) covers the tailnet devices list and the inventory entry for
+- [Add host](./add-machine.md) covers the tailnet devices list and the inventory entry for
   each.
 - [Alerts and Needs attention](./alerts-and-attention.md) covers findings, open alerts, their
   action texts and cleared rows.

@@ -53,11 +53,11 @@ Inventory SSH aliases resolve through `ssh -G`. Machines are the inventory's hos
 device no host claims gets no machine view, no SSH read, no issue and no monitoring state. A
 machine joins the fleet only when the inventory gets a `[[hosts]]` entry for it
 ([FLEET.md](FLEET.md)). Without a loaded inventory there are no machines.
-Add machine (`add_machine.rs`) lists desktop and server devices by name from the tailnet
+Add host (`add_machine.rs`) lists desktop and server devices by name from the tailnet
 snapshot, in `FleetView.tailnetDevices`, each with a `[[hosts]]` entry whose ID no inventory host
 or other entry uses. `tailnet_devices` holds the whole matching rule in one function. Tailscale
 reports this Mac apart from its peers, and machine assembly also drops the self node by ID, so
-this Mac is never offered. Add machine offers entries only when Tailscale reports MagicDNS on. An entry uses the device's
+this Mac is never offered. Add host offers entries only when Tailscale reports MagicDNS on. An entry uses the device's
 MagicDNS name, and Tailscale SSH when the device offers it. With MagicDNS off, the pane offers no
 entry and says why. A device with no usable
 target gets no entry. The device a host's machine row shows is left out. A device

@@ -17,7 +17,7 @@ interface UiStore {
 
 const EXPANDED_KEY = "rd.expanded";
 const OPEN_KEY = "rd.groups";
-const DEFAULT_OPEN: OpenGroups = { rollout: false, machines: true, unlinked: false, pools: false };
+const DEFAULT_OPEN: OpenGroups = { rollout: false, machines: true, nodes: true, vps: true, storage: true, runners: true, unlinked: false, pools: false };
 
 function load<T>(key: string, fallback: T, parse: (raw: unknown) => T): T {
   try {
@@ -32,7 +32,16 @@ function load<T>(key: string, fallback: T, parse: (raw: unknown) => T): T {
 function parseOpen(raw: unknown): OpenGroups {
   const stored = typeof raw === "object" && raw !== null ? (raw as Record<string, unknown>) : {};
   const pick = (key: keyof OpenGroups) => (typeof stored[key] === "boolean" ? stored[key] : DEFAULT_OPEN[key]);
-  return { rollout: pick("rollout"), machines: pick("machines"), unlinked: pick("unlinked"), pools: pick("pools") };
+  return {
+    rollout: pick("rollout"),
+    machines: pick("machines"),
+    nodes: pick("nodes"),
+    vps: pick("vps"),
+    storage: pick("storage"),
+    runners: pick("runners"),
+    unlinked: pick("unlinked"),
+    pools: pick("pools"),
+  };
 }
 
 function save(key: string, value: unknown) {

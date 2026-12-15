@@ -43,7 +43,11 @@ async fn index_and_reads() {
     assert_eq!(body["source"], "demo");
 
     let (_, body) = call(&e, get("/v1/summary")).await;
-    assert_eq!(body["summary"]["machines"], 6);
+    assert_eq!(body["summary"]["machines"], 10);
+    assert_eq!(
+        body["summary"]["hostsByKind"],
+        json!({ "machine": 6, "node": 1, "vps": 1, "storage": 1, "runner": 1 })
+    );
 
     let (_, body) = call(&e, get("/v1/machines/studio")).await;
     assert_eq!(body["displayName"], "studio");
@@ -339,7 +343,44 @@ async fn metadata_scopes_filters_and_host_plans_are_complete() {
     let (_, all) = call(&engine, get("/v1/machines")).await;
     assert_eq!(
         (all["machines"].as_array().unwrap().len(), all["total"].as_u64()),
-        (6, Some(6))
+        (10, Some(10))
+    );
+    // `kind` picks the hosts of one kind, and an unknown kind is a bad request.
+    for (kind, hosts) in [
+        (
+            "machine",
+            &[
+                "build-linux-01",
+                "dev-laptop",
+                "mac-mini-02",
+                "mac-mini-03",
+                "studio",
+                "win-builder",
+            ][..],
+        ),
+        ("node", &["pve-01"]),
+        ("vps", &["dev-box"]),
+        ("storage", &["storage-01"]),
+        ("runner", &["ci-vm-01"]),
+    ] {
+        let (status, body) = call(&engine, get(&format!("/v1/machines?kind={kind}"))).await;
+        assert_eq!(status, StatusCode::OK, "{kind}: {body}");
+        let mut names: Vec<_> = body["machines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| {
+                assert_eq!(m["kind"], kind);
+                m["displayName"].as_str().unwrap()
+            })
+            .collect();
+        names.sort_unstable();
+        assert_eq!(names, hosts, "{kind}");
+    }
+    let (status, body) = call(&engine, get("/v1/machines?kind=vm")).await;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("invalid_request"))
     );
     // Machines are the inventory's hosts only; the discovered scope and endpoint are gone.
     assert_eq!(

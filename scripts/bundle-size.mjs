@@ -12,8 +12,12 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { gzipSync } from "node:zlib";
 
-/** Raw bytes, measured on origin/main 2026-12-11 at 460,171 (JS) and 33,207 (CSS), with about 2 % headroom. */
-export const BUDGET = { js: 470_000, css: 34_000 };
+/**
+ * Raw bytes, measured on origin/main 2026-12-11 at 460,171 (JS) and 33,207 (CSS), with about 2 % headroom.
+ * 2026-12-15, host kinds: the demo fixture gained four hosts (+16 KB JS) and the kind groups added code
+ * (+2.4 KB JS, +77 B CSS), measured at 479,602 (JS) and 34,065 (CSS). The budget sits just above that.
+ */
+export const BUDGET = { js: 482_000, css: 34_200 };
 
 /** Raw and gzip bytes of the JS and CSS files in `<dist>/assets`. */
 export function measureBundle(dist) {

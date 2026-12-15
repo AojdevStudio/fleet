@@ -178,6 +178,23 @@ export function Icon({ name, size = 14 }: { name: IconName; size?: number }) {
           <path d="M8 13V3.5M4 7.5l4-4 4 4" />
         </svg>
       );
+    case "vps":
+      // A cube: a virtual machine.
+      return (
+        <svg {...common}>
+          <path d="M8 1.8 13.5 4.8v6.4L8 14.2 2.5 11.2V4.8z" />
+          <path d="M2.5 4.8 8 7.8l5.5-3M8 7.8v6.4" />
+        </svg>
+      );
+    case "storage":
+      // A drive bay with two disks.
+      return (
+        <svg {...common}>
+          <rect x="2" y="3" width="12" height="10" rx="1.5" />
+          <path d="M2 8h12M4.5 5.5h4M4.5 10.5h4" />
+          <path d="M11.5 5.5h.01M11.5 10.5h.01" />
+        </svg>
+      );
   }
 }
 
@@ -209,4 +226,6 @@ export type IconName =
   | "retire"
   | "pulse"
   | "history"
-  | "stethoscope";
+  | "stethoscope"
+  | "vps"
+  | "storage";

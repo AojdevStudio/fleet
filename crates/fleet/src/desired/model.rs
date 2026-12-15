@@ -187,6 +187,51 @@ impl SshTransport {
     }
 }
 
+/// What role an inventory host plays in the fleet.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, TS, schemars::JsonSchema,
+)]
+#[ts(export, rename = "FleetHostKind")]
+#[serde(rename_all = "lowercase")]
+pub enum HostKind {
+    /// A physical computer, such as a Mac mini or a workstation.
+    #[default]
+    Machine,
+    /// A server that hosts virtual machines, such as a Proxmox node.
+    Node,
+    /// A rented or virtual server used for agentic coding.
+    Vps,
+    /// A storage box, such as a NAS.
+    Storage,
+    /// A virtual machine that exists to run CI runners.
+    Runner,
+}
+
+impl HostKind {
+    pub const ALL: [Self; 5] = [Self::Machine, Self::Node, Self::Vps, Self::Storage, Self::Runner];
+
+    /// The inventory spelling.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Machine => "machine",
+            Self::Node => "node",
+            Self::Vps => "vps",
+            Self::Storage => "storage",
+            Self::Runner => "runner",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.as_str() == value)
+    }
+}
+
+impl std::fmt::Display for HostKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, schemars::JsonSchema)]
 #[ts(export, rename = "FleetHost")]
 #[serde(rename_all = "camelCase")]
@@ -210,6 +255,9 @@ pub struct Host {
     /// when SSH reaches the machine by a name the tailnet doesn't know, such as a LAN address.
     #[serde(default)]
     pub tailnet: Option<String>,
+    /// What role the host plays. Defaults to a physical machine.
+    #[serde(default)]
+    pub kind: HostKind,
 }
 
 impl Host {

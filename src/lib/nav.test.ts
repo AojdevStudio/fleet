@@ -1,10 +1,14 @@
+import fc from "fast-check";
 import { describe, expect, it } from "vitest";
-import { ALL_OPEN, filterNavView, findRunner, flattenNav, keepsArrowKeys, moveSelection, reconcileSelection, selectionId } from "./nav";
+import type { FleetHostKind } from "../bindings/FleetHostKind";
+import { HOST_KIND_META, HOST_KINDS } from "./hosts";
+import { ALL_OPEN, filterNavView, findRunner, flattenNav, keepsArrowKeys, moveSelection, reconcileSelection, selectionId, showsAddMachine, type OpenGroups } from "./nav";
 import { previewFleet } from "./preview";
 
 const view = previewFleet();
 
-const closed = { rollout: true, machines: true, unlinked: false, pools: false };
+const closed: OpenGroups = { ...ALL_OPEN, unlinked: false, pools: false };
+const NUM_RUNS = Number(process.env.FC_NUM_RUNS) || 300;
 
 describe("navigation search", () => {
   it("keeps matching runners under their parent and keyboard navigation within the results", () => {
@@ -26,10 +30,22 @@ describe("navigation search", () => {
     expect(filterNavView(view, "no-such-runner").machines).toEqual([]);
     expect(filterNavView(view, " ")).toBe(view);
   });
+
+  it("finds hosts by their kind", () => {
+    const ids = (q: string) => filterNavView(view, q).machines.map((m) => m.id);
+    expect(ids("node")).toEqual(["ts:nNode"]);
+    expect(ids("Nodes")).toEqual(["ts:nNode"]);
+    expect(ids("vps")).toEqual(["ts:nVps"]);
+    expect(ids("STORAGE")).toEqual(["ts:nStorage"]);
+    for (const kind of HOST_KINDS) {
+      const found = filterNavView(view, HOST_KIND_META[kind].singular).machines.map((m) => m.id);
+      expect(found).toEqual(expect.arrayContaining(view.machines.filter((m) => m.kind === kind).map((m) => m.id)));
+    }
+  });
 });
 
 describe("flattenNav", () => {
-  it("lists overview, queue, rollout views, machines with their runners, then Add machine", () => {
+  it("lists overview, queue, rollout views, hosts with their runners, then Add host", () => {
     const ids = flattenNav(view, new Set(), closed).map((i) => selectionId(i.selection));
     expect(ids.slice(0, 6)).toEqual(["overview", "queue", "moving", "retiring", "machine:ts:nLinux", "runner:gh:acme-demo:301"]);
     // Without a rollout list the two views are left out.
@@ -49,12 +65,48 @@ describe("flattenNav", () => {
     expect(ids).toContain("runner:gh:acme-demo:501");
     expect(ids).not.toContain("runner:gh:acme-demo:601");
     const pools = flattenNav(view, new Set(), { ...closed, pools: true }).map((i) => selectionId(i.selection));
-    expect(pools.slice(-3)).toEqual(["add-machine", "runner:gh:acme-demo:602", "runner:gh:acme-demo:601"]);
+    expect(pools.slice(-4)).toEqual(["machine:ts:nCiVm", "runner:gh:acme-demo:602", "runner:gh:acme-demo:601", "add-machine"]);
   });
 
-  it("skips the rows of a folded group", () => {
-    const ids = flattenNav(view, new Set(), { ...closed, rollout: false, machines: false }).map((i) => selectionId(i.selection));
-    expect(ids).toEqual(["overview", "queue"]);
+  it("skips the rows of a folded group, and keeps Add host", () => {
+    const folded: OpenGroups = { rollout: false, machines: false, nodes: false, vps: false, storage: false, runners: false, unlinked: true, pools: true };
+    const ids = flattenNav(view, new Set(), folded).map((i) => selectionId(i.selection));
+    expect(ids).toEqual(["overview", "queue", "add-machine"]);
+  });
+
+  /**
+   * For any open groups, folded machines and kinds: rows never repeat, each host shows only while
+   * its kind's group is open and sits in `HOST_KINDS` order, pool and unlinked runners show only
+   * inside an open Runners group after the runner VMs, and Add host is last whenever it shows.
+   */
+  it("keeps every row once and in group order", () => {
+    const b = fc.boolean();
+    const open = fc.record({ rollout: b, machines: b, nodes: b, vps: b, storage: b, runners: b, unlinked: b, pools: b });
+    const kinds = fc.array(fc.constantFrom<FleetHostKind>(...HOST_KINDS), { minLength: view.machines.length, maxLength: view.machines.length });
+    const folded = fc.subarray(view.machines.map((m) => m.id));
+    const withDevices = fc.boolean();
+    fc.assert(
+      fc.property(open, kinds, folded, withDevices, (open, kinds, folded, withDevices) => {
+        const v = { ...view, machines: view.machines.map((m, i) => ({ ...m, kind: kinds[i] })), tailnetDevices: withDevices ? view.tailnetDevices : [] };
+        const items = flattenNav(v, new Set(folded), open);
+        const ids = items.map((i) => selectionId(i.selection));
+        expect(new Set(ids).size).toBe(ids.length);
+
+        const shownHosts = v.machines.filter((m) => open[HOST_KIND_META[m.kind].group]).map((m) => `machine:${m.id}`);
+        expect(ids.filter((id) => id.startsWith("machine:")).sort()).toEqual(shownHosts.sort());
+        const kindOf = new Map(v.machines.map((m) => [m.id, m.kind]));
+        const order = items.flatMap(({ selection: s }) => (s.kind === "machine" ? [HOST_KINDS.indexOf(kindOf.get(s.id)!)] : []));
+        expect(order).toEqual([...order].sort((a, b) => a - b));
+
+        const loose = [...(open.runners && open.pools ? v.poolRunners : []), ...(open.runners && open.unlinked ? v.unmatchedRunners : [])].map((r) => `runner:${r.key}`);
+        const looseRows = items.filter((i) => i.selection.kind === "runner" && i.parent === undefined).map((i) => selectionId(i.selection));
+        expect(looseRows).toEqual(loose);
+        if (loose.length) expect(ids.indexOf(loose[0])).toBeGreaterThan(Math.max(...ids.map((id, n) => (id.startsWith("machine:") ? n : -1))));
+
+        expect(ids.at(-1) === "add-machine").toBe(showsAddMachine(v));
+      }),
+      { numRuns: NUM_RUNS },
+    );
   });
 });
 
