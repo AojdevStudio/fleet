@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fcntl
+from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
 import json
@@ -14,6 +15,7 @@ import subprocess
 import tempfile
 from urllib.parse import unquote, urlsplit
 
+from desktop_feed import desktop_response
 from update_core import (
     DEFAULT_PATCH_PATH, DEFAULT_REPO_URL, REPO_ROOT, PlatformSpec, UpdateError,
     archive_file_name, inspect_archive_executable, parse_nightly_version, sha256_file,
@@ -257,6 +259,22 @@ def make_feed_server(channel: Path, host: str = "127.0.0.1", port: int = 18451) 
 
     class FeedHandler(BaseHTTPRequestHandler):
         def _handle(self, send_body: bool) -> None:
+            if self.path.startswith("/desktop/"):
+                try:
+                    status, location, body = desktop_response(channel, urlsplit(self.path).path)
+                except (UpdateError, OSError, HTTPException, KeyError, ValueError, TypeError) as error:
+                    self.log_error("Desktop release unavailable (%s)", type(error).__name__)
+                    status, location, body = 503, "", b""
+                self.send_response(status)
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Type", "application/yaml")
+                self.send_header("Content-Length", str(len(body)))
+                if location:
+                    self.send_header("Location", location)
+                self.end_headers()
+                if send_body:
+                    self.wfile.write(body)
+                return
             target = resolve_feed_file(channel, self.path)
             if target is None:
                 self.send_error(404)

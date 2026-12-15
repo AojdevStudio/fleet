@@ -161,6 +161,12 @@ python3 -B integrations/t3/update.py verify --channel-dir /path/to/private/build
 For unattended checks, run the following foreground job on each builder
 under its service manager. It checks immediately, then one hour after each
 attempt. A failed build leaves the existing feed in place and logs the error.
+It also sends one alert through `~/.local/bin/t3route ping --bot homelab`,
+naming the machine, the version and the failed step, such as `patch`. The
+alert repeats only when the version or the step changes, or after a good
+build. A failed delivery is logged as `ALERT DELIVERY FAILED` and sent again
+on the next check. A failed read of the release index only logs, and a build
+that hangs sends no alert.
 
 ```sh
 python3 -B integrations/t3/update.py watch --channel-dir /path/to/private/builds
@@ -272,10 +278,47 @@ same manifest and executable checks even without a scheduled time. A cached
 stock executable blocks that version. Wait for a newer verified build in
 that case. A stock CLI does not include these checks.
 
-The managed policy is machine-wide. This feed has no desktop installers.
-Keep the stock nightly desktop on its own update channel and connect it
-to a managed background server. Do not redirect a desktop machine's global
-policy to this server feed.
+### Hold the desktop to published builds
+
+T3's **Update server** button asks each server for the desktop's own version.
+A stock desktop takes a new nightly the moment upstream ships it, before any
+builder has published it, so that request fails. The Apple silicon builder's
+feed server therefore also answers under `/desktop/`. That feed offers the
+desktop the newest nightly that both the macOS and the Linux x64 builder
+serve, built from the same upstream commit and the same patch digests. The
+desktop still downloads the official signed app from GitHub. The feed only
+chooses the version.
+
+1. On the Apple silicon builder, write the full HTTPS address of the Linux
+   x64 feed, such as `https://updates.example.test/t3/linux-x64`, to
+   `.desktop-peer` in the platform's private build directory, for example
+   `/path/to/private/builds/darwin-arm64/.desktop-peer`. The feed server reads
+   it on each request and never serves it.
+2. On each desktop machine, point the managed policy at the `/desktop/` feed.
+   The policy file needs an administrator to write it.
+
+   ```json
+   {
+     "schemaVersion": 1,
+     "organization": "Fleet",
+     "limits": {
+       "updates": { "mode": "auto", "feedUrl": "https://updates.example.test/t3/darwin-arm64/desktop/" }
+     }
+   }
+   ```
+
+3. Quit and reopen the desktop. T3 reads the policy only at launch.
+
+`nightly-mac.yml` returns 503 while no nightly is published on both builders
+or while the Linux mirror cannot answer, and the desktop stays on its version.
+The managed policy is machine-wide, so a stock `t3 update` on that machine
+reads the same feed. It gets a redirect to the stock archive for a shared
+nightly and 404 for any other version. Give a desktop machine this `/desktop/`
+feed, never the server feed, which has no desktop installers.
+
+The gate covers the nightly track of the Apple silicon desktop. The stable
+track gets 404. The track switch in Settings reads the public npm registry
+and can still ask a server for a version that Fleet has not built.
 
 ### Withdraw a bad release
 
