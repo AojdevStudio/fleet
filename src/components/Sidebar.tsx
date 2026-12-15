@@ -32,7 +32,7 @@ export function Sidebar({ view, filtered, selection }: { view: FleetView; filter
   const retiring = retiringRepos(view.rollout).length;
   const byKind = hostsByKind(filtered.machines);
   const hasRunnerGroups = filtered.poolRunners.length > 0 || filtered.unmatchedRunners.length > 0;
-  const runnerCount = byKind.runner.length + filtered.poolRunners.length + filtered.unmatchedRunners.length;
+  const showRunnersGroup = byKind.runner.length > 0 || hasRunnerGroups;
   const machineRows = (machines: MachineView[]) =>
     machines.map((m) => <MachineRows key={m.id} m={m} open={searching || expanded.has(m.id)} searching={searching} isSelected={isSelected} />);
   const nothingMatches = searching && !filtered.machines.length && !filtered.poolRunners.length && !filtered.unmatchedRunners.length && !filtered.tailnetDevices.length;
@@ -95,7 +95,7 @@ export function Sidebar({ view, filtered, selection }: { view: FleetView; filter
           );
         })}
 
-        {runnerCount > 0 && <Group label={HOST_KIND_META.runner.plural} icon={HOST_KIND_META.runner.icon} count={runnerCount} open={open.runners} onToggle={fold("runners")}>
+        {showRunnersGroup && <Group label={HOST_KIND_META.runner.plural} icon={HOST_KIND_META.runner.icon} count={byKind.runner.length || undefined} open={open.runners} onToggle={fold("runners")}>
           {machineRows(byKind.runner)}
           {byKind.runner.length > 0 && hasRunnerGroups && <div className="my-1 border-t border-line" />}
           {filtered.poolRunners.length > 0 && <>

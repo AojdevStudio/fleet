@@ -46,7 +46,7 @@ Preconditions:
 - **Filter by kind.** Type `vps`. Run `$V browser fill 'input[placeholder="Filter"]' 'vps'`. The
   list shows only `VPS` `1` with `dev-box`.
 - **Filter by runner label.** Type `gpu`. Run `$V browser fill 'input[placeholder="Filter"]' 'gpu'`.
-  The list shows only `RUNNERS` `1` and `Not linked to a machine` with `cloud-gpu-1`.
+  The list shows only `RUNNERS` (no host count) and `Not linked to a machine` `1` with `cloud-gpu-1`.
 - **Filter empty.** Type `zzzz`. Run `$V browser fill 'input[placeholder="Filter"]' 'zzzz'`. The
   list reads `No hosts or runners match “zzzz”.`
 - **Clear with the button.** Run `$V browser click '[aria-label="Clear filter"]'`.
