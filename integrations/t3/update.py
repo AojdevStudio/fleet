@@ -4,6 +4,7 @@
 import argparse
 import json
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import time
@@ -11,6 +12,21 @@ import urllib.request
 
 from update_channel import make_feed_server, promote, rollback, verify_release
 from update_core import DEFAULT_RELEASES_URL, UpdateError, get_platform_spec, select_newest_nightly
+
+
+def alert_blocked(channel: Path, version: str, stage: str) -> None:
+    # Acknowledgement belongs to this builder, never to the public snapshot.
+    marker = channel / ".alerted"
+    key = f"{version} {stage}"
+    if marker.exists() and marker.read_text() == key:
+        return
+    message = (f"{socket.gethostname()} could not publish T3 {version} for {channel.name}. "
+               f"Failed step: {stage}. Check the Fleet T3 nightly builder log. "
+               "The desktop needs verified builds from both platforms.")
+    subprocess.run([Path.home() / ".local/bin/t3route", "ping", "--bot", "homelab",
+                    "--title", "Fleet T3 nightly blocked", "--message", message],
+                   check=True, timeout=30)
+    marker.write_text(key)
 
 
 def main() -> int:
@@ -29,8 +45,12 @@ def main() -> int:
             if result.returncode:
                 print("Promotion failed. Retrying in one hour.", file=sys.stderr, flush=True)
             time.sleep(3600)
+    version = "unknown"
+    channel = None
     try:
         spec = get_platform_spec(None)
+        if args.command != "detect":
+            channel = args.channel_dir.resolve() / spec.key
         if args.command in ("detect", "promote"):
             with urllib.request.urlopen(DEFAULT_RELEASES_URL, timeout=30) as response:
                 releases = json.load(response)
@@ -42,7 +62,7 @@ def main() -> int:
             if args.command == "detect":
                 print(json.dumps(picked))
                 return 0
-        channel = args.channel_dir.resolve() / spec.key
+            version = picked["version"]
         if args.command == "serve":
             server = make_feed_server(channel, args.host, args.port)
             bound_host, bound_port = server.server_address[:2]
@@ -60,9 +80,17 @@ def main() -> int:
         elif args.command == "promote":
             print(promote(channel, spec, picked))
         print(json.dumps(verify_release(channel / "current", spec), indent=2))
+        if args.command == "promote":
+            (channel / ".alerted").unlink(missing_ok=True)
         return 0
     except (UpdateError, OSError, KeyError, ValueError, TypeError, subprocess.CalledProcessError) as exc:
         print(f"Nightly update failed: {exc}", file=sys.stderr)
+        if args.command == "promote" and channel is not None:
+            stage = exc.step if isinstance(exc, UpdateError) else ("detection" if version == "unknown" else "build")
+            try:
+                alert_blocked(channel, version, stage)
+            except (OSError, subprocess.SubprocessError) as alert_error:
+                print(f"ALERT DELIVERY FAILED: {alert_error}", file=sys.stderr)
         return 1
 
 

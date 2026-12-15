@@ -39,6 +39,7 @@ highest level that works, and add its row.
 | A visual change is seen in the built desktop app before it is called done or handed back. Never ask the user to look: build, open, screenshot and fix it yourself. | Tool: `.agents/skills/verify-runner-dashboard/scripts/desktop.sh` (build, open, voxl `shot` and `click`, quit). The skill's Desktop proof section makes it the required step. |
 | Agent input on a Mac goes through voxl, never `osascript` or System Events, which leaves a permission question on an unattended screen. | Tool: `desktop.sh click` is the only input path the skill offers. |
 | A scheduling rule lives in the pure core (`crates/fleet-sched/src/core`), which does no I/O and reads no clock. The service, the worker and the simulator call it and add no rule of their own. | Tests: `crates/fleet-sched/tests/invariants` checks each invariant on the core and plants a bug per invariant. Model: `.agents/skills/verify-fleet-scheduler`, run by `scripts/verify-models.sh`. |
+| The T3 desktop is offered only a nightly that both Fleet builders serve from the same commit and patches. A blocked build sends an alert. | Test: `integrations/t3/test_desktop_feed.py`, run by `integrations/t3/verify.sh`. Setup: "Hold the desktop to published builds" in `integrations/t3/README.md`. |
 
 ## The scheduler
 
