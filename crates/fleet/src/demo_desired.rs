@@ -83,6 +83,46 @@ service_mode = "launchagent"
 labels = ["fleet", "macos-build"]
 runners = []
 
+# A Proxmox server that hosts virtual machines.
+[[hosts]]
+id = "pve-01"
+kind = "node"
+platform = "linux-x64"
+ssh = "pve-01"
+root = "~/gh-runners/acme-demo"
+service_mode = "systemd"
+runners = []
+
+# A server for agentic coding.
+[[hosts]]
+id = "dev-box"
+kind = "vps"
+platform = "linux-x64"
+ssh = "dev-box"
+root = "~/gh-runners/acme-demo"
+service_mode = "systemd"
+runners = []
+
+# A storage box.
+[[hosts]]
+id = "storage-01"
+kind = "storage"
+platform = "linux-x64"
+ssh = "storage-01"
+root = "~/gh-runners/acme-demo"
+service_mode = "systemd"
+runners = []
+
+# A virtual machine that runs CI.
+[[hosts]]
+id = "ci-vm-01"
+kind = "runner"
+platform = "linux-x64"
+ssh = "ci-vm-01"
+root = "~/gh-runners/acme-demo"
+service_mode = "systemd"
+runners = []
+
 [[rollout]]
 repo = "acme-demo/web"
 state = "merged"

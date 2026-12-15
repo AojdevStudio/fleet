@@ -70,6 +70,7 @@ impl Activity {
 #[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct MachineQuery {
+    pub kind: Option<crate::desired::model::HostKind>,
     pub os: Option<crate::machine::OsFamily>,
     pub connection: Option<Connection>,
     pub q: Option<String>,

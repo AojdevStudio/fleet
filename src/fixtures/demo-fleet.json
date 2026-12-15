@@ -2,15 +2,22 @@
   "generatedAt": "2026-10-03T12:00:00Z",
   "source": "demo",
   "summary": {
-    "machines": 6,
-    "machinesConnected": 3,
+    "machines": 10,
+    "machinesConnected": 7,
     "runners": 11,
     "runnersOnline": 8,
     "runnersBusy": 3,
     "runnersOffline": 1,
     "runnersUnknown": 2,
     "queuedJobs": 6,
-    "attention": 8
+    "attention": 8,
+    "hostsByKind": {
+      "machine": 6,
+      "node": 1,
+      "vps": 1,
+      "storage": 1,
+      "runner": 1
+    }
   },
   "issues": [
     {
@@ -516,7 +523,8 @@
           "enabled": true,
           "sshTransport": "tailscale",
           "slopalytics": "aojdevlinux",
-          "tailnet": null
+          "tailnet": null,
+          "kind": "machine"
         },
         "plan": [
           {
@@ -544,7 +552,394 @@
         "checks": [],
         "checksAt": null,
         "sshJump": null
-      }
+      },
+      "kind": "machine"
+    },
+    {
+      "id": "ts:nCiVm",
+      "displayName": "ci-vm-01",
+      "description": null,
+      "host": "ci-vm-01",
+      "os": "linux",
+      "osVersion": "Ubuntu 24.04",
+      "tailnet": {
+        "nodeId": "nCiVm",
+        "hostname": "ci-vm-01",
+        "dnsName": "ci-vm-01.demo.ts.net",
+        "os": "linux",
+        "ips": [
+          "100.64.0.0"
+        ],
+        "online": true,
+        "lastSeen": null,
+        "tags": [],
+        "sshHostKeys": [
+          "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDemoHostKeyForPreviewOnly"
+        ]
+      },
+      "tailnetStatus": {
+        "kind": "peer",
+        "sshOverTailnet": true,
+        "stale": false
+      },
+      "thisMac": false,
+      "connection": {
+        "kind": "connected",
+        "checkedAt": "2026-10-03T11:59:55Z"
+      },
+      "health": {
+        "asOf": "2026-10-03T11:59:55Z",
+        "stale": false,
+        "cpuPercent": 31.0,
+        "loadAverage": [
+          3.1,
+          2.5833333333333335,
+          2.2142857142857144
+        ],
+        "logicalCores": 12,
+        "memoryTotalBytes": 16000000000,
+        "memoryAvailableBytes": 9000000000,
+        "disks": [
+          {
+            "mountPoint": "/",
+            "totalBytes": 200000000000,
+            "availableBytes": 120000000000
+          }
+        ],
+        "uptimeSecs": 792000,
+        "bootId": "demo-boot-session"
+      },
+      "diagnostics": {
+        "asOf": "2026-10-03T11:59:55Z",
+        "stale": false,
+        "checks": [
+          {
+            "id": "tailscale-install",
+            "group": "network",
+            "title": "Tailscale installation",
+            "status": "info",
+            "value": "CLI + daemon",
+            "detail": "CLI: /usr/local/bin/tailscale. GUI installations can also include a CLI."
+          },
+          {
+            "id": "tailscale-version",
+            "group": "network",
+            "title": "Tailscale version",
+            "status": "info",
+            "value": "1.90.0",
+            "detail": "Version reported by the local Tailscale daemon."
+          },
+          {
+            "id": "tailscale-state",
+            "group": "network",
+            "title": "Tailscale connection",
+            "status": "pass",
+            "value": "Running",
+            "detail": "Local daemon state from tailscale status."
+          },
+          {
+            "id": "tailscale-ssh",
+            "group": "network",
+            "title": "Tailscale SSH",
+            "status": "pass",
+            "value": "Enabled",
+            "detail": "The local RunSSH preference is enabled. Tailnet access rules still control who can connect."
+          },
+          {
+            "id": "tailscale-startup",
+            "group": "network",
+            "title": "Tailscale startup",
+            "status": "pass",
+            "value": "Starts at boot",
+            "detail": "Native service startup: enabled."
+          },
+          {
+            "id": "power-sleep",
+            "group": "power",
+            "title": "System sleep protection",
+            "status": "pass",
+            "value": "Blocked by systemd",
+            "detail": "sleep: masked; suspend: unknown; hibernate: unknown; hybrid-sleep: unknown; suspend-then-hibernate: unknown. Unmasked targets do not prove automatic sleep is enabled; desktop and logind policies can differ."
+          },
+          {
+            "id": "power-idle",
+            "group": "power",
+            "title": "Logind idle action",
+            "status": "pass",
+            "value": "ignore",
+            "detail": "Configuration on disk, including drop-ins. A desktop environment can have a separate policy; changes may need a service reload."
+          },
+          {
+            "id": "ssh-identity",
+            "group": "system",
+            "title": "SSH account",
+            "status": "info",
+            "value": "ci",
+            "detail": "Account used for this read-only inspection."
+          },
+          {
+            "id": "architecture",
+            "group": "system",
+            "title": "Architecture",
+            "status": "info",
+            "value": "arm64",
+            "detail": "Architecture reported by the operating system."
+          },
+          {
+            "id": "disk-space",
+            "group": "system",
+            "title": "Disk space",
+            "status": "pass",
+            "value": "At least 10% free",
+            "detail": "/: 120.0 GB free of 200.0 GB"
+          }
+        ]
+      },
+      "recording": {
+        "cirro": {
+          "kind": "installed",
+          "version": "0.4.0 (5ca1ab1e0ddba11c0ffee0a11ba5eba11deadbee)"
+        },
+        "evidence": {
+          "kind": "notLinked"
+        }
+      },
+      "monitoring": {
+        "machineKey": "inv:ci-vm-01",
+        "maintenanceUntil": null,
+        "alerts": [],
+        "events": [
+          {
+            "id": "00000000000000000002",
+            "machineKey": "inv:ci-vm-01",
+            "machineName": "ci-vm-01",
+            "at": "2026-10-03T10:00:00Z",
+            "kind": "monitoringStarted",
+            "detail": "Started observing this machine. Earlier events are not known."
+          }
+        ]
+      },
+      "runners": [],
+      "warnings": [],
+      "desired": {
+        "host": {
+          "id": "ci-vm-01",
+          "platform": "linux-x64",
+          "sshTarget": "ci-vm-01",
+          "sshSetting": "ci-vm-01",
+          "root": "~/gh-runners/acme-demo",
+          "serviceMode": "systemd",
+          "labels": [],
+          "runners": [],
+          "serviceAccount": null,
+          "enabled": true,
+          "sshTransport": "openssh",
+          "slopalytics": null,
+          "tailnet": null,
+          "kind": "runner"
+        },
+        "plan": [],
+        "pendingChanges": 0,
+        "error": null,
+        "checkedAt": "2026-10-03T11:59:55Z",
+        "checks": [],
+        "checksAt": null,
+        "sshJump": null
+      },
+      "kind": "runner"
+    },
+    {
+      "id": "ts:nVps",
+      "displayName": "dev-box",
+      "description": null,
+      "host": "dev-box",
+      "os": "linux",
+      "osVersion": "Ubuntu 24.04",
+      "tailnet": {
+        "nodeId": "nVps",
+        "hostname": "dev-box",
+        "dnsName": "dev-box.demo.ts.net",
+        "os": "linux",
+        "ips": [
+          "100.64.0.0"
+        ],
+        "online": true,
+        "lastSeen": null,
+        "tags": [],
+        "sshHostKeys": [
+          "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDemoHostKeyForPreviewOnly"
+        ]
+      },
+      "tailnetStatus": {
+        "kind": "peer",
+        "sshOverTailnet": true,
+        "stale": false
+      },
+      "thisMac": false,
+      "connection": {
+        "kind": "connected",
+        "checkedAt": "2026-10-03T11:59:56Z"
+      },
+      "health": {
+        "asOf": "2026-10-03T11:59:56Z",
+        "stale": false,
+        "cpuPercent": 46.0,
+        "loadAverage": [
+          4.6,
+          3.8333333333333335,
+          3.2857142857142856
+        ],
+        "logicalCores": 12,
+        "memoryTotalBytes": 64000000000,
+        "memoryAvailableBytes": 30000000000,
+        "disks": [
+          {
+            "mountPoint": "/",
+            "totalBytes": 1000000000000,
+            "availableBytes": 620000000000
+          }
+        ],
+        "uptimeSecs": 792000,
+        "bootId": "demo-boot-session"
+      },
+      "diagnostics": {
+        "asOf": "2026-10-03T11:59:56Z",
+        "stale": false,
+        "checks": [
+          {
+            "id": "tailscale-install",
+            "group": "network",
+            "title": "Tailscale installation",
+            "status": "info",
+            "value": "CLI + daemon",
+            "detail": "CLI: /usr/local/bin/tailscale. GUI installations can also include a CLI."
+          },
+          {
+            "id": "tailscale-version",
+            "group": "network",
+            "title": "Tailscale version",
+            "status": "info",
+            "value": "1.90.0",
+            "detail": "Version reported by the local Tailscale daemon."
+          },
+          {
+            "id": "tailscale-state",
+            "group": "network",
+            "title": "Tailscale connection",
+            "status": "pass",
+            "value": "Running",
+            "detail": "Local daemon state from tailscale status."
+          },
+          {
+            "id": "tailscale-ssh",
+            "group": "network",
+            "title": "Tailscale SSH",
+            "status": "pass",
+            "value": "Enabled",
+            "detail": "The local RunSSH preference is enabled. Tailnet access rules still control who can connect."
+          },
+          {
+            "id": "tailscale-startup",
+            "group": "network",
+            "title": "Tailscale startup",
+            "status": "pass",
+            "value": "Starts at boot",
+            "detail": "Native service startup: enabled."
+          },
+          {
+            "id": "power-sleep",
+            "group": "power",
+            "title": "System sleep protection",
+            "status": "pass",
+            "value": "Blocked by systemd",
+            "detail": "sleep: masked; suspend: unknown; hibernate: unknown; hybrid-sleep: unknown; suspend-then-hibernate: unknown. Unmasked targets do not prove automatic sleep is enabled; desktop and logind policies can differ."
+          },
+          {
+            "id": "power-idle",
+            "group": "power",
+            "title": "Logind idle action",
+            "status": "pass",
+            "value": "ignore",
+            "detail": "Configuration on disk, including drop-ins. A desktop environment can have a separate policy; changes may need a service reload."
+          },
+          {
+            "id": "ssh-identity",
+            "group": "system",
+            "title": "SSH account",
+            "status": "info",
+            "value": "ci",
+            "detail": "Account used for this read-only inspection."
+          },
+          {
+            "id": "architecture",
+            "group": "system",
+            "title": "Architecture",
+            "status": "info",
+            "value": "arm64",
+            "detail": "Architecture reported by the operating system."
+          },
+          {
+            "id": "disk-space",
+            "group": "system",
+            "title": "Disk space",
+            "status": "pass",
+            "value": "At least 10% free",
+            "detail": "/: 620.0 GB free of 1000.0 GB"
+          }
+        ]
+      },
+      "recording": {
+        "cirro": {
+          "kind": "installed",
+          "version": "0.4.0 (5ca1ab1e0ddba11c0ffee0a11ba5eba11deadbee)"
+        },
+        "evidence": {
+          "kind": "notLinked"
+        }
+      },
+      "monitoring": {
+        "machineKey": "inv:dev-box",
+        "maintenanceUntil": null,
+        "alerts": [],
+        "events": [
+          {
+            "id": "00000000000000000003",
+            "machineKey": "inv:dev-box",
+            "machineName": "dev-box",
+            "at": "2026-10-03T10:00:00Z",
+            "kind": "monitoringStarted",
+            "detail": "Started observing this machine. Earlier events are not known."
+          }
+        ]
+      },
+      "runners": [],
+      "warnings": [],
+      "desired": {
+        "host": {
+          "id": "dev-box",
+          "platform": "linux-x64",
+          "sshTarget": "dev-box",
+          "sshSetting": "dev-box",
+          "root": "~/gh-runners/acme-demo",
+          "serviceMode": "systemd",
+          "labels": [],
+          "runners": [],
+          "serviceAccount": null,
+          "enabled": true,
+          "sshTransport": "openssh",
+          "slopalytics": null,
+          "tailnet": null,
+          "kind": "vps"
+        },
+        "plan": [],
+        "pendingChanges": 0,
+        "error": null,
+        "checkedAt": "2026-10-03T11:59:56Z",
+        "checks": [],
+        "checksAt": null,
+        "sshJump": null
+      },
+      "kind": "vps"
     },
     {
       "id": "inv:dev-laptop",
@@ -703,7 +1098,7 @@
         "alerts": [],
         "events": [
           {
-            "id": "00000000000000000002",
+            "id": "00000000000000000004",
             "machineKey": "inv:dev-laptop",
             "machineName": "dev-laptop",
             "at": "2026-10-03T10:00:00Z",
@@ -731,7 +1126,8 @@
           "enabled": true,
           "sshTransport": "openssh",
           "slopalytics": "macbook",
-          "tailnet": null
+          "tailnet": null,
+          "kind": "machine"
         },
         "plan": [],
         "pendingChanges": 0,
@@ -740,7 +1136,8 @@
         "checks": [],
         "checksAt": null,
         "sshJump": null
-      }
+      },
+      "kind": "machine"
     },
     {
       "id": "ts:nMini",
@@ -949,7 +1346,7 @@
         ],
         "events": [
           {
-            "id": "00000000000000000009",
+            "id": "00000000000000000013",
             "machineKey": "inv:mac-mini-02",
             "machineName": "mac-mini-02",
             "at": "2026-10-03T11:48:00Z",
@@ -957,7 +1354,7 @@
             "detail": "/: 5.7% free (14.0 GB of 245.0 GB)."
           },
           {
-            "id": "00000000000000000003",
+            "id": "00000000000000000005",
             "machineKey": "inv:mac-mini-02",
             "machineName": "mac-mini-02",
             "at": "2026-10-03T10:00:00Z",
@@ -1081,7 +1478,8 @@
           "enabled": true,
           "sshTransport": "openssh",
           "slopalytics": "aojdevmac-m5",
-          "tailnet": null
+          "tailnet": null,
+          "kind": "machine"
         },
         "plan": [
           {
@@ -1100,7 +1498,8 @@
         "checks": [],
         "checksAt": null,
         "sshJump": null
-      }
+      },
+      "kind": "machine"
     },
     {
       "id": "ts:nNew",
@@ -1149,7 +1548,7 @@
         "alerts": [],
         "events": [
           {
-            "id": "00000000000000000004",
+            "id": "00000000000000000006",
             "machineKey": "inv:mac-mini-03",
             "machineName": "mac-mini-03",
             "at": "2026-10-03T10:00:00Z",
@@ -1241,7 +1640,8 @@
           "enabled": true,
           "sshTransport": "openssh",
           "slopalytics": null,
-          "tailnet": null
+          "tailnet": null,
+          "kind": "machine"
         },
         "plan": [
           {
@@ -1260,7 +1660,394 @@
         "checks": [],
         "checksAt": null,
         "sshJump": null
-      }
+      },
+      "kind": "machine"
+    },
+    {
+      "id": "ts:nNode",
+      "displayName": "pve-01",
+      "description": null,
+      "host": "pve-01",
+      "os": "linux",
+      "osVersion": "Ubuntu 24.04",
+      "tailnet": {
+        "nodeId": "nNode",
+        "hostname": "pve-01",
+        "dnsName": "pve-01.demo.ts.net",
+        "os": "linux",
+        "ips": [
+          "100.64.0.0"
+        ],
+        "online": true,
+        "lastSeen": null,
+        "tags": [],
+        "sshHostKeys": [
+          "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDemoHostKeyForPreviewOnly"
+        ]
+      },
+      "tailnetStatus": {
+        "kind": "peer",
+        "sshOverTailnet": true,
+        "stale": false
+      },
+      "thisMac": false,
+      "connection": {
+        "kind": "connected",
+        "checkedAt": "2026-10-03T11:59:55Z"
+      },
+      "health": {
+        "asOf": "2026-10-03T11:59:55Z",
+        "stale": false,
+        "cpuPercent": 18.0,
+        "loadAverage": [
+          1.8,
+          1.5,
+          1.2857142857142858
+        ],
+        "logicalCores": 12,
+        "memoryTotalBytes": 256000000000,
+        "memoryAvailableBytes": 141000000000,
+        "disks": [
+          {
+            "mountPoint": "/",
+            "totalBytes": 3800000000000,
+            "availableBytes": 2100000000000
+          }
+        ],
+        "uptimeSecs": 792000,
+        "bootId": "demo-boot-session"
+      },
+      "diagnostics": {
+        "asOf": "2026-10-03T11:59:55Z",
+        "stale": false,
+        "checks": [
+          {
+            "id": "tailscale-install",
+            "group": "network",
+            "title": "Tailscale installation",
+            "status": "info",
+            "value": "CLI + daemon",
+            "detail": "CLI: /usr/local/bin/tailscale. GUI installations can also include a CLI."
+          },
+          {
+            "id": "tailscale-version",
+            "group": "network",
+            "title": "Tailscale version",
+            "status": "info",
+            "value": "1.90.0",
+            "detail": "Version reported by the local Tailscale daemon."
+          },
+          {
+            "id": "tailscale-state",
+            "group": "network",
+            "title": "Tailscale connection",
+            "status": "pass",
+            "value": "Running",
+            "detail": "Local daemon state from tailscale status."
+          },
+          {
+            "id": "tailscale-ssh",
+            "group": "network",
+            "title": "Tailscale SSH",
+            "status": "pass",
+            "value": "Enabled",
+            "detail": "The local RunSSH preference is enabled. Tailnet access rules still control who can connect."
+          },
+          {
+            "id": "tailscale-startup",
+            "group": "network",
+            "title": "Tailscale startup",
+            "status": "pass",
+            "value": "Starts at boot",
+            "detail": "Native service startup: enabled."
+          },
+          {
+            "id": "power-sleep",
+            "group": "power",
+            "title": "System sleep protection",
+            "status": "pass",
+            "value": "Blocked by systemd",
+            "detail": "sleep: masked; suspend: unknown; hibernate: unknown; hybrid-sleep: unknown; suspend-then-hibernate: unknown. Unmasked targets do not prove automatic sleep is enabled; desktop and logind policies can differ."
+          },
+          {
+            "id": "power-idle",
+            "group": "power",
+            "title": "Logind idle action",
+            "status": "pass",
+            "value": "ignore",
+            "detail": "Configuration on disk, including drop-ins. A desktop environment can have a separate policy; changes may need a service reload."
+          },
+          {
+            "id": "ssh-identity",
+            "group": "system",
+            "title": "SSH account",
+            "status": "info",
+            "value": "ci",
+            "detail": "Account used for this read-only inspection."
+          },
+          {
+            "id": "architecture",
+            "group": "system",
+            "title": "Architecture",
+            "status": "info",
+            "value": "arm64",
+            "detail": "Architecture reported by the operating system."
+          },
+          {
+            "id": "disk-space",
+            "group": "system",
+            "title": "Disk space",
+            "status": "pass",
+            "value": "At least 10% free",
+            "detail": "/: 2100.0 GB free of 3800.0 GB"
+          }
+        ]
+      },
+      "recording": {
+        "cirro": {
+          "kind": "installed",
+          "version": "0.4.0 (5ca1ab1e0ddba11c0ffee0a11ba5eba11deadbee)"
+        },
+        "evidence": {
+          "kind": "notLinked"
+        }
+      },
+      "monitoring": {
+        "machineKey": "inv:pve-01",
+        "maintenanceUntil": null,
+        "alerts": [],
+        "events": [
+          {
+            "id": "00000000000000000007",
+            "machineKey": "inv:pve-01",
+            "machineName": "pve-01",
+            "at": "2026-10-03T10:00:00Z",
+            "kind": "monitoringStarted",
+            "detail": "Started observing this machine. Earlier events are not known."
+          }
+        ]
+      },
+      "runners": [],
+      "warnings": [],
+      "desired": {
+        "host": {
+          "id": "pve-01",
+          "platform": "linux-x64",
+          "sshTarget": "pve-01",
+          "sshSetting": "pve-01",
+          "root": "~/gh-runners/acme-demo",
+          "serviceMode": "systemd",
+          "labels": [],
+          "runners": [],
+          "serviceAccount": null,
+          "enabled": true,
+          "sshTransport": "openssh",
+          "slopalytics": null,
+          "tailnet": null,
+          "kind": "node"
+        },
+        "plan": [],
+        "pendingChanges": 0,
+        "error": null,
+        "checkedAt": "2026-10-03T11:59:55Z",
+        "checks": [],
+        "checksAt": null,
+        "sshJump": null
+      },
+      "kind": "node"
+    },
+    {
+      "id": "ts:nStorage",
+      "displayName": "storage-01",
+      "description": null,
+      "host": "storage-01",
+      "os": "linux",
+      "osVersion": "Ubuntu 24.04",
+      "tailnet": {
+        "nodeId": "nStorage",
+        "hostname": "storage-01",
+        "dnsName": "storage-01.demo.ts.net",
+        "os": "linux",
+        "ips": [
+          "100.64.0.0"
+        ],
+        "online": true,
+        "lastSeen": null,
+        "tags": [],
+        "sshHostKeys": [
+          "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDemoHostKeyForPreviewOnly"
+        ]
+      },
+      "tailnetStatus": {
+        "kind": "peer",
+        "sshOverTailnet": true,
+        "stale": false
+      },
+      "thisMac": false,
+      "connection": {
+        "kind": "connected",
+        "checkedAt": "2026-10-03T11:59:53Z"
+      },
+      "health": {
+        "asOf": "2026-10-03T11:59:53Z",
+        "stale": false,
+        "cpuPercent": 6.0,
+        "loadAverage": [
+          0.6,
+          0.5,
+          0.42857142857142855
+        ],
+        "logicalCores": 12,
+        "memoryTotalBytes": 32000000000,
+        "memoryAvailableBytes": 25000000000,
+        "disks": [
+          {
+            "mountPoint": "/",
+            "totalBytes": 16000000000000,
+            "availableBytes": 9400000000000
+          }
+        ],
+        "uptimeSecs": 792000,
+        "bootId": "demo-boot-session"
+      },
+      "diagnostics": {
+        "asOf": "2026-10-03T11:59:53Z",
+        "stale": false,
+        "checks": [
+          {
+            "id": "tailscale-install",
+            "group": "network",
+            "title": "Tailscale installation",
+            "status": "info",
+            "value": "CLI + daemon",
+            "detail": "CLI: /usr/local/bin/tailscale. GUI installations can also include a CLI."
+          },
+          {
+            "id": "tailscale-version",
+            "group": "network",
+            "title": "Tailscale version",
+            "status": "info",
+            "value": "1.90.0",
+            "detail": "Version reported by the local Tailscale daemon."
+          },
+          {
+            "id": "tailscale-state",
+            "group": "network",
+            "title": "Tailscale connection",
+            "status": "pass",
+            "value": "Running",
+            "detail": "Local daemon state from tailscale status."
+          },
+          {
+            "id": "tailscale-ssh",
+            "group": "network",
+            "title": "Tailscale SSH",
+            "status": "pass",
+            "value": "Enabled",
+            "detail": "The local RunSSH preference is enabled. Tailnet access rules still control who can connect."
+          },
+          {
+            "id": "tailscale-startup",
+            "group": "network",
+            "title": "Tailscale startup",
+            "status": "pass",
+            "value": "Starts at boot",
+            "detail": "Native service startup: enabled."
+          },
+          {
+            "id": "power-sleep",
+            "group": "power",
+            "title": "System sleep protection",
+            "status": "pass",
+            "value": "Blocked by systemd",
+            "detail": "sleep: masked; suspend: unknown; hibernate: unknown; hybrid-sleep: unknown; suspend-then-hibernate: unknown. Unmasked targets do not prove automatic sleep is enabled; desktop and logind policies can differ."
+          },
+          {
+            "id": "power-idle",
+            "group": "power",
+            "title": "Logind idle action",
+            "status": "pass",
+            "value": "ignore",
+            "detail": "Configuration on disk, including drop-ins. A desktop environment can have a separate policy; changes may need a service reload."
+          },
+          {
+            "id": "ssh-identity",
+            "group": "system",
+            "title": "SSH account",
+            "status": "info",
+            "value": "ci",
+            "detail": "Account used for this read-only inspection."
+          },
+          {
+            "id": "architecture",
+            "group": "system",
+            "title": "Architecture",
+            "status": "info",
+            "value": "arm64",
+            "detail": "Architecture reported by the operating system."
+          },
+          {
+            "id": "disk-space",
+            "group": "system",
+            "title": "Disk space",
+            "status": "pass",
+            "value": "At least 10% free",
+            "detail": "/: 9400.0 GB free of 16000.0 GB"
+          }
+        ]
+      },
+      "recording": {
+        "cirro": {
+          "kind": "installed",
+          "version": "0.4.0 (5ca1ab1e0ddba11c0ffee0a11ba5eba11deadbee)"
+        },
+        "evidence": {
+          "kind": "notLinked"
+        }
+      },
+      "monitoring": {
+        "machineKey": "inv:storage-01",
+        "maintenanceUntil": null,
+        "alerts": [],
+        "events": [
+          {
+            "id": "00000000000000000008",
+            "machineKey": "inv:storage-01",
+            "machineName": "storage-01",
+            "at": "2026-10-03T10:00:00Z",
+            "kind": "monitoringStarted",
+            "detail": "Started observing this machine. Earlier events are not known."
+          }
+        ]
+      },
+      "runners": [],
+      "warnings": [],
+      "desired": {
+        "host": {
+          "id": "storage-01",
+          "platform": "linux-x64",
+          "sshTarget": "storage-01",
+          "sshSetting": "storage-01",
+          "root": "~/gh-runners/acme-demo",
+          "serviceMode": "systemd",
+          "labels": [],
+          "runners": [],
+          "serviceAccount": null,
+          "enabled": true,
+          "sshTransport": "openssh",
+          "slopalytics": null,
+          "tailnet": null,
+          "kind": "storage"
+        },
+        "plan": [],
+        "pendingChanges": 0,
+        "error": null,
+        "checkedAt": "2026-10-03T11:59:53Z",
+        "checks": [],
+        "checksAt": null,
+        "sshJump": null
+      },
+      "kind": "storage"
     },
     {
       "id": "ts:nStudio",
@@ -1468,7 +2255,7 @@
         "alerts": [],
         "events": [
           {
-            "id": "00000000000000000008",
+            "id": "00000000000000000012",
             "machineKey": "inv:studio",
             "machineName": "studio",
             "at": "2026-10-03T11:23:00Z",
@@ -1476,7 +2263,7 @@
             "detail": "studio-1: inactive → running."
           },
           {
-            "id": "00000000000000000007",
+            "id": "00000000000000000011",
             "machineKey": "inv:studio",
             "machineName": "studio",
             "at": "2026-10-03T11:22:00Z",
@@ -1484,7 +2271,7 @@
             "detail": "A different operating-system boot session was observed."
           },
           {
-            "id": "00000000000000000005",
+            "id": "00000000000000000009",
             "machineKey": "inv:studio",
             "machineName": "studio",
             "at": "2026-10-03T10:00:00Z",
@@ -1760,7 +2547,8 @@
           "enabled": true,
           "sshTransport": "openssh",
           "slopalytics": "macmini",
-          "tailnet": null
+          "tailnet": null,
+          "kind": "machine"
         },
         "plan": [
           {
@@ -1797,7 +2585,8 @@
         "checks": [],
         "checksAt": null,
         "sshJump": null
-      }
+      },
+      "kind": "machine"
     },
     {
       "id": "ts:nWin",
@@ -2000,7 +2789,7 @@
         "alerts": [],
         "events": [
           {
-            "id": "00000000000000000006",
+            "id": "00000000000000000010",
             "machineKey": "inv:win-builder",
             "machineName": "win-builder",
             "at": "2026-10-03T10:00:00Z",
@@ -2099,7 +2888,8 @@
           "enabled": true,
           "sshTransport": "openssh",
           "slopalytics": null,
-          "tailnet": null
+          "tailnet": null,
+          "kind": "machine"
         },
         "plan": [
           {
@@ -2118,7 +2908,8 @@
         "checks": [],
         "checksAt": null,
         "sshJump": null
-      }
+      },
+      "kind": "machine"
     }
   ],
   "unmatchedRunners": [
@@ -2241,12 +3032,12 @@
     {
       "nodeId": "nNas",
       "name": "home-nas",
-      "inventoryEntry": "[[hosts]]\nid = \"home-nas\"\nplatform = \"linux-x64\"\nssh = \"home-nas.demo.ts.net\"\nssh_transport = \"tailscale\"\nroot = \"~/gh-runners/acme-demo\"\nservice_mode = \"systemd\"\n"
+      "inventoryEntry": "[[hosts]]\nid = \"home-nas\"\nplatform = \"linux-x64\"\nssh = \"home-nas.demo.ts.net\"\nssh_transport = \"tailscale\"\nroot = \"~/gh-runners/acme-demo\"\nservice_mode = \"systemd\"\n# kind = \"machine\" # machine, node, vps, storage or runner\n"
     },
     {
       "nodeId": "nSpare",
       "name": "spare-ubuntu",
-      "inventoryEntry": "[[hosts]]\nid = \"spare-ubuntu\"\nplatform = \"linux-x64\"\nssh = \"spare-ubuntu.demo.ts.net\"\nssh_transport = \"tailscale\"\nroot = \"~/gh-runners/acme-demo\"\nservice_mode = \"systemd\"\n"
+      "inventoryEntry": "[[hosts]]\nid = \"spare-ubuntu\"\nplatform = \"linux-x64\"\nssh = \"spare-ubuntu.demo.ts.net\"\nssh_transport = \"tailscale\"\nroot = \"~/gh-runners/acme-demo\"\nservice_mode = \"systemd\"\n# kind = \"machine\" # machine, node, vps, storage or runner\n"
     }
   ],
   "queue": {
@@ -2508,7 +3299,7 @@
     ],
     "events": [
       {
-        "id": "00000000000000000009",
+        "id": "00000000000000000013",
         "machineKey": "inv:mac-mini-02",
         "machineName": "mac-mini-02",
         "at": "2026-10-03T11:48:00Z",
@@ -2516,7 +3307,7 @@
         "detail": "/: 5.7% free (14.0 GB of 245.0 GB)."
       },
       {
-        "id": "00000000000000000008",
+        "id": "00000000000000000012",
         "machineKey": "inv:studio",
         "machineName": "studio",
         "at": "2026-10-03T11:23:00Z",
@@ -2524,7 +3315,7 @@
         "detail": "studio-1: inactive → running."
       },
       {
-        "id": "00000000000000000007",
+        "id": "00000000000000000011",
         "machineKey": "inv:studio",
         "machineName": "studio",
         "at": "2026-10-03T11:22:00Z",
@@ -2532,7 +3323,7 @@
         "detail": "A different operating-system boot session was observed."
       },
       {
-        "id": "00000000000000000006",
+        "id": "00000000000000000010",
         "machineKey": "inv:win-builder",
         "machineName": "win-builder",
         "at": "2026-10-03T10:00:00Z",
@@ -2540,7 +3331,7 @@
         "detail": "Started observing this machine. Earlier events are not known."
       },
       {
-        "id": "00000000000000000005",
+        "id": "00000000000000000009",
         "machineKey": "inv:studio",
         "machineName": "studio",
         "at": "2026-10-03T10:00:00Z",
@@ -2548,7 +3339,23 @@
         "detail": "Started observing this machine. Earlier events are not known."
       },
       {
-        "id": "00000000000000000004",
+        "id": "00000000000000000008",
+        "machineKey": "inv:storage-01",
+        "machineName": "storage-01",
+        "at": "2026-10-03T10:00:00Z",
+        "kind": "monitoringStarted",
+        "detail": "Started observing this machine. Earlier events are not known."
+      },
+      {
+        "id": "00000000000000000007",
+        "machineKey": "inv:pve-01",
+        "machineName": "pve-01",
+        "at": "2026-10-03T10:00:00Z",
+        "kind": "monitoringStarted",
+        "detail": "Started observing this machine. Earlier events are not known."
+      },
+      {
+        "id": "00000000000000000006",
         "machineKey": "inv:mac-mini-03",
         "machineName": "mac-mini-03",
         "at": "2026-10-03T10:00:00Z",
@@ -2556,7 +3363,7 @@
         "detail": "Started observing this machine. Earlier events are not known."
       },
       {
-        "id": "00000000000000000003",
+        "id": "00000000000000000005",
         "machineKey": "inv:mac-mini-02",
         "machineName": "mac-mini-02",
         "at": "2026-10-03T10:00:00Z",
@@ -2564,9 +3371,25 @@
         "detail": "Started observing this machine. Earlier events are not known."
       },
       {
-        "id": "00000000000000000002",
+        "id": "00000000000000000004",
         "machineKey": "inv:dev-laptop",
         "machineName": "dev-laptop",
+        "at": "2026-10-03T10:00:00Z",
+        "kind": "monitoringStarted",
+        "detail": "Started observing this machine. Earlier events are not known."
+      },
+      {
+        "id": "00000000000000000003",
+        "machineKey": "inv:dev-box",
+        "machineName": "dev-box",
+        "at": "2026-10-03T10:00:00Z",
+        "kind": "monitoringStarted",
+        "detail": "Started observing this machine. Earlier events are not known."
+      },
+      {
+        "id": "00000000000000000002",
+        "machineKey": "inv:ci-vm-01",
+        "machineName": "ci-vm-01",
         "at": "2026-10-03T10:00:00Z",
         "kind": "monitoringStarted",
         "detail": "Started observing this machine. Earlier events are not known."

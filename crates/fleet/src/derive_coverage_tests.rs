@@ -596,6 +596,48 @@ proptest! {
         let offered: Vec<String> = f.view().tailnet_devices.iter().map(|d| d.name.clone()).collect();
         prop_assert_eq!(offered, expected);
     }
+
+    /// Each inventory host shows once with its kind, and the summary counts each kind exactly:
+    /// the per-kind counts add up to the host total.
+    #[test]
+    fn the_summary_counts_hosts_by_kind(
+        kinds in proptest::collection::vec(
+            proptest::option::of(proptest::sample::select(crate::desired::model::HostKind::ALL.to_vec())),
+            1..12,
+        )
+    ) {
+        let hosts: String = kinds
+            .iter()
+            .enumerate()
+            .map(|(i, kind)| {
+                let line = kind.map(|k| format!("kind = \"{k}\"\n")).unwrap_or_default();
+                format!(
+                    "\n[[hosts]]\nid = \"h{i}\"\nplatform = \"linux-x64\"\nssh = \"h{i}\"\n\
+                     root = \"~/gh-runners/acme\"\nservice_mode = \"systemd\"\n{line}"
+                )
+            })
+            .collect();
+        let text = format!("[organization]\nname = \"acme\"\nurl = \"https://github.com/acme\"\nrunner_group = \"trusted\"\n{hosts}");
+        let mut f = Fixture::new();
+        f.plan.inventory = Some(Ok(crate::desired::inventory::parse_inventory(&text, &Default::default()).unwrap()));
+        let view = f.view();
+
+        let mut shown: Vec<(String, crate::desired::model::HostKind)> =
+            view.machines.iter().map(|m| (m.display_name.clone(), m.kind)).collect();
+        shown.sort();
+        let mut declared: Vec<_> = kinds.iter().enumerate().map(|(i, k)| (format!("h{i}"), k.unwrap_or_default())).collect();
+        declared.sort();
+        prop_assert_eq!(shown, declared);
+
+        let counts = view.summary.hosts_by_kind;
+        let count = |kind| u32::try_from(kinds.iter().filter(|k| k.unwrap_or_default() == kind).count()).unwrap();
+        use crate::desired::model::HostKind;
+        prop_assert_eq!(
+            [counts.machine, counts.node, counts.vps, counts.storage, counts.runner],
+            HostKind::ALL.map(count)
+        );
+        prop_assert_eq!(counts.machine + counts.node + counts.vps + counts.storage + counts.runner, view.summary.machines);
+    }
 }
 
 /// A coordinator Mac and a pool VM. runner-up's config names the VM's places by an SSH target

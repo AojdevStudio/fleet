@@ -371,6 +371,7 @@ fn machine_view(slot: &Slot<'_>, ctx: &DeriveCtx<'_>, matched: &mut HashSet<Stri
         runners,
         warnings: report.map(|r| r.value.warnings.clone()).unwrap_or_default(),
         desired: Some(desired),
+        kind: slot.host.kind,
     }
 }
 

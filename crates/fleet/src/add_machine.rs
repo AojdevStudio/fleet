@@ -183,7 +183,7 @@ fn device_view(peer: &TailnetPeer, organization: &str, taken: &mut HashSet<Strin
     };
     let quote = |value: &str| toml::Value::String(value.into()).to_string();
     let inventory_entry = format!(
-        "[[hosts]]\nid = {}\nplatform = {}{platform_note}\nssh = {}\nssh_transport = {}\nroot = {}\nservice_mode = {}\n",
+        "[[hosts]]\nid = {}\nplatform = {}{platform_note}\nssh = {}\nssh_transport = {}\nroot = {}\nservice_mode = {}\n# kind = \"machine\" # machine, node, vps, storage or runner\n",
         quote(&unique_host_id(&peer.hostname, taken)),
         quote(platform.as_str()),
         quote(&ssh),
@@ -286,6 +286,8 @@ mod tests {
             assert_eq!(host.ssh_transport, transport);
             assert_eq!(host.ssh_target.as_deref(), Some("dev-box.example.ts.net"));
             assert!(host.runners.is_empty());
+            assert_eq!(host.kind, crate::desired::model::HostKind::Machine);
+            assert!(device.inventory_entry.contains("# kind = \"machine\""));
         }
     }
 

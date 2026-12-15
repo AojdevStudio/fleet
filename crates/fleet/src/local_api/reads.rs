@@ -94,7 +94,8 @@ pub(super) async fn machines(
         .machines
         .iter()
         .filter(|m| {
-            q.os.is_none_or(|os| m.os == Some(os))
+            q.kind.is_none_or(|kind| m.kind == kind)
+                && q.os.is_none_or(|os| m.os == Some(os))
                 && q.connection.is_none_or(|c| c.matches(&m.connection))
                 && q.q.as_ref().is_none_or(|query| {
                     [m.id.as_str(), &m.display_name, &m.host]

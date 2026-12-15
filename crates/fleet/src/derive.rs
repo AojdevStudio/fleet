@@ -578,6 +578,9 @@ fn summarize(machines: &[MachineView], runners: &[&RunnerView], queue: &QueueVie
         queued_jobs: count_u32(queue.jobs.len()),
         ..Default::default()
     };
+    for m in machines {
+        s.hosts_by_kind.add(m.kind);
+    }
     s.machines_connected = count_u32(
         machines
             .iter()

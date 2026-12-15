@@ -109,6 +109,7 @@ report that there is nothing to read rather than show an empty fleet. Apply stil
 | `platform` | `darwin-arm64`, `windows-arm64`, `windows-x64`, `linux-x64` or `linux-arm64`. |
 | `ssh` | SSH target, or `${NAME}` to read it from the environment variable `NAME`. |
 | `ssh_transport` | `openssh` (default) or `tailscale`. |
+| `kind` | Optional. What the host is, so the app counts and groups each kind apart: `machine` (a physical computer, the default), `node` (a server that hosts VMs, such as Proxmox), `vps` (a server for agentic coding), `storage` (a NAS or other storage box) or `runner` (a VM that exists to run CI). The local API filters hosts with `GET /v1/machines?kind=<kind>`. |
 | `root` | The dedicated directory that holds this host's runners. |
 | `service_mode` | `launchagent` on macOS, `systemd` on Linux, `windows-service` or `windows-logon` on Windows. |
 | `service_account` | Windows only, and required for `windows-logon`. |

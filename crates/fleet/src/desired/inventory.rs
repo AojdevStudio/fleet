@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use toml::Value;
 
 use super::model::{
-    Host, Inventory, LegacyRunner, Organization, Platform, RolloutRepo, RolloutState, Runner, RunnerUp, ServiceMode,
-    SshTransport,
+    Host, HostKind, Inventory, LegacyRunner, Organization, Platform, RolloutRepo, RolloutState, Runner, RunnerUp,
+    ServiceMode, SshTransport,
 };
 use super::py::{PurePath, repr};
 use crate::recording::SlopalyticsMachine;
@@ -267,6 +267,16 @@ fn parse_host(raw: &Value, environ: &HashMap<String, String>) -> Result<Host> {
         })?),
         Some(_) => return err(format!("{id}: slopalytics must be a string")),
     };
+    let kind = match data.get("kind") {
+        None => HostKind::Machine,
+        Some(Value::String(s)) => HostKind::parse(s).ok_or_else(|| {
+            InventoryError(format!(
+                "{id}: kind must be machine, node, vps, storage or runner, not {}",
+                repr(s)
+            ))
+        })?,
+        Some(_) => return err(format!("{id}: kind must be a string")),
+    };
     Ok(Host {
         id,
         platform,
@@ -281,6 +291,7 @@ fn parse_host(raw: &Value, environ: &HashMap<String, String>) -> Result<Host> {
         ssh_transport,
         slopalytics,
         tailnet,
+        kind,
     })
 }
 

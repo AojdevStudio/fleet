@@ -553,6 +553,35 @@ pub struct FleetSummary {
     pub runners_unknown: u32,
     pub queued_jobs: u32,
     pub attention: u32,
+    /// Hosts per kind. The counts add up to `machines`.
+    #[serde(default)]
+    pub hosts_by_kind: HostKindCounts,
+}
+
+/// How many hosts of each kind the fleet has.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS, schemars::JsonSchema)]
+#[ts(export, rename = "FleetHostKindCounts")]
+#[serde(rename_all = "camelCase")]
+pub struct HostKindCounts {
+    pub machine: u32,
+    pub node: u32,
+    pub vps: u32,
+    pub storage: u32,
+    pub runner: u32,
+}
+
+impl HostKindCounts {
+    pub fn add(&mut self, kind: crate::desired::model::HostKind) {
+        use crate::desired::model::HostKind;
+        let count = match kind {
+            HostKind::Machine => &mut self.machine,
+            HostKind::Node => &mut self.node,
+            HostKind::Vps => &mut self.vps,
+            HostKind::Storage => &mut self.storage,
+            HostKind::Runner => &mut self.runner,
+        };
+        *count += 1;
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS, schemars::JsonSchema)]
@@ -580,6 +609,9 @@ pub struct MachineView {
     pub warnings: Vec<String>,
     /// What the inventory declares for this machine, if it's a fleet host.
     pub desired: Option<crate::fleet_plan::MachineDesired>,
+    /// What role the host plays in the fleet.
+    #[serde(default)]
+    pub kind: crate::desired::model::HostKind,
 }
 
 impl MachineView {
