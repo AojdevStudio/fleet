@@ -32,7 +32,7 @@ export function DetailPane({ view, selection }: { view: FleetView; selection: Se
   const crumbs: { label: string; selection?: Selection }[] = [{ label: "Fleet", selection: { kind: "overview" } }];
   if (selection.kind === "overview") crumbs.push({ label: "Fleet overview" });
   if (selection.kind === "queue") crumbs.push({ label: "Queued jobs" });
-  if (selection.kind === "add-machine") crumbs.push({ label: "Add machine" });
+  if (selection.kind === "add-machine") crumbs.push({ label: "Add host" });
   if (selection.kind === "moving") crumbs.push({ label: "Moving to central" });
   if (selection.kind === "retiring") crumbs.push({ label: "Retiring" });
   if (machine) crumbs.push({ label: machine.displayName, selection: { kind: "machine", id: machine.id } });

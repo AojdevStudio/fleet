@@ -21,7 +21,7 @@ the coordinator did not report are under `Not linked to a machine`.
 ## How to get to it (user POV)
 
 - On the overview, open `Central pools` or `Not linked to a machine`.
-- In the sidebar, open `Other runners` › `Central pools` and choose a place row.
+- In the sidebar, open `Runners` › `Central pools` and choose a place row.
 
 ## Driving it with verify.sh
 
@@ -36,7 +36,7 @@ Preconditions:
   and `$V browser get text '[data-section="Central pools"]'`. It has `central-linux`,
   `central-linux-kvm`, `central-macos`, `ci-kvm-1 · kvm on ci-linux · central-linux-kvm` and
   `5 places`. `ci-linux-2` is not shown.
-- **Pool runner.** In the sidebar, open `Central pools` (`[aria-label="Other runners"]
+- **Pool runner.** In the sidebar, open `Central pools` (`[aria-label="Runners"] > div >
   button[aria-expanded]`, the first one), then run
   `$V browser click '[data-nav="runner:gh:acme-demo:602"]'`. The breadcrumb reads `Fleet` › the
   runner's name, with no machine. The pane text has `Place ci-kvm-1: no fleet machine`,

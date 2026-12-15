@@ -1,7 +1,8 @@
-# Add machine
+# Add host
 
-Add machine lists the tailnet devices that no inventory host names, and shows for each one the
-`[[hosts]]` entry to paste into the inventory. Nothing on this page contacts a device. The first
+Add host lists the tailnet devices that no inventory host names, and shows for each one the
+`[[hosts]]` entry to paste into the inventory. Each entry ends with a commented
+`# kind = "machine"` line that names the five kinds. Nothing on this page contacts a device. The first
 device is open when the page opens. A user opens another device to read its entry and copies it.
 
 ## Sub-features
@@ -14,11 +15,10 @@ device is open when the page opens. A user opens another device to read its entr
 
 ## How to get to it (user POV)
 
-- Choose `Add machine`, the last row of the sidebar's `Machines` group. Its count is the
-  number of offered devices. The `Machines` group heading has its own count, the number of
-  machines. When that group is folded, the row is hidden and the keyboard skips it.
-- Press `ArrowDown` from the row above `Add machine`. At the baseline every machine is folded,
-  so that is the `win-builder` machine row.
+- Choose `Add host`, the last row of the sidebar, below a line and outside every group. Its count
+  is the number of offered devices. It shows whichever groups are folded.
+- Press `ArrowDown` from the row above `Add host`. At the baseline `Central pools` and
+  `Not linked to a machine` are closed, so that is the `ci-vm-01` row in `Runners`.
 
 ## Driving it with verify.sh
 
@@ -28,13 +28,13 @@ Preconditions:
 - The fixture offers 2 devices, `home-nas` and `spare-ubuntu`, with MagicDNS on.
 
 - **Open the page.** Run `$V browser click '[data-nav="add-machine"]'`. The breadcrumb reads
-  `Fleet` › `Add machine`, the snapshot has `heading "Add machine"`, and the sidebar row reads
-  `Add machine 2`.
-- **Keyboard entry.** Choose the row above `Add machine`, then press `ArrowDown`. Machines start
-  folded, so that row is the `win-builder` machine. Run
-  `$V browser click '[data-nav="machine:ts:nWin"]'` and `$V browser press ArrowDown`.
+  `Fleet` › `Add host`, the snapshot has `heading "Add host"`, and the sidebar row reads
+  `Add host 2`.
+- **Keyboard entry.** Choose the row above `Add host`, then press `ArrowDown`. That row is the
+  `ci-vm-01` runner VM. Run
+  `$V browser click '[data-nav="machine:ts:nCiVm"]'` and `$V browser press ArrowDown`.
   `$V browser get attr '[aria-current="page"][data-nav]' data-nav` prints `add-machine`, and the
-  breadcrumb reads `Fleet` › `Add machine`.
+  breadcrumb reads `Fleet` › `Add host`.
 - **First device open.** The snapshot has `button "home-nas" [expanded=true, ref=…]` and
   `button "spare-ubuntu" [expanded=false, ref=…]`. The text shows `id = "home-nas"` and
   `Add this entry to demo: inventory/fleet.toml.`

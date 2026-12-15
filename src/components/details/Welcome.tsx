@@ -26,7 +26,7 @@ export function Welcome({ view }: { view: FleetView }) {
             <span className="font-medium">2. Add your first machine to inventory/fleet.toml by hand.</span>{" "}
             <span className="text-ink-2">
               Only machines in the inventory are shown and checked. docs/FLEET.md describes the format. Once the inventory
-              has a host, Add machine lists your other tailnet devices with the entry for each one.
+              has a host, Add host lists your other tailnet devices with the entry for each one.
             </span>
           </li>
           <li>

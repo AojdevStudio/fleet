@@ -12,8 +12,8 @@ export function AddMachine({ view }: { view: FleetView }) {
     <div>
       <PageHeader
         icon={<Icon name="plus" size={18} />}
-        title="Add machine"
-        subtitle="Devices on your tailnet that no inventory host names. Check that a device isn't already in the inventory under another name before you paste its entry."
+        title="Add host"
+        subtitle="Devices on your tailnet that no inventory host names. Check that a device isn't already in the inventory under another name before you paste its entry. Set the optional kind to machine, node, vps, storage or runner so the host is counted in the right group."
       />
       <div className="mt-5">
         {view.tailnet.error !== null ? (
@@ -21,7 +21,7 @@ export function AddMachine({ view }: { view: FleetView }) {
         ) : !view.tailnet.magicDns ? (
           <p className="text-[12.5px] text-ink-2">
             MagicDNS is off on this tailnet, so no entries are offered. Turn MagicDNS on in the Tailscale admin console, or
-            add a machine to the inventory by hand.
+            add a host to the inventory by hand.
           </p>
         ) : (
           <List>

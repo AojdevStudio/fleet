@@ -4,7 +4,7 @@ Each inventory host is matched to its tailnet node, even when the app reaches it
 (#37). The first rule that names a node wins: the host's `tailnet` key in the inventory, then
 the SSH destination (written or as `ssh -G` resolves it), then the node the machine reported
 about itself in its last good SSH read. A matched host's sidebar row is `machine:ts:<node id>`
-and its node leaves Add machine. A host reached over LAN keeps its SSH result through a tailnet
+and its node leaves Add host. A host reached over LAN keeps its SSH result through a tailnet
 outage. A machine without Tailscale reads `Not on tailnet` / `SSH over LAN`, not a red `Not
 found`. Two hosts that resolve to one machine both fall back to `inv:<id>` with an identity
 conflict, and their changes are blocked.
@@ -15,14 +15,14 @@ conflict, and their changes are blocked.
   offline with last seen, `This Mac`, `Not on tailnet`, or `Not found`.
 - `tailnet-details` shows the Tailnet panel under `Details`: status, hostname, MagicDNS,
   addresses and Tailscale SSH.
-- `tailnet-id` gives a matched host a `machine:ts:` row and leaves it out of Add machine.
+- `tailnet-id` gives a matched host a `machine:ts:` row and leaves it out of Add host.
 - `tailnet-conflict` shows an identity conflict and blocks changes.
 
 ## How to get to it (user POV)
 
 - Choose a machine. The `Tailnet` tile is in the first row of tiles, and the Tailnet panel is in
   `Details`.
-- Open `Add machine` to see which tailnet devices no host matches.
+- Open `Add host` to see which tailnet devices no host matches.
 
 ## Driving it with verify.sh
 
@@ -42,7 +42,7 @@ Preconditions:
 
 Desktop, live fleet: a host whose `ssh` is a LAN name or IP gets a `machine:ts:<node id>` row
 once a good SSH read reported its node, or at once when the inventory has a `tailnet` key. Its `Tailnet` tile reads `Online` with its MagicDNS name, not `SSH
-over the tailnet`, and its node is not in Add machine. A host without Tailscale reads `Not on
+over the tailnet`, and its node is not in Add host. A host without Tailscale reads `Not on
 tailnet` / `SSH over LAN`. This Mac reached by its LAN address reads `Online` / `This Mac`
 after its first SSH read, through the node it reports. `GET /v1/machines` on the local API shows
 each machine's `tailnetStatus`.

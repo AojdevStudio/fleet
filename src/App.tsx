@@ -3,7 +3,8 @@ import { DetailPane } from "./components/DetailPane";
 import { Sidebar } from "./components/Sidebar";
 import { ErrorText } from "./components/ui";
 import { useConfig, useFleet } from "./hooks";
-import { ALL_OPEN, filterNavView, findRunner, flattenNav, keepsArrowKeys, moveSelection, reconcileSelection, selectionId } from "./lib/nav";
+import { HOST_KIND_META } from "./lib/hosts";
+import { ALL_OPEN, filterNavView, findMachine, findRunner, flattenNav, keepsArrowKeys, moveSelection, reconcileSelection, selectionId } from "./lib/nav";
 import { emitEvent } from "./lib/tauri";
 import { Settings } from "./settings/Settings";
 import { collapsedMachines, useUi } from "./store";
@@ -45,6 +46,8 @@ function Main() {
   // A page opened from the overview (a job's runner, a machine) unfolds its sidebar row so it stays in sight.
   const runnerMachine = view && selection.kind === "runner" ? findRunner(view, selection.key)?.machineId : undefined;
   const shownMachine = selection.kind === "machine" ? selection.id : runnerMachine;
+  const shownKind = view ? findMachine(view, shownMachine ?? null)?.kind : undefined;
+  const hostGroup = shownKind ? HOST_KIND_META[shownKind].group : null;
   const runnerKey = selection.kind === "runner" ? selection.key : null;
   const runnerGroup = view && runnerKey && !runnerMachine
     ? view.poolRunners.some((r) => r.key === runnerKey) ? "pools" : "unlinked"
@@ -55,10 +58,13 @@ function Main() {
   useEffect(() => {
     const ui = useUi.getState();
     if (searching) return;
-    if (shownMachine && !ui.open.machines) ui.setOpen("machines", true);
+    if (hostGroup && !ui.open[hostGroup]) ui.setOpen(hostGroup, true);
     if (runnerMachine && !ui.expanded.has(runnerMachine)) ui.toggleExpanded(runnerMachine, true);
-    if (runnerGroup && !ui.open[runnerGroup]) ui.setOpen(runnerGroup, true);
-  }, [shownMachine, runnerMachine, runnerGroup, searching]);
+    if (runnerGroup) {
+      if (!ui.open.runners) ui.setOpen("runners", true);
+      if (!ui.open[runnerGroup]) ui.setOpen(runnerGroup, true);
+    }
+  }, [shownMachine, hostGroup, runnerMachine, runnerGroup, searching]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {

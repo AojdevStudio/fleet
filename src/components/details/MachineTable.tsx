@@ -10,7 +10,6 @@ import { EmptyLine, Meter, StatusDot } from "../ui";
 import { List, RunnerCells } from "./shared";
 
 const COLUMNS = [
-  { label: "Machine" },
   { label: "Runners" },
   { label: "Diagnostics" },
   { label: "CPU", className: "w-28 px-3" },
@@ -23,12 +22,17 @@ const COLUMNS = [
  * `runnerLists`: whether GitHub's runner lists are read, so a machine's empty list is final, still
  * being read, or failed on the latest read.
  */
-export function MachineTable({ machines, runnerLists }: { machines: MachineView[]; runnerLists: "read" | "checking" | "failed" }) {
+export function MachineTable({ machines, runnerLists, columnLabel = "Machine" }: {
+  machines: MachineView[];
+  runnerLists: "read" | "checking" | "failed";
+  /** The first column's heading, which names the kind of host the table lists. */
+  columnLabel?: string;
+}) {
   const select = useUi((s) => s.select);
   const now = useNow();
   if (!machines.length) return <List><EmptyLine>No machines yet.</EmptyLine></List>;
   return (
-    <LinkTable columns={COLUMNS} minWidth="min-w-[640px]">
+    <LinkTable columns={[{ label: columnLabel }, ...COLUMNS]} minWidth="min-w-[640px]">
       {machines.map((m) => {
         const dot = machineDot(m);
         const h = m.health;

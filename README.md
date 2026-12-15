@@ -77,7 +77,7 @@ always uses demo data.
    alerted on. A tailnet device outside the inventory is never contacted. A machine joins the
    fleet when you add a `[[hosts]]` entry for it to the inventory
    ([docs/FLEET.md](docs/FLEET.md) describes the format). Add the first host by hand. After
-   that, **Add machine** in the sidebar lists your other tailnet devices by name and shows the
+   that, **Add host** in the sidebar lists your other tailnet devices by name and shows the
    `[[hosts]]` entry to paste for each. Phones and TVs are left out, and so is this Mac and any
    device an inventory host appears to name. Check that a device isn't already in the inventory
    under another name before you paste its entry.

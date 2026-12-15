@@ -1,6 +1,6 @@
 ---
 name: verify-runner-dashboard
-description: Launch Runner Dashboard's React UI in an isolated browser preview (Vite + the demo fleet fixture), drive it with agent-browser, and save screenshot, accessibility-tree and text proof. Then build the desktop app and look at its real window through voxl. Use to prove a UI change works end to end (sidebar, fleet overview, machine and runner panes, queued jobs, Add machine), and to see native looks such as window vibrancy, without changing real machines or GitHub.
+description: Launch Runner Dashboard's React UI in an isolated browser preview (Vite + the demo fleet fixture), drive it with agent-browser, and save screenshot, accessibility-tree and text proof. Then build the desktop app and look at its real window through voxl. Use to prove a UI change works end to end (sidebar, fleet overview, machine and runner panes, queued jobs, Add host), and to see native looks such as window vibrancy, without changing real machines or GitHub.
 ---
 
 # Verify Runner Dashboard
@@ -138,7 +138,7 @@ Stable handles, in order of preference:
 | Handle | Where |
 | --- | --- |
 | `[data-nav="<selection id>"]` | Every sidebar row: `overview`, `queue`, `moving`, `retiring`, `add-machine`, `machine:<machine id>`, `runner:<runner key>` |
-| `aria-label` | `Fleet navigation`, the sidebar groups `Fleet`, `Machines` and `Other runners`, `Machines and runners`, `Breadcrumb`, `Clear filter`, `Settings`, `Jobs`, `Collapse <machine>` / `Expand <machine>` |
+| `aria-label` | `Fleet navigation`, the sidebar groups `Fleet`, `Machines`, `Nodes`, `VPS`, `Storage` and `Runners`, `Machines and runners`, `Breadcrumb`, `Clear filter`, `Settings`, `Jobs`, `Collapse <machine>` / `Expand <machine>` |
 | `[role=region][aria-label="<column>"]` | Job board columns `Running now`, `Up next`, `Stuck` |
 | `aria-current="page"` | The selected sidebar row and the last breadcrumb |
 | Headings | Pane title (`h1`) and its sections (`h2`), read from `snapshot -s main` |
