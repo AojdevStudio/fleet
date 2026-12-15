@@ -8,7 +8,7 @@ one machine and holds one slot. The agent uses its normal tool.
 ```
 
 This is a source patch for an isolated experiment. It does nothing to installed
-T3 servers. It targets [T3 at 96c6ba20](https://github.com/pingdotgg/t3code/tree/96c6ba208955336e6b230b75474db45d8db8ac05).
+T3 servers. It targets [T3 at 490be6eb](https://github.com/pingdotgg/t3code/tree/490be6eb81b299d542e21915daee94aee28e7280).
 The upstream MIT notice is in [LICENSE](LICENSE).
 
 ## What happens on a call

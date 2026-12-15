@@ -32,18 +32,13 @@ for op in ["find", "slice", "length"]:
 # A later run must never replace the launch run during recovery.
 replace('...liveThreadShell(threadId, { runtimeMode: "full-access" }),',
         '...liveThreadShell(threadId, { runtimeMode: "full-access" }), latestRunId: boxLaterRunId,')
-replace('                  runOf(status),',
-        '                  {...runOf(status), userMessageId: MessageId.make(threadId)},')
-replace('getProviders: Effect.succeed([boxClaude])', '''
-  refreshWorkspaceSnapshot: () => Effect.succeed([]),
-  getProviders: Effect.succeed([boxClaude, {...boxClaude, instanceId, driver,
+replace('runOf(status),',
+        '{...runOf(status), userMessageId: MessageId.make(threadId)},')
+replace('ProviderRegistryMock.layer([boxClaude])', '''
+  ProviderRegistryMock.layer([boxClaude, {...boxClaude, instanceId, driver,
     models:[{...boxClaude.models[0]!,slug:modelSelection.model}]}])''')
-replace('Effect.succeed([boxClaude.instanceId])', 'Effect.succeed([boxClaude.instanceId, instanceId])')
-replace('getById: (id) =>', 'workspaceScanDirectory: Effect.succeed, getById: (id) =>')
-replace('const layerBoxThreads = Layer.mock(ThreadManagement.ThreadManagementService)({', '''
-  const layerBoxThreads = Layer.mock(ThreadManagement.ThreadManagementService)({
-    listProjectThreads: () => Effect.succeed([]),
-    listActiveShellIndex: () => Effect.succeed([]),''')
+replace('layerFromAdapters([boxClaudeAdapter])',
+        'layerFromAdapters([boxClaudeAdapter, {...boxClaudeAdapter, instanceId, driver}])')
 replace('    McpHttpServer.layerProjectRegistration,', '''
     McpHttpServer.layerProjectRegistration,
     (McpHttpServer.layerEnvironmentToolkit ?? Layer.empty).pipe(
