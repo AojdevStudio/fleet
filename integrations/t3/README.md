@@ -163,8 +163,9 @@ under its service manager. It checks immediately, then one hour after each
 attempt. A failed build leaves the existing feed in place and logs the error.
 It also sends one alert through `~/.local/bin/t3route ping --bot homelab`,
 naming the machine, the version and the failed step, such as `patch`. The
-alert repeats only when the version or the step changes. A failed delivery is
-logged as `ALERT DELIVERY FAILED` and sent again on the next check. A build
+alert repeats only when the version or the step changes, or after a good
+build. A failed delivery is logged as `ALERT DELIVERY FAILED` and sent again
+on the next check. A failed read of the release index only logs, and a build
 that hangs sends no alert.
 
 ```sh
@@ -288,7 +289,8 @@ serve, built from the same upstream commit and the same patch digests. The
 desktop still downloads the official signed app from GitHub. The feed only
 chooses the version.
 
-1. On the Apple silicon builder, write the Linux mirror's HTTPS address to
+1. On the Apple silicon builder, write the full HTTPS address of the Linux
+   x64 feed, such as `https://updates.example.test/t3/linux-x64`, to
    `.desktop-peer` in the platform's private build directory, for example
    `/path/to/private/builds/darwin-arm64/.desktop-peer`. The feed server reads
    it on each request and never serves it.

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fcntl
+from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
 import json
@@ -261,7 +262,7 @@ def make_feed_server(channel: Path, host: str = "127.0.0.1", port: int = 18451) 
             if self.path.startswith("/desktop/"):
                 try:
                     status, location, body = desktop_response(channel, urlsplit(self.path).path)
-                except (UpdateError, OSError, KeyError, ValueError, TypeError) as error:
+                except (UpdateError, OSError, HTTPException, KeyError, ValueError, TypeError) as error:
                     self.log_error("Desktop release unavailable (%s)", type(error).__name__)
                     status, location, body = 503, "", b""
                 self.send_response(status)

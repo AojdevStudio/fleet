@@ -45,12 +45,10 @@ def main() -> int:
             if result.returncode:
                 print("Promotion failed. Retrying in one hour.", file=sys.stderr, flush=True)
             time.sleep(3600)
-    version = "unknown"
-    channel = None
+    version = None
     try:
         spec = get_platform_spec(None)
-        if args.command != "detect":
-            channel = args.channel_dir.resolve() / spec.key
+        channel = args.channel_dir.resolve() / spec.key if args.channel_dir else None
         if args.command in ("detect", "promote"):
             with urllib.request.urlopen(DEFAULT_RELEASES_URL, timeout=30) as response:
                 releases = json.load(response)
@@ -83,12 +81,12 @@ def main() -> int:
         if args.command == "promote":
             (channel / ".alerted").unlink(missing_ok=True)
         return 0
-    except (UpdateError, OSError, KeyError, ValueError, TypeError, subprocess.CalledProcessError) as exc:
+    except (UpdateError, OSError, KeyError, ValueError, TypeError, subprocess.SubprocessError) as exc:
         print(f"Nightly update failed: {exc}", file=sys.stderr)
-        if args.command == "promote" and channel is not None:
-            stage = exc.step if isinstance(exc, UpdateError) else ("detection" if version == "unknown" else "build")
+        # A failed read of the release index blocks no build, so it only logs.
+        if args.command == "promote" and version:
             try:
-                alert_blocked(channel, version, stage)
+                alert_blocked(channel, version, exc.step if isinstance(exc, UpdateError) else "build")
             except (OSError, subprocess.SubprocessError) as alert_error:
                 print(f"ALERT DELIVERY FAILED: {alert_error}", file=sys.stderr)
         return 1

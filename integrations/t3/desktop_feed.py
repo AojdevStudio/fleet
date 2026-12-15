@@ -47,12 +47,8 @@ def shared(channel: Path, peer: str, release: NightlyVersion) -> bool:
         linux = json.loads(read_url(remote + "manifest.json"))
         if identity(mac, version, MAC.key) != identity(linux, version, LINUX.key):
             return False
-        mac_name, linux_name = archive_file_name(version, MAC), archive_file_name(version, LINUX)
-        with urlopen(Request(remote + linux_name, method="HEAD"), timeout=8) as response:
-            linux_size = int(response.headers["Content-Length"])
-        return ((local / mac_name).stat().st_size > 0 and linux_size > 0
-                and (local / "SHA256SUMS").read_bytes() == f"{mac['archiveSha256']}  {mac_name}\n".encode()
-                and read_url(remote + "SHA256SUMS") == f"{linux['archiveSha256']}  {linux_name}\n".encode())
+        with urlopen(Request(remote + archive_file_name(version, LINUX), method="HEAD"), timeout=8):
+            return (local / archive_file_name(version, MAC)).is_file()
     except HTTPError as error:
         error.close()
         if error.code != 404:

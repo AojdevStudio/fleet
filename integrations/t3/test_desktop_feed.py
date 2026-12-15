@@ -1,7 +1,7 @@
 """Two real offline builders and the HTTP boundary used by the desktop."""
 
 from contextlib import ExitStack
-from http.client import HTTPConnection
+from http.client import HTTPConnection, IncompleteRead
 import io
 import json
 from pathlib import Path
@@ -10,6 +10,7 @@ import tempfile
 import threading
 import unittest
 from unittest.mock import patch
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 import desktop_feed
@@ -59,6 +60,7 @@ class DesktopFeed(unittest.TestCase):
         peer = f"http://127.0.0.1:{self.serve(self.linux)}"
         port = self.serve(self.mac)
         (self.mac / ".desktop-peer").write_text("https://linux.example.test\n")
+        outage = None
 
         def fetch(request, timeout):
             request = Request(request) if isinstance(request, str) else request
@@ -67,6 +69,8 @@ class DesktopFeed(unittest.TestCase):
                 return io.BytesIO((f"version: '{version}'\nfiles:\n"
                                    f"  - url: T3-Code-{version}-arm64.zip\n"
                                    f"    sha512: {'A' * 86}==\n    size: 42\n").encode())
+            if outage:
+                raise outage
             return urlopen(Request(peer + request.selector, method=request.get_method()), timeout=timeout)
 
         def get(path):
@@ -105,9 +109,15 @@ class DesktopFeed(unittest.TestCase):
             self.assertEqual(offered(), self.second)
 
             original = linux_manifest(self.second).read_text()
-            linux_manifest(self.second).write_text(json.dumps(dict(json.loads(original), commit="0" * 40)))
-            self.assertEqual(offered(), self.first)
+            for other in (dict(commit="0" * 40), dict(patches={"fleet.patch": "0" * 64})):
+                linux_manifest(self.second).write_text(json.dumps(json.loads(original) | other))
+                self.assertEqual(offered(), self.first)
             linux_manifest(self.second).write_text(original)
+            archive = next((self.mac / "current" / ("v" + self.second)).glob("*.tar.gz"))
+            archive.rename(archive.with_suffix(".away"))
+            self.assertEqual(offered(), self.first)
+            archive.with_suffix(".away").rename(archive)
+            self.assertEqual(offered(), self.second)
 
             # Each builder skips a nightly that the other one built.
             self.publish(self.mac, self.third)
@@ -119,17 +129,24 @@ class DesktopFeed(unittest.TestCase):
             self.assertEqual(offered(), self.first)
             self.assertEqual(asset(self.second), (404, None))
 
+            # An unknown peer state is retried. It is never read as an unpublished version.
+            for outage in (HTTPError(peer, 500, "down", {}, None), URLError("down"), IncompleteRead(b"")):
+                self.assertEqual(offered(), 503)
+                self.assertEqual(asset(self.first), (503, None))
+            outage = None
             next(linux_manifest(self.first).parent.glob("*.tar.gz")).unlink()
             self.assertEqual(offered(), 503)
-            peer = "http://127.0.0.1:1"
-            self.assertEqual(offered(), 503)
-            self.assertEqual(asset(self.first), (503, None))
+            self.assertEqual(asset(self.first), (404, None))
 
     def test_patch_failure_alert_retries_until_delivered(self):
         self.publish(self.mac, self.first)
         releases = self.root / "index.json"
-        releases.write_text(json.dumps([dict(tag_name="v" + self.conflict, draft=False,
-                                             target_commitish=self.commits[self.conflict])]))
+
+        def upstream(version):
+            releases.write_text(json.dumps([dict(tag_name="v" + version, draft=False,
+                                                 target_commitish=self.commits[version])]))
+
+        upstream(self.conflict)
         sender = self.root / ".local/bin/t3route"
         sender.parent.mkdir(parents=True)
         sender.write_text('#!/bin/sh\necho "$@" >> "$0.log"\ntest -f "$0.ready"\n')
@@ -142,8 +159,17 @@ class DesktopFeed(unittest.TestCase):
             Path(str(sender) + ".ready").touch()
             self.assertEqual(update.main(), 1)
             self.assertEqual(update.main(), 1)
+            self.assertEqual(json.loads((self.mac / "current/manifest.json").read_bytes())["version"], self.first)
+            # A good build ends the incident, so the same failure later alerts again.
+            upstream(self.second)
+            self.assertEqual(update.main(), 0)
+            upstream(self.conflict)
+            self.assertEqual(update.main(), 1)
+            # A failed read of the release index blocks no build.
+            releases.unlink()
+            self.assertEqual(update.main(), 1)
         messages = Path(str(sender) + ".log").read_text().splitlines()
-        self.assertEqual(len(messages), 2)
-        self.assertIn(self.conflict, messages[1])
-        self.assertIn("Failed step: patch", messages[1])
-        self.assertEqual(json.loads((self.mac / "current/manifest.json").read_bytes())["version"], self.first)
+        self.assertEqual(len(messages), 3)
+        for message in messages:
+            self.assertIn(self.conflict, message)
+            self.assertIn("Failed step: patch", message)
