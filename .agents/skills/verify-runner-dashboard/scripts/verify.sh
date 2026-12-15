@@ -238,8 +238,11 @@ cmd_launch() {
   PORT=""
   PID=""
   URL=""
-  local dir candidate status
+  local dir candidate status node_bin
   dir="$(run_dir)"
+  # A node shim (Volta, for one) runs the real node as its child. Launch the real binary, so the
+  # PID this run records is the process that listens on the port.
+  node_bin="$(cd "$REPO" && node -p 'process.execPath')" || die "node did not report its own path"
   [ ! -e "$dir" ] && [ ! -e "$(evidence_dir)" ] || die "run $VRD_RUN already exists under $VRD_ROOT"
   mkdir -p "$dir" "$(evidence_dir)"
 
@@ -255,7 +258,7 @@ cmd_launch() {
     fi
     PORT="$candidate"
     URL="http://127.0.0.1:$PORT/"
-    (cd "$REPO" && exec nohup node node_modules/vite/bin/vite.js --host 127.0.0.1 --port "$PORT" --strictPort \
+    (cd "$REPO" && exec nohup "$node_bin" node_modules/vite/bin/vite.js --host 127.0.0.1 --port "$PORT" --strictPort \
       >"$dir/vite.log" 2>&1 </dev/null) &
     PID=$!
     write_state || abandon_launch "could not write the run state in $dir"
