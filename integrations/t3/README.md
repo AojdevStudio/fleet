@@ -29,13 +29,13 @@ The upstream MIT notice is in [LICENSE](LICENSE).
    seconds. Reading the links and every sample, this machine's included, get at
    most its first 2 seconds (`SAMPLE_BUDGET_MS`). A sample counts only if its
    read finished before those 2 seconds, checked on the clock when it finishes.
-   Reading the Fleet token and the reservation get what is left of the 5. T3 measures both on the
-   monotonic clock, so a step of the wall clock neither lengthens nor shortens
-   them. It reads up to four reachable full-access links at once and this
+   Reading the Fleet token and the reservation get what is left of the 5. T3
+   measures both on the monotonic clock, so a step of the wall clock neither
+   lengthens nor shortens them. It reads up to four reachable full-access links at once and this
    machine at the same time. For each it gets the repository key, exact clean
    commit, provider instance, model, runtime mode, active thread count, disk,
-   CPU, available memory and pressure. This machine's readings go through the same conversion
-   as a peer's. Its eligibility comes from the checks an ordinary local
+   CPU, available memory and pressure. This machine's readings go through the
+   same conversion as a peer's. Its eligibility comes from the checks an ordinary local
    delegate runs, including the project's provider switch. If this machine's
    own read fails or times out, the delegate stays here and no reservation is
    sent. A peer whose read fails or misses the 2 seconds is only left out, and
