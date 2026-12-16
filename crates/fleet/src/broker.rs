@@ -239,8 +239,10 @@ pub enum ReadError {
     TokenTooLarge(TokenFile),
     #[error("The earlier read of the Fleet token file {0} has not finished, so this read sent nothing.")]
     TokenReadPending(TokenFile),
-    #[error("The Fleet token file {0} is empty.")]
+    #[error("The Fleet token file {0} holds no token once the white space around it is removed.")]
     TokenEmpty(TokenFile),
+    #[error("The Fleet token file {0} is not valid UTF-8 text.")]
+    TokenNotText(TokenFile),
     #[error("The Fleet token file {0} holds a character an HTTP header can't carry, such as a line break.")]
     TokenNotHeader(TokenFile),
     #[error("The Fleet service at {0} didn't answer within {secs} seconds.", secs = REQUEST_TIMEOUT.as_secs())]
@@ -253,8 +255,8 @@ pub enum ReadError {
     Status(u16),
     #[error("The Fleet service sent a board this app can't read (line {line}, column {column}).")]
     Unreadable { line: usize, column: usize },
-    #[error("The Fleet service sent a board larger than 8 MiB.")]
-    BoardTooLarge,
+    #[error("The Fleet service sent a reply larger than 8 MiB.")]
+    ReplyTooLarge,
 }
 
 /// The client for broker reads. It follows no redirect and uses no proxy, so the one request a
@@ -299,7 +301,7 @@ fn authorization(file: &TokenFile) -> Result<HeaderValue, ReadError> {
         return Err(ReadError::TokenTooLarge(file.clone()));
     }
     // The broker's rule: the file as UTF-8, without the white space `str::trim` removes.
-    let text = std::str::from_utf8(&bytes).map_err(|_| ReadError::TokenNotHeader(file.clone()))?;
+    let text = std::str::from_utf8(&bytes).map_err(|_| ReadError::TokenNotText(file.clone()))?;
     let token = text.trim();
     if token.is_empty() {
         return Err(ReadError::TokenEmpty(file.clone()));
@@ -399,13 +401,13 @@ pub async fn read_board(
         .content_length()
         .is_some_and(|length| length > BOARD_MAX as u64)
     {
-        return Err(ReadError::BoardTooLarge);
+        return Err(ReadError::ReplyTooLarge);
     }
     let mut response = response;
     let mut body = Vec::new();
     while let Some(piece) = response.chunk().await.map_err(transport)? {
         if body.len() + piece.len() > BOARD_MAX {
-            return Err(ReadError::BoardTooLarge);
+            return Err(ReadError::ReplyTooLarge);
         }
         body.extend_from_slice(&piece);
     }
