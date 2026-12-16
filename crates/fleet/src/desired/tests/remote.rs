@@ -390,12 +390,15 @@ fn worker_mutation_lock_blocks_retry_while_disconnected_worker_still_runs() {
     let lock_sh = test_mutation_lock(worker_home.path());
     let started = worker_home.path().join("started");
     let completed = worker_home.path().join("completed");
+    let release = worker_home.path().join("release");
 
     // Simulate worker #1 continuing its mutation on the remote host after the local SSH
-    // connection timed out and released local change.lock.
+    // connection timed out and released local change.lock. It holds the lock until the test
+    // has seen the blocked retry, however slow this machine is.
     let worker1_script = format!(
-        "{lock_sh}\nprintf started > '{}'\nsleep 0.6\nprintf completed > '{}'\n",
+        "{lock_sh}\nprintf started > '{}'\ni=0\nwhile [ ! -e '{}' ] && [ \"$i\" -lt 600 ]; do sleep 0.05; i=$((i + 1)); done\nprintf completed > '{}'\n",
         started.display(),
+        release.display(),
         completed.display(),
     );
     let mut worker1 = std::process::Command::new("/bin/bash")
@@ -433,6 +436,12 @@ fn worker_mutation_lock_blocks_retry_while_disconnected_worker_still_runs() {
         .unwrap();
     retry2.stdin.take().unwrap().write_all(retry_script.as_bytes()).unwrap();
     let out2 = retry2.wait_with_output().unwrap();
+    let worker1_still_running = !completed.exists();
+    std::fs::write(&release, "").unwrap();
+    assert!(
+        worker1_still_running,
+        "worker 1 should still be running when retry 2 was observed"
+    );
     assert_eq!(
         out2.status.code(),
         Some(75),
@@ -443,10 +452,6 @@ fn worker_mutation_lock_blocks_retry_while_disconnected_worker_still_runs() {
         String::from_utf8_lossy(&out2.stderr).contains("Another runner change is still running"),
         "{}",
         String::from_utf8_lossy(&out2.stderr)
-    );
-    assert!(
-        !completed.exists(),
-        "worker 1 should still be running when retry 2 was blocked"
     );
 
     // Once worker #1 finishes, retry #3 acquires mutation.lock cleanly.
