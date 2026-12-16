@@ -19,10 +19,10 @@ import { gzipSync } from "node:zlib";
  * 2026-12-16, broker board: the demo fixture gained a thread board (the JSON grew by 5.8 KB), measured at
  * 482,143 (JS). No CSS changed. The JS budget sits just above that.
  * 2026-12-16, Load balancing view: the pane, its text table, the machine line and the Fleet service
- * setting grew the JS from 482,160 to 492,349 and the CSS from 34,065 to 34,361. Both budgets sit
+ * setting grew the JS from 482,160 to 492,405 and the CSS from 34,065 to 34,476. Both budgets sit
  * at the next round step above that.
  */
-export const BUDGET = { js: 492_500, css: 34_400 };
+export const BUDGET = { js: 492_500, css: 34_500 };
 
 /** Raw and gzip bytes of the JS and CSS files in `<dist>/assets`. */
 export function measureBundle(dist) {
