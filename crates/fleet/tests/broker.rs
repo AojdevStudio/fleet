@@ -305,17 +305,24 @@ async fn slow_then_fast(release: Arc<Notify>) -> (String, mpsc::UnboundedReceive
     (address, arrivals)
 }
 
-/// A fake broker that answers `id`'s board at once and sends each arrival on the channel.
+/// A fake broker that answers `id`'s board at once and sends each arrival on the channel. A
+/// request that is not `GET /v1/threads?limit=50` gets no answer and sends no arrival.
 async fn fast(id: u64) -> (String, mpsc::UnboundedReceiver<usize>) {
     let (arrived, arrivals) = mpsc::unbounded_channel();
     let calls = Arc::new(AtomicUsize::new(0));
-    let address = common::serve(Router::new().fallback(move || {
-        let (arrived, calls) = (arrived.clone(), calls.clone());
-        async move {
-            arrived.send(calls.fetch_add(1, Ordering::SeqCst)).unwrap();
-            reply(StatusCode::OK, board(id).to_string())
-        }
-    }))
+    let address = common::serve(
+        Router::new().fallback(move |method: axum::http::Method, uri: axum::http::Uri| {
+            let (arrived, calls) = (arrived.clone(), calls.clone());
+            async move {
+                assert_eq!(
+                    (method, uri.to_string()),
+                    (axum::http::Method::GET, "/v1/threads?limit=50".to_owned())
+                );
+                arrived.send(calls.fetch_add(1, Ordering::SeqCst)).unwrap();
+                reply(StatusCode::OK, board(id).to_string())
+            }
+        }),
+    )
     .await;
     (address, arrivals)
 }
