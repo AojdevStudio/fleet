@@ -235,7 +235,7 @@ impl From<&Environment> for FleetThreadEnvironment {
         Self {
             limit: *limit,
             protect_cores: *protect_cores,
-            protect_mb: *protect_cores,
+            protect_mb: *protect_mb,
             projects: projects.iter().cloned().collect(),
         }
     }

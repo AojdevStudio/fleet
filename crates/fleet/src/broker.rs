@@ -52,6 +52,9 @@ impl BrokerAddress {
     /// The first rule the trimmed address breaks, in the order of [`AddressError`]'s variants.
     pub fn parse(text: &str) -> Result<Self, AddressError> {
         let url = url::Url::parse(text.trim()).map_err(AddressError::NotUrl)?;
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err(AddressError::Userinfo);
+        }
         let loopback = match url.host() {
             Some(url::Host::Ipv4(ip)) => ip == std::net::Ipv4Addr::LOCALHOST,
             Some(url::Host::Ipv6(ip)) => ip == std::net::Ipv6Addr::LOCALHOST,
@@ -336,6 +339,9 @@ impl BrokerReads {
     /// Records a finished read if the setting has not been saved since it started. Returns
     /// whether it landed.
     pub fn land(&mut self, revision: Revision, result: Result<Timed<Board>, Timed<String>>) -> bool {
+        if revision != self.revision {
+            return false;
+        }
         self.state = match std::mem::take(&mut self.state) {
             BrokerState::NotConfigured => return false,
             BrokerState::Checking(setting) => {
