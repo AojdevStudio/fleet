@@ -186,13 +186,13 @@ impl Broker {
         })
     }
 
-    /// Reads the store in one snapshot and never writes it. `clock` is the broker's clock. Only
-    /// [`snapshot`] reads it while records exist, and does so with the snapshot open.
+    /// Reads the store in one snapshot and never writes it. `clock` is the broker's clock. A board
+    /// with records takes its time only from [`snapshot`], with the snapshot open.
     fn board(
         &self,
         path: &Path,
         limit: Limit,
-        clock: impl FnOnce() -> Result<u64, ApiError>,
+        mut clock: impl FnMut() -> Result<u64, ApiError>,
     ) -> Result<Board, ApiError> {
         // The first reservation creates the store in the data folder. So only a store confirmed
         // missing from a data folder that is there is the first run. Any other failure to look,
@@ -204,19 +204,30 @@ impl Broker {
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let folder = path.parent().unwrap_or(path);
-                return match std::fs::metadata(folder) {
-                    // No store, so no records to date against the clock.
-                    Ok(meta) if meta.is_dir() => Ok(Board::build(self.policy.clone(), clock()?, Vec::new(), limit)),
-                    Ok(_) => Err(anyhow::anyhow!("The data folder {} is not a folder.", folder.display()).into()),
-                    Err(e) => Err(unreadable(e).into()),
-                };
+                match std::fs::metadata(folder) {
+                    Ok(meta) if meta.is_dir() => {}
+                    Ok(_) => {
+                        return Err(anyhow::anyhow!("The data folder {} is not a folder.", folder.display()).into());
+                    }
+                    Err(e) => return Err(unreadable(e).into()),
+                }
+                let now_ms = clock()?;
+                // A first reserve may have created the store since the look above, with a record
+                // decided before `now_ms`. Then the store is read through its snapshot.
+                match std::fs::metadata(path) {
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        return Ok(Board::build(self.policy.clone(), now_ms, Vec::new(), limit));
+                    }
+                    Err(e) => return Err(unreadable(e).into()),
+                }
             }
             Err(e) => return Err(unreadable(e).into()),
         }
         let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         db.busy_timeout(std::time::Duration::from_secs(2))?;
         // The read lock lasts only while the raw columns are copied. Parsing and sorting run after.
-        let (now_ms, rows) = snapshot(&db.transaction()?, path, clock)?;
+        let (now_ms, rows) = snapshot(&db.transaction()?, path, &mut clock)?;
         let stored = rows
             .into_iter()
             .map(|(key, record, decided_ms, verdicts)| {
