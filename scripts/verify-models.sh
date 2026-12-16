@@ -21,6 +21,8 @@
 #   FleetSchedulerAmoRequeue.cfg       must violate AtMostOnceNeverRepeats (exit 12)
 #   FleetSchedulerStarve.cfg           must violate QueuedEventuallyRuns   (exit 13, liveness)
 #   FleetSchedulerLeaseStop.cfg        must violate LeaseStopIsNoResult    (exit 12)
+#   ThreadPlacementRedecide.cfg        must violate TerminalStays          (exit 12)
+#   ThreadPlacementSteal.cfg           must violate LocalNeverLaunched     (exit 12)
 # Any tool or config error fails the script.
 set -eu
 CDPATH='' cd -- "$(dirname "$0")/.."
@@ -99,6 +101,8 @@ pass ThreadPlacement.cfg ThreadPlacement.tla
 fails ThreadPlacementSplit.cfg ThreadPlacement.tla 12 HostBound
 fails ThreadPlacementStale.cfg ThreadPlacement.tla 12 FreshOnly
 fails ThreadPlacementLost.cfg ThreadPlacement.tla 12 OneGrant
+fails ThreadPlacementRedecide.cfg ThreadPlacement.tla 12 TerminalStays
+fails ThreadPlacementSteal.cfg ThreadPlacement.tla 12 LocalNeverLaunched
 pass AutomaticDispatch.cfg AutomaticDispatch.tla
 fails AutomaticDuplicate.cfg AutomaticDispatch.tla 12 Once
 fails AutomaticEarly.cfg AutomaticDispatch.tla 12 NoEarlyRelease
