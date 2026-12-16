@@ -147,17 +147,16 @@ impl TokenFile {
     }
 
     fn resolve(&self) -> Result<PathBuf, ReadError> {
-        std::env::var_os("HOME")
-            .map(|home| self.resolve_in(Path::new(&home)))
-            .ok_or_else(|| ReadError::NoHome(self.clone()))
+        self.resolve_in(std::env::var_os("HOME").as_deref())
     }
 
-    /// The file's path when the home folder is `home`.
-    pub(crate) fn resolve_in(&self, home: &Path) -> PathBuf {
-        match self {
+    /// The file's path when `HOME` is `home`.
+    pub(crate) fn resolve_in(&self, home: Option<&std::ffi::OsStr>) -> Result<PathBuf, ReadError> {
+        let home = home.ok_or_else(|| ReadError::NoHome(self.clone()))?;
+        Ok(match self {
             Self::Absolute(path) => path.clone(),
-            Self::UnderHome(rest) => home.join(rest),
-        }
+            Self::UnderHome(rest) => Path::new(home).join(rest),
+        })
     }
 }
 

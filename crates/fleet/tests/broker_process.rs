@@ -115,7 +115,8 @@ async fn broker_reads_under_process_wide_state() {
         e.view().broker
     );
 
-    // With no HOME, a token file under ~/ has its own sentence and sends nothing.
+    // With no HOME, or an empty one, a token file under ~/ has its own sentence and sends nothing,
+    // and an absolute token file is read.
     let asked = Arc::new(AtomicUsize::new(0));
     let seen = asked.clone();
     let counted = common::serve(Router::new().fallback(move || {
@@ -126,24 +127,53 @@ async fn broker_reads_under_process_wide_state() {
         }
     }))
     .await;
-    let home = std::env::var_os("HOME");
+    let (home, cwd) = (std::env::var_os("HOME"), std::env::current_dir().unwrap());
+    // An empty HOME once made `~/token` the working folder's `token`, so one waits there.
+    let working = tempfile::tempdir().unwrap();
+    std::fs::write(working.path().join("token"), "fictional-token").unwrap();
+    std::env::set_current_dir(working.path()).unwrap();
+    for empty in [false, true] {
+        // SAFETY: as above.
+        unsafe {
+            if empty {
+                std::env::set_var("HOME", "");
+            } else {
+                std::env::remove_var("HOME");
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let e = engine(&dir, &counted, "fictional-token", "~/token");
+        e.poll_broker().await;
+        let BrokerView::Failed { error, .. } = e.view().broker else {
+            panic!("no board without HOME (empty {empty}): {:?}", e.view().broker);
+        };
+        assert_eq!(
+            error,
+            "HOME is not set, so the Fleet token file ~/token can't be found."
+        );
+        assert_eq!(
+            asked.load(Ordering::SeqCst),
+            0,
+            "empty HOME {empty}: a request was sent"
+        );
+    }
     // SAFETY: as above.
     unsafe { std::env::remove_var("HOME") };
     let dir = tempfile::tempdir().unwrap();
-    let e = engine(&dir, &counted, "fictional-token", "~/.config/fleet/token");
+    let absolute = dir.path().join("token").display().to_string();
+    let e = engine(&dir, &counted, "fictional-token", &absolute);
     e.poll_broker().await;
+    assert!(
+        matches!(e.view().broker, BrokerView::Current { .. }),
+        "an absolute token file needs no HOME: {:?}",
+        e.view().broker
+    );
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    std::env::set_current_dir(cwd).unwrap();
     if let Some(home) = home {
         // SAFETY: as above.
         unsafe { std::env::set_var("HOME", home) };
     }
-    let BrokerView::Failed { error, .. } = e.view().broker else {
-        panic!("no board without HOME: {:?}", e.view().broker);
-    };
-    assert_eq!(
-        error,
-        "HOME is not set, so the Fleet token file ~/.config/fleet/token can't be found."
-    );
-    assert_eq!(asked.load(Ordering::SeqCst), 0);
 
     // A reply that echoes the token, plainly and escaped, in a refusal or in a board that does not
     // parse, puts nothing from the service in the view or in the log.

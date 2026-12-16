@@ -485,7 +485,7 @@ proptest! {
         match TokenFile::parse(&text) {
             Ok(file) => {
                 prop_assert!(inside, "{} parsed", text);
-                let resolved = file.resolve_in(home);
+                let resolved = file.resolve_in(Some(home.as_os_str())).unwrap();
                 let below = resolved.strip_prefix(home);
                 prop_assert!(below.is_ok(), "{} resolved to {}", text, resolved.display());
                 prop_assert!(below.unwrap().components().all(|c| matches!(c, Component::Normal(_) | Component::CurDir)));
@@ -538,5 +538,38 @@ proptest! {
         let (sent, _) = authorization(&file).unwrap();
         let bearer = format!("Bearer {expected}");
         prop_assert_eq!(sent.as_bytes(), bearer.as_bytes());
+    }
+}
+
+/// `HOME` unset, empty, relative or absolute.
+fn any_home() -> impl Strategy<Value = Option<String>> {
+    prop_oneof![
+        Just(None),
+        Just(Some(String::new())),
+        "[a-z]{1,6}".prop_map(Some),
+        "/[a-z]{1,6}".prop_map(Some)
+    ]
+}
+
+proptest! {
+    #![proptest_config(config())]
+
+    /// Whatever `HOME` holds, a token path resolves to an absolute path or to the sentence about
+    /// HOME. An absolute token path resolves without HOME.
+    #[test]
+    fn a_resolved_token_path_is_absolute(
+        home in any_home(),
+        text in prop_oneof![after_home().prop_map(|rest| format!("~/{rest}")), "/[a-z]{1,8}"],
+    ) {
+        let Ok(file) = TokenFile::parse(&text) else {
+            return Ok(());
+        };
+        match file.resolve_in(home.as_deref().map(std::ffi::OsStr::new)) {
+            Ok(path) => prop_assert!(path.is_absolute(), "{} with HOME {:?} resolved to {}", text, home, path.display()),
+            Err(error) => {
+                prop_assert!(matches!(file, TokenFile::UnderHome(_)), "{} needs no HOME", text);
+                prop_assert_eq!(error, ReadError::NoHome(file));
+            }
+        }
     }
 }
