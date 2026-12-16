@@ -124,14 +124,23 @@ separate steps, so a reserve can be committed after its call gave up, and a
 reply can be lost. Only a `launch` the call heard and could use places it on
 the peer, where only the follower launches. Staying here sends nothing more.
 
+Two failures keep a granted slot held with no child: the Fleet task cannot be
+recorded after a usable launch (RecordFails, the call fails), and the launch
+handshake fails before the launch is sent (HandshakeFails, the follower then
+reads held, finds no prior launch and fails the task, as on main).
+
 Invariants: OneChild (at most one child per request), FleetNeverLocal (a
 Fleet-recorded task never starts locally), OwnGrantOnly (a call is placed only
 on a launch it heard itself, so a held key never authorizes a launch) and
-CostExplained (a slot held with no child comes only from a grant its call did
-not use, or a restart between recording and launching). Temporal: Starts
-(every call that starts ends, and a delegate starts here or on the peer). The
-cost is real: AutomaticCost.cfg must fail NoCost, the state named HeldNoChild.
-Planted bugs, each failing the named property: LockEarly (OneChild),
-HeldAsGrant (OwnGrantOnly), Fallback (FleetNeverLocal) and Wait (Starts). It
-does not model Git, timers or peer access. The linked peer proof exercises the
-adapters.
+CostExplained (a slot held with no child, HeldNoChild, is reached only through
+a named path: a lost reply, an unusable launch, a failed record, a failed
+handshake or a restart before the launch). Temporal: Starts (every call that
+starts ends, and a call that returned a task has a child here, a launch on the
+peer or a visible failure). The cost is real: AutomaticCost.cfg must fail
+NoCost, and AutomaticCostRecord.cfg and AutomaticCostHandshake.cfg must fail
+NoCostByRecord and NoCostByHandshake, which show each new path reaching
+HeldNoChild on its own. Planted bugs, each failing the named property:
+LockEarly (OneChild), HeldAsGrant (OwnGrantOnly), Fallback (FleetNeverLocal),
+DropGrant (CostExplained) and Wait (Starts). It does not model Git, timers,
+peer access or whether a launched child is still running. The linked peer
+proof exercises the adapters.
