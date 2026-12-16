@@ -54,7 +54,7 @@ pub(super) fn public_view(view: &FleetView) -> Result<Value, ApiError> {
     content
         .as_object_mut()
         .expect("FleetView serializes as an object")
-        .get("broker");
+        .remove("broker");
     Ok(content)
 }
 

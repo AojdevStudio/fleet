@@ -31,7 +31,7 @@ impl Engine {
         self.update_config(|c| c.broker = setting.clone())?;
         obs.broker.save(setting);
         drop(obs);
-        self.broker_wake.notify_waiters();
+        self.broker_wake.notify_one();
         self.view_changed();
         Ok(())
     }
