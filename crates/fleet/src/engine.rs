@@ -88,7 +88,7 @@ pub struct Engine {
     broker_http: reqwest::Client,
     /// Reads the broker's token file: see [`crate::broker::TokenReader`].
     broker_tokens: crate::broker::TokenReader,
-    /// A save's wake for the broker poll. It keeps one wake while no poll waits.
+    /// The broker poll's wake, from a save or a refresh. It keeps one wake while no poll waits.
     broker_wake: tokio::sync::Notify,
     machine_poll: tokio::sync::Mutex<()>,
     /// One job scan at a time, so a slower older scan never replaces a newer one.

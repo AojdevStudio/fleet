@@ -22,9 +22,9 @@ pub mod view;
 
 /// How many requests one read asks for.
 pub const REQUESTS: u32 = 50;
-/// The largest token file the app reads, in bytes.
+/// A token file larger than this many bytes is refused.
 pub const TOKEN_FILE_MAX: u64 = 64 * 1024;
-/// The largest reply the app takes as a board, in bytes.
+/// A reply larger than this many bytes is refused.
 pub const BOARD_MAX: usize = 8 * 1024 * 1024;
 /// The shortest token, in characters, that the app looks for in a board.
 pub const TOKEN_SCAN_MIN: usize = 16;
@@ -293,7 +293,7 @@ fn authorization(file: &TokenFile) -> Result<(HeaderValue, String), ReadError> {
     if metadata.len() > TOKEN_FILE_MAX {
         return Err(ReadError::TokenTooLarge(file.clone()));
     }
-    // The cap holds even if the file grew after the size check.
+    // Reads at most one byte past the limit.
     let mut bytes = Vec::new();
     std::io::Read::read_to_end(
         &mut std::io::Read::take(std::fs::File::open(&path).map_err(io)?, TOKEN_FILE_MAX + 1),
@@ -428,7 +428,7 @@ impl TokenReader {
         if self.reading.swap(true, Ordering::SeqCst) {
             return Err(ReadError::TokenReadPending(file.clone()));
         }
-        // Clears the flag when the blocking job ends, even when nothing waits for it any more.
+        // Clears the flag when the blocking job ends.
         let done = Done(self.reading.clone());
         let owned = file.clone();
         #[cfg(any(test, feature = "test-support"))]
@@ -492,7 +492,7 @@ pub async fn read_board(
         }
         body.extend_from_slice(&piece);
     }
-    // On a blocking thread, so a deadline around this future can end the wait for it.
+    // The parse and the token scan run on a blocking thread.
     tokio::task::spawn_blocking(move || {
         let board: Board = serde_json::from_slice(&body).map_err(|e| ReadError::Unreadable {
             line: e.line(),

@@ -24,8 +24,7 @@ impl Engine {
     /// [`EngineError::Storage`] when the settings file can't be written.
     pub fn set_broker(&self, address: &str, token_file: &str) -> Result<(), EngineError> {
         let setting = BrokerSetting::parse(address, token_file).map_err(EngineError::Invalid)?;
-        // The observation lock spans the save, so no view pairs the new setting with the old
-        // board, and no read lands between the two.
+        // The observation lock spans the save, so the setting and its board change in one step.
         let mut obs = self.obs.write_locked();
         self.update_config(|c| c.broker = setting.clone())?;
         obs.broker.save(setting);
