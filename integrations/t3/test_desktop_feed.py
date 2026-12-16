@@ -5,6 +5,8 @@ from http.client import HTTPConnection, IncompleteRead
 import io
 import json
 from pathlib import Path
+import shutil
+import subprocess
 import tarfile
 import tempfile
 import threading
@@ -173,3 +175,45 @@ class DesktopFeed(unittest.TestCase):
         for message in messages:
             self.assertIn(self.conflict, message)
             self.assertIn("Failed step: patch", message)
+
+    def test_drift_alerts_once_per_failure_before_a_nightly(self):
+        clean = update_channel.DEFAULT_REPO_URL
+        # A copy of upstream whose default branch moved onto the conflicting commit.
+        drifted = self.root / "drifted"
+        shutil.copytree(self.root / "upstream-t3", drifted)
+        subprocess.run(["git", "checkout", "-q", "-B", "main", self.commits[self.conflict]], cwd=drifted, check=True)
+        sender = self.root / ".local/bin/t3route"
+        sender.parent.mkdir(parents=True)
+        # Only a delivered alert reaches the log.
+        sender.write_text('#!/bin/sh\ntest -f "$0.ready" || exit 1\necho "$@" >> "$0.log"\n')
+        sender.chmod(0o700)
+        log = Path(str(sender) + ".log")
+
+        def drift(url):
+            update_channel.DEFAULT_REPO_URL = url
+            return update.main()
+
+        def sent():
+            return log.read_text().splitlines() if log.exists() else []
+
+        with patch.object(Path, "home", return_value=self.root), \
+                patch.object(update, "get_platform_spec", return_value=PLATFORMS[self.mac.name]), \
+                patch("sys.argv", ["update.py", "drift", "--channel-dir", str(self.root)]):
+            self.assertEqual((drift(clean), sent()), (0, []))
+            # A failed delivery is retried on the next run.
+            self.assertEqual((drift(drifted.as_uri()), sent()), (1, []))
+            Path(str(sender) + ".ready").touch()
+            self.assertEqual((drift(drifted.as_uri()), len(sent())), (1, 1))
+            self.assertEqual((drift(drifted.as_uri()), len(sent())), (1, 1))
+            # A clean run ends the incident, so the same drift later alerts again.
+            self.assertEqual((drift(clean), len(sent())), (0, 1))
+            self.assertFalse((self.mac / ".drift").exists())
+            self.assertEqual((drift(drifted.as_uri()), len(sent())), (1, 2))
+            # A clone that fails says nothing about drift.
+            self.assertEqual((drift((self.root / "missing").as_uri()), len(sent())), (1, 2))
+        conflict_commit = self.commits[self.conflict]
+        for message in sent():
+            self.assertIn("--title Fleet T3 patch drift", message)
+            self.assertIn(f"upstream T3 {conflict_commit} does not take fleet.patch", message)
+            self.assertIn("src/delegation.ts", message)
+            self.assertIn("The next nightly will stop at the patch step until the patches are rebased.", message)

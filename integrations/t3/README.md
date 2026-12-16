@@ -168,6 +168,12 @@ build. A failed delivery is logged as `ALERT DELIVERY FAILED` and sent again
 on the next check. A failed read of the release index only logs, and a build
 that hangs sends no alert.
 
+`drift` checks that the Fleet patches still apply, in order, to the tip of
+upstream's default branch. `watch` runs it once per check, after `promote`.
+When a patch stops applying, it sends one `Fleet T3 patch drift` alert that
+names the patch and the file, before a nightly is blocked at the patch step.
+It alerts again only when the patch or the file changes, or after a clean check.
+
 ```sh
 python3 -B integrations/t3/update.py watch --channel-dir /path/to/private/builds
 ```
