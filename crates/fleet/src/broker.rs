@@ -4,6 +4,7 @@
 //! The reply is parsed once, here, into the broker's own wire types from `fleet_sched::core`.
 //! What the app shows from them is in [`view`].
 
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use fleet_sched::core::board::Board;
@@ -105,45 +106,66 @@ impl From<BrokerAddress> for String {
     }
 }
 
-/// The path of the file that holds the broker's bearer token: absolute, or under `~/`. The app
-/// stores this path and reads the file at each read.
+/// The path of the file that holds the broker's bearer token, parsed when the setting is saved or
+/// read from the settings file. The app stores this path and reads the file at each read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
-pub struct TokenFile(String);
+pub enum TokenFile {
+    /// An absolute path.
+    Absolute(PathBuf),
+    /// The part after `~/`: relative, with at least one name and no `..`.
+    UnderHome(PathBuf),
+}
 
 impl TokenFile {
     /// # Errors
     ///
-    /// A sentence when the trimmed path is empty or is neither absolute nor under `~/`.
+    /// A sentence when the trimmed path is empty, is neither absolute nor under `~/`, or names
+    /// nothing inside the home folder after `~/`.
     pub fn parse(text: &str) -> Result<Self, String> {
         let path = text.trim();
         if path.is_empty() {
             return Err("Enter the path of the Fleet token file.".into());
         }
-        if !(path.starts_with('/') || path.starts_with("~/")) {
+        if let Some(rest) = path.strip_prefix("~/") {
+            let rest = Path::new(rest);
+            let inside = rest
+                .components()
+                .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+                && rest.components().any(|c| matches!(c, Component::Normal(_)));
+            return if inside {
+                Ok(Self::UnderHome(rest.into()))
+            } else {
+                Err("The Fleet token file after ~/ must name a file inside your home folder, with no .. and no second /.".into())
+            };
+        }
+        if !Path::new(path).is_absolute() {
             return Err("The Fleet token file must be an absolute path or start with ~/.".into());
         }
-        Ok(Self(path.to_owned()))
+        Ok(Self::Absolute(path.into()))
     }
 
-    fn resolve(&self) -> Result<std::path::PathBuf, ReadError> {
+    fn resolve(&self) -> Result<PathBuf, ReadError> {
         std::env::var_os("HOME")
-            .map(|home| self.resolve_in(std::path::Path::new(&home)))
+            .map(|home| self.resolve_in(Path::new(&home)))
             .ok_or_else(|| ReadError::NoHome(self.clone()))
     }
 
     /// The file's path when the home folder is `home`.
-    pub(crate) fn resolve_in(&self, home: &std::path::Path) -> std::path::PathBuf {
-        match self.0.strip_prefix("~/") {
-            Some(rest) => home.join(rest),
-            None => self.0.clone().into(),
+    pub(crate) fn resolve_in(&self, home: &Path) -> PathBuf {
+        match self {
+            Self::Absolute(path) => path.clone(),
+            Self::UnderHome(rest) => home.join(rest),
         }
     }
 }
 
 impl std::fmt::Display for TokenFile {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        match self {
+            Self::Absolute(path) => write!(f, "{}", path.display()),
+            Self::UnderHome(rest) => write!(f, "~/{}", rest.display()),
+        }
     }
 }
 
@@ -157,7 +179,7 @@ impl TryFrom<String> for TokenFile {
 
 impl From<TokenFile> for String {
     fn from(file: TokenFile) -> Self {
-        file.0
+        file.to_string()
     }
 }
 

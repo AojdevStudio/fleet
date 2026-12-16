@@ -462,9 +462,12 @@ proptest! {
 
 /// The part after `~/`, built from names, `.`, `..`, empty parts and slashes.
 fn after_home() -> impl Strategy<Value = String> {
-    proptest::collection::vec(proptest::sample::select(vec!["token", "fleet", ".", "..", "", "a b"]), 0..4)
-        .prop_flat_map(|parts| (Just(parts.join("/")), any::<bool>()))
-        .prop_map(|(rest, rooted)| if rooted { format!("/{rest}") } else { rest })
+    proptest::collection::vec(
+        proptest::sample::select(vec!["token", "fleet", ".", "..", "", "a b"]),
+        0..4,
+    )
+    .prop_flat_map(|parts| (Just(parts.join("/")), any::<bool>()))
+    .prop_map(|(rest, rooted)| if rooted { format!("/{rest}") } else { rest })
 }
 
 proptest! {
