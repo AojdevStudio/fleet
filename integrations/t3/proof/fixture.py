@@ -20,6 +20,7 @@ import * as McpSignIn from "../mcpApps/McpSignIn.ts";
 import * as FleetPlacement from "./FleetPlacement.ts";
 import * as Schema from "effect/Schema";
 import * as Clock from "effect/Clock";
+import * as Scope from "effect/Scope";
 import * as Fiber from "effect/Fiber";
 import * as Duration from "effect/Duration";
 import { createHash } from "node:crypto";

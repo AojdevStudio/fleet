@@ -294,7 +294,7 @@ it.live("Fleet keeps one task when a retry arrives while a slow local accept is 
   }).pipe(Effect.provide(NodeHttpServer.layerTest))), slowAcceptMs + 20000,
 );
 
-const budgetCase = (name: string, links: number, step: (a: Laptop) => Effect.Effect<number, unknown, never>) =>
+const budgetCase = (name: string, links: number, step: (a: Laptop) => Effect.Effect<number, unknown, Scope.Scope>) =>
   it.live(name, () =>
     Effect.scoped(Effect.gen(function* () {
       peerCpu = 0.1; laptopCpu = 0.1;
