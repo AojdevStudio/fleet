@@ -17,6 +17,7 @@
 
 pub mod add_machine;
 mod atomic_write;
+pub mod broker;
 mod cli;
 pub mod demo;
 pub mod demo_desired;

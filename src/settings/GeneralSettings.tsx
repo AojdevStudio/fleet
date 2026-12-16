@@ -1,8 +1,10 @@
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { useState } from "react";
 import type { AppConfig } from "../bindings/AppConfig";
+import type { FleetBrokerSetting } from "../bindings/FleetBrokerSetting";
 import { Button, Card, ErrorText, Pill, Switch } from "../components/ui";
 import { CopyValue } from "../components/CopyValue";
+import { LB_TEXT } from "../lib/loadBalancingText";
 import { commands, isTauri } from "../lib/tauri";
 import { Notifications } from "./Notifications";
 
@@ -26,6 +28,8 @@ export function GeneralSettings({ config }: { config: AppConfig }) {
       <Notifications enabled={config.desktopNotifications} demo={config.demoMode} />
 
       <T3Project saved={config.t3Project} />
+
+      <BrokerSetting saved={config.broker} />
 
       <h2 className="mt-5 text-[13px] font-semibold">Local API for agents</h2>
       <p className="mt-1 text-[12px] text-ink-2">
@@ -81,6 +85,58 @@ function T3Project({ saved }: { saved: string | null }) {
               Clear
             </Button>
           )}
+        </form>
+        {save.isError && <ErrorText error={save.error} className="mt-2" />}
+      </Card>
+    </>
+  );
+}
+
+/**
+ * The Fleet service address and the path of its token file. The app stores the path, not the token.
+ * After a write the form shows what the app stored, and a failed write keeps the draft.
+ */
+export function BrokerSetting({ saved }: { saved: FleetBrokerSetting | null }) {
+  const T = LB_TEXT.settings;
+  const [confirmed, setConfirmed] = useState(saved);
+  const [address, setAddress] = useState(saved?.address ?? "");
+  const [tokenFile, setTokenFile] = useState(saved?.tokenFile ?? "");
+  const save = useMutation({
+    mutationFn: async (s: FleetBrokerSetting) => {
+      await commands.setBrokerSetting(s.address, s.tokenFile);
+      return (await commands.getConfig()).broker;
+    },
+    onSuccess: (stored) => {
+      setConfirmed(stored);
+      setAddress(stored?.address ?? "");
+      setTokenFile(stored?.tokenFile ?? "");
+    },
+  });
+  const changed = address.trim() !== (confirmed?.address ?? "") || tokenFile.trim() !== (confirmed?.tokenFile ?? "");
+  return (
+    <>
+      <h2 className="mt-5 text-[13px] font-semibold">{T.heading}</h2>
+      <Card className="mt-2 px-4 py-3 text-[12.5px]">
+        <p className="text-ink-2">{T.intro}</p>
+        <form
+          className="mt-2 grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] items-center gap-2"
+          onSubmit={(e) => {
+            e.preventDefault();
+            save.mutate({ address, tokenFile });
+          }}
+        >
+          <input type="text" value={address} onChange={(e) => setAddress(e.currentTarget.value)} placeholder={T.addressPlaceholder}
+            aria-label={T.addressLabel} disabled={!isTauri || save.isPending} className="input mono min-w-0 text-[12px] disabled:opacity-50" />
+          <input type="text" value={tokenFile} onChange={(e) => setTokenFile(e.currentTarget.value)} placeholder={T.tokenPlaceholder}
+            aria-label={T.tokenLabel} disabled={!isTauri || save.isPending} className="input mono min-w-0 text-[12px] disabled:opacity-50" />
+          <span className="flex gap-2">
+            <Button small type="submit" disabled={!isTauri || !changed || save.isPending}>{T.save}</Button>
+            {confirmed && (
+              <Button small variant="ghost" disabled={!isTauri || save.isPending} onClick={() => save.mutate({ address: "", tokenFile: "" })}>
+                {T.remove}
+              </Button>
+            )}
+          </span>
         </form>
         {save.isError && <ErrorText error={save.error} className="mt-2" />}
       </Card>

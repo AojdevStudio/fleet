@@ -35,12 +35,14 @@ type EngineState<'a> = State<'a, Arc<Engine>>;
 pub fn refresh(engine: &Engine, poller: &Poller) {
     engine.reload_gh_credentials();
     poller.refresh.notify_waiters();
+    engine.refresh_broker();
 }
 
 pub fn switch_demo_mode(app: &AppHandle, engine: &Engine, poller: &Poller, on: bool) -> Result<()> {
     engine.set_demo_mode(on)?;
     if !on {
         poller.refresh.notify_waiters();
+        engine.refresh_broker();
     }
     emit_view(app, engine);
     Ok(())
@@ -212,6 +214,21 @@ pub async fn open_t3_thread(thread_url: Option<String>, project_dir: String) -> 
 #[tauri::command]
 pub fn set_t3_project(engine: EngineState, project: Option<String>) -> Result<()> {
     Ok(engine.set_t3_project(project)?)
+}
+
+#[tauri::command]
+pub fn get_broker_setting(engine: EngineState) -> Option<fleet::broker::BrokerSetting> {
+    engine.broker_setting()
+}
+
+/// Both blank removes the setting. The engine wakes the broker poll, which reads the new setting
+/// with live data. With demo data the poll starts no read, and a read under way checks for demo
+/// data once, just before it sends its request.
+#[tauri::command]
+pub fn set_broker_setting(app: AppHandle, engine: EngineState, address: String, token_file: String) -> Result<()> {
+    engine.set_broker(&address, &token_file)?;
+    emit_view(&app, &engine);
+    Ok(())
 }
 
 #[tauri::command]

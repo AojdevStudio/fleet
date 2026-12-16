@@ -185,6 +185,8 @@ pub fn run() {
             commands::send_issue_to_t3,
             commands::open_t3_thread,
             commands::set_t3_project,
+            commands::get_broker_setting,
+            commands::set_broker_setting,
             commands::get_local_api_status,
             commands::get_gh_status,
             commands::use_gh_for_org,

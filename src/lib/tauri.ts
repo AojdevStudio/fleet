@@ -41,7 +41,7 @@ async function updateConfig(cmd: string, args?: Record<string, unknown>): Promis
 export const commands = {
   getFleet: (): Promise<FleetView> => (isTauri ? invoke("get_fleet") : Promise.resolve(previewFleet())),
   getConfig: (): Promise<AppConfig> =>
-    isTauri ? invoke("get_config") : Promise.resolve({ orgs: [], machinePreferences: {}, demoMode: true, localApi: false, desktopNotifications: false, seeThrough: 50, inventoryPath: null, slopalyticsUrl: null, t3Project: null }),
+    isTauri ? invoke("get_config") : Promise.resolve({ orgs: [], machinePreferences: {}, demoMode: true, localApi: false, desktopNotifications: false, seeThrough: 50, inventoryPath: null, slopalyticsUrl: null, t3Project: null, broker: null }),
   refreshNow: () => invoke<void>("refresh_now"),
   addOrg: (login: string, auth: OrgAuth, token: string | null, repoScope: RepoScope) =>
     updateConfig("add_org", { login, auth, token, repoScope }),
@@ -58,6 +58,8 @@ export const commands = {
   setDemoMode: (on: boolean) => updateConfig("set_demo_mode", { on }),
   setSeeThrough: (level: number) => updateConfig("set_see_through", { level }),
   setT3Project: (project: string | null) => updateConfig("set_t3_project", { project }),
+  /** Both blank removes the setting. */
+  setBrokerSetting: (address: string, tokenFile: string) => updateConfig("set_broker_setting", { address, tokenFile }),
   // Fleet's only GitHub write: adds or removes fleet-priority on a job's pull request.
   setPullRequestPriority: (org: string, repo: string, number: number, prioritized: boolean) =>
     invoke<void>("set_pull_request_priority", { org, repo, number, prioritized }),

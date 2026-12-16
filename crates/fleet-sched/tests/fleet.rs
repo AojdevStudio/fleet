@@ -1008,5 +1008,5 @@ fn a_folder_left_by_a_crashed_checkout_is_cleared() {
     assert_eq!(String::from_utf8_lossy(&output.stdout), "committed\n");
 }
 
-#[path = "threads/placement.rs"]
-mod placement;
+#[path = "threads/mod.rs"]
+mod threads;

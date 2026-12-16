@@ -7,6 +7,7 @@ import { HOST_KIND_META, HOST_KINDS, hostsByKind } from "./hosts";
 export type Selection =
   | { kind: "overview" }
   | { kind: "queue" }
+  | { kind: "load-balancing" }
   | { kind: "moving" }
   | { kind: "retiring" }
   | { kind: "machine"; id: string }
@@ -17,6 +18,7 @@ export function selectionId(s: Selection): string {
   switch (s.kind) {
     case "overview":
     case "queue":
+    case "load-balancing":
     case "moving":
     case "retiring":
     case "add-machine":
@@ -107,7 +109,7 @@ export function showsAddMachine(view: FleetView): boolean {
  * runner VMs, then Add host.
  */
 export function flattenNav(view: FleetView, collapsed: ReadonlySet<string>, open: OpenGroups): NavItem[] {
-  const items: NavItem[] = [{ selection: { kind: "overview" } }, { selection: { kind: "queue" } }];
+  const items: NavItem[] = [{ selection: { kind: "overview" } }, { selection: { kind: "queue" } }, { selection: { kind: "load-balancing" } }];
   if (view.rollout.length > 0 && open.rollout) items.push({ selection: { kind: "moving" } }, { selection: { kind: "retiring" } });
   const byKind = hostsByKind(view.machines);
   for (const kind of HOST_KINDS) {

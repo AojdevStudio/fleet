@@ -9,6 +9,8 @@ import { ALL_OPEN, selectionId, showsAddMachine, type OpenGroups, type Selection
 import { machineNeedsChanges, runnerNeedsChanges } from "../lib/desired";
 import { busySince, hasWarning, machineDot, machineSummary, machineTooltip, runnerStatus, tailnetState } from "../lib/status";
 import { movingRepos, retiringRepos } from "../lib/rollout";
+import { sidebarText } from "../lib/loadBalancing";
+import { LB_TEXT } from "../lib/loadBalancingText";
 import { commands, emitEvent, type AppUpdate } from "../lib/tauri";
 import { useUi } from "../store";
 import { Icon, type IconName } from "./icons";
@@ -74,6 +76,7 @@ export function Sidebar({ view, filtered, selection }: { view: FleetView; filter
         <Group label="Fleet" icon="pulse">
           <Row sel={{ kind: "overview" }} selected={isSelected({ kind: "overview" })} icon={<Icon name="grid" />} label="Fleet overview" />
           <Row sel={{ kind: "queue" }} selected={isSelected({ kind: "queue" })} icon={<Icon name="queue" />} label="Queued jobs" trailing={view.queue.jobs.length || undefined} />
+          <Row sel={{ kind: "load-balancing" }} selected={isSelected({ kind: "load-balancing" })} icon={<Icon name="balance" />} label={LB_TEXT.title} trailing={sidebarText(view.broker)} />
           {view.rollout.length > 0 && <>
             <FoldRow icon="move" label="Rollout" count={moving + retiring} open={open.rollout} onToggle={fold("rollout")} />
             {open.rollout && <div className="tree-child">

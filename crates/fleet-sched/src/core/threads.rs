@@ -4,7 +4,7 @@ use std::num::NonZeroU32;
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ThreadPolicy {
     pub cores_per_thread: NonZeroU32,
@@ -12,14 +12,14 @@ pub struct ThreadPolicy {
     pub hosts: BTreeMap<String, Host>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Host {
     pub limit: u32,
     pub environments: BTreeMap<String, Environment>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Environment {
     pub limit: u32,
@@ -50,6 +50,11 @@ pub enum Request {
         project: String,
         model: String,
         samples: BTreeMap<String, Sample>,
+        /// The caller's own environment. With it the key never waits. When Fleet would pick
+        /// this environment, or none, it leaves the work to the caller and ends the key. Only an
+        /// absent field means none. An explicit `null` is refused like any other malformed name.
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        local: Option<String>,
     },
     Finish {
         key: String,
@@ -65,6 +70,11 @@ pub enum Request {
     },
 }
 
+/// Reads a field that is there as a string. `#[serde(default)]` covers the absent field.
+fn present<'de, D: serde::Deserializer<'de>>(field: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(field).map(Some)
+}
+
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Target {
@@ -74,7 +84,7 @@ pub struct Target {
     pub model: String,
 }
 
-#[derive(Debug, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Verdict {
     Disabled,
@@ -190,13 +200,51 @@ impl ThreadPolicy {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct Record {
     pub project: String,
     pub model: String,
     pub environment: Option<String>,
     pub child: Option<String>,
     pub withdrawn: bool,
+    /// The caller's own environment, when Fleet left the request to it. Such a key holds nothing.
+    pub ran_locally: Option<String>,
+}
+
+/// Where a stored key stands. `status` and the board both classify a record through
+/// [`Record::state`], so a new state fails to compile in each until it is handled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StoredState<'a> {
+    Waiting,
+    Held {
+        environment: &'a str,
+    },
+    Finished {
+        environment: &'a str,
+        child: &'a str,
+    },
+    Withdrawn,
+    /// Fleet left the request to the caller's own machine and holds nothing for it. Fleet does
+    /// not know whether a child started there. The key is terminal.
+    RanLocally {
+        environment: &'a str,
+    },
+}
+
+impl Record {
+    pub(crate) fn state(&self) -> StoredState<'_> {
+        if self.withdrawn {
+            return StoredState::Withdrawn;
+        }
+        if let Some(environment) = self.ran_locally.as_deref() {
+            return StoredState::RanLocally { environment };
+        }
+        match (self.environment.as_deref(), self.child.as_deref()) {
+            (Some(environment), Some(child)) => StoredState::Finished { environment, child },
+            (Some(environment), None) => StoredState::Held { environment },
+            (None, Some(_) | None) => StoredState::Waiting,
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -219,6 +267,9 @@ pub(crate) enum Reply {
     },
     #[serde(rename = "waiting")]
     Pending,
+    RanLocally {
+        environment: String,
+    },
 }
 
 #[derive(Debug)]
@@ -227,6 +278,13 @@ pub(crate) enum Transition<'a> {
     Save {
         project: &'a str,
         model: &'a str,
+        decision: Decision,
+    },
+    /// Records the decision and ends the key in [`StoredState::RanLocally`], holding nothing.
+    Local {
+        project: &'a str,
+        model: &'a str,
+        environment: &'a str,
         decision: Decision,
     },
     Release {
@@ -261,6 +319,11 @@ impl ThreadPolicy {
         if key.is_empty() || key.trim() != key || key.len() > 200 {
             return Err("Supply a stable request key of 1 to 200 bytes without surrounding whitespace.");
         }
+        if let Request::Reserve { local: Some(local), .. } = request
+            && (local.is_empty() || local.trim() != local || local.len() > 200)
+        {
+            return Err("Name the local environment in 1 to 200 bytes without surrounding whitespace.");
+        }
         if let Some(saved) = record {
             if let Request::Reserve { project, model, .. } = request
                 && (project != &saved.project || model != &saved.model)
@@ -268,6 +331,9 @@ impl ThreadPolicy {
                 return Err("This key belongs to a different project or model.");
             }
             if let Request::NotStarted { environment, .. } = request {
+                if let StoredState::RanLocally { .. } = saved.state() {
+                    return Err(LEFT_LOCAL);
+                }
                 if saved.environment.as_ref() != Some(environment) || saved.child.is_some() {
                     return Err("Only the assigned machine can return an unused permit.");
                 }
@@ -277,38 +343,57 @@ impl ThreadPolicy {
                     Transition::Withdraw
                 });
             }
-            if saved.withdrawn {
-                return if matches!(request, Request::Finish { .. }) {
-                    Err("A withdrawn permit has no child.")
-                } else {
-                    Ok(Transition::Read(Reply::Withdrawn))
-                };
-            }
+            let state = saved.state();
             if let Request::Finish { child, .. } = request {
-                let environment = saved.environment.ok_or("A waiting request has no child to finish.")?;
+                let (environment, prior) = match state {
+                    StoredState::Withdrawn => return Err("A withdrawn permit has no child."),
+                    StoredState::RanLocally { .. } => return Err(LEFT_LOCAL),
+                    StoredState::Waiting => return Err("A waiting request has no child to finish."),
+                    StoredState::Held { environment } => (environment, None),
+                    StoredState::Finished { environment, child } => (environment, Some(child)),
+                };
                 if child.trim() != child
                     || child.is_empty()
                     || child_owner.is_some_and(|owner| owner != key)
-                    || saved.child.as_ref().is_some_and(|prior| prior != child)
+                    || prior.is_some_and(|prior| prior != child)
                 {
                     return Err("Supply a unique terminal child ID without surrounding whitespace.");
                 }
-                return Ok(Transition::Release { environment, child });
+                return Ok(Transition::Release {
+                    environment: environment.to_owned(),
+                    child,
+                });
             }
-            if let Some(environment) = saved.environment {
-                return Ok(Transition::Read(match saved.child {
-                    Some(child) => Reply::Finished { environment, child },
-                    None => Reply::Held { environment },
-                }));
-            }
-            if matches!(request, Request::Status { .. }) {
-                return Ok(Transition::Read(Reply::Pending));
+            match state {
+                StoredState::Withdrawn => return Ok(Transition::Read(Reply::Withdrawn)),
+                StoredState::RanLocally { environment } => {
+                    return Ok(Transition::Read(Reply::RanLocally {
+                        environment: environment.to_owned(),
+                    }));
+                }
+                StoredState::Held { environment } => {
+                    return Ok(Transition::Read(Reply::Held {
+                        environment: environment.to_owned(),
+                    }));
+                }
+                StoredState::Finished { environment, child } => {
+                    return Ok(Transition::Read(Reply::Finished {
+                        environment: environment.to_owned(),
+                        child: child.to_owned(),
+                    }));
+                }
+                StoredState::Waiting if matches!(request, Request::Status { .. }) => {
+                    return Ok(Transition::Read(Reply::Pending));
+                }
+                // A reserve for a waiting key decides again below.
+                StoredState::Waiting => {}
             }
         }
         let Request::Reserve {
             project,
             model,
             samples,
+            local,
             ..
         } = request
         else {
@@ -318,21 +403,39 @@ impl ThreadPolicy {
             .split_once('/')
             .filter(|(p, s)| !p.is_empty() && !s.is_empty())
             .ok_or("Name the provider and model as provider/model.")?;
-        Ok(Transition::Save {
+        let decision = self.decide(&Inputs {
             project,
-            model,
-            decision: self.decide(&Inputs {
+            provider,
+            model: slug,
+            samples,
+            held,
+            now,
+            stale_ms,
+        });
+        Ok(match local {
+            Some(environment)
+                if decision
+                    .target
+                    .as_ref()
+                    .is_none_or(|t| &t.environment_id == environment) =>
+            {
+                Transition::Local {
+                    project,
+                    model,
+                    environment,
+                    decision,
+                }
+            }
+            _ => Transition::Save {
                 project,
-                provider,
-                model: slug,
-                samples,
-                held,
-                now,
-                stale_ms,
-            }),
+                model,
+                decision,
+            },
         })
     }
 }
+
+const LEFT_LOCAL: &str = "This key was left to its own machine and holds no permit.";
 
 #[cfg(test)]
 mod tests {
@@ -375,3 +478,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "threads_props.rs"]
+mod props;

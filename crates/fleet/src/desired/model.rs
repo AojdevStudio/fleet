@@ -255,6 +255,9 @@ pub struct Host {
     /// when SSH reaches the machine by a name the tailnet doesn't know, such as a LAN address.
     #[serde(default)]
     pub tailnet: Option<String>,
+    /// The machine's T3 environment ID, as the thread broker's `[threads]` policy names it.
+    #[serde(default)]
+    pub t3_environment: Option<String>,
     /// What role the host plays. Defaults to a physical machine.
     #[serde(default)]
     pub kind: HostKind,

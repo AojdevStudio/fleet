@@ -43,9 +43,15 @@ highest level that works, and add its row.
 
 ## The scheduler
 
-`crates/fleet-sched` is a prototype workload scheduler: `fleet serve`, `fleet worker` and the
-client commands. The design, its invariants and its limits are in
-[docs/SCHEDULER.md](docs/SCHEDULER.md). It is not deployed, and the desktop app does not use it.
+`crates/fleet-sched` holds the scheduler. The design, its invariants and its limits are in
+[docs/SCHEDULER.md](docs/SCHEDULER.md). Its workload side (`fleet serve` with workers, and the
+client commands) is a prototype that the desktop app does not use. Its thread broker, the part T3
+thread placement uses, can be run on its own. With live data, the desktop app reads that broker's
+board when a broker address is set. With demo data it shows a fictional board and starts no broker
+read. A read already under way checks for demo data once, just before it sends its request. The
+app places no work and changes nothing on the broker.
+
+2026-12-15, Ossie: "let's get that fixed". A thread broker has run on one fleet machine since then, for thread placement only. No T3 server points at it yet. Source: [Load balancer UI status](t3-thread://v2/b3c55fab-69ee-438a-bd4c-b9792548cab8/4da757f8-14d7-46eb-a037-a55421f14ceb).
 
 - Change a scheduling rule in `core` first, then mirror it in the TLA+ model by hand and rerun
   `sh scripts/verify-models.sh`.
