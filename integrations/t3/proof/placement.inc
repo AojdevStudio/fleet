@@ -626,7 +626,7 @@ it.live("Fleet returns a lost grant's slot by the recovery steps on the board", 
     // The slots are back: a delegate is placed on east.
     const placedKey = crypto.randomUUID();
     const placed = yield* submit(a, placedKey);
-    expect(yield* Queue.take(launches)).toBe("east");
+    expect(yield* Queue.take(launches)).toEqual("east");
     // A running child accounts for its own hold, so a second walk returns nothing.
     expect(Object.keys((yield* board).holds)).toContain(placementKey(placedKey));
     expect(yield* returnLostGrants(a)).toEqual([]);
