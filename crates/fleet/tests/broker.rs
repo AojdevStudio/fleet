@@ -479,7 +479,9 @@ async fn a_refresh_right_after_a_read_finishes_starts_a_read_at_once() {
             engine.refresh_broker();
         }
     });
-    assert_eq!(arrivals.recv().await.unwrap(), 0);
+    // The fake sends no arrival for a request it refuses, so this wait needs its own deadline.
+    let first = tokio::time::timeout(LOST, arrivals.recv()).await;
+    assert_eq!(first.expect("the first read never reached the broker").unwrap(), 0);
     let next = tokio::time::timeout(LOST, arrivals.recv()).await;
     assert_eq!(next.expect("the refresh was lost").unwrap(), 1);
     running.abort();
