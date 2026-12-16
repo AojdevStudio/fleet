@@ -291,7 +291,7 @@ fn run(request: &Request, record: Option<Record>, owner: Option<&str>, held: &BT
 proptest! {
     #![proptest_config(config())]
 
-    /// With `local`, no reserve on any key answers `waiting`.
+    /// With `local`, a reserve on any key is answered, and never with `waiting`.
     #[test]
     fn a_local_reserve_never_waits(
         record in any_record(),
@@ -299,6 +299,7 @@ proptest! {
     ) {
         let request = reserve(record.as_ref(), samples, Some(local));
         let result = run(&request, record, None, &held);
+        prop_assert!(result.get("refused").is_none(), "{}", result);
         prop_assert_ne!(answer(&result), "waiting", "{}", result);
     }
 
@@ -328,10 +329,13 @@ proptest! {
         }
     }
 
-    /// Without `local`, every request on every record origin/main could store gets exactly
-    /// origin/main's transition, and a reserve stores the same request JSON as before.
+    /// Without `local`, every request on every record origin/main could store gets origin/main's
+    /// transition: a valid request the same decision, reply and record to store, and a refused one
+    /// the same refusal from the core. A reserve stores the same request JSON. The SQLite write is
+    /// checked on loopback in `tests/threads/legacy.rs`. A request serde refuses, such as one with
+    /// an unknown field, is outside this property, and its error text may now name `local`.
     #[test]
-    fn without_local_every_request_is_what_main_gives(
+    fn without_local_a_request_gets_what_main_gives(
         record in main_record(), request in request(Just(None)), held in held(),
         owner in prop::option::of(prop::sample::select(&["k", "other-key"][..])),
     ) {
