@@ -116,18 +116,42 @@ LocalNeverLaunched. Run the same verify-models command above.
 This is a safety check. It assumes no automatic retry and makes no progress claim
 if the parent disappears. Property tests check the numerical admission rule.
 
-AutomaticDispatch.tla models the handoff in integrations/t3/automatic.patch.
-The T3 event log stores queued and bound tasks. Only a fresh Fleet grant permits
-one launch. Restart before binding loses that permit. The follower reports an
-uncertain launch and keeps the hold. Finish requires terminal evidence. The
-model allows one restart and assumes capacity returns and a fair follower.
-It checks the first launch or a visible exception, not eventual completion.
-It does not model Git, timers, peer access or repair of an ambiguous hold.
-The Duplicate, Early and Drop configs replay a grant, free a live slot and
-lose queued work respectively. The linked peer proof exercises the adapters.
+AutomaticDispatch.tla models one request ID in integrations/t3/automatic.patch:
+the first call and a retry, which can run beside it or after a restart. Each
+call takes the request's lock, reads the recorded tasks, sends one reserve and
+waits for the reply or gives up. Sending, Fleet's commit and the reply are
+separate steps, so a reserve can be committed after its call gave up, and a
+reply can be lost. Only a `launch` the call heard and could use places it on
+the peer, where only the follower launches. Staying here sends nothing more.
 
-Cancel before send leaves a pending withdrawal. A transient broker failure
-preserves it while the follower lives. A restart during withdrawal leaves an
-uncertain hold for investigation. Cancel during a run still needs a terminal
-check, even after another cancel. ForgetStop and ForgetReturn check that
-neither path can declare cancellation settled with a held permit.
+A usable launch first publishes the grant to the followers (Publish), then
+records the Fleet task (Record). A follower exists only for a recorded task.
+After the restart, the startup scan (Scan) follows each recorded task, and one
+with no grant in memory and no launch reserves again, reads held and is failed.
+Two failures keep a granted slot held with no child: the Fleet task cannot be
+recorded after a usable launch (RecordFails, the call takes its grant back and
+fails), and the launch handshake fails before the launch is sent
+(HandshakeFails, the follower then reads held, finds no prior launch and fails
+the task, as on main).
+
+Invariants: OneChild (at most one child per request), FleetNeverLocal (a
+Fleet-recorded task never starts locally), OwnGrantOnly (a call is placed only
+on a launch it heard itself, so a held key never authorizes a launch) and
+FailsOnlyNamed (a Fleet task fails only after a failed handshake or a restart
+before its launch) and CostExplained (a slot held with no child, HeldNoChild, is reached only through
+a named path: a lost reply, an unusable launch, a failed record, a failed
+handshake or a restart before the launch). Temporal: Starts (every call that
+starts ends, and a call that returned a task has a child here, a launch on the
+peer or a visible failure). The cost is real: AutomaticCost.cfg must fail
+NoCost, and AutomaticCostRecord.cfg and AutomaticCostHandshake.cfg must fail
+NoCostByRecord and NoCostByHandshake, which show each new path reaching
+HeldNoChild on its own. Planted bugs, each failing the named property:
+LockEarly (OneChild), HeldAsGrant (OwnGrantOnly), Fallback (FleetNeverLocal),
+DropGrant (CostExplained), PublishLate (FailsOnlyNamed, the record before the
+publish) and Wait (Starts). It does not model Git, timers, peer access or
+whether a launched child is still running. The request lock is one variable
+that a call takes and gives back in one step, so the model does not cover an
+interrupt while a call takes or gives back its request's turn. It does not
+model T3's database writer, so it does not show how long a link write that has
+begun delays a delegate. The linked peer
+proof exercises the adapters.

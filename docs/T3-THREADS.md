@@ -1,9 +1,13 @@
 # Place a T3 child before it starts
 
 The [automatic T3 prototype](../integrations/t3/README.md) lets an agent use
-ordinary `delegate_task` for shared research and review. T3 records the task,
-asks Fleet for a machine in the background, launches the child through T3 and
-returns the result. It needs a patched parent and patched peers. It is off by
+ordinary `delegate_task` for shared research and review. At submit, T3
+decides inside a 5 second budget where the delegate runs. On a peer grant it
+can use, it records the task, launches the child there and returns the
+result. A grant it cannot use, because it came late or names another machine,
+provider or model, leaves the slot held and the delegate on the parent's
+machine. Every other outcome also runs the delegate there, through T3's
+ordinary path. It needs a patched parent and patched peers. It is off by
 default. An unmodified T3 installation does not call Fleet automatically.
 
 The rest of this page describes the lower-level protocol for a trusted caller
@@ -114,6 +118,13 @@ running an older broker against that store is not supported. An older broker
 does not read the table, so it takes a `ran_locally` key for `waiting`. A plain
 reserve on that key then decides again and can grant a slot and launch work for
 a request that had already ended on the caller's machine.
+
+A caller that sends `local`, never sees the reply to a reserve that Fleet
+granted, and goes on to its ordinary dispatch runs the work itself, so the slot
+stays held with no child. The [board](#read-the-board) lists the key in
+`holds`. `not_started` returns a slot, and Fleet takes the caller's word that no
+child runs for it. Neither Fleet nor the automatic T3 prototype can tell when a
+held key has no delegate that could still launch.
 
 Fleet refuses a request before it writes any record. An unknown field, another
 project or model for a known key, a malformed key, `local` or model, and thread
