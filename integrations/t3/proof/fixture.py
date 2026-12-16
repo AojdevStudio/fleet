@@ -17,9 +17,111 @@ def replace(before, after, count=1):
 s = '''import { CALM_HOST_PRESSURE, OrchestratorMcpFailure } from "@t3tools/contracts";
 import * as HostResources from "../resourceTelemetry/HostResources.ts";
 import * as McpSignIn from "../mcpApps/McpSignIn.ts";
+import * as FleetPlacement from "./FleetPlacement.ts";
+import * as Schema from "effect/Schema";
+import * as FileSystem from "effect/FileSystem";
+import * as Fiber from "effect/Fiber";
+import * as Duration from "effect/Duration";
+import { createHash } from "node:crypto";
+import { execFileSync } from "node:child_process";
+import { closeSync, constants, mkdtempSync, openSync, readFileSync, renameSync, rmSync, writeFileSync, writeSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 let failReply = false;
 let machineReads = 0;
+// CPU in use on every peer and on the laptop, as a fraction. Each test sets both.
+let peerCpu = 0.1;
+let laptopCpu = 0.1;
+// Injected faults. Each test sets what it needs and the fault clears itself.
+/** While set, RemoteDelegation's reads of a parent's Fleet task fail. Counts each one. */
+let failFleetTaskReads = false;
+let fleetTaskReadFailures = 0;
+/** Reads of the laptop's own machine that fail. */
+let failLaptopReads = 0;
+/** A peer whose machine read fails. */
+let failPeerRead: string | undefined;
+
+// Every request T3 sends the broker, by key, so a test can check what followed a decision.
+const realFetch = globalThis.fetch;
+const brokerRequests: Array<{ readonly op: string; readonly key: string }> = [];
+globalThis.fetch = (async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+  if (String(input) !== process.env.T3_FLEET_SERVER + "/v1/threads") return realFetch(input, init);
+  const body = await new Response(init?.body).text();
+  const { op, key } = JSON.parse(body) as { op: string; key: string };
+  brokerRequests.push({ op, key });
+  return realFetch(input, { ...init, body });
+}) as typeof fetch;
+/** While set, removals, and writes too, that the laptop's placement makes never end. */
+let stallRemovals = false;
+let stallWrites = false;
+/** Reads of this parent's links that fail. */
+let failLinks = 0;
+/** How long each peer takes to read its machine. */
+let peerDelayMs = 0;
+/** Ordinary local accepts held back, and for how long. */
+const slowAccept = { remaining: 0, ms: 0, started: () => {} };
+/** Ordinary local accepts that fail. */
+let failAccepts = 0;
+const readings = (cpuUtilization: number) => ({ sampledAt: Date.now(), cpuUtilization, cpuCount:8,
+  availableMemoryBytes:12e9, totalMemoryBytes:16e9, diskFreeBytes:100e9, diskTotalBytes:200e9 });
 ''' + s
+replace("""  beforeFollow: Effect.Effect<void, Orchestrator.OrchestratorV2Error> = Effect.void,
+""", """  beforeFollow: Effect.Effect<void, Orchestrator.OrchestratorV2Error> = Effect.void,
+  /** A fixed home, so a restart keeps the laptop's state directory. */
+  home?: string,
+""")
+replace('{ prefix: "t3-remote-delegation-laptop-" }', 'home ?? { prefix: "t3-remote-delegation-laptop-" }')
+# The laptop reads its own machine through the same service as a peer.
+replace("""        RemoteDelegation.layer.pipe(
+""", """        RemoteDelegation.layer.pipe(
+          Layer.provide(Layer.mock(HostResources.HostResources)({
+            read: Effect.suspend(() => failLaptopReads > 0
+              // The read has no error channel, so its failure is a defect.
+              ? (failLaptopReads--, Effect.die(new Error("Injected machine read failure.")))
+              : Effect.succeed(readings(laptopCpu))),
+            readPressure: Effect.succeed(CALM_HOST_PRESSURE),
+          })),
+          Layer.provide(Layer.effect(FileSystem.FileSystem, Effect.map(FileSystem.FileSystem, real =>
+            FileSystem.FileSystem.of({...real,
+              writeFileString: (path, data, options) => stallWrites ? Effect.never : real.writeFileString(path, data, options),
+              rename: (from, to) => stallWrites ? Effect.never : real.rename(from, to),
+              remove: (path, options) => stallRemovals || stallWrites ? Effect.never : real.remove(path, options),
+              makeDirectory: (path, options) => stallWrites ? Effect.never : real.makeDirectory(path, options),
+            })))),
+""")
+# laptop: RemoteDelegation's read of a parent's Fleet task can fail
+replace("""                  getThreadEventSequence: (threadId: ThreadId) =>""", """                  getThreadRecords: ((threadId, kinds, options) =>
+                    failFleetTaskReads && options?.subagentIds?.some((id) => id.includes("fleet"))
+                      ? Effect.suspend(() => { fleetTaskReadFailures++;
+                          return Effect.fail(new OrchestratorMcpFailure({code:"orchestration_error",message:"Injected task read failure."})); })
+                      : threads.getThreadRecords(threadId, kinds, options)) as typeof threads.getThreadRecords,
+                  getThreadEventSequence: (threadId: ThreadId) =>""")
+# laptop: an ordinary local accept can be held back
+replace("""      Layer.provideMerge(layerThreads),
+""", """      Layer.provide(Layer.effect(ThreadManagement.ThreadManagementService,
+        Effect.map(ThreadManagement.ThreadManagementService, real => ({ ...real,
+          dispatch: (command: Parameters<typeof real.dispatch>[0]) =>
+            command.type === "delegated_task.request" && failAccepts > 0
+              ? Effect.suspend(() => { failAccepts--;
+                  return Effect.fail(new ThreadManagement.ThreadManagementProviderInstanceDisabledError({
+                    projectId: ProjectId.make("project:laptop"), instanceId })); })
+            : command.type === "delegated_task.request" && slowAccept.remaining > 0
+              ? Effect.suspend(() => { slowAccept.remaining--; slowAccept.started();
+                  return Effect.sleep(slowAccept.ms).pipe(Effect.andThen(real.dispatch(command))); })
+              : real.dispatch(command) }))).pipe(Layer.provide(layerThreads))),
+      Layer.provideMerge(layerThreads),
+""")
+replace("""      threads: Context.get(here, ThreadManagement.ThreadManagementService),
+""", """      threads: Context.get(here, ThreadManagement.ThreadManagementService),
+      settings: Context.get(here, ServerSettings.ServerSettingsService),
+""")
+# The laptop can run an ordinary local delegate with the parent's model.
+replace("""      Layer.provide(McpToolkitSupport.layerMcpToolkitSupport),
+""", """      Layer.provide(ProviderRegistryMock.layer([{...boxClaude, instanceId, driver,
+        models:[{...boxClaude.models[0]!, slug:modelSelection.model}]}])),
+      Layer.provide(ProviderAdapterRegistry.layerFromAdapters([adapter])),
+      Layer.provide(McpToolkitSupport.layerMcpToolkitSupport),
+""")
 replace('"/home/me/app"', 'process.env.FLEET_FIXTURE!', -1)
 replace('"/srv/app"', 'process.env.FLEET_PEER!')
 replace('const boxToolkitLayer = (thread: BoxThread) => {', """
@@ -44,10 +146,10 @@ replace('    McpHttpServer.layerProjectRegistration,', '''
     (McpHttpServer.layerEnvironmentToolkit ?? Layer.empty).pipe(
       Layer.provide(Layer.mock(McpSignIn.McpSignIn)({})),
       Layer.provide(Layer.mock(HostResources.HostResources)({
-        read: Effect.sync(() => {
+        read: Effect.suspend(() => {
           machineReads++;
-          return { sampledAt: Date.now(), cpuUtilization:0.1, cpuCount:8, availableMemoryBytes:12e9,
-            totalMemoryBytes:16e9, diskFreeBytes:100e9, diskTotalBytes:200e9 };
+          const reading = readings(peerCpu);
+          return peerDelayMs > 0 ? Effect.sleep(peerDelayMs).pipe(Effect.as(reading)) : Effect.succeed(reading);
         }),
         readPressure: Effect.succeed(CALM_HOST_PRESSURE),
       })),
@@ -56,7 +158,14 @@ replace('    McpHttpServer.layerProjectRegistration,', '''
 replace('Layer.provideMerge(PeerForwarding.layer),', '''
   Layer.provideMerge(Layer.effect(PeerForwarding.PeerForwarding, Effect.gen(function* () {
     const real = yield* PeerForwarding.PeerForwarding;
-    return PeerForwarding.PeerForwarding.of({...real,call: (scope,tool,id,args) =>
+    return PeerForwarding.PeerForwarding.of({...real,
+      links: (scope) => failLinks > 0
+        ? Effect.suspend(() => { failLinks--;
+            return Effect.fail(new OrchestratorMcpFailure({code:"orchestration_error",message:"Injected link read failure."})); })
+        : real.links(scope),
+      call: (scope,tool,id,args) => failPeerRead === id && tool.name === "t3_environment_read"
+        ? Effect.fail(new OrchestratorMcpFailure({code:"orchestration_error",message:"Injected peer read failure."}))
+        :
       real.call(scope,tool,id,args).pipe(Effect.tap(() => {
         if (!failReply || tool.name!=="t3_fleet_launch") return Effect.void;
         failReply=false;
@@ -64,11 +173,23 @@ replace('Layer.provideMerge(PeerForwarding.layer),', '''
       }))
     });
   })).pipe(Layer.provide(PeerForwarding.layer))),''')
-cases = (root / 'placement.inc').read_text()
+cases = (root / 'placement.inc').read_text() + (root / 'decide.inc').read_text()
+# Planted mutants of the decision, one per condition, which the property must catch.
+launched = 'input.reply?.state === "launch" ? input.reply.target : undefined'
+mutant = {
+    "budget": "elapsedMs: 0",
+    "here": 'here: "environment-nowhere" as typeof input.here',
+    "provider": f"selection: {{...input.selection, instanceId: ({launched})?.providerInstanceId ?? input.selection.instanceId}}",
+    "model": f"selection: {{...input.selection, model: ({launched})?.model ?? input.selection.model}}",
+    "peer": f"peers: [...input.peers, ...(({launched}) ? [{{id: ({launched})!.environmentId, project: ({launched})!.projectId, label: \"planted\"}}] : [])]",
+}.get(os.getenv("FLEET_PLANT_DECIDE", ""))
+if mutant:
+    cases = cases.replace("const decideUnderTest = FleetPlacement.decide;",
+        "const decideUnderTest: typeof FleetPlacement.decide = input => FleetPlacement.decide({...input, " + mutant + "});")
 if os.getenv("FLEET_WITHDRAW"):
     cases += (root / 'withdraw.inc').read_text()
 if os.getenv("FLEET_HOLDOUT"):
-    for old, new in [('role: "research"', 'role: "review"'), ('==="environment-east"', '==="environment-west"'),
+    for old, new in [('"research"', '"review"'), ('==="environment-east"', '==="environment-west"'),
                      ('Ref.set(first.', 'Ref.set(placeholder.'), ('Ref.set(second.', 'Ref.set(first.'),
                      ('Ref.set(placeholder.', 'Ref.set(second.'), ('Deferred.succeed(first.finished', 'Deferred.succeed(placeholder.finished'),
                      ('Deferred.succeed(second.finished', 'Deferred.succeed(first.finished'),

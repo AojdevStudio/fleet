@@ -20,10 +20,10 @@ data = "state"
 token_file = "token"
 classes = "classes.toml"
 [policy]
-stale_after_ms = 3000
-lease_ms = 5000
+stale_after_ms = 15000
+lease_ms = 20000
 requeue_margin_ms = 1000
-start_within_ms = 20000
+start_within_ms = 40000
 aging_interval_ms = 60000
 hold_after_ms = 600000
 near_best_percent = 20
@@ -34,11 +34,12 @@ heartbeat_every_ms = 500
 cores_per_thread = 1
 mb_per_thread = 1000
 '''
-    for name in ["east","west"]:
+    # Two peers and the parent's own machine, the laptop, which also counts its parent thread.
+    for name in ["east","west","laptop"]:
         conf += f'''[threads.hosts.{name}]
-limit = 1
+limit = 2
 [threads.hosts.{name}.environments.environment-{name}]
-limit = 1
+limit = 2
 protect_cores = 1
 protect_mb = 1000
 projects = ["github.com/acme/app"]
@@ -53,19 +54,25 @@ projects = ["github.com/acme/app"]
     subprocess.run(["git","clone","-q","--local",fixture,west],check=True)
     env=dict(os.environ,FLEET_PEER=str(peer),FLEET_WEST=str(west),T3_FLEET_PROJECTS="github.com/acme/app",FLEET_FIXTURE=str(fixture),
              T3_FLEET_SERVER="http://"+addr,T3_FLEET_TOKEN_FILE=str(d/"token"))
-    server=subprocess.Popen([repo/"target/debug/fleet","serve","--config",d/"config.toml"],cwd=d)
+    # FLEET_BROKER_BIN runs the proof against another broker build, such as one from origin/main.
+    server=subprocess.Popen([os.environ.get("FLEET_BROKER_BIN", repo/"target/debug/fleet"),"serve","--config",d/"config.toml"],cwd=d)
     try:
         report=d/"results.json"
         command=[t3/"node_modules/.bin/vp","test","run","apps/server/src/peer/FleetProof.test.ts",
-                 "-t","^Fleet |wakes the laptop's parent","--reporter=verbose","--reporter=json","--outputFile.json",report]
-        run=subprocess.run(command,cwd=t3,env=env,timeout=60,stdout=subprocess.PIPE,text=True)
+                 "-t",os.environ.get("FLEET_PROOF_FILTER","^Fleet |wakes the laptop's parent"),"--reporter=verbose","--reporter=json","--outputFile.json",report]
+        run=subprocess.run(command,cwd=t3,env=env,timeout=400,stdout=subprocess.PIPE,text=True)
         for line in run.stdout.splitlines():
-            if "acknowledgements (ms)" in line or "remote launches (ms)" in line:
+            if "(ms)" in line or line.startswith("Fleet proof:"):
                 print(line)
         results=json.loads(report.read_text())
         tests=[r for suite in results["testResults"] for r in suite["assertionResults"] if r["status"]!="pending" and r["status"]!="skipped"]
+        if os.getenv("FLEET_PROOF_FILTER"):
+            # One case on its own, for a clean red: report it and skip the whole-run checks.
+            for t in tests:
+                print(t["title"], t["status"], t["failureMessages"][:1])
+            sys.exit(0)
         withdraw = bool(os.getenv("FLEET_WITHDRAW"))
-        assert len(tests)==3 + withdraw, [(r["title"],r["status"]) for r in tests]
+        assert len(tests)==19 + withdraw, [(r["title"],r["status"]) for r in tests]
         failed=[t for t in tests if t["status"]!="passed"]
         for t in tests:
             print(t["title"], t["status"],t["duration"],t["failureMessages"][:1])
@@ -74,10 +81,17 @@ projects = ["github.com/acme/app"]
         if not failed:
             import sqlite3
             with sqlite3.connect(d/"state/threads.sqlite3") as db:
-                rows=db.execute("SELECT environment,child,evidence FROM requests WHERE environment IS NOT NULL").fetchall()
-                assert db.execute("SELECT count(*) FROM withdrawn").fetchone()[0] == int(withdraw)
-                assert len(rows)==3+withdraw and len({r[1] for r in rows if r[1]})==3
-                assert {r[0] for r in rows}=={"environment-east","environment-west"}
+                rows=db.execute("""SELECT environment,child,evidence,
+                    EXISTS(SELECT 1 FROM withdrawn w WHERE w.key=r.key),
+                    (SELECT environment FROM ran_locally l WHERE l.key=r.key) FROM requests r""").fetchall()
+                # Every slot ever granted ended: a child finished it or T3 returned it unused.
+                granted=[r for r in rows if r[0] is not None]
+                assert all(r[1] or r[3] for r in granted), granted
+                assert len({r[1] for r in granted if r[1]})==len([r for r in granted if r[1]])
+                assert {r[0] for r in granted}=={"environment-east","environment-west"}
+                # Work that stayed on the laptop held nothing there.
+                local=[r for r in rows if r[4] is not None]
+                assert local and all(r[0] is None and r[4]=="environment-laptop" for r in local), local
                 assert all("Read the repository" not in r[2] for r in rows)
         print(len(failed))
     finally:
