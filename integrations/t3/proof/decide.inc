@@ -17,7 +17,9 @@ it.effect.prop("Fleet decides a peer only for a launch elsewhere inside the budg
   provider: index(3),
   model: index(3),
   project: index(3),
-  elapsedMs: index(10_000),
+  // 0 puts the answer at or past the budget. Otherwise it arrives inside it.
+  late: index(3),
+  elapsedMs: index(FleetPlacement.PLACEMENT_BUDGET_MS - 1),
   sampled: Schema.Array(index(envs.length - 1)),
 }, (input) => Effect.sync(() => {
   const here = laptop.environmentId;
@@ -37,9 +39,10 @@ it.effect.prop("Fleet decides a peer only for a launch elsewhere inside the budg
     : { state: kind };
   // This machine may even appear among the peers. A launch there must still stay here.
   const peers = input.sampled.map(i => envs[i] as typeof here).map(id => ({ id, project: boxProject, label: id }));
-  const placed = decideUnderTest({ here, reply, elapsedMs: input.elapsedMs, peers, selection: modelSelection });
+  const elapsedMs = input.late === 0 ? FleetPlacement.PLACEMENT_BUDGET_MS + input.elapsedMs : input.elapsedMs;
+  const placed = decideUnderTest({ here, reply, elapsedMs, peers, selection: modelSelection });
   const placeable = kind === "launch" &&
-    input.elapsedMs < FleetPlacement.PLACEMENT_BUDGET_MS &&
+    elapsedMs < FleetPlacement.PLACEMENT_BUDGET_MS &&
     environment !== here &&
     input.provider > 0 && input.model > 0 && input.project > 0 &&
     peers.some(p => p.id === environment);
