@@ -255,9 +255,16 @@ impl Broker {
         let stored = rows
             .into_iter()
             .map(|(key, record, decided_ms, verdicts)| {
-                let verdicts: BTreeMap<String, Verdict> = serde_json::from_str(&verdicts).map_err(|e| {
-                    anyhow::Error::from(e).context(format!("The stored decision for {key} could not be read."))
-                })?;
+                // Each value is JSON text with its type intact, so only a JSON unsigned integer is
+                // a time and only an object of known verdicts is a verdict map.
+                let read = || -> anyhow::Result<(u64, BTreeMap<String, Verdict>)> {
+                    let (Some(decided_ms), Some(verdicts)) = (decided_ms, verdicts) else {
+                        anyhow::bail!("Its evidence is not strict JSON with a time and a verdict map.");
+                    };
+                    Ok((serde_json::from_str(&decided_ms)?, serde_json::from_str(&verdicts)?))
+                };
+                let (decided_ms, verdicts) =
+                    read().map_err(|e| e.context(format!("The stored decision for {key} could not be read.")))?;
                 Ok(Stored {
                     key,
                     record,
@@ -270,15 +277,18 @@ impl Broker {
     }
 }
 
-/// One stored request as copied from the store: its key, its record, its decision time and its
-/// verdict map as JSON text.
-type RawRow = (String, Record, u64, String);
+/// One stored request as copied from the store: its key, its record, and its decision time and
+/// verdict map as JSON text, each `None` when the evidence is not strict JSON or lacks it.
+type RawRow = (String, Record, Option<String>, Option<String>);
 
 /// Opens the store read-only, copies each row's own columns plus the decision time and the
 /// verdict map that SQLite extracts from its evidence, then reads the clock, all inside one
 /// snapshot. No other part of the evidence, such as the policy or the samples it repeats, leaves
-/// SQLite, so a read's memory grows with the records and their verdict maps, not the policy. A
-/// row with evidence that is not JSON, or with no time or verdict map, fails the read. The
+/// SQLite, so a read's memory grows with the records and their verdict maps, not the policy.
+/// SQLite's `->` keeps each value's JSON type, where `json_extract` would turn JSON `false` into
+/// 0 and a string holding an object into that object. SQLite also reads JSON5, which the broker
+/// never writes, so evidence that `json_valid` does not call strict JSON yields neither value. The
+/// caller fails the read for a row without both. The
 /// snapshot opens at the first query, so every row copied here committed before `clock` runs.
 /// The connection, and with it the read lock, ends when this returns, on success or error, so
 /// nothing the caller does next can hold up a writer.
@@ -308,7 +318,8 @@ fn snapshot(path: &Path, clock: impl FnOnce() -> Result<u64, ApiError>) -> Resul
     let rows = if tables.contains("requests") {
         tx.prepare(&format!(
             "SELECT key,project,model,environment,child,{withdrawn},
-                json_extract(evidence,'$.now'),json_extract(evidence,'$.decision.verdicts'),{ran_locally}
+                iif(json_valid(evidence),evidence->'$.now',NULL),
+                iif(json_valid(evidence),evidence->'$.decision.verdicts',NULL),{ran_locally}
              FROM requests"
         ))?
         .query_map([], |r| {

@@ -208,13 +208,21 @@ fn evidence_that_is_only_json5_fails_the_read() {
 /// The bytes of text a snapshot hands back for its rows.
 fn returned_bytes(rows: &[RawRow]) -> usize {
     rows.iter()
-        .map(|(key, record, _, verdicts)| {
-            key.len()
-                + record.project.len()
-                + record.model.len()
-                + record.environment.as_ref().map_or(0, String::len)
-                + record.child.as_ref().map_or(0, String::len)
-                + verdicts.len()
+        .map(|(key, record, decided_ms, verdicts)| {
+            [
+                Some(key),
+                Some(&record.project),
+                Some(&record.model),
+                record.environment.as_ref(),
+                record.child.as_ref(),
+                record.ran_locally.as_ref(),
+                decided_ms.as_ref(),
+                verdicts.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            .map(String::len)
+            .sum::<usize>()
         })
         .sum()
 }
