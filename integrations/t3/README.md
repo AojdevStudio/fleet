@@ -23,19 +23,21 @@ The upstream MIT notice is in [LICENSE](LICENSE).
    never taken as "no task". As on main, a retry after its repository left the
    allowlist takes the native path, so this promise covers placement only
    while the repository stays allowed.
-2. T3 decides once where the delegate runs, before one 5 second deadline. The
-   deadline starts after the checks in step 1, which include the repository
-   identity and a clean-checkout check of up to 3 seconds. Reading the links,
-   reading the Fleet token, every sample and the reservation all get only what
-   is left of it. T3 measures it on the monotonic clock, so a step of the
-   wall clock neither lengthens nor shortens it. It reads up to four reachable full-access links at once and
-   this machine at the same time. For each it gets the repository key, exact clean commit, provider
+2. T3 decides once where the delegate runs, before one 5 second deadline
+   (`PLACEMENT_BUDGET_MS`). The deadline starts after the checks in step 1,
+   which include the repository identity and a clean-checkout check of up to 3
+   seconds. Reading the links and every sample, this machine's included, get at
+   most its first 2 seconds (`SAMPLE_BUDGET_MS`). Reading the Fleet token and
+   the reservation get what is left of the 5. T3 measures both on the
+   monotonic clock, so a step of the wall clock neither lengthens nor shortens
+   them. It reads up to four reachable full-access links at once and this
+   machine at the same time. For each it gets the repository key, exact clean commit, provider
    instance, model, runtime mode, active thread count, disk, CPU, available
    memory and pressure. This machine's readings go through the same conversion
    as a peer's. Its eligibility comes from the checks an ordinary local
    delegate runs, including the project's provider switch. If this machine's
    own read fails or times out, the delegate stays here and no reservation is
-   sent. A peer whose read fails or misses the deadline is only left out, and
+   sent. A peer whose read fails or misses the 2 seconds is only left out, and
    the others still compete. The task text stays in T3.
 3. T3 sends one reservation with `local` set to this machine. Fleet checks
    freshness, project permissions, protected resources and existing holds in
@@ -62,11 +64,9 @@ Fleet has no record of the decision at all.
 
 A task never changes where it runs after it is decided. Staying here only
 returns to T3's ordinary path. T3 sends Fleet nothing more for that key, in
-the foreground or later. The decision keeps no state of its own. Its peer
-calls update each link's last-reached time in T3's database, as every peer
-call does. Nothing the decision waits for can hold the delegate past the
-deadline: a read whose database write stalls is given up when the deadline
-passes, and the write then finishes on its own.
+the foreground or later. The decision writes nothing to T3's database: its
+peer reads do not record a link's last-reached time, error, expiry or label,
+as other peer calls do.
 
 That has a cost. In four ways a slot stays held at Fleet with no child, and
 nothing returns it automatically:
@@ -84,11 +84,8 @@ nothing returns it automatically:
 - The parent restarts between recording a Fleet task and launching it. The
   slot stays held for investigation, as before.
 
-Each costs one slot of placement capacity, never a second child. A later call
-with the same request ID does not reuse or return it: Fleet answers it `held`,
-and a held key never authorizes another launch, so that call runs here. A
-grant that a cancelled task never launched goes back on its own with
-`not_started`. To return a lost slot, follow
+Each costs one slot of placement capacity, never a second child. A grant that
+a cancelled task never launched goes back on its own with `not_started`. To return a lost slot, follow
 [Find and return a lost slot](#find-and-return-a-lost-slot).
 
 An explicit environment or project, a driver selection, worktree isolation,
@@ -142,36 +139,47 @@ on the code before its fix. With this patch:
 - With this machine idle and both peers out of CPU, the child starts here and
   Fleet's record for the key is `ran_locally` with a verdict for all three.
 - With a peer that has more room, the child starts on that peer once.
-- Every case that stays here finishes through one helper. Before the case's
-  parent stops, and after a retry's back-off, it checks that T3 sent the
-  broker nothing but reserves for that request ID. The fixture counts each
-  request the broker receives, by key.
+- Every parent the proof builds checks each of its decisions that stayed
+  here, before it stops and after a retry's back-off: the broker answered
+  exactly its reserves for that request ID, one unless the case says how many
+  and why, and nothing else. The fixture counts each request the broker
+  answered, by key.
 - With the broker down, the child starts here at once. With a broker slower
   than the deadline, it starts here when the deadline passes, and the grant
-  stays held. Five slow links, a failing link read and a token file that never
-  answers each also start the child here inside the deadline.
+  stays held. Five slow links start it here once the 2 seconds pass. A failing
+  link read and a token file that never answers also start it here inside the
+  deadline.
+- With east answering at once and west stalled, the child is placed on east
+  a little over 2 seconds in.
 - After a lost reply to a grant, the child starts here and never on the peer.
   T3 sends nothing more for the key, also after a parent restart and after the
   token changes, and the hold stays as Fleet recorded it.
-- With every write of a link's outcome stalled for 8 seconds and unable to be
-  interrupted, as a write T3's SQLite worker has posted, the child still starts
-  here inside the deadline. So does a `ran_locally` reply that arrives at the
-  edge of the deadline.
+- With one database file shared by the link store and task creation, and any
+  link update holding its writer for seconds, the child starts here inside the
+  deadline, and the file's `data_version` does not change before the reserve.
+  A `ran_locally` reply that arrives at the edge of the deadline also starts
+  the child here.
+- A first call interrupted as its task is recorded, with a retry queued for
+  the same request ID, gives the request's turn back, and the retry gets that
+  task.
+- The startup scan, run the moment a task placed on a peer is recorded,
+  launches its grant once and does not fail the task.
 - With the wall clock stepped back 3 seconds during sampling and the grant
   arriving 6 real seconds later, the child starts here when 5 real seconds
   have passed, and the grant stays held.
-- The steps in [Find and return a lost slot](#find-and-return-a-lost-slot)
-  find two lost grants that fill a peer and return both. A delegate is then
-  placed on that peer, and its running child keeps its own hold off the list.
+- The rule in [Find and return a lost slot](#find-and-return-a-lost-slot),
+  written as a function, returns two lost grants that filled a peer, and a
+  delegate is then placed there. It refuses a running child's key, a key that
+  a cancelled task names, any key after a failed read, and a grant on the
+  board before its parent recorded the task.
 - A retry of a running peer delegate whose task read fails starts nothing,
   returns nothing and gets an error. A retry during a slow local start gets
-  the same task (also with a 61 second start, `FLEET_SLOW_ACCEPT_MS=61000`).
+  the same task.
   A retry with another model after a lost grant runs here as an ordinary
   delegate with that model, sends only its own reserve, and leaves the first
   hold alone.
-- Both refusals Fleet can give a reserve here (an unknown field, as a broker
-  older than `local` gives, and a key known for another project) start the
-  child here and send nothing more.
+- Two refusals (an unknown field, as a broker older than `local` gives, and a
+  key known for another project) start the child here and send nothing more.
 - If this machine's own read fails, no reservation is sent. A peer whose read
   fails is left out, and another peer is still chosen.
 - A provider the project disables gives this machine a `no_model` verdict, and
@@ -182,6 +190,7 @@ on the code before its fix. With this patch:
 - A property checks the one decision for any reply or none and any elapsed
   time. Five planted mutants, one per condition for a peer (the deadline,
   another machine, the provider, the model, a sampled peer), each fail it.
+  Every run also checks 4,999 ms, which may place, and 5,000 ms, which may not.
 
 The runner also reverses the release order with review tasks, keeps the parent
 alive, drops one accepted launch response, cancels a running task twice before
@@ -190,17 +199,14 @@ HTTP 503 on the first return. Cases that lose a grant return its slot by hand
 at the end. After the run every slot ever granted is finished or returned, and
 every `ran_locally` key holds nothing.
 
-Measured on 2026-12-16 over two runs of the loopback proof on this patch,
-`delegate_task` took 75 to 103 ms when the delegate stayed here (four calls,
-median 80) against 6 to 12 ms for an ordinary delegate, 73 and 76 ms when
-placed on a peer, 60 ms with the broker down, and 5024 to 5047 ms with a
-broker, five links, a token file or a link store write slower than the
-deadline, or a wall clock stepped back. In an earlier timing of each step,
-sampling took a median 40 ms (peers and this machine read at once), the
-checkout check 16 ms (two Git processes, as before this change) and the
-reservation 2 ms. Over real links the slowest peer read sets the sampling time,
-and the 5 second deadline caps the whole decision. These times exclude real
-networking, inference and large working trees.
+Measured on 2026-12-16 in one run of the loopback proof on this patch,
+`delegate_task` took 78 and 88 ms when the delegate stayed here against 6 and
+10 ms for an ordinary delegate, 67 ms when placed on a peer, 82 ms with the
+broker down, about 2030 to 2050 ms when a peer or five links read slower than
+the 2 second sampling bound, and about 5025 ms with a broker or a token file
+slower than the deadline, or a wall clock stepped back. The sampling bound and
+the deadline cap these times. These times exclude real networking, inference
+and large working trees.
 
 ## Configuration and recovery
 
@@ -221,14 +227,12 @@ Use HTTPS off loopback. Both ends need synchronized clocks. Zero limits keep
 a machine in inventory without granting it work. Set trial limits separately
 from worker budgets. No automatic balancing occurs without the allowlist.
 
-Read T3's `task_status` and use its `placementKey` with the Fleet client to
-see the last recorded inputs, holds and exclusions. Only a task placed on a
-peer has one. A delegate that stayed here is an ordinary task. Fleet keeps its
-decision under the key as `ran_locally`, or as `held` for a lost grant. Missing reads produce no
-sample.
+Read a key's last recorded inputs, holds and exclusions with `status`. A
+delegate that stayed here shows no `placementKey` in `task_status`, so its key
+is found only on the board. Missing reads produce no sample.
 
 ```sh
-echo '{"op":"status","key":"<placementKey>"}' | fleet thread
+echo '{"op":"status","key":"<key>"}' | fleet thread
 ```
 
 On restart T3 scans open tasks. A held key cannot authorize another launch.
@@ -246,47 +250,47 @@ the pending release separately. If the link fails permanently, inspect the
 held key. No timer frees ambiguous holds. The bounded [model](../../.agents/skills/verify-fleet-scheduler/model/AutomaticDispatch.tla)
 of one request ID checks one child per request, that a Fleet task never
 starts here, that only a call's own `launch` places it, that a slot held with
-no child is reached only through the paths named above, and that every call
-ends with a child, a launch or a visible failure. It does not check whether a
-launched child is still running, and it does not prove all network
+no child is reached only through the paths named above, that a Fleet task
+fails only after a failed handshake or a restart, and that every call ends
+with a child, a launch or a visible failure. It does not check whether a
+launched child is still running, it does not cover an interrupt while a call
+gives back its request's turn, and it does not prove all network
 interleavings.
 
 ### Find and return a lost slot
 
-A slot that a lost grant holds has no key in T3: a delegate that stayed here
-shows no `placementKey`. Find it on Fleet's board instead.
+What each tool tells you:
 
-1. Read the board with the broker's token. `holds` lists every key that holds
-   a slot, with its environment, whatever the limit. Each entry in `requests`
-   gives the key's `project`, `model` and `decided_ms`.
+- The board lists every key that holds a slot, with its environment, whatever
+  the limit. Each entry in `requests` gives a key's `decided_ms`, and `now_ms`
+  is the broker's clock.
+- `status` shows one key.
+- `not_started` returns a key's slot. Fleet takes the caller's word that no
+  child runs for it.
 
-   ```sh
-   curl -s -H "Authorization: Bearer $(cat /path/to/private/token)" "$T3_FLEET_SERVER/v1/threads?limit=500"
-   ```
+```sh
+curl -s -H "Authorization: Bearer $(cat /path/to/private/token)" "$T3_FLEET_SERVER/v1/threads?limit=500"
+echo '{"op":"status","key":"<key>"}' | fleet thread
+echo '{"op":"not_started","key":"<key>","environment":"<environment>"}' | fleet thread
+```
 
-2. Find the keys a running child accounts for. On every patched T3 parent,
-   read `task_status` for each delegate of each parent thread. A delegate
-   placed on a peer shows its `placementKey`, and while its status is not
-   `completed`, `failed`, `cancelled` or `interrupted` its child runs on the
-   machine in `remoteChild.environmentId`, or waits to launch there. Those keys
-   are in use. A held key that no such delegate names, on any parent, is a lost
-   grant.
-3. Check each lost key with `status`. It must answer `held` with the same
-   environment.
+The rule: return a held key only when all of these are true.
 
-   ```sh
-   echo '{"op":"status","key":"<key>"}' | fleet thread
-   ```
+- Its decision is older than any delegate could still be starting:
+  `now_ms - decided_ms` is longer than the most a parent can take between its
+  reserve and recording the task. You choose that margin.
+- `task_status` was read without an error for every delegate of every patched
+  parent, and none of them names the key as its `placementKey`, whatever its
+  status. A cancelled task can still owe its peer a stop.
+- T3 on the machine in the key's environment was read without an error and
+  shows no running thread for this work.
 
-4. Return it with `not_started` and that environment. The board then no longer
-   lists the key, and Fleet can grant its slot again.
+If any read fails, stop and return nothing. Waiting costs one slot of
+placement capacity until the key is returned, and nothing else.
 
-   ```sh
-   echo '{"op":"not_started","key":"<key>","environment":"<environment>"}' | fleet thread
-   ```
-
-Read every parent before step 4. A key from a parent you did not read looks
-lost from the others.
+The proof writes this rule as a function, `mayReturn`, with a 1 second margin.
+It shows what the function accepts and refuses. It does not show that any
+margin is long enough.
 
 To roll back, stop new submissions, drain or cancel pending T3 tasks and
 reconcile holds first. Clear the allowlist and restart the isolated parent.

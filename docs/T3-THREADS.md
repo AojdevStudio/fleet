@@ -1,8 +1,9 @@
 # Place a T3 child before it starts
 
 The [automatic T3 prototype](../integrations/t3/README.md) lets an agent use
-ordinary `delegate_task` for shared research and review. T3 asks Fleet once,
-at submit, inside a 5 second budget. On a peer grant it records the task,
+ordinary `delegate_task` for shared research and review. At submit, T3
+decides inside a 5 second budget where the delegate runs. On a peer grant it
+records the task,
 launches the child there and returns the result. Otherwise the delegate runs on
 the parent's machine through T3's ordinary path. It needs a patched parent and
 patched peers. It is off by default. An unmodified T3 installation does not call Fleet automatically.
@@ -117,11 +118,11 @@ reserve on that key then decides again and can grant a slot and launch work for
 a request that had already ended on the caller's machine.
 
 A caller that sends `local` and never sees the reply to a reserve that Fleet
-granted runs the work itself, so the slot stays held with no child. Find it on
-the [board](#read-the-board): `holds` lists the key, and the caller's own
-records name no child for it. Check it with `status`, then return it with
-`not_started` for the environment it holds. The automatic T3 prototype gives
-the exact steps in its [README](../integrations/t3/README.md#find-and-return-a-lost-slot).
+granted runs the work itself, so the slot stays held with no child. The
+[board](#read-the-board) lists the key in `holds`. Return it with
+`not_started` only when no child can be running for it. The automatic T3
+prototype states its rule in its
+[README](../integrations/t3/README.md#find-and-return-a-lost-slot).
 
 Fleet refuses a request before it writes any record. An unknown field, another
 project or model for a known key, a malformed key, `local` or model, and thread
