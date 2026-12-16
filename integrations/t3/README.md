@@ -369,7 +369,9 @@ python3 -B integrations/t3/update.py watch --channel-dir /path/to/private/builds
 
 Each check runs `promote`.
 It reads the public GitHub releases index and selects the newest published
-nightly by version. An unchanged release needs no rebuild. Missing commit
+nightly by version. An unchanged release needs no rebuild. Updated Fleet
+patches take effect on the next nightly instead of changing or alerting on an
+already-published one. Missing commit
 IDs, tag mismatches, patch conflicts, failed proofs and broken packages stop
 the update. If the patch no longer applies, review it against the new source
 before retrying. Never change the bytes of a published version.

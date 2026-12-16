@@ -217,3 +217,60 @@ class DesktopFeed(unittest.TestCase):
             self.assertIn(f"upstream T3 {conflict_commit} does not take fleet.patch", message)
             self.assertIn("src/delegation.ts", message)
             self.assertIn("The next nightly will stop at the patch step until the patches are rebased.", message)
+
+    def test_updated_patch_keeps_published_version_without_alerting(self):
+        self.publish(self.mac, self.first)
+        manifest_path = self.mac / "current/manifest.json"
+        before_bytes = manifest_path.read_bytes()
+        before_patches = json.loads(before_bytes)["patches"]
+
+        # Fleet's local patch advances for the next nightly while upstream still serves self.first.
+        patch_file = self.root / "fleet.patch"
+        patch_file.write_text(
+            patch_file.read_text().replace("// fleet placement enabled", "// fleet placement rebased")
+        )
+        rebased_digest = update_channel.sha256_file(patch_file)
+        self.assertNotEqual(before_patches["fleet.patch"], rebased_digest)
+
+        releases = self.root / "index.json"
+
+        def upstream(version, commit=None):
+            releases.write_text(json.dumps([dict(tag_name="v" + version, draft=False,
+                                                 target_commitish=commit or self.commits[version])]))
+
+        sender = self.root / ".local/bin/t3route"
+        sender.parent.mkdir(parents=True)
+        sender.write_text('#!/bin/sh\necho "$@" >> "$0.log"\n')
+        sender.chmod(0o700)
+        log = Path(str(sender) + ".log")
+
+        def sent():
+            return log.read_text().splitlines() if log.exists() else []
+
+        with patch.object(Path, "home", return_value=self.root), \
+                patch.object(update, "DEFAULT_RELEASES_URL", releases.as_uri()), \
+                patch.object(update, "get_platform_spec", return_value=PLATFORMS[self.mac.name]), \
+                patch("sys.argv", ["update.py", "promote", "--channel-dir", str(self.root)]):
+            upstream(self.first)
+            self.assertEqual((update.main(), sent()), (0, []))
+            self.assertEqual(manifest_path.read_bytes(), before_bytes)
+            self.assertFalse((self.mac / ".alerted").exists())
+
+            # A changed upstream commit for the same published version must still fail and alert.
+            upstream(self.first, commit="0" * 40)
+            self.assertEqual((update.main(), len(sent())), (1, 1))
+            self.assertIn("Failed step: publish", sent()[-1])
+            self.assertEqual(manifest_path.read_bytes(), before_bytes)
+
+            # The next nightly picks up the updated patch and clears the alert marker.
+            upstream(self.second)
+            self.assertEqual((update.main(), len(sent())), (0, 1))
+            self.assertFalse((self.mac / ".alerted").exists())
+            after = json.loads(manifest_path.read_bytes())
+            self.assertEqual(after["version"], self.second)
+            self.assertEqual(after["patches"]["fleet.patch"], rebased_digest)
+
+            # A damaged published archive must still fail verification and alert.
+            next((self.mac / "current" / ("v" + self.second)).glob("*.tar.gz")).write_bytes(b"damaged")
+            self.assertEqual((update.main(), len(sent())), (1, 2))
+            self.assertIn("Failed step: verify", sent()[-1])
