@@ -63,3 +63,9 @@ it.effect("Fleet decides at the edge of the budget", () => Effect.sync(() => {
   expect(decideUnderTest({ ...input, elapsedMs: FleetPlacement.PLACEMENT_BUDGET_MS - 1 })._tag).toBe("Peer");
   expect(decideUnderTest({ ...input, elapsedMs: FleetPlacement.PLACEMENT_BUDGET_MS })._tag).toBe("Here");
 }));
+
+// The edge of sampling, every run: a sample done at 1,999 ms is kept, one done at 2,000 ms is not.
+it.effect("Fleet keeps a sample only inside the sampling bound", () => Effect.sync(() => {
+  expect(FleetPlacement.sampledInTime(10_000, 10_000 + FleetPlacement.SAMPLE_BUDGET_MS - 1)).toBe(true);
+  expect(FleetPlacement.sampledInTime(10_000, 10_000 + FleetPlacement.SAMPLE_BUDGET_MS)).toBe(false);
+}));

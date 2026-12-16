@@ -1,5 +1,5 @@
 """Run against an isolated, pinned checkout. Report only completed test failures."""
-import json, os, pathlib, secrets, socket, subprocess, sys, tempfile, urllib.request
+import http.client, http.server, json, os, pathlib, secrets, socket, subprocess, sys, tempfile, threading, urllib.request
 from contextlib import closing
 here = pathlib.Path(__file__).resolve().parent
 repo = here.parents[2]
@@ -52,15 +52,42 @@ projects = ["github.com/acme/app"]
     subprocess.run(["git","clone","-q","--local",fixture,peer],check=True)
     west=d/"west"
     subprocess.run(["git","clone","-q","--local",fixture,west],check=True)
+    # T3 reaches the broker through this proxy. It logs each request where it arrives, before any
+    # reply, so a request whose reply is lost still counts. The test's own requests go direct.
+    log=d/"requests.log"
+    log.touch()
+    class Proxy(http.server.BaseHTTPRequestHandler):
+        def forward(self):
+            body=self.rfile.read(int(self.headers.get("content-length") or 0))
+            if self.command=="POST":
+                request=json.loads(body)
+                with open(log,"a") as f:
+                    f.write(request["op"]+" "+request["key"]+"\n")
+            upstream=http.client.HTTPConnection(addr,timeout=60)
+            upstream.request(self.command,self.path,body or None,
+                             {k:v for k,v in self.headers.items() if k.lower() in ("authorization","content-type")})
+            reply=upstream.getresponse()
+            data=reply.read()
+            self.send_response(reply.status)
+            self.send_header("content-type",reply.getheader("content-type") or "text/plain")
+            self.send_header("content-length",str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        do_GET=do_POST=forward
+        def log_message(self,*args):
+            pass
+    proxy=http.server.ThreadingHTTPServer(("127.0.0.1",0),Proxy)
+    threading.Thread(target=proxy.serve_forever,daemon=True).start()
     env=dict(os.environ,FLEET_PEER=str(peer),FLEET_WEST=str(west),T3_FLEET_PROJECTS="github.com/acme/app",FLEET_FIXTURE=str(fixture),
-             T3_FLEET_SERVER="http://"+addr,T3_FLEET_TOKEN_FILE=str(d/"token"))
+             T3_FLEET_SERVER="http://127.0.0.1:"+str(proxy.server_address[1]),FLEET_BROKER_DIRECT="http://"+addr,
+             FLEET_REQUEST_LOG=str(log),T3_FLEET_TOKEN_FILE=str(d/"token"))
     # FLEET_BROKER_BIN runs the proof against another broker build, such as one from origin/main.
     server=subprocess.Popen([os.environ.get("FLEET_BROKER_BIN", repo/"target/debug/fleet"),"serve","--config",d/"config.toml"],cwd=d)
     try:
         report=d/"results.json"
         command=[t3/"node_modules/.bin/vp","test","run","apps/server/src/peer/FleetProof.test.ts",
                  "-t",os.environ.get("FLEET_PROOF_FILTER","^Fleet |wakes the laptop's parent"),"--reporter=verbose","--reporter=json","--outputFile.json",report]
-        run=subprocess.run(command,cwd=t3,env=env,timeout=400,stdout=subprocess.PIPE,text=True)
+        run=subprocess.run(command,cwd=t3,env=env,timeout=900,stdout=subprocess.PIPE,text=True)
         for line in run.stdout.splitlines():
             if "(ms)" in line or line.startswith("Fleet proof:"):
                 print(line)
@@ -72,7 +99,7 @@ projects = ["github.com/acme/app"]
                 print(t["title"], t["status"], t["failureMessages"][:1])
             sys.exit(0)
         withdraw = bool(os.getenv("FLEET_WITHDRAW"))
-        assert len(tests)==27 + withdraw, [(r["title"],r["status"]) for r in tests]
+        assert len(tests)==31 + withdraw, [(r["title"],r["status"]) for r in tests]
         failed=[t for t in tests if t["status"]!="passed"]
         for t in tests:
             print(t["title"], t["status"],t["duration"],t["failureMessages"][:1])

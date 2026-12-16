@@ -42,21 +42,15 @@ let failFleetTaskReads = false;
 let fleetTaskReadFailures = 0;
 /** Reads of the laptop's own machine that fail. */
 let failLaptopReads = 0;
+/** How long the laptop's own read waits, then how long it holds the event loop before it answers. */
+const laptopRead = { sleepMs: 0, holdMs: 0 };
 /** A peer whose machine read fails. */
 let failPeerRead: string | undefined;
 
-// Every request of T3's that the broker answered, by key, so a test can check what followed a
-// decision. A request that never reached the broker is not counted.
 const realFetch = globalThis.fetch;
-const brokerRequests: Array<{ readonly op: string; readonly key: string }> = [];
-globalThis.fetch = (async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
-  if (String(input) !== process.env.T3_FLEET_SERVER + "/v1/threads") return realFetch(input, init);
-  const body = await new Response(init?.body).text();
-  const { op, key } = JSON.parse(body) as { op: string; key: string };
-  const response = await realFetch(input, { ...init, body });
-  brokerRequests.push({ op, key });
-  return response;
-}) as typeof fetch;
+/** Every request of T3's that reached the broker, in order, as the proxy in front of it logged it on arrival. */
+const brokerRequests = () => readFileSync(process.env.FLEET_REQUEST_LOG!, "utf8").split("\\n").filter(Boolean)
+  .map(line => { const [op, key] = line.split(" "); return { op: op!, key: key! }; });
 /** Reads of this parent's links that fail. */
 let failLinks = 0;
 /** How long each peer takes to read its machine, and one peer that takes longer. */
@@ -65,6 +59,8 @@ const slowPeer = { id: "", ms: 0 };
 /** Run just before and just after the laptop records a task placed on a peer. */
 let beforeRemoteRecord: Effect.Effect<void> = Effect.void;
 let afterRemoteRecord: Effect.Effect<void> = Effect.void;
+/** Run on the calling fiber just before the laptop records an ordinary local task. */
+let beforeLocalAccept: Effect.Effect<void> = Effect.void;
 /** Runs as each peer reads its machine, during the laptop's sampling. */
 let onPeerRead = () => {};
 /** Ordinary local accepts held back, and for how long. */
@@ -87,7 +83,12 @@ replace("""        RemoteDelegation.layer.pipe(
             read: Effect.suspend(() => failLaptopReads > 0
               // The read has no error channel, so its failure is a defect.
               ? (failLaptopReads--, Effect.die(new Error("Injected machine read failure.")))
-              : Effect.succeed(readings(laptopCpu))),
+              : laptopRead.sleepMs + laptopRead.holdMs === 0 ? Effect.succeed(readings(laptopCpu))
+              : Effect.sleep(laptopRead.sleepMs).pipe(Effect.andThen(Effect.sync(() => {
+                  const until = performance.now() + laptopRead.holdMs;
+                  while (performance.now() < until);
+                  return readings(laptopCpu);
+                })))),
             readPressure: Effect.succeed(CALM_HOST_PRESSURE),
           })),
 """)
@@ -110,6 +111,8 @@ replace("""      Layer.provideMerge(layerThreads),
             : command.type === "delegated_task.request" && slowAccept.remaining > 0
               ? Effect.suspend(() => { slowAccept.remaining--; slowAccept.started();
                   return Effect.sleep(slowAccept.ms).pipe(Effect.andThen(real.dispatch(command))); })
+            : command.type === "delegated_task.request"
+              ? Effect.suspend(() => beforeLocalAccept).pipe(Effect.andThen(real.dispatch(command)))
             : command.type === "delegated_task.remote.request"
               ? Effect.suspend(() => beforeRemoteRecord).pipe(Effect.andThen(real.dispatch(command)),
                   Effect.tap(() => Effect.suspend(() => afterRemoteRecord)))
