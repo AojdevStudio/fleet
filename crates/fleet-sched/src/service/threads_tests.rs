@@ -179,13 +179,13 @@ fn verdicts_of_the_wrong_shape_fail_the_read() {
 /// The bytes of text a snapshot hands back for its rows.
 fn returned_bytes(rows: &[RawRow]) -> usize {
     rows.iter()
-        .map(|(key, record, evidence)| {
+        .map(|(key, record, _, verdicts)| {
             key.len()
                 + record.project.len()
                 + record.model.len()
                 + record.environment.as_ref().map_or(0, String::len)
                 + record.child.as_ref().map_or(0, String::len)
-                + evidence.len()
+                + verdicts.len()
         })
         .sum()
 }
