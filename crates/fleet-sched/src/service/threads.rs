@@ -1,16 +1,21 @@
 //! One transaction checks and holds a T3 slot. Only a new reservation returns a launch target.
+//! The board reads what the broker recorded, in one snapshot, and never writes.
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use axum::{Json, extract::State};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
-use serde::Serialize;
+use axum::{
+    Json,
+    extract::{Query, State},
+};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{ApiError, App};
-use crate::core::threads::{Record, Reply, Request, ThreadPolicy, Transition};
+use crate::core::board::{Board, Limit, Stored};
+use crate::core::threads::{Record, Reply, Request, ThreadPolicy, Transition, Verdict};
 
 #[derive(Debug)]
 pub(super) struct Broker {
@@ -31,6 +36,38 @@ pub(super) async fn handle(
     })
     .await
     .map_err(anyhow::Error::from)?
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct BoardQuery {
+    limit: Option<u32>,
+}
+
+/// The policy, every hold, the totals and the newest requests. Reads only.
+pub(super) async fn board(
+    State(app): State<Arc<App>>,
+    Query(query): Query<BoardQuery>,
+) -> Result<Json<Board>, ApiError> {
+    let limit = query
+        .limit
+        .map_or(Ok(Limit::default()), Limit::try_from)
+        .map_err(ApiError::bad_request)?;
+    tokio::task::spawn_blocking(move || {
+        let broker = app
+            .threads
+            .as_ref()
+            .ok_or_else(|| ApiError::bad_request("Thread routing is disabled."))?;
+        broker.board(&app.data.join("threads.sqlite3"), limit).map(Json)
+    })
+    .await
+    .map_err(anyhow::Error::from)?
+}
+
+fn now_ms() -> Result<u64, ApiError> {
+    let since = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(anyhow::Error::from)?;
+    Ok(u64::try_from(since.as_millis()).map_err(anyhow::Error::from)?)
 }
 
 impl From<rusqlite::Error> for ApiError {
@@ -91,13 +128,7 @@ impl Broker {
             )?
             .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?)))?
             .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
-        let now = u64::try_from(
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_err(anyhow::Error::from)?
-                .as_millis(),
-        )
-        .map_err(anyhow::Error::from)?;
+        let now = now_ms()?;
         let transition = self
             .policy
             .transition(request, record, owner.as_deref(), &held, now, self.stale_ms)
@@ -153,5 +184,81 @@ impl Broker {
             reply,
             evidence,
         })
+    }
+
+    /// Reads the store in one snapshot and never writes it. The clock is read inside that
+    /// snapshot, after it opens, so every record in it was decided at or before `now_ms` unless
+    /// the clock stepped back.
+    fn board(&self, path: &Path, limit: Limit) -> Result<Board, ApiError> {
+        // The first reservation creates the store in the data folder. So only a store confirmed
+        // missing from a data folder that is there is the first run. Any other failure to look,
+        // such as a folder the broker can't enter or one that vanished, is an error.
+        let unreadable = |e: std::io::Error| {
+            anyhow::Error::from(e).context(format!("Fleet could not read the thread store {}.", path.display()))
+        };
+        match std::fs::metadata(path) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let folder = path.parent().unwrap_or(path);
+                return match std::fs::metadata(folder) {
+                    Ok(meta) if meta.is_dir() => Ok(Board::build(self.policy.clone(), now_ms()?, Vec::new(), limit)),
+                    Ok(_) => Err(anyhow::anyhow!("The data folder {} is not a folder.", folder.display()).into()),
+                    Err(e) => Err(unreadable(e).into()),
+                };
+            }
+            Err(e) => return Err(unreadable(e).into()),
+        }
+        let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        db.busy_timeout(std::time::Duration::from_secs(2))?;
+        let tx = db.transaction()?;
+        // The snapshot opens at this first read. A refused first request can leave a store with
+        // no tables yet, which holds no records.
+        let tables: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='requests')",
+            [],
+            |r| r.get(0),
+        )?;
+        let rows = if tables {
+            tx.prepare(
+                "SELECT key,project,model,environment,child,
+                    EXISTS(SELECT 1 FROM withdrawn WHERE withdrawn.key=requests.key),
+                    json_extract(evidence,'$.now'), json_extract(evidence,'$.decision.verdicts')
+                 FROM requests",
+            )?
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    Record {
+                        project: r.get(1)?,
+                        model: r.get(2)?,
+                        environment: r.get(3)?,
+                        child: r.get(4)?,
+                        withdrawn: r.get(5)?,
+                    },
+                    r.get::<_, u64>(6)?,
+                    r.get::<_, String>(7)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+        } else {
+            Vec::new()
+        };
+        let now_ms = now_ms()?;
+        drop(tx);
+        let stored = rows
+            .into_iter()
+            .map(|(key, record, decided_ms, verdicts)| {
+                let verdicts: BTreeMap<String, Verdict> = serde_json::from_str(&verdicts).map_err(|e| {
+                    anyhow::Error::from(e).context(format!("The stored decision for {key} could not be read."))
+                })?;
+                Ok(Stored {
+                    key,
+                    record,
+                    decided_ms,
+                    verdicts,
+                })
+            })
+            .collect::<Result<Vec<_>, ApiError>>()?;
+        Ok(Board::build(self.policy.clone(), now_ms, stored, limit))
     }
 }

@@ -7,6 +7,7 @@
 //! - [`Scheduler::apply`] is the state machine over [`Event`]s. It returns the [`Effect`]s the
 //!   service carries out.
 
+pub mod board;
 mod class;
 mod decision;
 mod event;
