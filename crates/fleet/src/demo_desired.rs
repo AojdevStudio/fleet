@@ -19,6 +19,7 @@ runner_group = "Acme trusted builders"
 [[hosts]]
 id = "studio"
 slopalytics = "macmini"
+t3_environment = "env-studio"
 platform = "darwin-arm64"
 ssh = "studio"
 root = "~/gh-runners/acme-demo"
@@ -32,6 +33,7 @@ runners = [
 [[hosts]]
 id = "mac-mini-02"
 slopalytics = "aojdevmac-m5"
+t3_environment = "env-mini-02"
 platform = "darwin-arm64"
 ssh = "mac-mini-02"
 root = "~/gh-runners/acme-demo"

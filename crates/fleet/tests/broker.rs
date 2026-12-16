@@ -479,10 +479,133 @@ async fn a_refresh_right_after_a_read_finishes_starts_a_read_at_once() {
             engine.refresh_broker();
         }
     });
-    assert_eq!(arrivals.recv().await.unwrap(), 0);
+    // The fake sends no arrival for a request it refuses, so this wait needs its own deadline.
+    let first = tokio::time::timeout(LOST, arrivals.recv()).await;
+    assert_eq!(first.expect("the first read never reached the broker").unwrap(), 0);
     let next = tokio::time::timeout(LOST, arrivals.recv()).await;
     assert_eq!(next.expect("the refresh was lost").unwrap(), 1);
     running.abort();
+}
+
+/// With demo data the poll loop starts no read, even with an address saved.
+#[test]
+fn demo_data_starts_no_broker_read() {
+    let s = loaded(Some("http://127.0.0.1:9"));
+    assert!(s.engine.reads_broker());
+    s.engine.set_demo_mode(true).unwrap();
+    assert!(!s.engine.reads_broker());
+}
+
+/// A fake broker that reads one request on each connection, writes `answer` as the whole reply and
+/// closes the connection. It can send what no HTTP server library sends: a bad header, or a body
+/// shorter than its length.
+async fn raw(answer: &'static str) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let mut request = [0; 4096];
+                // A client that hangs up early is the case under test, so neither result matters.
+                drop(socket.read(&mut request).await);
+                drop(socket.write_all(answer.as_bytes()).await);
+            });
+        }
+    });
+    format!("http://{address}")
+}
+
+/// A fake broker that reads one request on each connection, writes `answer`, then holds the
+/// connection open without sending more.
+async fn stalled(answer: &'static str) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let mut request = [0; 4096];
+                drop(socket.read(&mut request).await);
+                drop(socket.write_all(answer.as_bytes()).await);
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                drop(socket);
+            });
+        }
+    });
+    format!("http://{address}")
+}
+
+/// A service that stalls before its headers and one that stalls inside its body each get a
+/// sentence true for that stall. Both reads run at once, so the test waits the 10 second limit once.
+#[tokio::test]
+async fn a_stall_before_the_headers_and_a_stall_in_the_body_have_their_own_sentences() {
+    let silent = stalled("").await;
+    let partial = stalled("HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\n{\"now_ms\"").await;
+    let (a, b) = (setup(), setup());
+    a.engine.set_broker(&silent, &a.token).unwrap();
+    b.engine.set_broker(&partial, &b.token).unwrap();
+    tokio::join!(a.engine.poll_broker(), b.engine.poll_broker());
+    for (s, sentence) in [
+        (
+            &a,
+            format!("The reply headers from the Fleet service at {silent} didn't arrive within 10 seconds."),
+        ),
+        (
+            &b,
+            format!("The reply from the Fleet service at {partial} didn't finish within 10 seconds."),
+        ),
+    ] {
+        let BrokerView::Failed { error, .. } = broker(&s.engine) else {
+            panic!("a stall was kept: {:?}", broker(&s.engine));
+        };
+        assert_eq!(error, sentence);
+    }
+}
+
+/// Each reply that is not a board has a sentence that holds for it: an empty reply, a length over
+/// the limit that was never read, headers that don't parse, a body that stops short and a body
+/// that is not a board. `{address}` in a sentence stands for the fake's address.
+#[tokio::test]
+async fn each_reply_that_is_not_a_board_has_a_sentence_true_for_it() {
+    let cases = [
+        (
+            "HTTP/1.1 204 No Content\r\n\r\n",
+            "The Fleet service answered HTTP 204 with an empty reply.",
+        ),
+        (
+            "HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n",
+            "The Fleet service answered HTTP 200 with an empty reply.",
+        ),
+        (
+            "HTTP/1.1 200 OK\r\ncontent-length: 9000000\r\n\r\n",
+            "The Fleet service's reply says it is larger than 8 MiB, so this app didn't read its body.",
+        ),
+        (
+            "HTTP/1.1 200 OK\r\nnot a header\r\n\r\n",
+            "Couldn't read a reply from the Fleet service at {address}.",
+        ),
+        (
+            "HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\n{\"now_ms\"",
+            "Couldn't read the whole reply from the Fleet service at {address}.",
+        ),
+        (
+            "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n[]",
+            "The Fleet service sent a reply this app can't read as a board (line 1, column 2).",
+        ),
+    ];
+    for (answer, sentence) in cases {
+        let address = raw(answer).await;
+        let s = setup();
+        s.engine.set_broker(&address, &s.token).unwrap();
+        s.engine.poll_broker().await;
+        let BrokerView::Failed { error, .. } = broker(&s.engine) else {
+            panic!("{answer:?} was kept: {:?}", broker(&s.engine));
+        };
+        assert_eq!(error, sentence.replace("{address}", &address), "{answer:?}");
+    }
 }
 
 /// A token file over 64 KiB is refused before any request, and a reply over 8 MiB is refused
@@ -513,7 +636,7 @@ async fn a_token_file_or_a_reply_over_its_limit_is_refused() {
     );
     assert_eq!(seen.count(), 0, "a request was sent");
 
-    // Just over the limit, in one reply.
+    // Just over the limit, in one reply with its length up front.
     let over = format!("{{\"now_ms\": 1, \"pad\": \"{}\"}}", "a".repeat(8 * KIB * KIB));
     let address = common::serve(Router::new().fallback(move || {
         let over = over.clone();
@@ -526,7 +649,10 @@ async fn a_token_file_or_a_reply_over_its_limit_is_refused() {
     let BrokerView::Failed { error, .. } = broker(&s.engine) else {
         panic!("a large reply was kept: {:?}", broker(&s.engine));
     };
-    assert_eq!(error, "The Fleet service sent a reply larger than 8 MiB.");
+    assert_eq!(
+        error,
+        "The Fleet service's reply says it is larger than 8 MiB, so this app didn't read its body."
+    );
 
     // A reply of up to 64 MiB, sent in 64 KiB pieces with no length up front.
     let handed = Arc::new(AtomicUsize::new(0));
@@ -701,4 +827,42 @@ async fn a_read_sends_nothing_to_a_broker_replaced_during_its_token_read() {
     first.await.unwrap();
     assert!(old_arrivals.try_recv().is_err(), "the old broker received a request");
     assert_eq!(broker(&s.engine), BrokerView::Checking { address: new });
+}
+
+/// Demo data turned on while a live read waits for its token file: the read sends nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_read_sends_nothing_once_demo_data_is_on() {
+    let (address, mut arrivals) = fast(1).await;
+    let Held {
+        held, mut starts, hook, ..
+    } = hold_first_read();
+    let s = loaded_with(Some(&address), |engine| engine.with_token_hook(hook));
+    let polling = s.engine.clone();
+    let first = tokio::spawn(async move { polling.poll_broker().await });
+    tokio::time::timeout(LOST, starts.recv())
+        .await
+        .expect("the token read never started")
+        .unwrap();
+    s.engine.set_demo_mode(true).unwrap();
+    drop(held);
+    first.await.unwrap();
+    assert!(
+        arrivals.try_recv().is_err(),
+        "the broker received a request with demo data on"
+    );
+}
+
+/// A new token file for the same address is a new setting: the board read under the old one goes,
+/// and the view is checking again, so a sentence about it names the setting, not the address.
+#[tokio::test]
+async fn a_new_token_file_for_the_same_address_checks_again() {
+    let (address, _arrivals) = fast(1).await;
+    let s = setup();
+    s.engine.set_broker(&address, &s.token).unwrap();
+    s.engine.poll_broker().await;
+    current(&s.engine);
+    let other = format!("{}-other", s.token);
+    std::fs::write(&other, TOKEN).unwrap();
+    s.engine.set_broker(&address, &other).unwrap();
+    assert_eq!(broker(&s.engine), BrokerView::Checking { address });
 }

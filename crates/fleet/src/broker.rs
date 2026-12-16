@@ -223,8 +223,10 @@ impl BrokerSetting {
     }
 }
 
-/// Why one read found no board. Each sentence is built from this app's own facts: the setting,
-/// an HTTP status code, or a parser position. Nothing the service sent is part of any of them.
+/// Why one read found no board. Each sentence is built from this app's own facts (the setting, its
+/// limits, and the system's error for the token file) and from at most three numbers taken from the
+/// reply: the HTTP status code, and the line and column where the board parser stopped. No text of
+/// the reply appears in any sentence.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ReadError {
     #[error("HOME is not set to an absolute folder, so the Fleet token file {0} can't be found.")]
@@ -245,18 +247,62 @@ pub enum ReadError {
     TokenNotText(TokenFile),
     #[error("The Fleet token file {0} holds a character an HTTP header can't carry, such as a line break.")]
     TokenNotHeader(TokenFile),
-    #[error("The Fleet service at {0} didn't answer within {secs} seconds.", secs = REQUEST_TIMEOUT.as_secs())]
+    /// The request's time ran out before the status and headers were read.
+    #[error("The reply headers from the Fleet service at {0} didn't arrive within {secs} seconds.", secs = REQUEST_TIMEOUT.as_secs())]
     Timeout(BrokerAddress),
+    /// The status and headers were read, and the request's time ran out in the body.
+    #[error("The reply from the Fleet service at {0} didn't finish within {secs} seconds.", secs = REQUEST_TIMEOUT.as_secs())]
+    BodyTimeout(BrokerAddress),
     #[error("Couldn't connect to the Fleet service at {0}.")]
     Connect(BrokerAddress),
-    #[error("The answer from the Fleet service at {0} broke off.")]
-    BrokeOff(BrokerAddress),
+    /// The request failed before a status and headers were read: the connection closed first, or
+    /// the headers did not parse.
+    #[error("Couldn't read a reply from the Fleet service at {0}.")]
+    NoReply(BrokerAddress),
+    /// The status and headers were read, and the body then failed: it stopped short or did not
+    /// decode.
+    #[error("Couldn't read the whole reply from the Fleet service at {0}.")]
+    BodyFailed(BrokerAddress),
     #[error("The Fleet service answered HTTP {0}.")]
     Status(u16),
-    #[error("The Fleet service sent a board this app can't read (line {line}, column {column}).")]
+    #[error("The Fleet service answered HTTP {0} with an empty reply.")]
+    Empty(u16),
+    #[error("The Fleet service sent a reply this app can't read as a board (line {line}, column {column}).")]
     Unreadable { line: usize, column: usize },
+    /// The `Content-Length` header is over the limit, so no body was read.
+    #[error("The Fleet service's reply says it is larger than 8 MiB, so this app didn't read its body.")]
+    SaysTooLarge,
+    /// More than the limit arrived.
     #[error("The Fleet service sent a reply larger than 8 MiB.")]
     ReplyTooLarge,
+}
+
+impl ReadError {
+    /// The reason for the log. It may hold the address, the HTTP status code and the parser
+    /// position, and nothing else from the setting: no token file path and no system error text.
+    pub fn for_log(&self) -> String {
+        match self {
+            Self::NoHome(_) => "HOME is not set to an absolute folder.".into(),
+            Self::TokenMissing(_) => "The token file doesn't exist.".into(),
+            Self::TokenUnreadable(..) => "The token file couldn't be read.".into(),
+            Self::TokenNotFile(_) => "The token file is not a regular file.".into(),
+            Self::TokenTooLarge(_) => "The token file is larger than 64 KiB.".into(),
+            Self::TokenReadPending(_) => "An earlier token file read has not finished.".into(),
+            Self::TokenEmpty(_) => "The token file holds no token.".into(),
+            Self::TokenNotText(_) => "The token file is not valid UTF-8 text.".into(),
+            Self::TokenNotHeader(_) => "The token file holds a character an HTTP header can't carry.".into(),
+            Self::Timeout(_)
+            | Self::BodyTimeout(_)
+            | Self::Connect(_)
+            | Self::NoReply(_)
+            | Self::BodyFailed(_)
+            | Self::Status(_)
+            | Self::Empty(_)
+            | Self::Unreadable { .. }
+            | Self::SaysTooLarge
+            | Self::ReplyTooLarge => self.to_string(),
+        }
+    }
 }
 
 /// The client for broker reads. It follows no redirect and uses no proxy, so the one request a
@@ -378,13 +424,17 @@ pub async fn read_board(
         return Ok(None);
     }
     let address = &setting.address;
-    let transport = |e: reqwest::Error| {
-        if e.is_timeout() {
-            ReadError::Timeout(address.clone())
-        } else if e.is_connect() {
-            ReadError::Connect(address.clone())
-        } else {
-            ReadError::BrokeOff(address.clone())
+    // The client's timeout counts from the start of the request, so a timeout in the body means
+    // the whole reply didn't finish in that time.
+    let transport = |timeout: fn(BrokerAddress) -> ReadError, otherwise: fn(BrokerAddress) -> ReadError| {
+        move |e: reqwest::Error| {
+            if e.is_timeout() {
+                timeout(address.clone())
+            } else if e.is_connect() {
+                ReadError::Connect(address.clone())
+            } else {
+                otherwise(address.clone())
+            }
         }
     };
     let response = http
@@ -392,7 +442,7 @@ pub async fn read_board(
         .header(AUTHORIZATION, authorization)
         .send()
         .await
-        .map_err(transport)?;
+        .map_err(transport(ReadError::Timeout, ReadError::NoReply))?;
     let status = response.status();
     if !status.is_success() {
         return Err(ReadError::Status(status.as_u16()));
@@ -401,15 +451,22 @@ pub async fn read_board(
         .content_length()
         .is_some_and(|length| length > BOARD_MAX as u64)
     {
-        return Err(ReadError::ReplyTooLarge);
+        return Err(ReadError::SaysTooLarge);
     }
     let mut response = response;
     let mut body = Vec::new();
-    while let Some(piece) = response.chunk().await.map_err(transport)? {
+    while let Some(piece) = response
+        .chunk()
+        .await
+        .map_err(transport(ReadError::BodyTimeout, ReadError::BodyFailed))?
+    {
         if body.len() + piece.len() > BOARD_MAX {
             return Err(ReadError::ReplyTooLarge);
         }
         body.extend_from_slice(&piece);
+    }
+    if body.is_empty() {
+        return Err(ReadError::Empty(status.as_u16()));
     }
     // The parse runs on a blocking thread.
     tokio::task::spawn_blocking(move || {

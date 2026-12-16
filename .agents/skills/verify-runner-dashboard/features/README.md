@@ -76,6 +76,9 @@ state, commands, and observable proof.
 - [Machine and runner panes](./machine-and-runner-panes.md) covers a machine's sections, a
   runner's state, and the breadcrumb between them.
 - [Queued jobs](./queued-jobs.md) covers the queued-jobs page and the four stuck reasons.
+- [Load balancing](./load-balancing.md) covers the thread broker's board: the read status, the
+  requests with their verdicts, the held slots, the machine pane's line and the Fleet service
+  setting.
 - [Add host](./add-machine.md) covers the tailnet devices list and the inventory entry for
   each.
 - [Alerts and Needs attention](./alerts-and-attention.md) covers findings, open alerts, their

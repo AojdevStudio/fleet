@@ -58,6 +58,8 @@ export const commands = {
   setDemoMode: (on: boolean) => updateConfig("set_demo_mode", { on }),
   setSeeThrough: (level: number) => updateConfig("set_see_through", { level }),
   setT3Project: (project: string | null) => updateConfig("set_t3_project", { project }),
+  /** Both blank removes the setting. */
+  setBrokerSetting: (address: string, tokenFile: string) => updateConfig("set_broker_setting", { address, tokenFile }),
   // Fleet's only GitHub write: adds or removes fleet-priority on a job's pull request.
   setPullRequestPriority: (org: string, repo: string, number: number, prioritized: boolean) =>
     invoke<void>("set_pull_request_priority", { org, repo, number, prioritized }),

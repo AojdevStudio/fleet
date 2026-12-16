@@ -1483,7 +1483,7 @@
           "sshTransport": "openssh",
           "slopalytics": "aojdevmac-m5",
           "tailnet": null,
-          "t3Environment": null,
+          "t3Environment": "env-mini-02",
           "kind": "machine"
         },
         "plan": [
@@ -2556,7 +2556,7 @@
           "sshTransport": "openssh",
           "slopalytics": "macmini",
           "tailnet": null,
-          "t3Environment": null,
+          "t3Environment": "env-studio",
           "kind": "machine"
         },
         "plan": [

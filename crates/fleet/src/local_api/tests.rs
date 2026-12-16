@@ -723,10 +723,12 @@ async fn no_reply_or_schema_carries_the_broker_records() {
     for path in paths {
         let (_, body) = call(&e, get(&path)).await;
         let text = body.to_string();
+        // `env-dev-box` is in the board only. The demo inventory names `env-studio` for a host, and
+        // /v1/desired shows the inventory, so that ID is no sign of the board.
         for record in [
             "\"broker\"",
             "parent-b7e3/review-2",
-            "env-studio",
+            "env-dev-box",
             "fleet.demo.example",
             "FleetBroker",
             "FleetBoard",

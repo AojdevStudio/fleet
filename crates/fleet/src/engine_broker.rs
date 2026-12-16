@@ -34,7 +34,8 @@ impl Engine {
         Ok(())
     }
 
-    /// Live data reads the broker when a setting is saved. Demo data shows a fictional board.
+    /// Live data reads the broker when a setting is saved. Demo data shows a fictional board, and the
+    /// poll loop starts no read while it is on.
     pub fn reads_broker(&self) -> bool {
         !self.config().demo_mode && self.obs.read_locked().broker.next_read().is_some()
     }
@@ -46,25 +47,33 @@ impl Engine {
             return;
         };
         let read = async {
-            let current = || self.obs.read_locked().broker.is_current(revision);
-            broker::read_board(&self.broker_http, &self.broker_tokens, &setting, &reading, current)
-                .await
-                .map_err(|e| e.to_string())
+            // Checked once, after the token read and before the request is sent.
+            let current = || !self.config().demo_mode && self.obs.read_locked().broker.is_current(revision);
+            Ok::<_, String>(
+                broker::read_board(&self.broker_http, &self.broker_tokens, &setting, &reading, current).await,
+            )
         };
+        // The screen gets the whole sentence. The log gets a reason with no token file path.
         let result = match deadline::within("The Fleet service read", deadline::BROKER, read).await {
-            // The setting was saved during the token read, so nothing was sent.
-            Ok(None) => return,
-            Ok(Some(board)) => Ok(board),
-            Err(e) => Err(e),
+            // The setting was saved, or demo data turned on, during the token read. Nothing was sent.
+            Ok(Ok(None)) => return,
+            Ok(Ok(Some(board))) => Ok(board),
+            Ok(Err(e)) => Err((e.to_string(), e.for_log())),
+            Err(missed) => Err((missed.clone(), missed)),
         };
-        if let Err(e) = &result {
-            tracing::warn!("Fleet broker read failed: {e}");
-        }
+        let logged = result.as_ref().err().map(|(_, log)| log.clone());
         let now = Utc::now();
-        self.obs.write_locked().broker.land(
+        let landed = self.obs.write_locked().broker.land(
             revision,
-            result.map(|b| Timed::new(now, b)).map_err(|e| Timed::new(now, e)),
+            result
+                .map(|b| Timed::new(now, b))
+                .map_err(|(shown, _)| Timed::new(now, shown)),
         );
+        // A failure under a replaced setting is dropped unseen, so it is not logged either. The
+        // address holds no username, password, path or query, by `BrokerAddress::parse`.
+        if landed && let Some(reason) = logged {
+            tracing::warn!("Fleet broker read of {} failed: {reason}", setting.address);
+        }
     }
 
     /// Runs `hook` on the blocking thread before each token file read, so a test can hold one.

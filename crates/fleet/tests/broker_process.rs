@@ -206,7 +206,75 @@ async fn broker_reads_under_process_wide_state() {
             }
         }
         let fixed = error == format!("The Fleet service answered HTTP {}.", status.as_u16())
-            || error.starts_with("The Fleet service sent a board this app can't read (line 1, column ");
+            || error.starts_with("The Fleet service sent a reply this app can't read as a board (line 1, column ");
         assert!(fixed, "{error}");
     }
+
+    // A read that fails after its setting was replaced is dropped, and writes no log line. A
+    // failure under the current setting writes one, with the address it read.
+    let (arrived, release) = (
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(tokio::sync::Notify::new()),
+    );
+    let (signal, wait) = (arrived.clone(), release.clone());
+    let replaced = common::serve(Router::new().fallback(move || {
+        let (signal, wait) = (signal.clone(), wait.clone());
+        async move {
+            signal.notify_one();
+            wait.notified().await;
+            reply(StatusCode::INTERNAL_SERVER_ERROR, String::new())
+        }
+    }))
+    .await;
+    let refusing =
+        common::serve(Router::new().fallback(|| async { reply(StatusCode::FORBIDDEN, String::new()) })).await;
+    let dir = tempfile::tempdir().unwrap();
+    let token = dir.path().join("token").display().to_string();
+    let e = Arc::new(engine(&dir, &replaced, "fictional-token", &token));
+    let polling = e.clone();
+    let old = tokio::spawn(async move { polling.poll_broker().await });
+    tokio::time::timeout(std::time::Duration::from_secs(10), arrived.notified())
+        .await
+        .expect("the first read never reached the broker");
+    e.set_broker(&refusing, &token).unwrap();
+    let before = captured.text().len();
+    release.notify_one();
+    old.await.unwrap();
+    let after = captured.text()[before..].to_owned();
+    assert!(
+        !after.contains("failed"),
+        "a replaced setting's failure was logged: {after}"
+    );
+    e.poll_broker().await;
+    let after = captured.text()[before..].to_owned();
+    assert!(
+        after.contains(&format!(
+            "Fleet broker read of {refusing} failed: The Fleet service answered HTTP 403."
+        )),
+        "the current setting's failure: {after}"
+    );
+    assert!(!after.contains(&replaced), "the replaced address was logged: {after}");
+
+    // A token file problem shows its path on screen, and the log names only the address.
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("fictional-missing-token").display().to_string();
+    let e = engine(&dir, &refusing, "fictional-token", &missing);
+    let before = captured.text().len();
+    e.poll_broker().await;
+    let BrokerView::Failed { error, .. } = e.view().broker else {
+        panic!("a missing token file is not a board: {:?}", e.view().broker);
+    };
+    assert_eq!(error, format!("The Fleet token file {missing} doesn't exist."));
+    let after = captured.text()[before..].to_owned();
+    assert!(
+        after.contains(&format!(
+            "Fleet broker read of {refusing} failed: The token file doesn't exist."
+        )),
+        "{after}"
+    );
+    assert!(
+        !after.contains("fictional-missing-token"),
+        "the log holds the token file path: {after}"
+    );
+    assert!(!captured.text().contains("~/token"), "the log holds a token file path");
 }

@@ -31,6 +31,12 @@ export function Icon({ name, size = 14 }: { name: IconName; size?: number }) {
           <path d="M3 4h10M3 8h10M3 12h6" />
         </svg>
       );
+    case "balance":
+      return (
+        <svg {...common}>
+          <path d="M8 2.5v11M5 13.5h6M3 4.5h10M3 4.5 1.5 8.5a1.6 1.6 0 0 0 3 0zM13 4.5l-1.5 4a1.6 1.6 0 0 0 3 0z" />
+        </svg>
+      );
     case "chevron":
       return (
         <svg {...common}>
@@ -204,6 +210,7 @@ export type IconName =
   | "inbox"
   | "grid"
   | "queue"
+  | "balance"
   | "chevron"
   | "refresh"
   | "machine"
