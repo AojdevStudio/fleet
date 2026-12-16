@@ -55,7 +55,8 @@ const makeLaptop = (...args: Parameters<typeof makeLaptopBase>) => Effect.gen(fu
   const decided = new Set<string>();
   yield* Effect.addFinalizer(() => Effect.gen(function* () {
     // Every laptop waits out a retry's back-off before it stops, also one that decided nothing.
-    yield* Effect.sleep("2500 millis");
+    // A real timer, since a case on the test clock would never wake from Effect.sleep.
+    yield* Effect.promise(() => new Promise(resolve => setTimeout(resolve, 2500)));
     const keys = new Set([...decided].map(placementKey));
     const seen = new Set(brokerRequests().slice(from).map(r => r.key));
     const placed = new Set((yield* base.orchestrator.getThreadProjection(parentThreadId)).subagents
