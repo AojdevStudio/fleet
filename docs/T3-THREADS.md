@@ -171,7 +171,11 @@ Read the board with care:
 - A held slot means the broker granted it, not that T3 started the child. T3
   may have lost the reply.
 - A board read briefly blocks a reserve's commit while it copies the stored
-  rows. With 20,000 records and reads running back to back, a reserve took at
-  most about 0.1 seconds in a debug build, against about 6 milliseconds alone.
+  rows. The largest values seen, at commit 40e8d38 in a debug build with 20,001
+  records and reads running back to back, before later changes: a reserve took
+  at most about 0.1 seconds, against about 6 milliseconds alone. The tests no
+  longer time this. They prove the read lock ends when the copy is done.
+- A read's memory grows with the number of stored records and the size of their
+  verdict maps, not with the size of the policy.
 - A store from before withdrawals, with no `withdrawn` table, reads with no
   withdrawn keys. A store with tables but no `requests` table is an error.
