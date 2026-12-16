@@ -243,7 +243,10 @@ async fn each_token_file_problem_has_its_own_sentence_and_sends_nothing() {
         ),
         (
             path("empty"),
-            format!("The Fleet token file {} is empty.", path("empty")),
+            format!(
+                "The Fleet token file {} holds no token once the white space around it is removed.",
+                path("empty")
+            ),
         ),
         (
             path("broken"),
@@ -261,10 +264,7 @@ async fn each_token_file_problem_has_its_own_sentence_and_sends_nothing() {
         ),
         (
             path("binary"),
-            format!(
-                "The Fleet token file {} holds a character an HTTP header can't carry, such as a line break.",
-                path("binary")
-            ),
+            format!("The Fleet token file {} is not valid UTF-8 text.", path("binary")),
         ),
         (
             dir.path().display().to_string(),
@@ -519,7 +519,7 @@ async fn a_token_file_or_a_reply_over_its_limit_is_refused() {
     let BrokerView::Failed { error, .. } = broker(&s.engine) else {
         panic!("a large reply was kept: {:?}", broker(&s.engine));
     };
-    assert_eq!(error, "The Fleet service sent a board larger than 8 MiB.");
+    assert_eq!(error, "The Fleet service sent a reply larger than 8 MiB.");
 
     // A reply of up to 64 MiB, sent in 64 KiB pieces with no length up front.
     let handed = Arc::new(AtomicUsize::new(0));
@@ -546,7 +546,7 @@ async fn a_token_file_or_a_reply_over_its_limit_is_refused() {
     let BrokerView::Failed { error, .. } = broker(&s.engine) else {
         panic!("a long reply was kept: {:?}", broker(&s.engine));
     };
-    assert_eq!(error, "The Fleet service sent a board larger than 8 MiB.");
+    assert_eq!(error, "The Fleet service sent a reply larger than 8 MiB.");
     let sent = handed.load(Ordering::SeqCst);
     assert!(
         sent < 24 * KIB * KIB,
