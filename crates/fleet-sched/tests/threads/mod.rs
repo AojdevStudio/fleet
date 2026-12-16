@@ -3,4 +3,5 @@
 use super::{Command, FLEET, Fleet, Read, STEADY, Stdio, Value, Write, configure};
 
 mod board;
+mod local;
 mod placement;
