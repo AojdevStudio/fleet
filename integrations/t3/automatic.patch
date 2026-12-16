@@ -20,7 +20,7 @@ index af3b0ebd..210d8aaa 100644
    EnvironmentHandlers.layer,
  ).pipe(Layer.provide(ThreadCommandExecutor.layer));
 diff --git a/apps/server/src/mcp/OrchestratorMcpService.ts b/apps/server/src/mcp/OrchestratorMcpService.ts
-index 27f5f4b6..17a6bdb4 100644
+index 27f5f4b6..467ea842 100644
 --- a/apps/server/src/mcp/OrchestratorMcpService.ts
 +++ b/apps/server/src/mcp/OrchestratorMcpService.ts
 @@ -1,3 +1,9 @@
@@ -33,32 +33,10 @@ index 27f5f4b6..17a6bdb4 100644
  import {
    CommandId,
    ProviderDriverKind,
-@@ -922,6 +928,34 @@ function stablePart(value: string): string {
+@@ -922,6 +928,12 @@ function stablePart(value: string): string {
    return encodeURIComponent(value);
  }
  
-+/**
-+ * Link writes a decision to stay here held back. The call starts them, without waiting, once
-+ * its ordinary task is dispatched, or when it ends before that.
-+ */
-+const PendingLinkWrites = Context.Reference<{ writes: Effect.Effect<void> } | undefined>(
-+  "t3/mcp/OrchestratorMcpService/PendingLinkWrites",
-+  { defaultValue: () => undefined },
-+);
-+const startPendingLinkWrites = Effect.flatMap(PendingLinkWrites, (pending) => {
-+  if (pending === undefined) return Effect.void;
-+  const { writes } = pending;
-+  pending.writes = Effect.void;
-+  return Effect.asVoid(Effect.forkDetach(writes));
-+});
-+const withPendingLinkWrites = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
-+  Effect.suspend(() =>
-+    effect.pipe(
-+      Effect.ensuring(startPendingLinkWrites),
-+      Effect.provideService(PendingLinkWrites, { writes: Effect.void }),
-+    ),
-+  );
-+
 +/** Ends the call's hold on its request ID once its task is recorded. */
 +const RequestAccepted = Context.Reference<Effect.Effect<void>>(
 +  "t3/mcp/OrchestratorMcpService/RequestAccepted",
@@ -68,7 +46,7 @@ index 27f5f4b6..17a6bdb4 100644
  function stableCommandId(input: {
    readonly scope: McpInvocationScope;
    readonly requestKey: string;
-@@ -1540,6 +1574,71 @@ const make = Effect.gen(function* () {
+@@ -1540,6 +1552,65 @@ const make = Effect.gen(function* () {
    const gitDriver = yield* GitVcsDriver.GitVcsDriver;
    const serverSettings = yield* ServerSettings.ServerSettingsService;
    const remoteDelegation = yield* RemoteDelegation.RemoteDelegation;
@@ -113,12 +91,6 @@ index 27f5f4b6..17a6bdb4 100644
 +    automatic && input.clientRequestId !== undefined
 +      ? oneTaskPerRequest(callerScope.requestNamespace + "\n" + input.clientRequestId, effect)
 +      : effect;
-+  /** A delegate_task call: its held link writes, then its request's turn. */
-+  const placementCall = <A, E, R>(
-+    effect: Effect.Effect<A, E, R>,
-+    callerScope: McpInvocationScope,
-+    input: { readonly clientRequestId?: string | undefined },
-+  ) => lockRequest(withPendingLinkWrites(effect), callerScope, input);
 +  /**
 +   * Whether the parent already has the task a command creates. A failed read
 +   * fails the call: it is never taken as absent.
@@ -140,7 +112,7 @@ index 27f5f4b6..17a6bdb4 100644
  
    const requireProject = (projectId: ProjectId) =>
      projects.getById(projectId).pipe(
-@@ -2097,7 +2196,7 @@ const make = Effect.gen(function* () {
+@@ -2097,7 +2168,7 @@ const make = Effect.gen(function* () {
      const open = subagents.filter(
        (task) =>
          task.origin === "app_owned" &&
@@ -149,7 +121,7 @@ index 27f5f4b6..17a6bdb4 100644
      );
      const listed = open
        .slice(0, MAX_LISTED_TASKS)
-@@ -2128,7 +2227,10 @@ const make = Effect.gen(function* () {
+@@ -2128,7 +2199,10 @@ const make = Effect.gen(function* () {
          candidate.origin === "app_owned" &&
          candidate.threadId === scope.thread.threadId,
      );
@@ -161,7 +133,7 @@ index 27f5f4b6..17a6bdb4 100644
        return yield* taskNotFound(scope, taskId);
      }
      if (task.childThreadId === null) {
-@@ -2426,9 +2528,11 @@ const make = Effect.gen(function* () {
+@@ -2426,9 +2500,11 @@ const make = Effect.gen(function* () {
    ): Effect.fn.Return<OrchestratorMcpDelegateTaskResult, OrchestratorMcpFailure> {
      const status: OrchestratorMcpDelegateTaskResult["status"] =
        task.result === null
@@ -176,7 +148,7 @@ index 27f5f4b6..17a6bdb4 100644
          : task.status === "completed" ||
              task.status === "failed" ||
              task.status === "cancelled" ||
-@@ -2471,6 +2575,7 @@ const make = Effect.gen(function* () {
+@@ -2471,6 +2547,7 @@ const make = Effect.gen(function* () {
      }
      return {
        taskId: task.id,
@@ -184,7 +156,7 @@ index 27f5f4b6..17a6bdb4 100644
        childThreadId: null,
        ...(task.remoteChild === undefined
          ? {}
-@@ -2695,7 +2800,7 @@ const make = Effect.gen(function* () {
+@@ -2695,7 +2772,7 @@ const make = Effect.gen(function* () {
      return task;
    });
  
@@ -193,7 +165,7 @@ index 27f5f4b6..17a6bdb4 100644
      scheduleTask: Effect.fn("OrchestratorMcpService.scheduleTask")(function* (scope, input) {
        const { parent, limits } = yield* loadCaller(scope, ["runs"]);
        const projectId = yield* resolveProjectTarget(parent, input.projectId);
-@@ -3085,16 +3190,48 @@ const make = Effect.gen(function* () {
+@@ -3085,16 +3162,48 @@ const make = Effect.gen(function* () {
  
      capabilities: Effect.fn("OrchestratorMcpService.capabilities")(function* (scope, input = {}) {
        const { parent, limits } = yield* loadCaller(scope, []);
@@ -245,7 +217,7 @@ index 27f5f4b6..17a6bdb4 100644
            provider.instanceId,
          );
        const providerInstances = yield* Effect.serviceOption(
-@@ -3190,6 +3327,12 @@ const make = Effect.gen(function* () {
+@@ -3190,6 +3299,12 @@ const make = Effect.gen(function* () {
        const searchTerms =
          input.search?.normalize("NFD").toLowerCase().split(/\s+/).filter(Boolean) ?? [];
        return {
@@ -258,7 +230,7 @@ index 27f5f4b6..17a6bdb4 100644
          parentThreadId: parent?.thread.id ?? null,
          inheritedProviderInstanceId: inherited?.instanceId ?? null,
          inheritedModel: inherited?.model ?? null,
-@@ -3215,15 +3358,22 @@ const make = Effect.gen(function* () {
+@@ -3215,15 +3330,22 @@ const make = Effect.gen(function* () {
                  favorite.provider === provider.instanceId &&
                  resolveModelFavoriteSlug([provider], favorite) === model.slug,
              );
@@ -290,7 +262,7 @@ index 27f5f4b6..17a6bdb4 100644
            return {
              providerInstanceId: provider.instanceId,
              driverKind: provider.driver,
-@@ -3262,7 +3412,81 @@ const make = Effect.gen(function* () {
+@@ -3262,7 +3384,76 @@ const make = Effect.gen(function* () {
        };
      }),
      delegateTask: Effect.fn("OrchestratorMcpService.delegateTask")(function* (callerScope, input) {
@@ -348,7 +320,7 @@ index 27f5f4b6..17a6bdb4 100644
 +          return { active: total, selection };
 +        });
 +        // A request the ordinary path already took stays an ordinary delegate.
-+        const enqueued =
++        const taskId =
 +          input.clientRequestId !== undefined &&
 +          (yield* recorded(scope.thread.threadId, ordinaryCommandId))
 +            ? undefined
@@ -357,12 +329,7 @@ index 27f5f4b6..17a6bdb4 100644
 +                { ...input, ...(title === undefined ? {} : { title }) },
 +                here,
 +              );
-+        if (enqueued?._tag === "Here") {
-+          const pending = yield* PendingLinkWrites;
-+          if (pending !== undefined) pending.writes = enqueued.linkWrites;
-+        }
-+        if (enqueued?._tag === "Task") {
-+          const { taskId } = enqueued;
++        if (taskId !== undefined) {
 +          yield* accepted;
 +          return yield* input.mode === "wait"
 +            ? awaitTask(scope, taskId, taskId, input.timeoutMs)
@@ -372,7 +339,7 @@ index 27f5f4b6..17a6bdb4 100644
        const environmentId =
          input.target === undefined
            ? undefined
-@@ -3276,6 +3500,7 @@ const make = Effect.gen(function* () {
+@@ -3276,6 +3467,7 @@ const make = Effect.gen(function* () {
            ...(title === undefined ? {} : { title }),
            target: { ...input.target, environmentId },
          });
@@ -380,27 +347,24 @@ index 27f5f4b6..17a6bdb4 100644
          return yield* input.mode === "wait"
            ? awaitTask(scope, taskId, taskId, input.timeoutMs)
            : readTask(scope, taskId, false, true);
-@@ -3435,7 +3660,10 @@ const make = Effect.gen(function* () {
-                       `Unable to create delegated task: ${userFacingDispatchErrorMessage(error) ?? errorMessage(error)}`,
+@@ -3436,6 +3628,7 @@ const make = Effect.gen(function* () {
                      ),
                ),
-+              // The delegate no longer waits on the database, so the held link writes start now.
-+              Effect.ensuring(startPendingLinkWrites),
              );
 +          yield* accepted;
            const taskEvent = result.storedEvents.find(
              (stored) =>
                stored.event.type === "subagent.updated" &&
-@@ -3469,7 +3697,7 @@ const make = Effect.gen(function* () {
+@@ -3469,7 +3662,7 @@ const make = Effect.gen(function* () {
              : restore(readTask(scope, taskId, false, true));
          }),
        );
 -    }),
-+    }, placementCall),
++    }, lockRequest),
      taskStatus: Effect.fn("OrchestratorMcpService.taskStatus")(function* (callerScope, taskId) {
        const scope = yield* requireThreadScope(callerScope, "task_status");
        return yield* readTask(scope, taskId, false, true);
-@@ -3485,7 +3713,7 @@ const make = Effect.gen(function* () {
+@@ -3485,7 +3678,7 @@ const make = Effect.gen(function* () {
            (task) =>
              task.id === input.taskId &&
              task.origin === "app_owned" &&
@@ -409,7 +373,7 @@ index 27f5f4b6..17a6bdb4 100644
          );
          if (remoteTask === undefined) {
            return yield* taskNotFound(scope, input.taskId);
-@@ -4413,6 +4641,7 @@ const make = Effect.gen(function* () {
+@@ -4413,6 +4606,7 @@ const make = Effect.gen(function* () {
          );
      }),
    });
@@ -1145,96 +1109,8 @@ index 00000000..19830b35
 +      () => new Cause.UnknownError(null, "Fleet did not confirm this child."),
 +    ),
 +  );
-diff --git a/apps/server/src/peer/PeerLinks.ts b/apps/server/src/peer/PeerLinks.ts
-index 82099807..bd52b8e2 100644
---- a/apps/server/src/peer/PeerLinks.ts
-+++ b/apps/server/src/peer/PeerLinks.ts
-@@ -91,6 +91,26 @@ export interface ResolvedPeerLink {
- /** What a link's session is called in the peer's Connections, before this environment's label. */
- export const LINK_CLIENT_NAME_PREFIX = "T3 Code · ";
- 
-+/**
-+ * While set, a peer call does not write what it learns about its link (when it was last
-+ * reached, its last error, a renewed expiry, a new label). It adds each write to this list, in
-+ * order, instead. Fleet placement sets it while it samples, so the decision never waits on a
-+ * write, and runs the list once the delegate no longer waits on it.
-+ */
-+export const HeldLinkWrites = Context.Reference<Array<Effect.Effect<void>> | undefined>(
-+  "t3/peer/PeerLinks/HeldLinkWrites",
-+  { defaultValue: () => undefined },
-+);
-+
-+const writeOrHold = (write: Effect.Effect<void>) =>
-+  Effect.flatMap(HeldLinkWrites, (held) =>
-+    held === undefined
-+      ? write
-+      : Effect.sync(() => {
-+          held.push(write);
-+        }),
-+  );
-+
- /**
-  * Links from this environment to others. Linking signs this environment in to
-  * the peer's `/mcp` as an outside agent with a pairing code from the peer, the
-@@ -638,10 +658,12 @@ const make = Effect.gen(function* () {
-   const withLabel = (link: PeerLink, label: string) =>
-     label === link.label
-       ? Effect.succeed(link)
--      : sql`
--          UPDATE peer_environment_links SET label = ${label}
--          WHERE environment_id = ${link.environmentId}
--        `.pipe(Effect.ignoreCause({ log: true }), Effect.as({ ...link, label }));
-+      : writeOrHold(
-+          sql`
-+            UPDATE peer_environment_links SET label = ${label}
-+            WHERE environment_id = ${link.environmentId}
-+          `.pipe(Effect.ignoreCause({ log: true })),
-+        ).pipe(Effect.as({ ...link, label }));
- 
-   const statusOf = Effect.fn("PeerLinks.statusOf")(function* (
-     link: PeerLink,
-@@ -837,26 +859,29 @@ const make = Effect.gen(function* () {
-   const recordOutcome: PeerLinks["Service"]["recordOutcome"] = (environmentId, outcome) =>
-     DateTime.now.pipe(
-       Effect.flatMap((now) =>
--        outcome.error === null
--          ? sql`
-+        writeOrHold(
-+          (outcome.error === null
-+            ? sql`
-               UPDATE peer_environment_links
-               SET last_reached_at = ${DateTime.formatIso(now)}, last_error = NULL
-               WHERE environment_id = ${environmentId}
-             `
--          : sql`
-+            : sql`
-               UPDATE peer_environment_links SET last_error = ${outcome.error}
-               WHERE environment_id = ${environmentId}
--            `,
-+            `
-+          ).pipe(Effect.asVoid, Effect.ignoreCause({ log: true })),
-+        ),
-       ),
--      Effect.asVoid,
--      Effect.ignoreCause({ log: true }),
-     );
- 
-   const recordExpiry: PeerLinks["Service"]["recordExpiry"] = (environmentId, expiresAt) =>
--    sql`
--      UPDATE peer_environment_links SET expires_at = ${DateTime.formatIso(expiresAt)}
--      WHERE environment_id = ${environmentId} AND expires_at < ${DateTime.formatIso(expiresAt)}
--    `.pipe(Effect.asVoid, Effect.ignoreCause({ log: true }));
-+    writeOrHold(
-+      sql`
-+        UPDATE peer_environment_links SET expires_at = ${DateTime.formatIso(expiresAt)}
-+        WHERE environment_id = ${environmentId} AND expires_at < ${DateTime.formatIso(expiresAt)}
-+      `.pipe(Effect.asVoid, Effect.ignoreCause({ log: true })),
-+    );
- 
-   return PeerLinks.of({
-     disabled,
 diff --git a/apps/server/src/peer/RemoteDelegation.ts b/apps/server/src/peer/RemoteDelegation.ts
-index bafad208..d3cd9d08 100644
+index bafad208..209e65cf 100644
 --- a/apps/server/src/peer/RemoteDelegation.ts
 +++ b/apps/server/src/peer/RemoteDelegation.ts
 @@ -1,3 +1,23 @@
@@ -1304,15 +1180,7 @@ index bafad208..d3cd9d08 100644
  import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
  import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
  import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
-@@ -54,6 +80,7 @@ import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
- import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
- import { forkParked } from "../serverActivation.ts";
- import * as PeerForwarding from "./PeerForwarding.ts";
-+import { HeldLinkWrites } from "./PeerLinks.ts";
- import { remoteQuestionNotice } from "./remoteQuestion.ts";
- import * as PeerLinks from "./PeerLinks.ts";
- 
-@@ -80,6 +107,19 @@ export const FollowRetrySchedule = Context.Reference<Schedule.Schedule<unknown>>
+@@ -80,6 +106,19 @@ export const FollowRetrySchedule = Context.Reference<Schedule.Schedule<unknown>>
  type ThreadScope = McpInvocationContext.McpThreadInvocationScope;
  
  /** `orchestrator_capabilities` there. Its toolkit imports this module, so it is described here. */
@@ -1332,33 +1200,23 @@ index bafad208..d3cd9d08 100644
  const RemoteCapabilitiesTool = Tool.make("orchestrator_capabilities", {
    parameters: OrchestratorMcpCapabilitiesInput,
    success: OrchestratorMcpCapabilitiesResult,
-@@ -93,9 +133,25 @@ const RemoteCapabilitiesTool = Tool.make("orchestrator_capabilities", {
-  * like a local one, without a child thread, and a follower completes it when
-  * the thread there ends, so the parent wakes as it would for a local child.
-  */
-+/** What a call learns from enqueue when the automatic path decided. */
-+export type Enqueued =
-+  | { readonly _tag: "Task"; readonly taskId: NodeId }
-+  | { readonly _tag: "Here"; readonly linkWrites: Effect.Effect<void> };
-+
+@@ -96,6 +135,15 @@ const RemoteCapabilitiesTool = Tool.make("orchestrator_capabilities", {
  export class RemoteDelegation extends Context.Service<
    RemoteDelegation,
    {
 +    /**
 +     * Decides once, at submit, where an automatic delegate runs. Returns its
-+     * task when it goes to a peer or one already exists, `Here` with the link
-+     * writes sampling held back when it stays here, and undefined to keep T3's
-+     * ordinary path without a decision.
++     * task when it goes to a peer, and undefined to keep T3's ordinary path.
 +     */
 +    readonly enqueue: (
 +      scope: ThreadScope,
 +      input: OrchestratorMcpDelegateTaskInput,
 +      here: Effect.Effect<LocalReading, OrchestratorMcpFailure>,
-+    ) => Effect.Effect<Enqueued | undefined, OrchestratorMcpFailure>;
++    ) => Effect.Effect<NodeId | undefined, OrchestratorMcpFailure>;
      readonly delegate: (
        scope: ThreadScope,
        input: OrchestratorMcpDelegateTaskInput & {
-@@ -145,6 +201,26 @@ export class RemoteDelegation extends Context.Service<
+@@ -145,6 +193,26 @@ export class RemoteDelegation extends Context.Service<
    }
  >()("t3/peer/RemoteDelegation") {}
  
@@ -1385,7 +1243,7 @@ index bafad208..d3cd9d08 100644
  /** The other side refused because the thread there runs above this caller's modes. */
  const isModeRefusal = (error: OrchestratorMcpFailure) =>
    error.code === "runtime_mode_escalation_denied" ||
-@@ -160,7 +236,11 @@ const isFinal = (error: OrchestratorMcpFailure) =>
+@@ -160,7 +228,11 @@ const isFinal = (error: OrchestratorMcpFailure) =>
    error.code === "thread_not_found" ||
    error.code === "run_not_found";
  
@@ -1397,7 +1255,7 @@ index bafad208..d3cd9d08 100644
    const followRetry = yield* FollowRetrySchedule;
    const forwarding = yield* PeerForwarding.PeerForwarding;
    const links = yield* PeerLinks.PeerLinks;
-@@ -175,6 +255,12 @@ const make = Effect.gen(function* () {
+@@ -175,6 +247,12 @@ const make = Effect.gen(function* () {
    );
    // Followers live as long as this service, so shutting down stops them.
    const followers = yield* Scope.Scope;
@@ -1410,7 +1268,7 @@ index bafad208..d3cd9d08 100644
  
    // One follower runs per open task and holds what it read across a wait of
    // up to FOLLOW_WAIT_MS, so it reads its own task, never the parent's whole
-@@ -191,6 +277,7 @@ const make = Effect.gen(function* () {
+@@ -191,6 +269,7 @@ const make = Effect.gen(function* () {
      environmentId: EnvironmentId,
      parentProjectId: ProjectId,
      requested: ProjectId | undefined,
@@ -1418,7 +1276,7 @@ index bafad208..d3cd9d08 100644
    ) {
      if (requested !== undefined) return requested;
      const here = yield* projects.getById(parentProjectId).pipe(
-@@ -203,7 +290,7 @@ const make = Effect.gen(function* () {
+@@ -203,7 +282,7 @@ const make = Effect.gen(function* () {
        here === undefined
          ? undefined
          : (yield* repositoryIdentities.resolve(here.workspaceRoot))?.canonicalKey;
@@ -1427,7 +1285,7 @@ index bafad208..d3cd9d08 100644
        return yield* new OrchestratorMcpFailure({
          code: "target_required",
          message: "Pass target.projectId: this thread's project has no repository to match there.",
-@@ -271,32 +358,194 @@ const make = Effect.gen(function* () {
+@@ -271,32 +350,185 @@ const make = Effect.gen(function* () {
      return chosen.providerInstanceId;
    });
  
@@ -1559,7 +1417,7 @@ index bafad208..d3cd9d08 100644
 +            (yield* encodeKey(options ?? []).pipe(Effect.orDie))
 +        )
 +          return yield* failure("The request ID did not match the saved delegation.");
-+        return { _tag: "Task", taskId: previous.id } as const;
++        return previous.id;
        }
 -      const parentNodeId = parentRun.rootNodeId;
 +      if (revision === undefined) return;
@@ -1571,18 +1429,9 @@ index bafad208..d3cd9d08 100644
 +        interactionMode,
 +        caller: scope.thread.providerInstanceId,
 +      };
-+      const { placement, linkWrites } = yield* place(
-+        scope,
-+        parent.thread.projectId,
-+        fleet,
-+        modelSelection,
-+        here,
-+      );
-+      // Here returns to T3's ordinary path and sends Fleet nothing more. The caller writes what
-+      // sampling learned about the links once its task is recorded.
-+      if (placement._tag === "Here") return { _tag: "Here", linkWrites } as const;
-+      // The follower reads the link, so it must see what sampling learned, such as a renewed expiry.
-+      yield* linkWrites;
++      const placement = yield* place(scope, parent.thread.projectId, fleet, modelSelection, here);
++      // Here returns to T3's ordinary path and sends Fleet nothing more.
++      if (placement._tag === "Here") return;
 +      // Published before the task is recorded, so any follower that can see the task finds its
 +      // grant. A task that is never recorded takes its grant back.
 +      const taskId = derive.delegatedTaskNode({ commandId });
@@ -1633,7 +1482,7 @@ index bafad208..d3cd9d08 100644
 +        Effect.interruptible,
 +        Effect.forkIn(followers),
 +      );
-+      return { _tag: "Task", taskId: saved.id } as const;
++      return saved.id;
 +    },
 +    // Bounded by the checkout check and the placement budget. A caller that
 +    // goes away cannot drop a grant between the reserve and its follower.
@@ -1646,7 +1495,7 @@ index bafad208..d3cd9d08 100644
        const { target } = input;
        // The provider and model inherit as they do for a task here. Another
        // provider there has no model to inherit, so the caller names one.
-@@ -779,7 +1028,7 @@ const make = Effect.gen(function* () {
+@@ -779,7 +1011,7 @@ const make = Effect.gen(function* () {
     */
    const finalReason = Effect.fn("RemoteDelegation.finalReason")(
      function* (parentThreadId: ThreadId, taskId: NodeId, error: OrchestratorMcpFailure) {
@@ -1655,7 +1504,7 @@ index bafad208..d3cd9d08 100644
        if (error.code !== "invalid_request") return undefined;
        const { task } = yield* readTask(parentThreadId, taskId);
        const environmentId = task?.remoteChild?.environmentId;
-@@ -875,7 +1124,14 @@ const make = Effect.gen(function* () {
+@@ -875,7 +1107,14 @@ const make = Effect.gen(function* () {
              // Gone there, or no link to reach it by: nothing left to stop there.
              const { task } = yield* readTask(parentThreadId, taskId);
              const stopCount = task?.remoteChild?.stopCount;
@@ -1671,7 +1520,7 @@ index bafad208..d3cd9d08 100644
            }),
          }),
          Effect.tapError(() => noDefect),
-@@ -910,6 +1166,230 @@ const make = Effect.gen(function* () {
+@@ -910,6 +1149,218 @@ const make = Effect.gen(function* () {
        );
      });
  
@@ -1796,13 +1645,8 @@ index bafad208..d3cd9d08 100644
 +    intent: NonNullable<OrchestrationV2Subagent["fleet"]>,
 +    selection: NonNullable<OrchestrationV2Subagent["modelSelection"]>,
 +    here: Effect.Effect<LocalReading, OrchestratorMcpFailure>,
-+  ): Effect.Effect<{
-+    readonly placement: Placement<Candidate>;
-+    /** What sampling learned about each link, for the caller to write. */
-+    readonly linkWrites: Effect.Effect<void>;
-+  }> => {
-+    const held: Array<Effect.Effect<void>> = [];
-+    return Effect.gen(function* () {
++  ): Effect.Effect<Placement<Candidate>> =>
++    Effect.gen(function* () {
 +      const started = yield* monotonicMs;
 +      const deadline = started + PLACEMENT_BUDGET_MS;
 +      const sampledBy = started + SAMPLE_BUDGET_MS;
@@ -1877,19 +1721,12 @@ index bafad208..d3cd9d08 100644
 +        selection,
 +      });
 +    }).pipe(
-+      // Sampling holds its link writes, so the decision never waits on the database.
-+      Effect.provideService(HeldLinkWrites, held),
 +      Effect.catchCause((cause) =>
 +        Effect.logWarning("Fleet placement failed. The delegate runs here.", { cause }).pipe(
 +          Effect.as<Placement<Candidate>>({ _tag: "Here" }),
 +        ),
 +      ),
-+      Effect.map((placement) => ({
-+        placement,
-+        linkWrites: Effect.suspend(() => Effect.forEach(held, (write) => write, { discard: true })),
-+      })),
 +    );
-+  };
 +
 +  const release = Effect.fn("RemoteDelegation.release")(function* (key: string, child: ThreadId) {
 +    yield* finishPlacement(key, child);
@@ -1902,7 +1739,7 @@ index bafad208..d3cd9d08 100644
    /**
     * One wait on the task's thread there; true once the task here is done.
     * A task completed here first (cancelled, or its parent stopped) is
-@@ -922,6 +1402,206 @@ const make = Effect.gen(function* () {
+@@ -922,6 +1373,206 @@ const make = Effect.gen(function* () {
    ) {
      const sequence = yield* threads.getThreadEventSequence(parentThreadId);
      const { thread, task } = yield* readTask(parentThreadId, taskId);
@@ -2109,7 +1946,7 @@ index bafad208..d3cd9d08 100644
      if (task?.remoteChild === undefined) return true;
      const remote = task.remoteChild;
      const scope = followScope(
-@@ -932,6 +1612,31 @@ const make = Effect.gen(function* () {
+@@ -932,6 +1583,31 @@ const make = Effect.gen(function* () {
      // machine or before a restart: it still has to be stopped there. So
      // does one its parent here was stopped after, for what followed there.
      if (task.result !== null) {
@@ -2141,7 +1978,7 @@ index bafad208..d3cd9d08 100644
        if (
          remote.stoppedThere === false ||
          ((task.status === "cancelled" || task.status === "interrupted") &&
-@@ -950,6 +1655,18 @@ const make = Effect.gen(function* () {
+@@ -950,6 +1626,18 @@ const make = Effect.gen(function* () {
              }),
            ),
          );
@@ -2160,7 +1997,7 @@ index bafad208..d3cd9d08 100644
          yield* complete(
            parentThreadId,
            taskId,
-@@ -1028,6 +1745,12 @@ const make = Effect.gen(function* () {
+@@ -1028,6 +1716,12 @@ const make = Effect.gen(function* () {
      // A task recorded without its run waits on the thread's latest; a
      // thread there with none has nothing left to wait for.
      if (waited.runId === null) {
@@ -2173,7 +2010,7 @@ index bafad208..d3cd9d08 100644
        const reply = yield* lastReply(scope, remote, null);
        yield* complete(
          parentThreadId,
-@@ -1075,12 +1798,21 @@ const make = Effect.gen(function* () {
+@@ -1075,12 +1769,21 @@ const make = Effect.gen(function* () {
        resultRun.status === "failed",
        resultRun.status === "completed",
      );
@@ -2196,7 +2033,7 @@ index bafad208..d3cd9d08 100644
        undefined,
        result.executedModel,
      );
-@@ -1131,8 +1863,27 @@ const make = Effect.gen(function* () {
+@@ -1131,8 +1834,27 @@ const make = Effect.gen(function* () {
            },
          }),
          Effect.ensuring(
@@ -2225,7 +2062,7 @@ index bafad208..d3cd9d08 100644
            }),
          ),
        );
-@@ -1140,6 +1891,25 @@ const make = Effect.gen(function* () {
+@@ -1140,6 +1862,25 @@ const make = Effect.gen(function* () {
  
    const cancel: RemoteDelegation["Service"]["cancel"] = Effect.fn("RemoteDelegation.cancel")(
      function* (scope, task, input) {
@@ -2251,7 +2088,7 @@ index bafad208..d3cd9d08 100644
        const remote = task.remoteChild;
        if (remote === undefined) {
          return yield* new OrchestratorMcpFailure({
-@@ -1156,15 +1926,19 @@ const make = Effect.gen(function* () {
+@@ -1156,15 +1897,19 @@ const make = Effect.gen(function* () {
        if (task.result !== null) {
          // Best effort: the result stands whether or not the stop gets there.
          yield* stopThere(there, remote, key, reason).pipe(
@@ -2279,7 +2116,7 @@ index bafad208..d3cd9d08 100644
            ),
            Effect.ignoreCause({ log: true }),
          );
-@@ -1190,7 +1964,7 @@ const make = Effect.gen(function* () {
+@@ -1190,7 +1935,7 @@ const make = Effect.gen(function* () {
          unstopped === undefined
            ? cancelled
            : `${cancelled} It could not be stopped in ${remote.label} and may still run there: ${unstopped}`,
@@ -2288,7 +2125,7 @@ index bafad208..d3cd9d08 100644
          remote.stopCount,
        ).pipe(
          Effect.tapError((cause) =>
-@@ -1277,7 +2051,7 @@ const make = Effect.gen(function* () {
+@@ -1277,7 +2022,7 @@ const make = Effect.gen(function* () {
        }).pipe(Effect.ignoreCause({ log: true })),
      );
  
