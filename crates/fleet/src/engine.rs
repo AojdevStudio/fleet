@@ -28,6 +28,8 @@ pub mod deadline {
     /// The coordinator read and a tart read on another Mac.
     pub const POOLS: Duration = Duration::from_secs(75);
     pub const SLOPALYTICS: Duration = Duration::from_secs(15);
+    /// The Fleet broker's board.
+    pub const BROKER: Duration = Duration::from_secs(15);
     /// For each GitHub account.
     pub const GITHUB_RUNNERS: Duration = Duration::from_secs(60);
     /// For each GitHub account.
@@ -82,6 +84,10 @@ pub struct Engine {
     pool_source: Arc<dyn crate::runner_up::PoolSource>,
     /// Reads the Slopalytics API for the Recording rows.
     http: reqwest::Client,
+    /// Reads the Fleet broker: see [`crate::broker::client`].
+    broker_http: reqwest::Client,
+    /// A save's wake for the broker poll. It keeps one wake while no poll waits.
+    broker_wake: tokio::sync::Notify,
     machine_poll: tokio::sync::Mutex<()>,
     /// One job scan at a time, so a slower older scan never replaces a newer one.
     job_poll: tokio::sync::Mutex<()>,
@@ -103,6 +109,8 @@ impl std::fmt::Debug for Engine {
     }
 }
 
+#[path = "engine_broker.rs"]
+mod broker;
 #[path = "engine_desired.rs"]
 pub mod desired;
 
@@ -131,10 +139,14 @@ impl Engine {
         };
         let monitoring = crate::monitoring::MonitorStore::load(config_path.with_file_name("monitoring.json"));
         let clears = crate::issues::cleared::ClearStore::load(config_path.with_file_name("cleared-issues.json"));
+        let broker = crate::broker::BrokerReads::new(config.broker.clone());
         Ok(Self {
             config_path,
             config: RwLock::new(config),
-            obs: RwLock::new(Observations::default()),
+            obs: RwLock::new(Observations {
+                broker,
+                ..Observations::default()
+            }),
             secrets,
             github: Mutex::new(HashMap::new()),
             tailscale_status: Box::new(|| Box::pin(tailscale::status())),
@@ -147,6 +159,8 @@ impl Engine {
             http: reqwest::Client::builder()
                 .build()
                 .map_err(|e| EngineError::Storage(format!("Couldn't start the HTTP client: {e}")))?,
+            broker_http: crate::broker::client().map_err(EngineError::Storage)?,
+            broker_wake: tokio::sync::Notify::new(),
             machine_poll: tokio::sync::Mutex::new(()),
             job_poll: tokio::sync::Mutex::new(()),
             desired_refresh_gate: tokio::sync::Mutex::new(()),

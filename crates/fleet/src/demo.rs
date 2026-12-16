@@ -52,6 +52,7 @@ pub fn dataset(now: DateTime<Utc>) -> (AppConfig, Observations) {
         inventory_path: None,
         slopalytics_url: None,
         t3_project: None,
+        broker: None,
         machine_preferences: Default::default(),
     };
 
@@ -244,6 +245,16 @@ pub fn dataset(now: DateTime<Utc>) -> (AppConfig, Observations) {
             )),
         }),
         slopalytics: Polled::read(Timed::new(ago(40), pr_evidence(now))),
+        broker: {
+            let setting =
+                crate::broker::BrokerSetting::parse("https://fleet.demo.example:7480", "~/.config/fleet/token")
+                    .expect("the demo broker setting parses")
+                    .expect("the demo broker setting is set");
+            let mut reads = crate::broker::BrokerReads::new(Some(setting));
+            let (revision, _) = reads.next_read().expect("a saved setting has a read");
+            reads.land(revision, Ok(Timed::new(ago(4), broker_board(now))));
+            reads
+        },
         ..Default::default()
     };
     let mut acme = OrgObservation::default();
@@ -568,4 +579,56 @@ fn report(
 /// Findings the demo shows as cleared, so the Cleared list has an entry: issue ID to fingerprint.
 pub(crate) fn cleared_issues() -> std::collections::BTreeMap<String, String> {
     [("ts:nWin:check".to_owned(), "unreachable".to_owned())].into()
+}
+
+/// The Fleet broker's board as it would send it: two held requests, one waiting, one finished, one
+/// that ran on its caller's own machine and one withdrawn, on three fictional environments.
+fn broker_board(now: DateTime<Utc>) -> fleet_sched::core::board::Board {
+    let ms = |secs: i64| (now - Duration::seconds(secs)).timestamp_millis();
+    let environment = |limit: u32| serde_json::json!({ "limit": limit, "protect_cores": 2, "protect_mb": 3000, "projects": ["example.org/team/api", "example.org/team/web"] });
+    let request = |key: &str,
+                   project: &str,
+                   model: &str,
+                   state: &str,
+                   environment: Option<&str>,
+                   secs: i64,
+                   verdicts: serde_json::Value| {
+        serde_json::json!({ "key": key, "project": project, "model": model, "state": state, "environment": environment,
+            "decided_ms": ms(secs), "verdicts": verdicts })
+    };
+    let (api, web, alpha, beta) = (
+        "example.org/team/api",
+        "example.org/team/web",
+        "demo/model-alpha",
+        "demo/model-beta",
+    );
+    serde_json::from_value(serde_json::json!({
+        "now_ms": ms(4),
+        "policy": {
+            "cores_per_thread": 2,
+            "mb_per_thread": 2000,
+            "hosts": {
+                "dev-box": { "limit": 2, "environments": { "env-dev-box": environment(2) } },
+                "mac-mini-02": { "limit": 2, "environments": { "env-mini-02": environment(2) } },
+                "studio": { "limit": 3, "environments": { "env-studio": environment(3) } },
+            },
+        },
+        "holds": { "parent-2a77/research-1": "env-mini-02", "parent-6c20/review-1": "env-studio" },
+        "totals": { "requests": 6, "waiting": 1, "held": 2, "finished": 1, "withdrawn": 1, "ran_locally": 1, "future_dated": 0 },
+        "requests": [
+            request("parent-b7e3/review-2", api, beta, "waiting", None, 9,
+                serde_json::json!({ "env-dev-box": "no_project", "env-mini-02": "host_full", "env-studio": "busy" })),
+            request("parent-6c20/review-1", web, alpha, "held", Some("env-studio"), 120,
+                serde_json::json!({ "env-dev-box": "cpu", "env-mini-02": { "free": 1 }, "env-studio": { "free": 2 } })),
+            request("parent-2a77/research-1", api, alpha, "held", Some("env-mini-02"), 300,
+                serde_json::json!({ "env-dev-box": "memory", "env-mini-02": { "free": 2 }, "env-studio": { "free": 1 } })),
+            request("parent-91c4/review-2", web, beta, "finished", Some("env-studio"), 2400,
+                serde_json::json!({ "env-dev-box": { "free": 1 }, "env-mini-02": "stale", "env-studio": { "free": 3 } })),
+            request("parent-3d55/research-2", api, beta, "ran_locally", Some("env-dev-box"), 3000,
+                serde_json::json!({ "env-dev-box": { "free": 2 }, "env-mini-02": { "free": 1 }, "env-studio": "busy" })),
+            request("parent-1f08/review-1", web, alpha, "withdrawn", Some("env-mini-02"), 3900,
+                serde_json::json!({ "env-dev-box": "restricted", "env-mini-02": { "free": 2 }, "env-studio": "missing" })),
+        ],
+    }))
+    .expect("the demo broker board parses")
 }

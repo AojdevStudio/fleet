@@ -42,6 +42,9 @@ pub struct AppConfig {
     /// The T3 Code project, as a folder or project ID, for findings with no repository checkout.
     #[serde(default)]
     pub t3_project: Option<String>,
+    /// The Fleet broker whose board the app reads. None reads nothing.
+    #[serde(default)]
+    pub broker: Option<crate::broker::BrokerSetting>,
 }
 
 impl AppConfig {
@@ -64,6 +67,7 @@ impl Default for AppConfig {
             inventory_path: None,
             slopalytics_url: None,
             t3_project: None,
+            broker: None,
         }
     }
 }
@@ -279,6 +283,8 @@ pub struct Observations {
     pub pools: Option<PoolsObservation>,
     /// The Slopalytics PR evidence for the Recording rows.
     pub slopalytics: Polled<crate::recording::PrEvidence>,
+    /// The broker setting and its board, kept together.
+    pub broker: crate::broker::BrokerReads,
 }
 
 /// The runner-up reads for the coordinator the inventory names.
@@ -538,6 +544,11 @@ pub struct FleetView {
     /// Repositories moving to the central pools, from the inventory's `[[rollout]]` list.
     #[serde(default)]
     pub rollout: Vec<crate::rollout::RolloutRepoView>,
+    /// The Fleet broker's board, for the app only. The Local API has no credential of its own, so
+    /// no read route and no schema entry carries it.
+    #[serde(default)]
+    #[schemars(skip)]
+    pub broker: crate::broker::view::BrokerView,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS, schemars::JsonSchema)]

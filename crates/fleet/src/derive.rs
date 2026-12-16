@@ -112,6 +112,7 @@ pub(crate) fn derive_without_issues(
         monitoring: crate::monitoring::FleetMonitoring::default(),
         pools,
         rollout,
+        broker: (&obs.broker).into(),
     };
     if source == DataSource::Demo {
         crate::monitoring::demo::attach(&mut view, now);

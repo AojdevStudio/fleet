@@ -691,3 +691,47 @@ async fn rollout_lists_moving_and_retiring_repositories() {
         "an old runner GitHub lists links to its runner"
     );
 }
+
+/// The Local API has no credential of its own, so the Fleet broker's records stay out of every
+/// read route the schema lists and out of the schema. The demo view holds a broker board, so a
+/// leak shows here.
+#[tokio::test]
+async fn no_reply_or_schema_carries_the_broker_records() {
+    let (_d, e) = engine(true);
+    assert!(matches!(
+        e.view().broker,
+        crate::broker::view::BrokerView::Current { .. }
+    ));
+    let (_, schema) = call(&e, get("/v1/openapi.json")).await;
+    let fleet = &schema["components"]["schemas"]["FleetView"]["properties"];
+    assert!(fleet["tailnetDevices"].is_object(), "the schema lists FleetView");
+    assert!(fleet.get("broker").is_none(), "the schema lists the broker");
+    let (_, runners) = call(&e, get("/v1/runners")).await;
+    let runner = runners["runners"][0]["key"].as_str().unwrap().to_owned();
+    let paths: Vec<String> = schema["paths"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter(|(_, item)| item.get("get").is_some())
+        .map(|(path, _)| {
+            path.replace("/machines/{id}", "/machines/studio")
+                .replace("{key}", &runner)
+                .replace("{id}", "missing")
+        })
+        .collect();
+    assert!(paths.len() >= 17, "{paths:?}");
+    for path in paths {
+        let (_, body) = call(&e, get(&path)).await;
+        let text = body.to_string();
+        for record in [
+            "\"broker\"",
+            "parent-b7e3/review-2",
+            "env-studio",
+            "fleet.demo.example",
+            "FleetBroker",
+            "FleetBoard",
+        ] {
+            assert!(!text.contains(record), "{path} carries {record}");
+        }
+    }
+}
