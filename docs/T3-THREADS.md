@@ -116,6 +116,13 @@ does not read the table, so it takes a `ran_locally` key for `waiting`. A plain
 reserve on that key then decides again and can grant a slot and launch work for
 a request that had already ended on the caller's machine.
 
+A caller that sends `local` and never sees the reply to a reserve that Fleet
+granted runs the work itself, so the slot stays held with no child. Find it on
+the [board](#read-the-board): `holds` lists the key, and the caller's own
+records name no child for it. Check it with `status`, then return it with
+`not_started` for the environment it holds. The automatic T3 prototype gives
+the exact steps in its [README](../integrations/t3/README.md#find-and-return-a-lost-slot).
+
 Fleet refuses a request before it writes any record. An unknown field, another
 project or model for a known key, a malformed key, `local` or model, and thread
 routing switched off all leave the stored records as they were. A refused first
