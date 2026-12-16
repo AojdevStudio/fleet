@@ -57,14 +57,17 @@ impl Engine {
             Ok(Some(board)) => Ok(board),
             Err(e) => Err(e),
         };
-        if let Err(e) = &result {
-            tracing::warn!("Fleet broker read failed: {e}");
-        }
+        let failure = result.as_ref().err().cloned();
         let now = Utc::now();
-        self.obs.write_locked().broker.land(
+        let landed = self.obs.write_locked().broker.land(
             revision,
             result.map(|b| Timed::new(now, b)).map_err(|e| Timed::new(now, e)),
         );
+        // A failure under a replaced setting is dropped unseen, so it is not logged either. The
+        // address holds no username, password, path or query, by `BrokerAddress::parse`.
+        if landed && let Some(e) = failure {
+            tracing::warn!("Fleet broker read of {} failed: {e}", setting.address);
+        }
     }
 
     /// Runs `hook` on the blocking thread before each token file read, so a test can hold one.

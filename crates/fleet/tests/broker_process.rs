@@ -209,4 +209,47 @@ async fn broker_reads_under_process_wide_state() {
             || error.starts_with("The Fleet service sent a board this app can't read (line 1, column ");
         assert!(fixed, "{error}");
     }
+
+    // A read that fails after its setting was replaced is dropped, and writes no log line. A
+    // failure under the current setting writes one, with the address it read.
+    let (arrived, release) = (
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(tokio::sync::Notify::new()),
+    );
+    let (signal, wait) = (arrived.clone(), release.clone());
+    let replaced = common::serve(Router::new().fallback(move || {
+        let (signal, wait) = (signal.clone(), wait.clone());
+        async move {
+            signal.notify_one();
+            wait.notified().await;
+            reply(StatusCode::INTERNAL_SERVER_ERROR, String::new())
+        }
+    }))
+    .await;
+    let refusing =
+        common::serve(Router::new().fallback(|| async { reply(StatusCode::FORBIDDEN, String::new()) })).await;
+    let dir = tempfile::tempdir().unwrap();
+    let token = dir.path().join("token").display().to_string();
+    let e = Arc::new(engine(&dir, &replaced, "fictional-token", &token));
+    let polling = e.clone();
+    let old = tokio::spawn(async move { polling.poll_broker().await });
+    arrived.notified().await;
+    e.set_broker(&refusing, &token).unwrap();
+    let before = captured.text().len();
+    release.notify_one();
+    old.await.unwrap();
+    let after = captured.text()[before..].to_owned();
+    assert!(
+        !after.contains("failed"),
+        "a replaced setting's failure was logged: {after}"
+    );
+    e.poll_broker().await;
+    let after = captured.text()[before..].to_owned();
+    assert!(
+        after.contains(&format!(
+            "Fleet broker read of {refusing} failed: The Fleet service answered HTTP 403."
+        )),
+        "the current setting's failure: {after}"
+    );
+    assert!(!after.contains(&replaced), "the replaced address was logged: {after}");
 }
