@@ -1105,7 +1105,7 @@ index 00000000..398bb8a1
 +    ),
 +  );
 diff --git a/apps/server/src/peer/RemoteDelegation.ts b/apps/server/src/peer/RemoteDelegation.ts
-index bafad208..1a6263ec 100644
+index bafad208..78cfbd1e 100644
 --- a/apps/server/src/peer/RemoteDelegation.ts
 +++ b/apps/server/src/peer/RemoteDelegation.ts
 @@ -1,3 +1,22 @@
@@ -1508,19 +1508,24 @@ index bafad208..1a6263ec 100644
            }),
          }),
          Effect.tapError(() => noDefect),
-@@ -910,6 +1142,210 @@ const make = Effect.gen(function* () {
+@@ -910,6 +1142,215 @@ const make = Effect.gen(function* () {
        );
      });
  
++  /** Milliseconds on the monotonic clock, which a wall clock step never moves. Only for durations. */
++  const monotonicMs = Clock.monotonicTimeNanos.pipe(
++    Effect.map((nanos) => Number(nanos / 1_000_000n)),
++  );
++
 +  const observe = Effect.fn("RemoteDelegation.observe")(function* (
 +    scope: ThreadScope,
 +    projectId: ProjectId,
 +    intent: NonNullable<OrchestrationV2Subagent["fleet"]>,
 +    selection: NonNullable<OrchestrationV2Subagent["modelSelection"]>,
-+    /** Every read ends by this time, in epoch milliseconds. */
++    /** Every read ends by this time, in milliseconds on the monotonic clock. */
 +    deadline: number,
 +  ) {
-+    const remaining = Clock.currentTimeMillis.pipe(
++    const remaining = monotonicMs.pipe(
 +      Effect.map((now) => Math.max(0, deadline - now)),
 +    );
 +    const { links: peers } = yield* forwarding.links(scope).pipe(Effect.timeout(yield* remaining));
@@ -1630,9 +1635,9 @@ index bafad208..1a6263ec 100644
 +    here: Effect.Effect<LocalReading, OrchestratorMcpFailure>,
 +  ): Effect.Effect<Placement<Candidate>> =>
 +    Effect.gen(function* () {
-+      const started = yield* Clock.currentTimeMillis;
++      const started = yield* monotonicMs;
 +      const deadline = started + PLACEMENT_BUDGET_MS;
-+      const left = Clock.currentTimeMillis.pipe(Effect.map((now) => Math.max(0, deadline - now)));
++      const left = monotonicMs.pipe(Effect.map((now) => Math.max(0, deadline - now)));
 +      const within = <A, E>(effect: Effect.Effect<A, E>, otherwise: A) =>
 +        left.pipe(
 +          Effect.flatMap((ms) => Effect.timeout(effect, ms)),
@@ -1696,7 +1701,7 @@ index bafad208..1a6263ec 100644
 +      return decide({
 +        here: hereId,
 +        reply,
-+        elapsedMs: (yield* Clock.currentTimeMillis) - started,
++        elapsedMs: (yield* monotonicMs) - started,
 +        peers,
 +        selection,
 +      });
@@ -1719,7 +1724,7 @@ index bafad208..1a6263ec 100644
    /**
     * One wait on the task's thread there; true once the task here is done.
     * A task completed here first (cancelled, or its parent stopped) is
-@@ -922,6 +1358,212 @@ const make = Effect.gen(function* () {
+@@ -922,6 +1363,212 @@ const make = Effect.gen(function* () {
    ) {
      const sequence = yield* threads.getThreadEventSequence(parentThreadId);
      const { thread, task } = yield* readTask(parentThreadId, taskId);
@@ -1765,7 +1770,7 @@ index bafad208..1a6263ec 100644
 +            thread.projectId,
 +            intent,
 +            selection,
-+            (yield* Clock.currentTimeMillis) + 8_000,
++            (yield* monotonicMs) + 8_000,
 +          );
 +      if ((yield* readTask(parentThreadId, taskId)).task?.result !== null) return true;
 +      // The grant decided at submit, else a task an older version queued to wait for capacity.
@@ -1932,7 +1937,7 @@ index bafad208..1a6263ec 100644
      if (task?.remoteChild === undefined) return true;
      const remote = task.remoteChild;
      const scope = followScope(
-@@ -932,6 +1574,31 @@ const make = Effect.gen(function* () {
+@@ -932,6 +1579,31 @@ const make = Effect.gen(function* () {
      // machine or before a restart: it still has to be stopped there. So
      // does one its parent here was stopped after, for what followed there.
      if (task.result !== null) {
@@ -1964,7 +1969,7 @@ index bafad208..1a6263ec 100644
        if (
          remote.stoppedThere === false ||
          ((task.status === "cancelled" || task.status === "interrupted") &&
-@@ -950,6 +1617,18 @@ const make = Effect.gen(function* () {
+@@ -950,6 +1622,18 @@ const make = Effect.gen(function* () {
              }),
            ),
          );
@@ -1983,7 +1988,7 @@ index bafad208..1a6263ec 100644
          yield* complete(
            parentThreadId,
            taskId,
-@@ -1028,6 +1707,12 @@ const make = Effect.gen(function* () {
+@@ -1028,6 +1712,12 @@ const make = Effect.gen(function* () {
      // A task recorded without its run waits on the thread's latest; a
      // thread there with none has nothing left to wait for.
      if (waited.runId === null) {
@@ -1996,7 +2001,7 @@ index bafad208..1a6263ec 100644
        const reply = yield* lastReply(scope, remote, null);
        yield* complete(
          parentThreadId,
-@@ -1075,12 +1760,21 @@ const make = Effect.gen(function* () {
+@@ -1075,12 +1765,21 @@ const make = Effect.gen(function* () {
        resultRun.status === "failed",
        resultRun.status === "completed",
      );
@@ -2019,7 +2024,7 @@ index bafad208..1a6263ec 100644
        undefined,
        result.executedModel,
      );
-@@ -1131,8 +1825,27 @@ const make = Effect.gen(function* () {
+@@ -1131,8 +1830,27 @@ const make = Effect.gen(function* () {
            },
          }),
          Effect.ensuring(
@@ -2048,7 +2053,7 @@ index bafad208..1a6263ec 100644
            }),
          ),
        );
-@@ -1140,6 +1853,25 @@ const make = Effect.gen(function* () {
+@@ -1140,6 +1858,25 @@ const make = Effect.gen(function* () {
  
    const cancel: RemoteDelegation["Service"]["cancel"] = Effect.fn("RemoteDelegation.cancel")(
      function* (scope, task, input) {
@@ -2074,7 +2079,7 @@ index bafad208..1a6263ec 100644
        const remote = task.remoteChild;
        if (remote === undefined) {
          return yield* new OrchestratorMcpFailure({
-@@ -1156,15 +1888,19 @@ const make = Effect.gen(function* () {
+@@ -1156,15 +1893,19 @@ const make = Effect.gen(function* () {
        if (task.result !== null) {
          // Best effort: the result stands whether or not the stop gets there.
          yield* stopThere(there, remote, key, reason).pipe(
@@ -2102,7 +2107,7 @@ index bafad208..1a6263ec 100644
            ),
            Effect.ignoreCause({ log: true }),
          );
-@@ -1190,7 +1926,7 @@ const make = Effect.gen(function* () {
+@@ -1190,7 +1931,7 @@ const make = Effect.gen(function* () {
          unstopped === undefined
            ? cancelled
            : `${cancelled} It could not be stopped in ${remote.label} and may still run there: ${unstopped}`,
@@ -2111,7 +2116,7 @@ index bafad208..1a6263ec 100644
          remote.stopCount,
        ).pipe(
          Effect.tapError((cause) =>
-@@ -1277,7 +2013,7 @@ const make = Effect.gen(function* () {
+@@ -1277,7 +2018,7 @@ const make = Effect.gen(function* () {
        }).pipe(Effect.ignoreCause({ log: true })),
      );
  
