@@ -28,6 +28,11 @@ through this service, independent of how much capacity the guests report.
 cores_per_thread = 1
 mb_per_thread = 1500
 
+# Optional fleet-wide concurrent hold caps per provider prefix (the part before `/` in `model`).
+# Providers not listed here stay uncapped by provider limit. Set a provider to 0 to block all grants.
+[threads.providers]
+provider-a = 4
+
 [threads.hosts.rack]
 limit = 2
 
@@ -37,6 +42,10 @@ protect_cores = 2
 protect_mb = 3000
 projects = ["example.org/team/project", "scratch"]
 ```
+
+`[threads.providers]` is optional. Existing configurations without it continue working unchanged and
+apply only host and environment limits. Provider names must be nonempty, with no surrounding
+whitespace and no `/`.
 
 These are trial budgets for light work. Measure them before rollout. To disable
 new grants, set limits to zero. Keep the same data directory and finish pending
@@ -82,7 +91,17 @@ reachable environment. Omit the machine on a failed, incomplete or ambiguous rea
 4. For work tied to local edits, an exact revision or a tool, omit every target
    where that requirement is unverified. A repository key alone cannot prove it.
 
-The service rejects stale or future samples at admission. It subtracts protected
+The service rejects stale or future samples at admission. It extracts the
+provider key from `model` (the part before `/`, or the whole string when there
+is no `/`). If `[threads.providers]` sets a limit for that provider, the service
+counts all currently active held slots across every environment for the same
+provider inside the same atomic reservation transaction. When active provider
+holds reach or exceed that limit (including `limit = 0`), no remote environment
+is granted and every otherwise-eligible environment records the `provider_limit`
+verdict. Unconfigured providers remain uncapped by provider limit. Completing
+(`finish`) or withdrawing (`not_started`) a hold frees its provider slot.
+
+For eligible machines below the provider cap, the service subtracts protected
 CPU and memory from idle cores and available memory, divides by the per-thread
 budgets and subtracts holds. It also checks active threads plus holds against
 the environment limit. A visible child may count twice. The largest remaining
@@ -98,12 +117,19 @@ explicit `null` is refused. Leave the field out to use the old path. To a
 reserve that carries a valid `local`, Fleet never answers `waiting`. It decides
 as usual. If its choice is another environment, it
 grants that environment and answers `launch` as usual. If its choice is the
-`local` environment, or no machine qualifies, it saves the decision with every
+`local` environment, or no machine qualifies (including when a
+`[threads.providers]` cap is reached), it saves the decision with every
 verdict, holds nothing and ends the key:
 
 ```json
 {"key":"parent-42/research-1","state":"ran_locally","environment":"laptop"}
 ```
+
+When a provider cap is reached, Fleet never grants a remote slot. Without
+`local`, the broker answers `waiting` with `provider_limit` verdicts. With
+`local`, it still never answers `waiting`: it records the `provider_limit`
+verdicts, holds nothing (so `ran_locally` does not count toward broker provider
+holds), and answers `ran_locally`.
 
 `ran_locally` means Fleet left the request to the caller's own machine and
 holds nothing for it. Fleet does not know whether a child started there. For a
@@ -182,10 +208,15 @@ With no `[threads]` section it fails with `Thread routing is disabled.`
   records. A record's age is `now_ms` minus its `decided_ms`. A record dated
   after `now_ms`, as when the broker's clock stepped back, has no age. Never
   measure an age from the reader's own clock.
-- `policy` is the `[threads]` section in force: the per-thread budgets, each
-  group with its limit, and each environment with its limit.
+- `policy` is the `[threads]` section in force: the per-thread budgets, any
+  configured `[threads.providers]` caps, each group with its limit, and each
+  environment with its limit.
 - `holds` names every key that holds a slot, with its environment. It is
   complete, whatever the limit.
+- `providers` lists each configured provider and each provider that currently
+  holds a slot, sorted by name, with `{ "provider", "limit", "holds" }` (`limit`
+  is `null` for unconfigured providers). It is complete across all environments,
+  whatever the `limit` query parameter, and omitted when empty.
 - `totals` counts every stored request, whatever the limit: `requests`,
   `waiting`, `held`, `finished`, `withdrawn`, `ran_locally`, and
   `future_dated` (requests decided after `now_ms`).

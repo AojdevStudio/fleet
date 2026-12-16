@@ -281,3 +281,97 @@ fn a_store_with_tables_but_no_requests_is_an_error() {
     assert_ne!(status, 200, "a store with no requests table answered {body}");
     assert!(body.to_string().contains("threads.sqlite3"), "{body}");
 }
+
+#[test]
+fn the_board_reports_provider_holds_and_limits_across_environments() {
+    let mut fleet = configure(STEADY);
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(fleet.path("service.toml"))
+        .unwrap()
+        .write_all(
+            br#"
+[threads]
+cores_per_thread = 1
+mb_per_thread = 1000
+[threads.providers]
+acme = 2
+zero = 0
+[threads.hosts.rack]
+limit = 6
+[threads.hosts.rack.environments.east]
+limit = 3
+protect_cores = 0
+protect_mb = 0
+projects = ["example/repo"]
+[threads.hosts.rack.environments.west]
+limit = 3
+protect_cores = 0
+protect_mb = 0
+projects = ["example/repo"]
+"#,
+        )
+        .unwrap();
+    fleet.start_service();
+
+    let empty = board(&fleet, "");
+    assert_eq!(
+        empty["providers"],
+        serde_json::json!([
+            {"provider": "acme", "limit": 2, "holds": 0},
+            {"provider": "zero", "limit": 0, "holds": 0}
+        ]),
+        "{empty}"
+    );
+
+    let reserve_model = |key: &str, model: &str| {
+        let sample = serde_json::json!({
+            "at_ms": now_ms(), "cpu_count": 8, "cpu_used_percent": 10, "available_mb": 8000,
+            "healthy": true, "active": 0, "projects": {"example/repo": "remote"},
+            "models": ["acme/model-a", "other/model-b"]
+        });
+        let reply = call(
+            &fleet,
+            &serde_json::json!({"op": "reserve", "key": key, "project": "example/repo",
+                "model": model, "samples": {"east": sample, "west": sample}}),
+        );
+        std::thread::sleep(Duration::from_millis(5));
+        reply
+    };
+
+    assert_eq!(reserve_model("a1", "acme/model-a")["state"], "launch");
+    assert_eq!(reserve_model("a2", "acme/model-a")["state"], "launch");
+    assert_eq!(reserve_model("a3", "acme/model-a")["state"], "waiting");
+    assert_eq!(reserve_model("o1", "other/model-b")["state"], "launch");
+
+    let full = board(&fleet, "");
+    let expected_providers = serde_json::json!([
+        {"provider": "acme", "limit": 2, "holds": 2},
+        {"provider": "other", "limit": null, "holds": 1},
+        {"provider": "zero", "limit": 0, "holds": 0}
+    ]);
+    assert_eq!(full["providers"], expected_providers, "{full}");
+    assert_eq!(full["policy"]["providers"], serde_json::json!({"acme": 2, "zero": 0}));
+
+    // Pagination bounds requests only, never provider counts.
+    let page = board(&fleet, "?limit=1");
+    assert_eq!(page["providers"], expected_providers, "{page}");
+
+    // Completing a1 drops acme holds to 1 and exposes provider_held in status evidence.
+    call(
+        &fleet,
+        &serde_json::json!({"op": "finish", "key": "a1", "child": "child-a1"}),
+    );
+    let after = board(&fleet, "");
+    assert_eq!(
+        after["providers"],
+        serde_json::json!([
+            {"provider": "acme", "limit": 2, "holds": 1},
+            {"provider": "other", "limit": null, "holds": 1},
+            {"provider": "zero", "limit": 0, "holds": 0}
+        ]),
+        "{after}"
+    );
+    let status = call(&fleet, &serde_json::json!({"op": "status", "key": "a3"}));
+    assert_eq!(status["evidence"]["provider_held"]["acme"], 2, "{status}");
+}

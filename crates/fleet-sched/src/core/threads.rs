@@ -4,11 +4,18 @@ use std::num::NonZeroU32;
 
 use serde::{Deserialize, Serialize};
 
+/// Returns the provider prefix of a `provider/model` string, or the whole string when it has no `/`.
+pub fn provider_of(model: &str) -> &str {
+    model.split_once('/').map_or(model, |(provider, _)| provider)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ThreadPolicy {
     pub cores_per_thread: NonZeroU32,
     pub mb_per_thread: NonZeroU32,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub providers: BTreeMap<String, u32>,
     pub hosts: BTreeMap<String, Host>,
 }
 
@@ -94,6 +101,7 @@ pub enum Verdict {
     Pressure,
     NoProject,
     NoModel,
+    ProviderLimit,
     HostFull,
     Busy,
     Cpu,
@@ -114,8 +122,25 @@ pub struct Inputs<'a> {
     pub model: &'a str,
     pub samples: &'a BTreeMap<String, Sample>,
     pub held: &'a BTreeMap<String, u32>,
+    pub provider_held: &'a BTreeMap<String, u32>,
     pub now: u64,
     pub stale_ms: u64,
+}
+
+/// Active slot holds, counted both per environment and fleet-wide per provider.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct Holds {
+    pub environments: BTreeMap<String, u32>,
+    pub providers: BTreeMap<String, u32>,
+}
+
+impl Holds {
+    pub(crate) fn add(&mut self, environment: String, model: &str) {
+        let env_count = self.environments.entry(environment).or_default();
+        *env_count = env_count.saturating_add(1);
+        let provider_count = self.providers.entry(provider_of(model).to_owned()).or_default();
+        *provider_count = provider_count.saturating_add(1);
+    }
 }
 
 impl ThreadPolicy {
@@ -127,18 +152,29 @@ impl ThreadPolicy {
             })
     }
 
+    pub fn valid_providers(&self) -> bool {
+        self.providers.keys().all(|name| {
+            let trimmed = name.trim();
+            !trimmed.is_empty() && trimmed == name && !name.contains('/')
+        })
+    }
+
     /// Count live T3 activity conservatively. A launch visible in both sources can
     /// cost two slots until completion. Neither a shrinking VM nor a lost reply frees a hold.
     pub fn decide(&self, input: &Inputs<'_>) -> Decision {
         let mut verdicts = BTreeMap::new();
         let mut best = 0;
         let mut target = None;
+        let provider_free = self
+            .providers
+            .get(input.provider)
+            .map(|&limit| limit.saturating_sub(input.provider_held.get(input.provider).copied().unwrap_or_default()));
         for host in self.hosts.values() {
             let host_free = host.environments.keys().fold(host.limit, |free, id| {
                 free.saturating_sub(input.held.get(id).copied().unwrap_or_default())
             });
             for (id, env) in &host.environments {
-                let verdict = self.admit(input, id, env, host_free);
+                let verdict = self.admit(input, id, env, host_free, provider_free);
                 if let Verdict::Free(slots) = verdict
                     && slots > best
                 {
@@ -156,7 +192,7 @@ impl ThreadPolicy {
         Decision { target, verdicts }
     }
 
-    fn admit(&self, i: &Inputs<'_>, id: &str, e: &Environment, host_free: u32) -> Verdict {
+    fn admit(&self, i: &Inputs<'_>, id: &str, e: &Environment, host_free: u32, provider_free: Option<u32>) -> Verdict {
         if e.limit == 0 {
             return Verdict::Disabled;
         }
@@ -177,6 +213,9 @@ impl ThreadPolicy {
         }
         if !s.models.contains(&format!("{}/{}", i.provider, i.model)) {
             return Verdict::NoModel;
+        }
+        if provider_free == Some(0) {
+            return Verdict::ProviderLimit;
         }
         if host_free == 0 {
             return Verdict::HostFull;
@@ -311,7 +350,7 @@ impl ThreadPolicy {
         request: &'a Request,
         record: Option<Record>,
         child_owner: Option<&str>,
-        held: &BTreeMap<String, u32>,
+        holds: &Holds,
         now: u64,
         stale_ms: u64,
     ) -> Result<Transition<'a>, &'static str> {
@@ -408,7 +447,8 @@ impl ThreadPolicy {
             provider,
             model: slug,
             samples,
-            held,
+            held: &holds.environments,
+            provider_held: &holds.providers,
             now,
             stale_ms,
         });
@@ -466,7 +506,8 @@ mod tests {
             let mut samples = BTreeMap::new();
             if linked {samples.insert("vm".into(),sample);}
             let held = BTreeMap::from([("vm".into(),reserved)]);
-            let inputs = Inputs{project:"repo",provider:"provider",model:"model",samples:&samples,held:&held,now:100,stale_ms:15};
+            let provider_held = BTreeMap::new();
+            let inputs = Inputs{project:"repo",provider:"provider",model:"model",samples:&samples,held:&held,provider_held:&provider_held,now:100,stale_ms:15};
             let result=policy.decide(&inputs);
             let needed=reserved+1;
             let fits=linked && healthy && (86..=100).contains(&observed)
@@ -476,6 +517,171 @@ mod tests {
             prop_assert!(policy.decide(&Inputs{project:"other",..inputs}).target.is_none(), "incompatible request");
             prop_assert!(policy.decide(&Inputs{model:"absent",..inputs}).target.is_none(), "incompatible request");
         }
+    }
+
+    fn idle_samples(models: &[&str]) -> BTreeMap<String, Sample> {
+        let sample = Sample {
+            at_ms: 100,
+            active: 0,
+            cpu_count: 8,
+            cpu_used_percent: 10,
+            available_mb: 8000,
+            healthy: true,
+            projects: BTreeMap::from([("repo".into(), "proj-id".into())]),
+            models: models.iter().map(|m| (*m).to_owned()).collect(),
+        };
+        BTreeMap::from([("east".into(), sample.clone()), ("west".into(), sample)])
+    }
+
+    #[test]
+    fn provider_of_extracts_prefix_or_whole_string() {
+        assert_eq!(provider_of("provider-a/model-a"), "provider-a");
+        assert_eq!(provider_of("provider-b/nested/model-b"), "provider-b");
+        assert_eq!(provider_of("acme"), "acme");
+    }
+
+    #[test]
+    fn provider_cap_blocks_across_idle_environments_and_leaves_unconfigured_providers_uncapped() {
+        let policy: ThreadPolicy = toml::from_str(
+            r#"
+            cores_per_thread = 1
+            mb_per_thread = 1000
+            [providers]
+            acme = 2
+            blocked = 0
+            [hosts.rack]
+            limit = 6
+            [hosts.rack.environments.east]
+            limit = 3
+            protect_cores = 0
+            protect_mb = 0
+            projects = ["repo"]
+            [hosts.rack.environments.west]
+            limit = 3
+            protect_cores = 0
+            protect_mb = 0
+            projects = ["repo"]
+            "#,
+        )
+        .expect("valid policy");
+        let samples = idle_samples(&["acme/model-a", "other/model-b", "blocked/model-c"]);
+
+        // limit = 0 blocks every grant for that provider.
+        let blocked_req = Request::Reserve {
+            key: "b1".into(),
+            project: "repo".into(),
+            model: "blocked/model-c".into(),
+            samples: samples.clone(),
+            local: None,
+        };
+        let blocked = policy
+            .transition(&blocked_req, None, None, &Holds::default(), 100, 50)
+            .expect("valid reserve");
+        let Transition::Save { decision, .. } = blocked else {
+            panic!("expected waiting save, got {blocked:?}");
+        };
+        assert_eq!(decision.target, None);
+        assert_eq!(
+            decision.verdicts,
+            BTreeMap::from([
+                ("east".into(), Verdict::ProviderLimit),
+                ("west".into(), Verdict::ProviderLimit),
+            ])
+        );
+
+        // Two holds on acme across east and west hit the fleet-wide cap of 2.
+        let mut holds = Holds::default();
+        holds.add("east".into(), "acme/model-a");
+        holds.add("west".into(), "acme/model-a");
+
+        // 3rd acme reserve waits with ProviderLimit even though both environments have 2 free slots.
+        let capped_req = Request::Reserve {
+            key: "a3".into(),
+            project: "repo".into(),
+            model: "acme/model-a".into(),
+            samples: samples.clone(),
+            local: None,
+        };
+        let capped = policy
+            .transition(&capped_req, None, None, &holds, 100, 50)
+            .expect("valid reserve");
+        let Transition::Save { decision, .. } = capped else {
+            panic!("expected waiting save, got {capped:?}");
+        };
+        assert_eq!(decision.target, None);
+        assert_eq!(
+            decision.verdicts,
+            BTreeMap::from([
+                ("east".into(), Verdict::ProviderLimit),
+                ("west".into(), Verdict::ProviderLimit),
+            ])
+        );
+
+        // With `local`, a capped provider grants no remote slot and leaves work to the caller.
+        let local_capped_req = Request::Reserve {
+            key: "a3-local".into(),
+            project: "repo".into(),
+            model: "acme/model-a".into(),
+            samples: samples.clone(),
+            local: Some("laptop".into()),
+        };
+        let local_capped = policy
+            .transition(&local_capped_req, None, None, &holds, 100, 50)
+            .expect("valid local reserve");
+        let Transition::Local {
+            environment, decision, ..
+        } = local_capped
+        else {
+            panic!("expected local transition, got {local_capped:?}");
+        };
+        assert_eq!(environment, "laptop");
+        assert_eq!(decision.target, None);
+        assert_eq!(
+            decision.verdicts,
+            BTreeMap::from([
+                ("east".into(), Verdict::ProviderLimit),
+                ("west".into(), Verdict::ProviderLimit),
+            ])
+        );
+
+        // Unconfigured provider still gets granted.
+        let unconfigured_req = Request::Reserve {
+            key: "o1".into(),
+            project: "repo".into(),
+            model: "other/model-b".into(),
+            samples,
+            local: None,
+        };
+        let unconfigured = policy
+            .transition(&unconfigured_req, None, None, &holds, 100, 50)
+            .expect("valid reserve");
+        let Transition::Save { decision, .. } = unconfigured else {
+            panic!("expected launch save, got {unconfigured:?}");
+        };
+        assert_eq!(
+            decision.target.as_ref().map(|t| t.environment_id.as_str()),
+            Some("east")
+        );
+    }
+
+    #[test]
+    fn policy_without_providers_parses_with_empty_provider_caps() {
+        let policy: ThreadPolicy = toml::from_str(
+            r#"
+            cores_per_thread = 1
+            mb_per_thread = 1000
+            [hosts.rack]
+            limit = 2
+            [hosts.rack.environments.east]
+            limit = 2
+            protect_cores = 0
+            protect_mb = 0
+            projects = ["repo"]
+            "#,
+        )
+        .expect("policy without [providers] parses");
+        assert!(policy.providers.is_empty());
+        assert!(policy.valid_providers());
     }
 }
 

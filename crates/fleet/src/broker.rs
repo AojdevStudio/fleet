@@ -494,7 +494,7 @@ pub enum BrokerState {
     Checking(BrokerSetting),
     Configured {
         setting: BrokerSetting,
-        board: Polled<Board>,
+        board: Box<Polled<Board>>,
     },
 }
 
@@ -554,7 +554,7 @@ impl BrokerReads {
         self.state = match std::mem::take(&mut self.state) {
             BrokerState::NotConfigured => return false,
             BrokerState::Checking(setting) => {
-                let mut board = Polled::default();
+                let mut board = Box::new(Polled::default());
                 board.record(result);
                 BrokerState::Configured { setting, board }
             }

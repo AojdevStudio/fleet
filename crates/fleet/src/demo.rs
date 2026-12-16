@@ -614,6 +614,7 @@ fn broker_board(now: DateTime<Utc>) -> fleet_sched::core::board::Board {
             },
         },
         "holds": { "parent-2a77/research-1": "env-mini-02", "parent-6c20/review-1": "env-studio" },
+        "providers": [{ "provider": "demo", "limit": null, "holds": 2 }],
         "totals": { "requests": 6, "waiting": 1, "held": 2, "finished": 1, "withdrawn": 1, "ran_locally": 1, "future_dated": 0 },
         "requests": [
             request("parent-b7e3/review-2", api, beta, "waiting", None, 9,

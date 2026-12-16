@@ -108,3 +108,112 @@ projects = ["example/repo"]
     );
     assert_eq!(claim("replacement")["state"], "launch");
 }
+
+#[test]
+fn provider_caps_bound_concurrent_holds_across_idle_environments() {
+    let mut fleet = configure(STEADY);
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(fleet.path("service.toml"))
+        .unwrap()
+        .write_all(
+            br#"
+[threads]
+cores_per_thread = 1
+mb_per_thread = 1000
+[threads.providers]
+acme = 2
+blocked = 0
+[threads.hosts.rack]
+limit = 6
+[threads.hosts.rack.environments.east]
+limit = 3
+protect_cores = 0
+protect_mb = 0
+projects = ["example/repo"]
+[threads.hosts.rack.environments.west]
+limit = 3
+protect_cores = 0
+protect_mb = 0
+projects = ["example/repo"]
+"#,
+        )
+        .unwrap();
+    let server = fleet.server();
+    let token = fleet.path("token");
+    let invoke = |body: Value| {
+        let mut client = Command::new(FLEET)
+            .args(["thread", "--server", &server, "--token-file"])
+            .arg(&token)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        serde_json::to_writer(client.stdin.take().unwrap(), &body).unwrap();
+        client.wait_with_output().unwrap()
+    };
+    let call = |body: Value| {
+        let out = invoke(body);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let claim = |key: &str, model: &str| {
+        let sample = serde_json::json!({
+            "at_ms": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis(),
+            "cpu_count": 8, "cpu_used_percent": 10, "available_mb": 8000, "healthy": true,
+            "active": 0, "projects":{"example/repo":"remote"},
+            "models":["acme/model-a", "other/model-b", "blocked/model-c"]
+        });
+        call(serde_json::json!({"op":"reserve","key":key,"project":"example/repo",
+            "model":model,"samples":{"east":sample,"west":sample}}))
+    };
+    fleet.start_service();
+
+    // Limit 0 blocks all grants for that provider.
+    let zero = claim("blocked-1", "blocked/model-c");
+    assert_eq!(zero["state"], "waiting", "{zero}");
+    assert_eq!(zero["verdicts"]["east"], "provider_limit", "{zero}");
+    assert_eq!(zero["verdicts"]["west"], "provider_limit", "{zero}");
+
+    // Two environments each have 3 free slots, but acme is capped at 2 fleet-wide.
+    let a1 = claim("acme-1", "acme/model-a");
+    assert_eq!(a1["state"], "launch", "{a1}");
+    let a2 = claim("acme-2", "acme/model-a");
+    assert_eq!(a2["state"], "launch", "{a2}");
+    let a3 = claim("acme-3", "acme/model-a");
+    assert_eq!(a3["state"], "waiting", "{a3}");
+    assert_eq!(a3["verdicts"]["east"], "provider_limit", "{a3}");
+    assert_eq!(a3["verdicts"]["west"], "provider_limit", "{a3}");
+
+    // Unconfigured providers stay uncapped and still launch on idle machines.
+    let other = claim("other-1", "other/model-b");
+    assert_eq!(other["state"], "launch", "{other}");
+
+    // Completing a hold frees one provider slot, so acme-3 now launches.
+    call(serde_json::json!({"op":"finish","key":"acme-1","child":"child-a1"}));
+    let a3_retry = claim("acme-3", "acme/model-a");
+    assert_eq!(a3_retry["state"], "launch", "{a3_retry}");
+
+    // At cap again; withdrawing acme-2 frees a provider slot so acme-4 launches.
+    let a4 = claim("acme-4", "acme/model-a");
+    assert_eq!(a4["state"], "waiting", "{a4}");
+    let a2_env = a2["target"]["environmentId"].as_str().unwrap();
+    call(serde_json::json!({"op":"not_started","key":"acme-2","environment":a2_env}));
+    let a4_retry = claim("acme-4", "acme/model-a");
+    assert_eq!(a4_retry["state"], "launch", "{a4_retry}");
+
+    // Two racing reserves competing for the one remaining provider slot serialize atomically:
+    // exactly one launches and the other waits with `provider_limit`.
+    call(serde_json::json!({"op":"finish","key":"acme-4","child":"child-a4"}));
+    std::thread::scope(|scope| {
+        let r1 = scope.spawn(|| claim("race-1", "acme/model-a"));
+        let r2 = claim("race-2", "acme/model-a");
+        let r1 = r1.join().unwrap();
+        let (won, lost) = if r1["state"] == "launch" { (r1, r2) } else { (r2, r1) };
+        assert_eq!(won["state"], "launch", "{won}");
+        assert_eq!(lost["state"], "waiting", "{lost}");
+        assert_eq!(lost["verdicts"]["east"], "provider_limit", "{lost}");
+        assert_eq!(lost["verdicts"]["west"], "provider_limit", "{lost}");
+    });
+}

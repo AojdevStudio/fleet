@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 
 use super::{ApiError, App};
 use crate::core::board::{Board, Limit, Stored};
-use crate::core::threads::{Decision, Record, Reply, Request, ThreadPolicy, Transition, Verdict};
+use crate::core::threads::{Decision, Holds, Record, Reply, Request, ThreadPolicy, Transition, Verdict};
 
 #[derive(Debug)]
 pub(super) struct Broker {
@@ -136,25 +136,33 @@ impl Broker {
         } else {
             None
         };
-        let held = tx
-            .prepare(
-                "SELECT environment, count(*) FROM requests
+        let mut holds = Holds::default();
+        {
+            let mut query = tx.prepare(
+                "SELECT environment, model FROM requests
              WHERE environment IS NOT NULL AND child IS NULL
-               AND NOT EXISTS (SELECT 1 FROM withdrawn WHERE withdrawn.key=requests.key) GROUP BY environment",
-            )?
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?)))?
-            .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
+               AND NOT EXISTS (SELECT 1 FROM withdrawn WHERE withdrawn.key=requests.key)",
+            )?;
+            let rows = query.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            for row in rows {
+                let (environment, model) = row?;
+                holds.add(environment, &model);
+            }
+        }
         let now = now_ms()?;
         let transition = self
             .policy
-            .transition(request, record, owner.as_deref(), &held, now, self.stale_ms)
+            .transition(request, record, owner.as_deref(), &holds, now, self.stale_ms)
             .map_err(ApiError::bad_request)?;
         let evidence_of = |decision: &Decision| {
-            json!({
-                "request": request, "policy": self.policy, "held": held,
+            let mut evidence = json!({
+                "request": request, "policy": self.policy, "held": holds.environments,
                 "now": now, "stale_ms": self.stale_ms, "decision": decision
-            })
-            .to_string()
+            });
+            if !self.policy.providers.is_empty() {
+                evidence["provider_held"] = json!(holds.providers);
+            }
+            evidence.to_string()
         };
         let save = |project: &str, model: &str, environment: Option<&str>, evidence: String| {
             tx.execute(

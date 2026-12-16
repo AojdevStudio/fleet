@@ -3,11 +3,11 @@
 //! The service reads the stored requests and the clock in one snapshot. [`Board::build`] does the
 //! rest, so every rule about states and counts lives here. The board reports records as records.
 //! It never guesses from a record's age whether its caller will ask again.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use super::threads::{Record, StoredState, ThreadPolicy, Verdict};
+use super::threads::{Record, StoredState, ThreadPolicy, Verdict, provider_of};
 
 /// How many requests one read lists, from 1 to [`Limit::MAX`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,10 +43,21 @@ pub struct Board {
     pub policy: ThreadPolicy,
     /// Every key that holds a slot, with the environment it holds.
     pub holds: BTreeMap<String, String>,
+    /// Active holds across all environments and the configured limit, if any, per provider.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub providers: Vec<BoardProvider>,
     /// Counts over every stored request, whatever the limit.
     pub totals: Totals,
     /// The newest decisions first, at most the limit.
     pub requests: Vec<BoardRequest>,
+}
+
+/// Active holds and configured limit for one provider across all environments.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoardProvider {
+    pub provider: String,
+    pub limit: Option<u32>,
+    pub holds: u32,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,6 +116,7 @@ impl Board {
     pub(crate) fn build(policy: ThreadPolicy, now_ms: u64, stored: Vec<Stored>, limit: Limit) -> Self {
         let mut totals = Totals::default();
         let mut holds = BTreeMap::new();
+        let mut provider_holds: BTreeMap<String, u32> = BTreeMap::new();
         let mut requests: Vec<BoardRequest> = stored
             .into_iter()
             .map(|s| {
@@ -124,6 +136,11 @@ impl Board {
                     StoredState::Held { environment } => {
                         bump(&mut totals.held);
                         holds.insert(s.key.clone(), environment.to_owned());
+                        bump(
+                            provider_holds
+                                .entry(provider_of(&s.record.model).to_owned())
+                                .or_default(),
+                        );
                         (RequestState::Held, granted)
                     }
                     StoredState::Finished { .. } => {
@@ -150,12 +167,26 @@ impl Board {
                 }
             })
             .collect();
+        let providers: Vec<BoardProvider> = policy
+            .providers
+            .keys()
+            .chain(provider_holds.keys())
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(|provider| {
+                let limit = policy.providers.get(&provider).copied();
+                let holds = provider_holds.get(&provider).copied().unwrap_or_default();
+                BoardProvider { provider, limit, holds }
+            })
+            .collect();
         requests.sort_unstable_by(|a, b| b.decided_ms.cmp(&a.decided_ms).then_with(|| a.key.cmp(&b.key)));
         requests.truncate(usize::from(limit.0));
         Self {
             now_ms,
             policy,
             holds,
+            providers,
             totals,
             requests,
         }

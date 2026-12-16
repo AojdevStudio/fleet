@@ -33,3 +33,34 @@ fn a_stale_limit_as_long_as_the_lease_is_refused() {
         "{error}"
     );
 }
+
+#[test]
+fn thread_provider_limits_parse_and_refuse_invalid_provider_names() {
+    let folder = tempfile::tempdir().unwrap();
+    let example =
+        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("fleet-sched.example.toml")).unwrap();
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("classes.toml"),
+        folder.path().join("classes.toml"),
+    )
+    .unwrap();
+
+    let valid = format!(
+        "{example}\n[threads]\ncores_per_thread = 1\nmb_per_thread = 1000\n[threads.providers]\nprovider-a = 4\n[threads.hosts.rack]\nlimit = 4\n[threads.hosts.rack.environments.east]\nlimit = 4\nprotect_cores = 1\nprotect_mb = 1000\nprojects = [\"example/repo\"]\n"
+    );
+    std::fs::write(folder.path().join("valid.toml"), valid).unwrap();
+    let config = ServiceConfig::load(&folder.path().join("valid.toml")).unwrap();
+    let threads = config.threads.expect("threads configured");
+    assert_eq!(threads.providers.get("provider-a"), Some(&4));
+
+    for bad in ["\"\"", "\" provider-a\"", "\"provider-a/model\""] {
+        let broken = format!(
+            "{example}\n[threads]\ncores_per_thread = 1\nmb_per_thread = 1000\n[threads.providers]\n{bad} = 2\n[threads.hosts.rack]\nlimit = 4\n[threads.hosts.rack.environments.east]\nlimit = 4\nprotect_cores = 1\nprotect_mb = 1000\nprojects = [\"example/repo\"]\n"
+        );
+        std::fs::write(folder.path().join("bad.toml"), broken).unwrap();
+        let error = ServiceConfig::load(&folder.path().join("bad.toml"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("provider names"), "{bad}: {error}");
+    }
+}

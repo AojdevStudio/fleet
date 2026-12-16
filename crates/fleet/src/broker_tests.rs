@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 
 use chrono::{DateTime, Utc};
-use fleet_sched::core::board::{Board, BoardRequest, RequestState, Totals};
+use fleet_sched::core::board::{Board, BoardProvider, BoardRequest, RequestState, Totals};
 use fleet_sched::core::threads::{Environment, Host, ThreadPolicy, Verdict};
 use proptest::prelude::*;
 use serde_json::{Value, json};
@@ -261,7 +261,7 @@ proptest! {
     }
 }
 
-const VERDICTS: [&str; 11] = [
+const VERDICTS: [&str; 12] = [
     "disabled",
     "restricted",
     "missing",
@@ -269,6 +269,7 @@ const VERDICTS: [&str; 11] = [
     "pressure",
     "no_project",
     "no_model",
+    "provider_limit",
     "host_full",
     "busy",
     "cpu",
@@ -306,25 +307,39 @@ fn board_json() -> impl Strategy<Value = Value> {
             json!({ "key": key, "project": project, "model": model, "state": state, "environment": environment,
                 "decided_ms": decided_ms, "verdicts": verdicts })
         });
+    let provider_entry = (ids(), proptest::option::of(any::<u32>()), any::<u32>())
+        .prop_map(|(provider, limit, holds)| json!({ "provider": provider, "limit": limit, "holds": holds }));
     (
         any::<u64>(),
         1..=u32::MAX,
         1..=u32::MAX,
+        proptest::collection::btree_map(ids(), any::<u32>(), 0..3),
         proptest::collection::btree_map(ids(), host, 0..3),
         proptest::collection::btree_map(ids(), ids(), 0..4),
+        proptest::collection::vec(provider_entry, 0..3),
         proptest::array::uniform7(any::<u32>()),
         proptest::collection::vec(request, 0..5),
     )
-        .prop_map(|(now_ms, cores, mb, hosts, holds, t, requests)| {
-            json!({
-                "now_ms": now_ms,
-                "policy": { "cores_per_thread": cores, "mb_per_thread": mb, "hosts": hosts },
-                "holds": holds,
-                "totals": { "requests": t[0], "waiting": t[1], "held": t[2], "finished": t[3], "withdrawn": t[4],
-                    "ran_locally": t[5], "future_dated": t[6] },
-                "requests": requests,
-            })
-        })
+        .prop_map(
+            |(now_ms, cores, mb, policy_providers, hosts, holds, providers, t, requests)| {
+                let mut policy = json!({ "cores_per_thread": cores, "mb_per_thread": mb, "hosts": hosts });
+                if !policy_providers.is_empty() {
+                    policy["providers"] = json!(policy_providers);
+                }
+                let mut board = json!({
+                    "now_ms": now_ms,
+                    "policy": policy,
+                    "holds": holds,
+                    "totals": { "requests": t[0], "waiting": t[1], "held": t[2], "finished": t[3], "withdrawn": t[4],
+                        "ran_locally": t[5], "future_dated": t[6] },
+                    "requests": requests,
+                });
+                if !providers.is_empty() {
+                    board["providers"] = json!(providers);
+                }
+                board
+            },
+        )
 }
 
 /// The exposed board back as the broker's, field for field, so the round trip can compare them.
@@ -333,12 +348,14 @@ fn back(board: &FleetBoard) -> Board {
         now_ms,
         policy,
         holds,
+        providers,
         totals,
         requests,
     } = board;
     let FleetThreadPolicy {
         cores_per_thread,
         mb_per_thread,
+        providers: policy_providers,
         hosts,
     } = policy;
     let FleetBoardTotals {
@@ -355,6 +372,7 @@ fn back(board: &FleetBoard) -> Board {
         policy: ThreadPolicy {
             cores_per_thread: NonZeroU32::new(*cores_per_thread).unwrap(),
             mb_per_thread: NonZeroU32::new(*mb_per_thread).unwrap(),
+            providers: policy_providers.clone(),
             hosts: hosts
                 .iter()
                 .map(|(id, FleetThreadHost { limit, environments })| {
@@ -387,6 +405,14 @@ fn back(board: &FleetBoard) -> Board {
                 .collect(),
         },
         holds: holds.clone(),
+        providers: providers
+            .iter()
+            .map(|FleetBoardProvider { provider, limit, holds }| BoardProvider {
+                provider: provider.clone(),
+                limit: *limit,
+                holds: *holds,
+            })
+            .collect(),
         totals: Totals {
             requests: count,
             waiting,
@@ -435,6 +461,7 @@ fn back_request(request: &FleetBoardRequest) -> BoardRequest {
                     FleetVerdict::Pressure => Verdict::Pressure,
                     FleetVerdict::NoProject => Verdict::NoProject,
                     FleetVerdict::NoModel => Verdict::NoModel,
+                    FleetVerdict::ProviderLimit => Verdict::ProviderLimit,
                     FleetVerdict::HostFull => Verdict::HostFull,
                     FleetVerdict::Busy => Verdict::Busy,
                     FleetVerdict::Cpu => Verdict::Cpu,

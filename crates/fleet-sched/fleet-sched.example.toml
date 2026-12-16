@@ -90,3 +90,23 @@ link_mib_per_s = 100
 id = "hypervisor-01"
 cpu = 12
 memory_mib = 24576
+
+# Optional T3 thread placement broker policy (off by default; see docs/T3-THREADS.md).
+# [threads]
+# cores_per_thread = 1
+# mb_per_thread = 1500
+#
+# # Optional fleet-wide concurrent hold caps per provider prefix (the part before `/` in `model`).
+# # Providers omitted here are governed only by host and environment limits.
+# [threads.providers]
+# provider-a = 4
+# provider-b = 2
+#
+# [threads.hosts.rack]
+# limit = 4
+#
+# [threads.hosts.rack.environments.east]
+# limit = 3
+# protect_cores = 2
+# protect_mb = 3000
+# projects = ["example.org/team/project", "scratch"]

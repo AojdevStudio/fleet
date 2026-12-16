@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
-use fleet_sched::core::board::{Board, BoardRequest, RequestState, Totals};
+use fleet_sched::core::board::{Board, BoardProvider, BoardRequest, RequestState, Totals};
 use fleet_sched::core::threads::{Environment, Host, ThreadPolicy, Verdict};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -90,8 +90,18 @@ pub struct FleetBoard {
     pub now_ms: u64,
     pub policy: FleetThreadPolicy,
     pub holds: BTreeMap<String, String>,
+    pub providers: Vec<FleetBoardProvider>,
     pub totals: FleetBoardTotals,
     pub requests: Vec<FleetBoardRequest>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct FleetBoardProvider {
+    pub provider: String,
+    pub limit: Option<u32>,
+    pub holds: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -100,6 +110,7 @@ pub struct FleetBoard {
 pub struct FleetThreadPolicy {
     pub cores_per_thread: u32,
     pub mb_per_thread: u32,
+    pub providers: BTreeMap<String, u32>,
     pub hosts: BTreeMap<String, FleetThreadHost>,
 }
 
@@ -171,6 +182,7 @@ pub enum FleetVerdict {
     Pressure,
     NoProject,
     NoModel,
+    ProviderLimit,
     HostFull,
     Busy,
     Cpu,
@@ -183,6 +195,7 @@ impl From<&Board> for FleetBoard {
             now_ms,
             policy,
             holds,
+            providers,
             totals,
             requests,
         } = board;
@@ -190,8 +203,20 @@ impl From<&Board> for FleetBoard {
             now_ms: *now_ms,
             policy: policy.into(),
             holds: holds.clone(),
+            providers: providers.iter().map(Into::into).collect(),
             totals: totals.into(),
             requests: requests.iter().map(Into::into).collect(),
+        }
+    }
+}
+
+impl From<&BoardProvider> for FleetBoardProvider {
+    fn from(entry: &BoardProvider) -> Self {
+        let BoardProvider { provider, limit, holds } = entry;
+        Self {
+            provider: provider.clone(),
+            limit: *limit,
+            holds: *holds,
         }
     }
 }
@@ -201,11 +226,13 @@ impl From<&ThreadPolicy> for FleetThreadPolicy {
         let ThreadPolicy {
             cores_per_thread,
             mb_per_thread,
+            providers,
             hosts,
         } = policy;
         Self {
             cores_per_thread: cores_per_thread.get(),
             mb_per_thread: mb_per_thread.get(),
+            providers: providers.clone(),
             hosts: hosts.iter().map(|(id, host)| (id.clone(), host.into())).collect(),
         }
     }
@@ -307,6 +334,7 @@ impl From<&Verdict> for FleetVerdict {
             Verdict::Pressure => Self::Pressure,
             Verdict::NoProject => Self::NoProject,
             Verdict::NoModel => Self::NoModel,
+            Verdict::ProviderLimit => Self::ProviderLimit,
             Verdict::HostFull => Self::HostFull,
             Verdict::Busy => Self::Busy,
             Verdict::Cpu => Self::Cpu,
