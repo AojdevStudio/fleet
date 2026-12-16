@@ -1,10 +1,11 @@
 # Place a T3 child before it starts
 
 The [automatic T3 prototype](../integrations/t3/README.md) lets an agent use
-ordinary `delegate_task` for shared research and review. T3 records the task,
-asks Fleet for a machine in the background, launches the child through T3 and
-returns the result. It needs a patched parent and patched peers. It is off by
-default. An unmodified T3 installation does not call Fleet automatically.
+ordinary `delegate_task` for shared research and review. T3 asks Fleet once,
+at submit, inside a 5 second budget. On a peer grant it records the task,
+launches the child there and returns the result. Otherwise the delegate runs on
+the parent's machine through T3's ordinary path. It needs a patched parent and
+patched peers. It is off by default. An unmodified T3 installation does not call Fleet automatically.
 
 The rest of this page describes the lower-level protocol for a trusted caller
 that drives each step itself. Fleet never sees the prompt. Direct launches,

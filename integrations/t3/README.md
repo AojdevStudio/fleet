@@ -13,31 +13,75 @@ The upstream MIT notice is in [LICENSE](LICENSE).
 
 ## What happens on a call
 
-1. A patched T3 parent checks the caller, project and local Git state. A shared
-   research or review request on a clean, allowed repository enters T3's event
-   log. T3 returns a task ID. The usual wait mode still waits. Repeat the same
-   request ID in the same caller namespace to recover the task.
-2. In the background, T3 reads up to four reachable full-access links at once.
-   It checks the repository key, exact clean commit, provider instance, model,
-   runtime mode, active thread count, disk, CPU, available memory and pressure.
-   A burst from the same parent can share a read for 500 ms. Each task requests
-   its own reservation. The task text stays in T3.
-3. Fleet checks freshness, project permissions, protected resources and existing
-   holds in one SQLite transaction. It ranks the slots left on each machine
-   under its shared physical machine limit. It uses guest readings for a VM.
-   It does not resize guests or measure other guests through the hypervisor.
-4. When no peer qualifies, T3 waits. A local release wakes waiters. Other
-   changes are picked up on a five-second retry, plus measurement time.
-   There is no FIFO guarantee. Only linked peers compete. A clean commit that
-   exists only locally may wait indefinitely. Cancel it in T3 to end the wait.
-5. T3 checks the parent again, then the selected T3 peer checks Git again and
-   invokes its own thread launch handler. T3 follows the run and delivers the
-   result. Fleet frees the slot after terminal evidence. A visible thread can
-   count both as active and as reserved, which can leave some capacity idle.
+1. A patched T3 parent checks the caller, project and local Git state. Only a
+   shared research or review request on a clean, allowed repository goes on.
+   The parent-active check here is the one the previous patch used. It already
+   differed from native delegation, which also accepts a background run.
+   Calls with the same request ID take turns until the first one's task is
+   recorded. Each first reads the parent's tasks for that request, here or on
+   a peer, and returns the one it finds. A failed read fails the call. It is
+   never taken as "no task". As on main, a retry after its repository left the
+   allowlist takes the native path, so this promise covers placement only
+   while the repository stays allowed.
+2. T3 decides once where the delegate runs, before one 5 second deadline. The
+   deadline starts after the checks in step 1, which include the repository
+   identity and a clean-checkout check of up to 3 seconds. Reading the links,
+   reading the Fleet token, every sample and the reservation all get only what
+   is left of it. It reads up to four reachable full-access links at once and
+   this machine at the same time. For each it gets the repository key, exact clean commit, provider
+   instance, model, runtime mode, active thread count, disk, CPU, available
+   memory and pressure. This machine's readings go through the same conversion
+   as a peer's. Its eligibility comes from the checks an ordinary local
+   delegate runs, including the project's provider switch. If this machine's
+   own read fails or times out, the delegate stays here and no reservation is
+   sent. A peer whose read fails or misses the deadline is only left out, and
+   the others still compete. The task text stays in T3.
+3. T3 sends one reservation with `local` set to this machine. Fleet checks
+   freshness, project permissions, protected resources and existing holds in
+   one SQLite transaction. It ranks the slots left on each machine under its
+   shared physical machine limit. It uses guest readings for a VM. It does not
+   resize guests or measure other guests through the hypervisor.
+4. If Fleet grants a peer, T3 records the task with that grant and returns its
+   ID. Repeat the same request ID in the same caller namespace to recover it.
+   The selected peer checks Git again and invokes its own thread launch handler.
+   T3 follows the run and delivers the result. Fleet frees the slot after
+   terminal evidence. A visible thread can count both as active and as
+   reserved, which can leave some capacity idle.
+5. In every other case the delegate runs here through T3's ordinary local path,
+   the same code as with placement off, and carries no Fleet state. That covers
+   Fleet picking this machine, no machine qualifying, an unexpected reply, a
+   refusal, an error, and a broker that is down or slower than the deadline.
+   When every machine is full, the delegate runs here at once, as it does
+   without placement. There is no admission control.
+
+`ran_locally` in Fleet's record means Fleet left the request to the parent's
+own machine and holds nothing for it. Fleet does not know whether a child
+started there. When the broker was never reached, or refused the request,
+Fleet has no record of the decision at all.
+
+A task never changes where it runs after it is decided. Staying here only
+returns to T3's ordinary path. T3 sends Fleet nothing more for that key and
+writes no file, in the foreground or later.
+
+That has one cost. When Fleet grants a peer and T3 never sees the reply, or
+sees a `launch` it cannot use (it came after the deadline, or names a machine,
+provider or model T3 did not ask for), the delegate runs here and the slot
+stays held at Fleet with no child. Nothing returns it automatically. It costs
+one slot of placement capacity, never a second child and never a failed
+delegate. A later call with the same request ID does not reuse or return it:
+Fleet answers it `held`, and a held key never authorizes another launch, so
+that call runs here too. To find such a slot, read `status` on the key: it
+shows `held` with an environment, an old decision time (`now` in the evidence)
+and no child. Return it with `not_started` and that environment, as described
+in [T3-THREADS](../../docs/T3-THREADS.md). A grant that a cancelled task never
+launched goes back on its own with `not_started`. A restart between recording
+a Fleet task and launching it leaves that slot held for investigation, as
+before.
 
 An explicit environment or project, a driver selection, worktree isolation,
-other roles, a linked parent, tool overrides, a dirty or unreadable checkout
-and projects outside the allowlist keep T3's normal path. Composer drafts,
+other roles, a linked parent, tool overrides, a dirty or unreadable checkout,
+projects outside the allowlist and a request ID the ordinary path already took
+keep T3's normal path. Composer drafts,
 schedules, native subagents, direct launches and commands run by children
 bypass this integration. The research and review roles indicate intent.
 They do not make a shared checkout immutable or restrict filesystem writes.
@@ -54,7 +98,9 @@ inside the disposable checkout. It does not require a provider account.
 
 ```sh
 export T3_SOURCE="$(mktemp -d)/t3"
-git clone --depth 1 --branch v0.1.17-nightly.20261213.6158 https://github.com/pingdotgg/t3code.git "$T3_SOURCE"
+git init -q "$T3_SOURCE"
+git -C "$T3_SOURCE" fetch -q --depth 1 https://github.com/pingdotgg/t3code.git 05f5f232e6c08c39f74124dfcb7d13fe9847d31f
+git -C "$T3_SOURCE" checkout -q FETCH_HEAD
 git -C "$T3_SOURCE" apply --check "$PWD/integrations/t3/automatic.patch"
 git -C "$T3_SOURCE" apply "$PWD/integrations/t3/automatic.patch"
 (cd "$T3_SOURCE" && pnpm --filter 't3...' --filter @t3tools/scripts --filter @t3tools/oxlint-plugin-t3code --filter . install --frozen-lockfile --ignore-scripts)
@@ -68,31 +114,77 @@ and sequence models. It does not fetch or compile another repository.
 
 The proof uses T3's real v2 parent, in-memory SQLite projections, authenticated
 loopback MCP links, project and launch handlers and the Rust HTTP broker.
-The peers use T3's test doubles for machine readings, project and provider
-data, active thread lists and child execution. Each has a separate Git copy.
-The restart rebuilds the parent services over the same database. It does
-not simulate a power cut or run a model.
+The peers and this machine use T3's test doubles for machine readings, project
+and provider data, active thread lists and child execution. Each peer has a
+separate Git copy. A restart rebuilds the parent services over the same
+database and state directory. It does not simulate a power cut or run a model.
 
-On the pinned unmodified source, the explicit target control passed and both
-automatic tests failed. The patch passed both. Two one-slot peers took one
-child each. The third waited and started on the released peer without another
-agent call. The runner also reverses the release order with review tasks,
-keeps the parent alive, and drops one accepted launch response. It checks
-three distinct terminal child IDs in Fleet. Queue cancellation, parent Stop
-and duplicate submission use T3's normal interfaces. Two more runs cancel a
-running task twice before a parent restart and inject HTTP 503 on the first
-return of an unused permit. The checks require the waiting child to start
-after the cancelled run ends and the unused permit to reach the ledger.
+On the patch before this design every new case failed, because the delegate
+was recorded as a Fleet task and waited. A review of the first version of this
+design found eight more cases, and each of them failed on that version. With
+this patch:
 
-Ten local three-request bursts on 2026-12-13 took a median 22.2 ms to return
-all three task IDs and 82.8 ms to reach both simulated launches from submission.
-The slowest observations were 27.9 and 100.4 ms. Each burst read each machine
-once. These times exclude real networking, inference and large working trees.
-They measure the whole local path, not the incremental cost over native T3.
+- A parent one commit ahead of both peers starts its child here at once. Its
+  record matches an ordinary delegate, and cancel, parent Stop and a restart
+  end it as they end the ordinary control.
+- With this machine idle and both peers out of CPU, the child starts here and
+  Fleet's record for the key is `ran_locally` with a verdict for all three.
+- With a peer that has more room, the child starts on that peer once.
+- Every case that stays here checks that T3 sends the broker nothing after its
+  own reserve. The fixture counts each request the broker receives, by key.
+- With the broker down, the child starts here at once. With a broker slower
+  than the deadline, it starts here when the deadline passes, and the grant
+  stays held. Five slow links, a failing link read and a token file that never
+  answers each also start the child here inside the deadline.
+- After a lost reply to a grant, the child starts here and never on the peer.
+  T3 sends nothing more for the key, also after a parent restart and after the
+  token changes, and the hold stays as Fleet recorded it.
+- With every write and removal under T3's data folder stalled, the child still
+  starts here inside the deadline, for a `ran_locally` reply, a lost grant and
+  a reply that arrives at the edge of the deadline.
+- A retry of a running peer delegate whose task read fails starts nothing,
+  returns nothing and gets an error. A retry during a slow local start gets
+  the same task (also with a 61 second start, `FLEET_SLOW_ACCEPT_MS=61000`).
+  A retry with another model after a lost grant runs here, sends only its own
+  reserve, and leaves the first hold alone.
+- Both refusals Fleet can give a reserve here (an unknown field, as a broker
+  older than `local` gives, and a key known for another project) start the
+  child here and send nothing more.
+- If this machine's own read fails, no reservation is sent. A peer whose read
+  fails is left out, and another peer is still chosen.
+- A provider the project disables gives this machine a `no_model` verdict, and
+  the delegate is refused exactly as the ordinary path refuses it.
+- A burst of three spreads over both peers and starts the overflow here. A
+  task the previous patch queued survives a restart and launches on the peer
+  that frees up, never here.
+- A property checks the one decision for any reply or none and any elapsed
+  time. Five planted mutants, one per condition for a peer (the deadline,
+  another machine, the provider, the model, a sampled peer), each fail it.
+
+The runner also reverses the release order with review tasks, keeps the parent
+alive, drops one accepted launch response, cancels a running task twice before
+a restart, and holds a granted task before its launch, cancels it and injects
+HTTP 503 on the first return. Cases that lose a grant return its slot by hand
+at the end. After the run every slot ever granted is finished or returned, and
+every `ran_locally` key holds nothing.
+
+Measured on 2026-12-16 over two runs of the loopback proof, `delegate_task`
+took a median 73 ms when the delegate stayed here (range 67 to 79) against
+7 ms for an ordinary delegate (4 to 9), 87 ms when placed on a peer (85 to
+88), 64 ms with the broker down, and about 5025 ms with a broker, five links
+or a token file slower than the deadline. In an earlier timing of each step,
+sampling took a median 40 ms (peers and this machine read at once), the
+checkout check 16 ms (two Git processes, as before this change) and the
+reservation 2 ms. Over real links the slowest peer read sets the sampling time,
+and the 5 second deadline caps the whole decision. These times exclude real
+networking, inference and large working trees.
 
 ## Configuration and recovery
 
-For an isolated integration, patch the parent and every participating peer.
+For an isolated integration, update the broker first, then the T3 servers. A
+broker older than this patch refuses the `local` field, so every delegate
+stays on its own machine and nothing is placed. Patch the parent and every
+participating peer.
 Use [one broker with thread limits](../../docs/T3-THREADS.md) and configure
 the parent before starting it. Use comma-separated canonical repository keys.
 
@@ -107,8 +199,10 @@ a machine in inventory without granting it work. Set trial limits separately
 from worker budgets. No automatic balancing occurs without the allowlist.
 
 Read T3's `task_status` and use its `placementKey` with the Fleet client to
-see the last recorded inputs, holds and exclusions. Before the first reserve
-there is no Fleet record. Missing peer reads produce no sample.
+see the last recorded inputs, holds and exclusions. Only a task placed on a
+peer has one. A delegate that stayed here is an ordinary task, and Fleet keeps
+its decision under the same key as `ran_locally`. Missing reads produce no
+sample.
 
 ```sh
 echo '{"op":"status","key":"<placementKey>"}' | fleet thread
@@ -133,7 +227,9 @@ exception under fair retries. It does not prove all network interleavings.
 To roll back, stop new submissions, drain or cancel pending T3 tasks and
 reconcile holds first. Clear the allowlist and restart the isolated parent.
 Keep the broker data and a version that understands withdrawn keys. The old
-broker would count withdrawn permits as held. Discard the disposable checkout
+broker would count withdrawn permits as held. It reads a `ran_locally` key as a
+waiting one, which holds nothing. In the other direction, a key that main's
+broker left `waiting` can end as `ran_locally` when this patch ends it. Discard the disposable checkout
 only after the experiment ends. Production services remain unchanged.
 
 ## Nightly updates for participating T3 servers
