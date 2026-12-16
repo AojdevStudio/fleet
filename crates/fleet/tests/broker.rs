@@ -485,6 +485,15 @@ async fn a_refresh_right_after_a_read_finishes_starts_a_read_at_once() {
     running.abort();
 }
 
+/// With demo data the poll loop reads no broker, even with an address saved.
+#[test]
+fn demo_data_reads_no_broker() {
+    let s = loaded(Some("http://127.0.0.1:9"));
+    assert!(s.engine.reads_broker());
+    s.engine.set_demo_mode(true).unwrap();
+    assert!(!s.engine.reads_broker());
+}
+
 /// A fake broker that reads one request on each connection, writes `answer` as the whole reply and
 /// closes the connection. It can send what no HTTP server library sends: a bad header, or a body
 /// shorter than its length.
