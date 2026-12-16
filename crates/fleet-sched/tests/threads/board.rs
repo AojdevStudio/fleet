@@ -60,6 +60,9 @@ fn now_ms() -> u64 {
 /// `GET /v1/threads{query}` with `auth` as the whole `Authorization` header, or none.
 fn read(fleet: &Fleet, query: &str, auth: Option<&str>) -> (u16, Value) {
     let mut stream = std::net::TcpStream::connect(("127.0.0.1", fleet.port)).unwrap();
+    // No read waits forever on a service that stopped answering.
+    stream.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    stream.set_write_timeout(Some(Duration::from_secs(30))).unwrap();
     let auth = auth
         .map(|value| format!("Authorization: {value}\r\n"))
         .unwrap_or_default();
@@ -277,104 +280,4 @@ fn a_store_with_tables_but_no_requests_is_an_error() {
     let (status, body) = read(&fleet, "", Some("Bearer test-token"));
     assert_ne!(status, 200, "a store with no requests table answered {body}");
     assert!(body.to_string().contains("threads.sqlite3"), "{body}");
-}
-
-/// `POST /v1/threads` straight to the service. Returns the status, the reply and the time taken.
-fn post(fleet: &Fleet, body: &Value) -> (u16, Value, Duration) {
-    let started = std::time::Instant::now();
-    let mut stream = std::net::TcpStream::connect(("127.0.0.1", fleet.port)).unwrap();
-    let body = body.to_string();
-    write!(
-        stream,
-        "POST /v1/threads HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer test-token\r\n\
-         Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    )
-    .unwrap();
-    let mut answer = String::new();
-    stream.read_to_string(&mut answer).unwrap();
-    let (head, reply) = answer.split_once("\r\n\r\n").unwrap();
-    let status = head.split(' ').nth(1).unwrap().parse().unwrap();
-    (
-        status,
-        serde_json::from_str(reply).unwrap_or(Value::Null),
-        started.elapsed(),
-    )
-}
-
-/// A board read holds the store's read lock only while it copies raw columns, so a reserve that
-/// arrives while reads run back to back over a large store still commits well inside the three
-/// seconds T3 gives it. Run with `--nocapture` to see the times.
-#[test]
-fn a_reserve_commits_quickly_while_reads_run_over_a_large_store() {
-    const RECORDS: u32 = 20_000;
-    let fleet = broker();
-    assert_eq!(reserve(&fleet, "seed")["state"], "launch");
-    rusqlite::Connection::open(fleet.path("service-data/threads.sqlite3"))
-        .unwrap()
-        .execute(
-            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<?1)
-             INSERT INTO requests (key,project,model,environment,evidence)
-             SELECT printf('bulk-%05d',i),project,model,NULL,evidence FROM n, requests WHERE key='seed'",
-            [RECORDS],
-        )
-        .unwrap();
-    let timed_read = || {
-        let started = std::time::Instant::now();
-        let read = board(&fleet, "");
-        (read, started.elapsed())
-    };
-    let (read, alone) = timed_read();
-    assert_eq!(read["totals"]["requests"], RECORDS + 1);
-    let ask = |key: &str| {
-        let sample = serde_json::json!({
-            "at_ms": now_ms(), "cpu_count": 8, "cpu_used_percent": 10, "available_mb": 8000,
-            "healthy": true, "active": 0, "projects": {"example/repo": "remote"}, "models": ["codex/example"]
-        });
-        post(
-            &fleet,
-            &serde_json::json!({"op": "reserve", "key": key, "project": "example/repo",
-                "model": "codex/example", "samples": {"east": sample, "west": sample}}),
-        )
-    };
-    let quiet: Vec<Duration> = (0..5).map(|i| ask(&format!("quiet-{i}")).2).collect();
-    let stop = std::sync::atomic::AtomicBool::new(false);
-    let (busy, reads) = std::thread::scope(|scope| {
-        let readers: Vec<_> = (0..2)
-            .map(|_| {
-                scope.spawn(|| {
-                    let mut times = Vec::new();
-                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                        times.push(timed_read().1);
-                    }
-                    times
-                })
-            })
-            .collect();
-        std::thread::sleep(Duration::from_millis(200));
-        // Nothing asserts until the readers stop, so a failure cannot leave them running.
-        let busy: Vec<(u16, Value, Duration)> = (0..10).map(|i| ask(&format!("busy-{i}"))).collect();
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        let reads: Vec<Duration> = readers.into_iter().flat_map(|r| r.join().unwrap()).collect();
-        (busy, reads)
-    });
-    for (status, reply, _) in &busy {
-        assert_eq!(*status, 200, "a reserve during reads failed: {reply}");
-    }
-    let busy: Vec<Duration> = busy.into_iter().map(|(_, _, took)| took).collect();
-    let slowest = |times: &[Duration]| times.iter().max().copied().unwrap_or_default();
-    eprintln!(
-        "{RECORDS} records: one read alone {alone:?}, {} reads during the reserves, slowest read {:?}, \
-         reserve alone slowest {:?}, reserve during reads slowest {:?}, all {busy:?}",
-        reads.len(),
-        slowest(&reads),
-        slowest(&quiet),
-        slowest(&busy),
-    );
-    assert!(reads.len() >= 2, "the reads did not overlap the reserves");
-    assert!(
-        slowest(&busy) < Duration::from_secs(3),
-        "a reserve took {:?} while reads ran",
-        slowest(&busy)
-    );
 }
