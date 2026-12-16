@@ -735,3 +735,15 @@ async fn no_reply_or_schema_carries_the_broker_records() {
         }
     }
 }
+
+/// The Local API's snapshot is built without the broker's board, while the app's view has it.
+#[tokio::test]
+async fn the_snapshot_is_built_without_the_broker_board() {
+    let (_d, e) = engine(true);
+    assert!(matches!(
+        e.view().broker,
+        crate::broker::view::BrokerView::Current { .. }
+    ));
+    let snapshot = super::common::Snapshot::read(e.clone()).await.unwrap();
+    assert_eq!(snapshot.view.broker, crate::broker::view::BrokerView::NotConfigured);
+}
