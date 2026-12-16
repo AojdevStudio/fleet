@@ -206,7 +206,7 @@ async fn broker_reads_under_process_wide_state() {
             }
         }
         let fixed = error == format!("The Fleet service answered HTTP {}.", status.as_u16())
-            || error.starts_with("The Fleet service sent a board this app can't read (line 1, column ");
+            || error.starts_with("The Fleet service sent a reply this app can't read as a board (line 1, column ");
         assert!(fixed, "{error}");
     }
 

@@ -485,6 +485,70 @@ async fn a_refresh_right_after_a_read_finishes_starts_a_read_at_once() {
     running.abort();
 }
 
+/// A fake broker that reads one request on each connection, writes `answer` as the whole reply and
+/// closes the connection. It can send what no HTTP server library sends: a bad header, or a body
+/// shorter than its length.
+async fn raw(answer: &'static str) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let mut request = [0; 4096];
+                // A client that hangs up early is the case under test, so neither result matters.
+                drop(socket.read(&mut request).await);
+                drop(socket.write_all(answer.as_bytes()).await);
+            });
+        }
+    });
+    format!("http://{address}")
+}
+
+/// Each reply that is not a board has a sentence that holds for it: an empty reply, a length over
+/// the limit that was never read, headers that don't parse, a body that stops short and a body
+/// that is not a board. `{address}` in a sentence stands for the fake's address.
+#[tokio::test]
+async fn each_reply_that_is_not_a_board_has_a_sentence_true_for_it() {
+    let cases = [
+        (
+            "HTTP/1.1 204 No Content\r\n\r\n",
+            "The Fleet service answered HTTP 204 with an empty reply.",
+        ),
+        (
+            "HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n",
+            "The Fleet service answered HTTP 200 with an empty reply.",
+        ),
+        (
+            "HTTP/1.1 200 OK\r\ncontent-length: 9000000\r\n\r\n",
+            "The Fleet service's reply says it is larger than 8 MiB, so this app didn't read it.",
+        ),
+        (
+            "HTTP/1.1 200 OK\r\nnot a header\r\n\r\n",
+            "Couldn't read a reply from the Fleet service at {address}.",
+        ),
+        (
+            "HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\n{\"now_ms\"",
+            "Couldn't read the whole reply from the Fleet service at {address}.",
+        ),
+        (
+            "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n[]",
+            "The Fleet service sent a reply this app can't read as a board (line 1, column 2).",
+        ),
+    ];
+    for (answer, sentence) in cases {
+        let address = raw(answer).await;
+        let s = setup();
+        s.engine.set_broker(&address, &s.token).unwrap();
+        s.engine.poll_broker().await;
+        let BrokerView::Failed { error, .. } = broker(&s.engine) else {
+            panic!("{answer:?} was kept: {:?}", broker(&s.engine));
+        };
+        assert_eq!(error, sentence.replace("{address}", &address), "{answer:?}");
+    }
+}
+
 /// A token file over 64 KiB is refused before any request, and a reply over 8 MiB is refused
 /// while it is received: of a 64 MiB reply, the fake hands out less than 24 MiB.
 #[tokio::test]
@@ -513,7 +577,7 @@ async fn a_token_file_or_a_reply_over_its_limit_is_refused() {
     );
     assert_eq!(seen.count(), 0, "a request was sent");
 
-    // Just over the limit, in one reply.
+    // Just over the limit, in one reply with its length up front.
     let over = format!("{{\"now_ms\": 1, \"pad\": \"{}\"}}", "a".repeat(8 * KIB * KIB));
     let address = common::serve(Router::new().fallback(move || {
         let over = over.clone();
@@ -526,7 +590,10 @@ async fn a_token_file_or_a_reply_over_its_limit_is_refused() {
     let BrokerView::Failed { error, .. } = broker(&s.engine) else {
         panic!("a large reply was kept: {:?}", broker(&s.engine));
     };
-    assert_eq!(error, "The Fleet service sent a reply larger than 8 MiB.");
+    assert_eq!(
+        error,
+        "The Fleet service's reply says it is larger than 8 MiB, so this app didn't read it."
+    );
 
     // A reply of up to 64 MiB, sent in 64 KiB pieces with no length up front.
     let handed = Arc::new(AtomicUsize::new(0));

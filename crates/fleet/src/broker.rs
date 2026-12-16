@@ -249,12 +249,24 @@ pub enum ReadError {
     Timeout(BrokerAddress),
     #[error("Couldn't connect to the Fleet service at {0}.")]
     Connect(BrokerAddress),
-    #[error("The answer from the Fleet service at {0} broke off.")]
-    BrokeOff(BrokerAddress),
+    /// The request failed before a status and headers were read: the connection closed first, or
+    /// the headers did not parse.
+    #[error("Couldn't read a reply from the Fleet service at {0}.")]
+    NoReply(BrokerAddress),
+    /// The status and headers were read, and the body then failed: it stopped short or did not
+    /// decode.
+    #[error("Couldn't read the whole reply from the Fleet service at {0}.")]
+    BodyFailed(BrokerAddress),
     #[error("The Fleet service answered HTTP {0}.")]
     Status(u16),
-    #[error("The Fleet service sent a board this app can't read (line {line}, column {column}).")]
+    #[error("The Fleet service answered HTTP {0} with an empty reply.")]
+    Empty(u16),
+    #[error("The Fleet service sent a reply this app can't read as a board (line {line}, column {column}).")]
     Unreadable { line: usize, column: usize },
+    /// The `Content-Length` header is over the limit, so no body was read.
+    #[error("The Fleet service's reply says it is larger than 8 MiB, so this app didn't read it.")]
+    SaysTooLarge,
+    /// More than the limit arrived.
     #[error("The Fleet service sent a reply larger than 8 MiB.")]
     ReplyTooLarge,
 }
@@ -378,13 +390,15 @@ pub async fn read_board(
         return Ok(None);
     }
     let address = &setting.address;
-    let transport = |e: reqwest::Error| {
-        if e.is_timeout() {
-            ReadError::Timeout(address.clone())
-        } else if e.is_connect() {
-            ReadError::Connect(address.clone())
-        } else {
-            ReadError::BrokeOff(address.clone())
+    let transport = |otherwise: fn(BrokerAddress) -> ReadError| {
+        move |e: reqwest::Error| {
+            if e.is_timeout() {
+                ReadError::Timeout(address.clone())
+            } else if e.is_connect() {
+                ReadError::Connect(address.clone())
+            } else {
+                otherwise(address.clone())
+            }
         }
     };
     let response = http
@@ -392,7 +406,7 @@ pub async fn read_board(
         .header(AUTHORIZATION, authorization)
         .send()
         .await
-        .map_err(transport)?;
+        .map_err(transport(ReadError::NoReply))?;
     let status = response.status();
     if !status.is_success() {
         return Err(ReadError::Status(status.as_u16()));
@@ -401,15 +415,18 @@ pub async fn read_board(
         .content_length()
         .is_some_and(|length| length > BOARD_MAX as u64)
     {
-        return Err(ReadError::ReplyTooLarge);
+        return Err(ReadError::SaysTooLarge);
     }
     let mut response = response;
     let mut body = Vec::new();
-    while let Some(piece) = response.chunk().await.map_err(transport)? {
+    while let Some(piece) = response.chunk().await.map_err(transport(ReadError::BodyFailed))? {
         if body.len() + piece.len() > BOARD_MAX {
             return Err(ReadError::ReplyTooLarge);
         }
         body.extend_from_slice(&piece);
+    }
+    if body.is_empty() {
+        return Err(ReadError::Empty(status.as_u16()));
     }
     // The parse runs on a blocking thread.
     tokio::task::spawn_blocking(move || {
