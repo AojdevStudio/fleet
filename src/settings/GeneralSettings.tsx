@@ -92,13 +92,27 @@ function T3Project({ saved }: { saved: string | null }) {
   );
 }
 
-/** The Fleet service address and the path of its token file. The app stores the path, not the token. */
-function BrokerSetting({ saved }: { saved: FleetBrokerSetting | null }) {
+/**
+ * The Fleet service address and the path of its token file. The app stores the path, not the token.
+ * After a write the form shows what the app stored, and a failed write keeps the draft.
+ */
+export function BrokerSetting({ saved }: { saved: FleetBrokerSetting | null }) {
   const T = LB_TEXT.settings;
+  const [confirmed, setConfirmed] = useState(saved);
   const [address, setAddress] = useState(saved?.address ?? "");
   const [tokenFile, setTokenFile] = useState(saved?.tokenFile ?? "");
-  const save = useMutation({ mutationFn: (s: FleetBrokerSetting) => commands.setBrokerSetting(s.address, s.tokenFile) });
-  const changed = address.trim() !== (saved?.address ?? "") || tokenFile.trim() !== (saved?.tokenFile ?? "");
+  const save = useMutation({
+    mutationFn: async (s: FleetBrokerSetting) => {
+      await commands.setBrokerSetting(s.address, s.tokenFile);
+      return (await commands.getConfig()).broker;
+    },
+    onSuccess: (stored) => {
+      setConfirmed(stored);
+      setAddress(stored?.address ?? "");
+      setTokenFile(stored?.tokenFile ?? "");
+    },
+  });
+  const changed = address.trim() !== (confirmed?.address ?? "") || tokenFile.trim() !== (confirmed?.tokenFile ?? "");
   return (
     <>
       <h2 className="mt-5 text-[13px] font-semibold">{T.heading}</h2>
@@ -112,13 +126,13 @@ function BrokerSetting({ saved }: { saved: FleetBrokerSetting | null }) {
           }}
         >
           <input type="text" value={address} onChange={(e) => setAddress(e.currentTarget.value)} placeholder={T.addressPlaceholder}
-            aria-label={T.addressLabel} disabled={!isTauri} className="input mono min-w-0 text-[12px] disabled:opacity-50" />
+            aria-label={T.addressLabel} disabled={!isTauri || save.isPending} className="input mono min-w-0 text-[12px] disabled:opacity-50" />
           <input type="text" value={tokenFile} onChange={(e) => setTokenFile(e.currentTarget.value)} placeholder={T.tokenPlaceholder}
-            aria-label={T.tokenLabel} disabled={!isTauri} className="input mono min-w-0 text-[12px] disabled:opacity-50" />
+            aria-label={T.tokenLabel} disabled={!isTauri || save.isPending} className="input mono min-w-0 text-[12px] disabled:opacity-50" />
           <span className="flex gap-2">
             <Button small type="submit" disabled={!isTauri || !changed || save.isPending}>{T.save}</Button>
-            {saved && (
-              <Button small variant="ghost" disabled={!isTauri || save.isPending} onClick={() => { setAddress(""); setTokenFile(""); save.mutate({ address: "", tokenFile: "" }); }}>
+            {confirmed && (
+              <Button small variant="ghost" disabled={!isTauri || save.isPending} onClick={() => save.mutate({ address: "", tokenFile: "" })}>
                 {T.remove}
               </Button>
             )}
