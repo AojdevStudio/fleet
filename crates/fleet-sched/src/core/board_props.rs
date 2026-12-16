@@ -95,10 +95,10 @@ fn record() -> impl Strategy<Value = Record> {
         })
 }
 
-/// A clock and stored requests whose decision times sit on both sides of it, with the edges of
-/// [`ASKING_MS`] drawn often. The input order is shuffled.
+/// A clock and stored requests whose decision times sit on both sides of it, ties and the clock
+/// itself drawn often. The input order is shuffled.
 fn store() -> impl Strategy<Value = (u64, Vec<Stored>)> {
-    let offset = prop_oneof![Just(0), Just(1), Just(ASKING_MS - 1), Just(ASKING_MS), 0..3 * ASKING_MS];
+    let offset = prop_oneof![Just(0), Just(1), 0..1_000_000u64];
     let entry = (
         record(),
         offset,
@@ -106,7 +106,7 @@ fn store() -> impl Strategy<Value = (u64, Vec<Stored>)> {
         prop::collection::btree_map(id(), verdict(), 0..4),
     );
     (
-        3 * ASKING_MS..u64::MAX / 2,
+        1_000_000..u64::MAX / 2,
         prop::collection::btree_map("[a-z]{1,4}", entry, 0..40),
     )
         .prop_flat_map(|(now, entries)| {
@@ -127,21 +127,16 @@ fn limit() -> impl Strategy<Value = Limit> {
     (1u32..=50).prop_map(|n| Limit::try_from(n).unwrap_or_default())
 }
 
-/// The state the rules give, written out from the record without [`Stored::state`].
-fn expected(s: &Stored, now_ms: u64) -> RequestState {
-    let r = &s.record;
+/// The state the rules give, written out from the record without [`Record::state`].
+fn expected(r: &Record) -> RequestState {
     if r.withdrawn {
         RequestState::Withdrawn
     } else if r.environment.is_some() && r.child.is_some() {
         RequestState::Finished
     } else if r.environment.is_some() {
         RequestState::Held
-    } else if s.decided_ms > now_ms {
-        RequestState::AgeUnknown
-    } else if now_ms - s.decided_ms < ASKING_MS {
-        RequestState::Waiting
     } else {
-        RequestState::StoppedAsking
+        RequestState::Waiting
     }
 }
 
@@ -175,10 +170,11 @@ impl<'de> serde::Deserialize<'de> for KeyOrder {
 proptest! {
     #![proptest_config(config())]
 
-    /// The totals count every stored request by its state, whatever the page.
+    /// The totals count every stored request by its stored state, and every request dated after
+    /// the clock, whatever the page.
     #[test]
     fn totals_count_every_request_by_its_state(policy in policy(), (now, stored) in store(), limit in limit()) {
-        let states: Vec<RequestState> = stored.iter().map(|s| expected(s, now)).collect();
+        let states: Vec<RequestState> = stored.iter().map(|s| expected(&s.record)).collect();
         let of = |state: RequestState| count(states.iter().filter(|s| **s == state).count());
         let holds: BTreeMap<String, String> = stored
             .iter()
@@ -190,9 +186,10 @@ proptest! {
         let board = Board::build(policy, now, stored.clone(), limit);
         prop_assert_eq!(board.totals, Totals {
             requests: count(stored.len()),
-            held: of(RequestState::Held),
             waiting: of(RequestState::Waiting),
-            stopped_asking: of(RequestState::StoppedAsking),
+            held: of(RequestState::Held),
+            finished: of(RequestState::Finished),
+            withdrawn: of(RequestState::Withdrawn),
             future_dated: future,
         });
         prop_assert_eq!(board.holds, holds);
@@ -200,7 +197,7 @@ proptest! {
             let Some(s) = stored.iter().find(|s| s.key == request.key) else {
                 return Err(TestCaseError::fail(format!("{} was never stored", request.key)));
             };
-            prop_assert_eq!(request.state, expected(s, now), "{}", request.key);
+            prop_assert_eq!(request.state, expected(&s.record), "{}", request.key);
         }
     }
 
@@ -213,26 +210,6 @@ proptest! {
         let board = Board::build(policy, now, stored, limit);
         let page: Vec<(u64, String)> = board.requests.iter().map(|r| (r.decided_ms, r.key.clone())).collect();
         prop_assert_eq!(page, order);
-    }
-
-    /// A request decided after the read has no age. It is never waiting or stopped asking.
-    #[test]
-    fn nothing_decided_after_the_read_is_waiting_or_stopped(policy in policy(), (now, stored) in store()) {
-        let limit = Limit::try_from(u32::from(Limit::MAX)).unwrap_or_default();
-        let board = Board::build(policy, now, stored.clone(), limit);
-        let aged = |s: &&Stored| s.decided_ms <= now && s.record.environment.is_none() && !s.record.withdrawn;
-        prop_assert_eq!(
-            board.totals.waiting.saturating_add(board.totals.stopped_asking),
-            count(stored.iter().filter(aged).count()),
-            "{:?}",
-            board.totals
-        );
-        for request in board.requests.iter().filter(|r| r.decided_ms > now) {
-            prop_assert!(
-                !matches!(request.state, RequestState::Waiting | RequestState::StoppedAsking),
-                "{} decided at {} after the read at {} is {:?}", request.key, request.decided_ms, now, request.state
-            );
-        }
     }
 
     /// A board survives JSON both ways unchanged.
@@ -261,9 +238,12 @@ proptest! {
         }
     }
 
-    /// The board's state for a key is the one `status` answers, with a waiting key split by age.
+    /// The board's state and environment for every key are the ones `status` answers.
     #[test]
     fn the_state_is_what_status_answers(policy in policy(), (now, stored) in store()) {
+        let all = Limit::try_from(u32::from(Limit::MAX)).unwrap_or_default();
+        let board = Board::build(policy.clone(), now, stored.clone(), all);
+        prop_assert_eq!(board.requests.len(), stored.len());
         for s in &stored {
             let status = Request::Status { key: s.key.clone() };
             let transition = policy
@@ -273,13 +253,14 @@ proptest! {
                 return Err(TestCaseError::fail(format!("status changed {}", s.key)));
             };
             let answer = serde_json::to_value(&reply).map_err(|e| TestCaseError::fail(e.to_string()))?;
-            let shown = match s.state(now) {
-                RequestState::Waiting | RequestState::StoppedAsking | RequestState::AgeUnknown => "waiting",
-                RequestState::Held => "held",
-                RequestState::Finished => "finished",
-                RequestState::Withdrawn => "withdrawn",
+            let Some(shown) = board.requests.iter().find(|r| r.key == s.key) else {
+                return Err(TestCaseError::fail(format!("{} is not on the board", s.key)));
             };
-            prop_assert_eq!(&answer["state"], shown, "{}", s.key);
+            let state = serde_json::to_value(shown.state).map_err(|e| TestCaseError::fail(e.to_string()))?;
+            prop_assert_eq!(&answer["state"], &state, "{}", s.key);
+            if let Some(environment) = answer.get("environment") {
+                prop_assert_eq!(environment.as_str(), shown.environment.as_deref(), "{}", s.key);
+            }
         }
     }
 

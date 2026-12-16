@@ -128,37 +128,33 @@ bearer token as every other route. It reads the store and never writes it.
 With no `[threads]` section it fails with `Thread routing is disabled.`
 
 - `now_ms` is the broker's clock, read inside the same database snapshot as the
-  records. Measure every age from `now_ms`, never from the reader's own clock.
+  records. A record's age is `now_ms` minus its `decided_ms`. A record dated
+  after `now_ms`, as when the broker's clock stepped back, has no age. Never
+  measure an age from the reader's own clock.
 - `policy` is the `[threads]` section in force: the per-thread budgets, each
   group with its limit, and each environment with its limit.
 - `holds` names every key that holds a slot, with its environment. It is
   complete, whatever the limit.
 - `totals` counts every stored request, whatever the limit: `requests`,
-  `held`, `waiting`, `stopped_asking`, and `future_dated` (requests decided
-  after `now_ms`).
+  `waiting`, `held`, `finished`, `withdrawn`, and `future_dated` (requests
+  decided after `now_ms`).
 - `requests` lists the newest decisions first, at most `limit` (1 to 500,
   default 50). Each has its `key`, `project`, `model`, `state`, the
   `environment` the broker granted (`null` if none), `decided_ms` and the
   `verdicts` of that decision, by environment ID.
 
 `decided_ms` is the time of the broker's last decision for the key. For a
-waiting key, every new reserve is a new decision, so it is also when the parent
+waiting key, every new reserve is a new decision, so it is also when the caller
 last asked. For a key that holds a slot, a repeated reserve returns the saved
 hold and changes nothing, so it stays the time the slot was granted. The
 verdicts are a record of that decision. They can name environments the policy
 no longer has.
 
-The broker sets each `state`, so a reader shows it as is:
-
-- `waiting`: no slot yet, and decided less than 60 seconds before `now_ms`.
-  The patched T3 waits at most five seconds between asks, plus the time it
-  takes to read the machines.
-- `stopped_asking`: no slot, and no ask for 60 seconds or more. The record
-  stays but holds no slot.
-- `age_unknown`: no slot, and decided after `now_ms`, as when the broker's
-  clock stepped back. It counts only in `future_dated`.
-- `held`, `finished` or `withdrawn`: what `status` answers for the key. A
-  granted launch is `held` from the moment it was granted.
+Each `state` is what `status` answers for the key: `waiting`, `held`,
+`finished` or `withdrawn`. A granted launch is `held` from the moment it was
+granted. `waiting` only means the broker's last decision for the key was to
+wait. The broker does not know whether the caller will ask again, however long
+ago that decision was.
 
 Read the board with care:
 

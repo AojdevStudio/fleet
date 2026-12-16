@@ -1,17 +1,13 @@
 //! The thread broker's board: what the broker recorded, as `GET /v1/threads` returns it.
 //!
 //! The service reads the stored requests and the clock in one snapshot. [`Board::build`] does the
-//! rest, so every rule about states, ages and counts lives here.
+//! rest, so every rule about states and counts lives here. The board reports records as records.
+//! It never guesses from a record's age whether its caller will ask again.
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use super::threads::{Record, ThreadPolicy, Verdict};
-
-/// A waiting request that has not asked for this long has stopped asking. The patched T3 waits at
-/// most 5 seconds between asks, plus the time it takes to read the machines, so a minute of
-/// silence means it gave up.
-pub const ASKING_MS: u64 = 60_000;
+use super::threads::{Record, StoredState, ThreadPolicy, Verdict};
 
 /// How many requests one read lists, from 1 to [`Limit::MAX`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,7 +38,7 @@ impl TryFrom<u32> for Limit {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Board {
     /// The broker's clock, read inside the snapshot the records come from, in Unix milliseconds.
-    /// Measure every age from it, never from the reader's own clock.
+    /// A record's age is `now_ms - decided_ms`. A record dated after `now_ms` has no age.
     pub now_ms: u64,
     pub policy: ThreadPolicy,
     /// Every key that holds a slot, with the environment it holds.
@@ -56,10 +52,11 @@ pub struct Board {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Totals {
     pub requests: u32,
-    pub held: u32,
     pub waiting: u32,
-    pub stopped_asking: u32,
-    /// Requests decided after `now_ms`, as when the broker's clock stepped back. They have no age.
+    pub held: u32,
+    pub finished: u32,
+    pub withdrawn: u32,
+    /// Requests decided after `now_ms`, as when the broker's clock stepped back.
     pub future_dated: u32,
 }
 
@@ -78,19 +75,27 @@ pub struct BoardRequest {
     pub verdicts: BTreeMap<String, Verdict>,
 }
 
-/// Where a stored request stands at `now_ms`. Clients show it as is and derive nothing.
+/// Where a stored request stands: the answer `status` gives for its key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RequestState {
-    /// No slot yet, and asked again within [`ASKING_MS`].
+    /// The broker's last decision for the key was to wait. Whether the caller asks again is
+    /// unknown to the broker.
     Waiting,
-    /// No slot, and silent for [`ASKING_MS`] or longer.
-    StoppedAsking,
-    /// No slot, and decided after `now_ms`, so its age is unknown.
-    AgeUnknown,
     Held,
     Finished,
     Withdrawn,
+}
+
+impl From<StoredState<'_>> for RequestState {
+    fn from(state: StoredState<'_>) -> Self {
+        match state {
+            StoredState::Waiting => Self::Waiting,
+            StoredState::Held { .. } => Self::Held,
+            StoredState::Finished { .. } => Self::Finished,
+            StoredState::Withdrawn => Self::Withdrawn,
+        }
+    }
 }
 
 /// One stored request: its record and its last decision.
@@ -102,23 +107,6 @@ pub(crate) struct Stored {
     pub verdicts: BTreeMap<String, Verdict>,
 }
 
-impl Stored {
-    /// The answer `status` gives, with a waiting request split by its age.
-    fn state(&self, now_ms: u64) -> RequestState {
-        let r = &self.record;
-        match (r.withdrawn, &r.environment, &r.child) {
-            (true, _, _) => RequestState::Withdrawn,
-            (false, Some(_), Some(_)) => RequestState::Finished,
-            (false, Some(_), None) => RequestState::Held,
-            (false, None, _) => match now_ms.checked_sub(self.decided_ms) {
-                None => RequestState::AgeUnknown,
-                Some(age) if age < ASKING_MS => RequestState::Waiting,
-                Some(_) => RequestState::StoppedAsking,
-            },
-        }
-    }
-}
-
 impl Board {
     pub(crate) fn build(policy: ThreadPolicy, now_ms: u64, stored: Vec<Stored>, limit: Limit) -> Self {
         let mut totals = Totals::default();
@@ -126,20 +114,20 @@ impl Board {
         let mut requests: Vec<BoardRequest> = stored
             .into_iter()
             .map(|s| {
-                let state = s.state(now_ms);
+                let state = RequestState::from(s.record.state());
                 let bump = |n: &mut u32| *n = n.saturating_add(1);
                 bump(&mut totals.requests);
                 if s.decided_ms > now_ms {
                     bump(&mut totals.future_dated);
                 }
-                match state {
-                    RequestState::Held => bump(&mut totals.held),
-                    RequestState::Waiting => bump(&mut totals.waiting),
-                    RequestState::StoppedAsking => bump(&mut totals.stopped_asking),
-                    RequestState::AgeUnknown | RequestState::Finished | RequestState::Withdrawn => {}
-                }
-                if let (RequestState::Held, Some(environment)) = (state, &s.record.environment) {
-                    holds.insert(s.key.clone(), environment.clone());
+                bump(match state {
+                    RequestState::Waiting => &mut totals.waiting,
+                    RequestState::Held => &mut totals.held,
+                    RequestState::Finished => &mut totals.finished,
+                    RequestState::Withdrawn => &mut totals.withdrawn,
+                });
+                if let StoredState::Held { environment } = s.record.state() {
+                    holds.insert(s.key.clone(), environment.to_owned());
                 }
                 BoardRequest {
                     key: s.key,
