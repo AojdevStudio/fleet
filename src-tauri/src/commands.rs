@@ -215,6 +215,19 @@ pub fn set_t3_project(engine: EngineState, project: Option<String>) -> Result<()
 }
 
 #[tauri::command]
+pub fn get_broker_setting(engine: EngineState) -> Option<fleet::broker::BrokerSetting> {
+    engine.broker_setting()
+}
+
+/// Both blank removes the setting. The engine wakes the broker poll, which reads the new one.
+#[tauri::command]
+pub fn set_broker_setting(app: AppHandle, engine: EngineState, address: String, token_file: String) -> Result<()> {
+    engine.set_broker(&address, &token_file)?;
+    emit_view(&app, &engine);
+    Ok(())
+}
+
+#[tauri::command]
 pub fn get_local_api_status(status: State<'_, crate::local_api::SharedStatus>) -> crate::local_api::LocalApiStatus {
     status.locked().clone()
 }
