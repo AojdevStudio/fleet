@@ -137,7 +137,7 @@ Stable handles, in order of preference:
 
 | Handle | Where |
 | --- | --- |
-| `[data-nav="<selection id>"]` | Every sidebar row: `overview`, `queue`, `moving`, `retiring`, `add-machine`, `machine:<machine id>`, `runner:<runner key>` |
+| `[data-nav="<selection id>"]` | Every sidebar row: `overview`, `queue`, `load-balancing`, `moving`, `retiring`, `add-machine`, `machine:<machine id>`, `runner:<runner key>` |
 | `aria-label` | `Fleet navigation`, the sidebar groups `Fleet`, `Machines`, `Nodes`, `VPS`, `Storage` and `Runners`, `Machines and runners`, `Breadcrumb`, `Clear filter`, `Settings`, `Jobs`, `Collapse <machine>` / `Expand <machine>` |
 | `[role=region][aria-label="<column>"]` | Job board columns `Running now`, `Up next`, `Stuck` |
 | `aria-current="page"` | The selected sidebar row and the last breadcrumb |

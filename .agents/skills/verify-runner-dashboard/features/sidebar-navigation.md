@@ -55,11 +55,10 @@ Preconditions:
 - **Clear with Escape.** Type `win`, then press `Escape`. Run
   `$V browser fill 'input[placeholder="Filter"]' 'win'` and `$V browser press Escape`. The filter
   is empty and loses focus.
-- **Keyboard.** Choose `Fleet overview`, then press `ArrowDown` twice and `Home`. Run
-  `$V browser click '[data-nav="overview"]'`, `$V browser press ArrowDown`,
-  `$V browser press ArrowDown` and `$V browser press Home`, reading
-  `[aria-current="page"][data-nav]` after each. It prints `queue`, `machine:ts:nLinux`, then
-  `overview`. Folded rows are skipped: `Rollout` is closed, so `moving` is not on the way.
+- **Keyboard.** Choose `Fleet overview`, then press `ArrowDown` three times and `Home`. Run
+  `$V browser click '[data-nav="overview"]'`, `$V browser press ArrowDown` three times and
+  `$V browser press Home`, reading `[aria-current="page"][data-nav]` after each. It prints
+  `queue`, `load-balancing`, `machine:ts:nLinux`, then `overview`. Folded rows are skipped: `Rollout` is closed, so `moving` is not on the way.
 - **Unfold a machine.** Run `$V browser click '[aria-label="Expand studio"]'`.
   `$V browser get count '[data-nav^="runner:gh:acme-demo:10"]'` prints `2` (`studio-1`,
   `studio-2`). Run `$V browser click '[aria-label="Collapse studio"]'` and the count is `0` again.
