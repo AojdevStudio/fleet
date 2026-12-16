@@ -26,6 +26,8 @@ pub const REQUESTS: u32 = 50;
 pub const TOKEN_FILE_MAX: u64 = 64 * 1024;
 /// The largest reply the app takes as a board, in bytes.
 pub const BOARD_MAX: usize = 8 * 1024 * 1024;
+/// The shortest token, in characters, that the app looks for in a board.
+pub const TOKEN_SCAN_MIN: usize = 16;
 /// How long one request to the broker may take.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -496,8 +498,11 @@ pub async fn read_board(
             line: e.line(),
             column: e.column(),
         })?;
+        // A shorter token is not looked for, because a match with it proves nothing.
         let mut holds_token = false;
-        each_string(&board, &mut |text| holds_token |= text.contains(&token));
+        if token.chars().count() >= TOKEN_SCAN_MIN {
+            each_string(&board, &mut |text| holds_token |= text.contains(&token));
+        }
         if holds_token {
             return Err(ReadError::BoardHoldsToken);
         }
