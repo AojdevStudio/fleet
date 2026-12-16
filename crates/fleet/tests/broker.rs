@@ -676,3 +676,22 @@ async fn a_stalled_token_read_does_not_hold_back_a_new_setting() {
     drop(held);
     stalled.await.unwrap();
 }
+
+/// A setting saved while a token read is held: the read sends nothing to the old broker.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_read_sends_nothing_to_a_broker_replaced_during_its_token_read() {
+    let (old, mut old_arrivals) = fast(1).await;
+    let (new, _new_arrivals) = fast(3).await;
+    let Held {
+        held, mut starts, hook, ..
+    } = hold_first_read();
+    let s = loaded_with(Some(&old), |engine| engine.with_token_hook(hook));
+    let polling = s.engine.clone();
+    let first = tokio::spawn(async move { polling.poll_broker().await });
+    starts.recv().await.unwrap();
+    s.engine.set_broker(&new, &s.token).unwrap();
+    drop(held);
+    first.await.unwrap();
+    assert!(old_arrivals.try_recv().is_err(), "the old broker received a request");
+    assert_eq!(broker(&s.engine), BrokerView::Checking { address: new });
+}
