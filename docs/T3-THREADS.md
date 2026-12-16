@@ -143,11 +143,12 @@ With no `[threads]` section it fails with `Thread routing is disabled.`
   `environment` the broker granted (`null` if none), `decided_ms` and the
   `verdicts` of that decision, by environment ID.
 
-`decided_ms` is the time of the broker's last decision for the key. For a
-waiting key, every new reserve is a new decision, so it is also when the caller
-last asked. For a key that holds a slot, a repeated reserve returns the saved
-hold and changes nothing, so it stays the time the slot was granted. The
-verdicts are a record of that decision. They can name environments the policy
+`decided_ms` is the time of the last decision the broker recorded for the key.
+A reserve the broker accepts for a waiting key records a new decision. A
+reserve it refuses, such as one with another model for the same key, records
+nothing. For a key that holds a slot, a repeated reserve returns the saved hold
+and changes nothing, so it stays the time the slot was granted. The verdicts
+are a record of that decision. They can name environments the policy
 no longer has.
 
 Each `state` is what `status` answers for the key: `waiting`, `held`,

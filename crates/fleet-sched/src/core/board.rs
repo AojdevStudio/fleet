@@ -68,8 +68,8 @@ pub struct BoardRequest {
     pub state: RequestState,
     /// The environment the broker granted, whether the key still holds it or not.
     pub environment: Option<String>,
-    /// When the broker last decided for this key, in Unix milliseconds. For a waiting key every
-    /// new ask is a new decision. A key that holds a slot keeps the decision that granted it.
+    /// The time of the last decision the broker recorded for this key, in Unix milliseconds. A
+    /// refused request records nothing. A key that holds a slot keeps the decision that granted it.
     pub decided_ms: u64,
     /// Every environment's verdict in that decision, exactly as stored, by environment ID.
     pub verdicts: BTreeMap<String, Verdict>,
