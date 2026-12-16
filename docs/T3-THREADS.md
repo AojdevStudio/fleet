@@ -90,8 +90,9 @@ environment IDs. Inspect each machine's verdict in the response.
 A caller that can run the work on its own machine may add
 `"local": "<its environment ID>"` to a reserve. The ID is a string of 1 to 200
 bytes with no surrounding whitespace, and it need not be in the policy. An
-explicit `null` is refused. Leave the field out to use the old path. Fleet then never
-answers `waiting`. It decides as usual. If its choice is another environment, it
+explicit `null` is refused. Leave the field out to use the old path. To a
+reserve that carries a valid `local`, Fleet never answers `waiting`. It decides
+as usual. If its choice is another environment, it
 grants that environment and answers `launch` as usual. If its choice is the
 `local` environment, or no machine qualifies, it saves the decision with every
 verdict, holds nothing and ends the key:
@@ -101,17 +102,14 @@ verdict, holds nothing and ends the key:
 ```
 
 `ran_locally` means Fleet left the request to the caller's own machine and
-holds nothing for it. Fleet does not know whether a child started there. A
-valid request without `local`, on a key that is not `ran_locally`, gets the
-same decision, the same reply and the same stored record as before. The text
-of a refusal can differ. For example, the error for an unknown field now lists
-`local` among the expected fields.
+holds nothing for it. Fleet does not know whether a child started there. For a
+request without `local`, the text of a refusal can differ from an older
+broker's. For example, the error for an unknown field now lists `local` among
+the expected fields.
 
 Update the broker before any caller that sends `local`, because an older broker
 refuses the unknown field. Fleet creates the `ran_locally` table in the same
-write as its first `ran_locally` record. A reserve that carries `local` saves
-that field with its stored request, also when Fleet grants another environment
-and no `ran_locally` record exists yet. After the first `ran_locally` record,
+write as its first `ran_locally` record. After the first `ran_locally` record,
 running an older broker against that store is not supported. An older broker
 does not read the table, so it takes a `ran_locally` key for `waiting`. A plain
 reserve on that key then decides again and can grant a slot and launch work for
@@ -133,8 +131,8 @@ request to a new broker can leave an empty store file.
   with fresh samples and the same key. The parent drives retries. No background
   process launches waiting work, and no ordering guarantee applies.
 - `ran_locally` means run the work on the caller's own machine. The key is
-  final. A later `reserve` with the same project and model returns the same
-  state and environment. A `reserve` with another project or model is refused.
+  final. A later `reserve` that Fleet accepts returns `ran_locally` with the
+  saved environment. A `reserve` with another project or model is refused.
   `status` returns the state and environment with the saved evidence. `finish`
   and `not_started` on it are refused, since it holds nothing.
 - `held` or `finished` means do not launch. Query the last decision with
