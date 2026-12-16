@@ -27,16 +27,17 @@ The upstream MIT notice is in [LICENSE](LICENSE).
    (`PLACEMENT_BUDGET_MS`). The deadline starts after the checks in step 1,
    which include the repository identity and a clean-checkout check of up to 3
    seconds. Reading the links and every sample, this machine's included, get at
-   most its first 2 seconds (`SAMPLE_BUDGET_MS`). A sample counts only if its
-   read finished before those 2 seconds, checked on the clock when it finishes.
-   Reading the Fleet token and the reservation get what is left of the 5. T3
-   measures both on the monotonic clock, so a step of the wall clock neither
-   lengthens nor shortens them. It reads up to four reachable full-access links at once and this
+   most its first 2 seconds (`SAMPLE_BUDGET_MS`). A link list or a sample counts
+   only if its read finished before those 2 seconds, checked on the clock when
+   it finishes, and a late link list starts no peer read. Reading the Fleet
+   token and the reservation get what is left of the 5. T3 measures both on the
+   monotonic clock, so a step of the wall clock neither lengthens nor shortens
+   them. It reads up to four reachable full-access links at once and this
    machine at the same time. For each it gets the repository key, exact clean
    commit, provider instance, model, runtime mode, active thread count, disk,
    CPU, available memory and pressure. This machine's readings go through the
-   same conversion as a peer's. Its eligibility comes from the checks an ordinary local
-   delegate runs, including the project's provider switch. If this machine's
+   same conversion as a peer's. Its eligibility comes from the checks an
+   ordinary local delegate runs, including the project's provider switch. If this machine's
    own read fails or times out, the delegate stays here and no reservation is
    sent. A peer whose read fails or misses the 2 seconds is only left out, and
    the others still compete. The task text stays in T3.
@@ -64,15 +65,24 @@ started there. When the broker was never reached, or refused the request,
 Fleet has no record of the decision at all.
 
 A task never changes where it runs after it is decided. Staying here only
-returns to T3's ordinary path. T3 sends Fleet nothing more for that key, in
-the foreground or later. The decision waits on no database write. What its
-peer reads learn about each link (when it was last reached, its last error, a
-renewed expiry, a new label) is held, then written: before the follower reads
-the link when the delegate goes to a peer, and after the ordinary task is
-dispatched, without the delegate waiting, when it stays here.
+returns to T3's ordinary path. T3 sends Fleet nothing more for that decision,
+in the foreground or later. A later call with the same request ID decides
+again and can send its own reserve.
 
-That has a cost. In four ways a slot stays held at Fleet with no child, and
-nothing returns it automatically:
+The deadline bounds the decision's waits on peers, on the broker and on this
+machine's own reads. A peer that writes its own session renewal before it
+answers is part of that wait. The deadline does not bound T3's one database
+writer. Each peer read writes what it learns about its link (when it was last
+reached, its last error, a renewed expiry, a new label) as it learns it, as
+every peer call on main does. A write that has begun finishes, and the
+delegate's own task record is written after it. In the proof, a link update
+that held the writer for about 7 seconds made the delegate start here, once,
+with no Fleet state, 7949 ms after the call in the run at `edf7e47`. So a
+delegate with placement on waits at most the 5 second decision, plus any link
+write already under way in T3's own database.
+
+Deciding once also has a cost. In five ways a slot stays held at Fleet with
+no child, and nothing returns it automatically:
 
 - Fleet grants a peer and T3 never sees the reply, or sees a `launch` it
   cannot use (it came after the deadline, or names a machine, provider or
@@ -84,6 +94,8 @@ nothing returns it automatically:
   link then recovers. The follower reserves again, reads `held`, finds no
   earlier launch on the peer and fails the task with the slot still held.
   Main does the same.
+- The parent restarts after a usable grant and before the Fleet task is
+  recorded. Nothing holds the grant any more.
 - The parent restarts between recording a Fleet task and launching it. The
   slot stays held for investigation, as before.
 
@@ -134,7 +146,10 @@ database and state directory. It does not simulate a power cut or run a model.
 
 On the patch before this design, 18 of the first 19 cases failed, because the
 delegate was recorded as a Fleet task and waited. Each case added since failed
-on the code before its fix. With this patch:
+on the code before its fix, with these exceptions. The two interrupt cases
+passed there, and only a planted interrupt failed them. The case for the
+board's facts about a lost grant, and the check at 4,999 and 5,000 ms, state
+what the code already did. With this patch:
 
 - A parent one commit ahead of both peers starts its child here at once. Its
   record matches an ordinary delegate, and cancel, parent Stop and a restart
@@ -155,13 +170,18 @@ on the code before its fix. With this patch:
 - With east answering at once and west stalled, the child is placed on east
   a little over 2 seconds in.
 - After a lost reply to a grant, the child starts here and never on the peer.
-  T3 sends nothing more for the key, also after a parent restart and after the
-  token changes, and the hold stays as Fleet recorded it.
+  T3 sends nothing more for that decision, also after a parent restart and
+  after a token change, and the hold stays as Fleet recorded it.
 - With one database file shared by the link store and task creation, and any
-  link update holding its writer for seconds, the child starts here inside the
-  deadline, and the file's `data_version` does not change before the reserve.
-  A `ran_locally` reply that arrives at the edge of the deadline also starts
-  the child here.
+  link update holding its writer for about 7 seconds, the child starts here,
+  once, with no Fleet state and no reserve, and the link's last-reached time
+  is written. The case records the time and asserts no speed. A `ran_locally`
+  reply that arrives at the edge of the deadline starts the child here.
+- A task the previous patch queued, with four peers whose machine reads take
+  8 seconds linked before a healthy one, is launched on the healthy peer. Each
+  follower read has its own 8 seconds, as on main.
+- A link list that finishes just past the 2 seconds starts no peer read, and
+  the child starts here.
 - A peer whose answers carry a renewed link expiry during sampling is launched
   on after the old expiry has passed, and the renewed expiry is stored. After
   a decision to stay here, the stored expiry, label and last-reached time match
@@ -210,15 +230,28 @@ HTTP 503 on the first return. Cases that lose a grant send `not_started` for
 it at the end, since the test knows no child runs. After the run every slot ever granted is finished or returned, and
 every `ran_locally` key holds nothing.
 
-Measured on 2026-12-16 in one run of the loopback proof on this patch,
-`delegate_task` took 75 and 83 ms when the delegate stayed here against 4 and
-12 ms for an ordinary delegate, 66 ms when placed on a peer, 60 ms with the
-broker down, 72 ms with the database writer held, about 2040 to 2060 ms when a
-peer, five links or this machine read slower than the 2 second sampling bound,
-and about 5025 to 5040 ms with a broker or a token file slower than the
-deadline, or a wall clock stepped back. The sampling bound and the deadline cap
-these times. These times exclude real networking, inference and large working
-trees.
+Measured on 2026-12-16 in one full run of the loopback proof at commit
+`edf7e47`. These times are for the whole `delegate_task` call, which includes
+the checks before the decision and the record after it. The 5 and 2 second
+budgets bound only the decision's waits.
+
+| Case | `delegate_task` (ms) |
+| --- | --- |
+| Stayed here, no peer has the commit | 109 (ordinary delegate 15) |
+| Stayed here, `ran_locally` | 115 (ordinary delegate 6) |
+| Placed on a peer | 118 |
+| Broker down | 85 |
+| A failing link read | 37 |
+| A stalled peer, the other placed on | 2040 |
+| Five slow links | 2059 |
+| This machine's sample past 2 seconds | 2066 |
+| Link list past 2 seconds | 2076 |
+| Broker slower than the deadline | 5031 |
+| Token file never answers | 5040 |
+| Wall clock stepped back 3 seconds | 5046 |
+| A link write holding the database writer | 7949 |
+
+These times exclude real networking, inference and large working trees.
 
 ## Configuration and recovery
 
@@ -265,8 +298,11 @@ ID, what it checks and what it leaves out, is described in
 
 ### Lost slots
 
-- Fleet's board lists every key that holds a slot, with its environment and
-  each key's `decided_ms`, whatever the limit.
+- Fleet's board lists every key that holds a slot, with its environment, in
+  `holds`, whatever the limit. Times live in `requests`, which lists only the
+  newest decisions, up to `limit` and never more than 500, so an older grant
+  has no `decided_ms` in the reply. A call that stayed here without sending a reserve has no board entry
+  at all.
 - `status` shows one key.
 - `not_started` returns a key's slot. Fleet takes the caller's word that no
   child runs for it.
@@ -286,8 +322,8 @@ reconcile holds first. Clear the allowlist and restart the isolated parent.
 Keep the broker data and a version that understands withdrawn keys. The old
 broker would count withdrawn permits as held. It reads a `ran_locally` key as a
 waiting one, which holds nothing. In the other direction, a key that main's
-broker left `waiting` can end as `ran_locally` when this patch ends it. Discard the disposable checkout
-only after the experiment ends. Production services remain unchanged.
+broker left `waiting` can end as `ran_locally` when this patch ends it.
+Discard the disposable checkout only after the experiment ends. Production services remain unchanged.
 
 ## Nightly updates for participating T3 servers
 

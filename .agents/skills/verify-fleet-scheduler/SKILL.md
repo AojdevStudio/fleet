@@ -152,6 +152,6 @@ publish) and Wait (Starts). It does not model Git, timers, peer access or
 whether a launched child is still running. The request lock is one variable
 that a call takes and gives back in one step, so the model does not cover an
 interrupt while a call takes or gives back its request's turn. It does not
-model the writes that record what sampling learned about a link, or when they
-run. The linked peer
+model T3's database writer, so it does not show how long a link write that has
+begun delays a delegate. The linked peer
 proof exercises the adapters.
