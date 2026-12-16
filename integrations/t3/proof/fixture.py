@@ -8,10 +8,10 @@ source = pathlib.Path(sys.argv[1]) / 'apps/server/src/peer/RemoteDelegation.test
 s = source.read_text()
 
 
-def replace(before, after):
+def replace(before, after, count=1):
     global s
     assert before in s, before
-    s = s.replace(before, after, 1)
+    s = s.replace(before, after, count)
 
 
 s = '''import { CALM_HOST_PRESSURE, OrchestratorMcpFailure } from "@t3tools/contracts";
@@ -20,7 +20,7 @@ import * as McpSignIn from "../mcpApps/McpSignIn.ts";
 let failReply = false;
 let machineReads = 0;
 ''' + s
-s = s.replace('"/home/me/app"', 'process.env.FLEET_FIXTURE!')
+replace('"/home/me/app"', 'process.env.FLEET_FIXTURE!', -1)
 replace('"/srv/app"', 'process.env.FLEET_PEER!')
 replace('const boxToolkitLayer = (thread: BoxThread) => {', """
 const boxToolkitLayer = (thread: BoxThread, id?:string) => {
@@ -28,7 +28,7 @@ const boxToolkitLayer = (thread: BoxThread, id?:string) => {
     ? {...p, workspaceRoot:process.env.FLEET_WEST!} : p);
 """)
 for op in ["find", "slice", "length"]:
-    s = s.replace("boxProjects." + op, "registered." + op)
+    replace("boxProjects." + op, "registered." + op, -1)
 # A later run must never replace the launch run during recovery.
 replace('...liveThreadShell(threadId, { runtimeMode: "full-access" }),',
         '...liveThreadShell(threadId, { runtimeMode: "full-access" }), latestRunId: boxLaterRunId,')
