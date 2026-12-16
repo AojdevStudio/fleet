@@ -85,6 +85,31 @@ the environment limit. A visible child may count twice. The largest remaining
 slot count wins, capped by the physical host budget. Ties use sorted host then
 environment IDs. Inspect each machine's verdict in the response.
 
+### Let the caller keep the work
+
+A caller that can run the work on its own machine may add
+`"local": "<its environment ID>"` to a reserve. The ID is 1 to 200 bytes with no
+surrounding whitespace, and it need not be in the policy. Fleet then never
+answers `waiting`. It decides as usual. If its choice is another environment, it
+grants that environment and answers `launch` as usual. If its choice is the
+`local` environment, or no machine qualifies, it saves the decision with every
+verdict, holds nothing and ends the key:
+
+```json
+{"key":"parent-42/research-1","state":"ran_locally","environment":"laptop"}
+```
+
+`ran_locally` means Fleet left the request to the caller's own machine and
+holds nothing for it. Fleet does not know whether a child started there. A
+request without `local` behaves exactly as before.
+
+Update the broker before any caller that sends `local`, because an older broker
+refuses the unknown field.
+
+Fleet refuses a request before it writes anything. An unknown field, another
+project or model for a known key, a malformed key, `local` or model, and thread
+routing switched off all leave the store as it was.
+
 ## Act on the reply
 
 - `launch` returns a single-use `target` with `environmentId`, `projectId`,
@@ -95,6 +120,9 @@ environment IDs. Inspect each machine's verdict in the response.
 - `waiting` has no target. On a completion or capacity change, repeat reserve
   with fresh samples and the same key. The parent drives retries. No background
   process launches waiting work, and no ordering guarantee applies.
+- `ran_locally` means run the work on the caller's own machine. The key is
+  final. A later `reserve` or `status` on it returns the same reply, and
+  `finish` and `not_started` on it are refused, since it holds nothing.
 - `held` or `finished` means do not launch. Query the last decision with
   `echo '{"op":"status","key":"parent-42/research-1"}' | fleet thread`.
   Stored targets in evidence are historical.
@@ -136,11 +164,12 @@ With no `[threads]` section it fails with `Thread routing is disabled.`
 - `holds` names every key that holds a slot, with its environment. It is
   complete, whatever the limit.
 - `totals` counts every stored request, whatever the limit: `requests`,
-  `waiting`, `held`, `finished`, `withdrawn`, and `future_dated` (requests
-  decided after `now_ms`).
+  `waiting`, `held`, `finished`, `withdrawn`, `ran_locally`, and
+  `future_dated` (requests decided after `now_ms`).
 - `requests` lists the newest decisions first, at most `limit` (1 to 500,
   default 50). Each has its `key`, `project`, `model`, `state`, the
-  `environment` the broker granted (`null` if none), `decided_ms` and the
+  `environment` the broker granted (`null` if none, and the caller's own
+  environment for `ran_locally`), `decided_ms` and the
   `verdicts` of that decision, by environment ID.
 
 `decided_ms` is the time of the last decision the broker recorded for the key.
@@ -152,7 +181,7 @@ are a record of that decision. They can name environments the policy
 no longer has.
 
 Each `state` is what `status` answers for the key: `waiting`, `held`,
-`finished` or `withdrawn`. A granted launch is `held` from the moment it was
+`finished`, `withdrawn` or `ran_locally`. A granted launch is `held` from the moment it was
 granted. `waiting` only means the broker's last decision for the key was to
 wait. The broker does not know whether the caller will ask again, however long
 ago that decision was.
@@ -178,4 +207,6 @@ Read the board with care:
 - A read's memory grows with the number of stored records and the size of their
   verdict maps, not with the size of the policy.
 - A store from before withdrawals, with no `withdrawn` table, reads with no
-  withdrawn keys. A store with tables but no `requests` table is an error.
+  withdrawn keys. A store with no `ran_locally` table reads with no keys in
+  that state. The broker adds both tables at its next write. A store with
+  tables but no `requests` table is an error.
