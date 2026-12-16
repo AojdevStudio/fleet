@@ -273,6 +273,33 @@ pub enum ReadError {
     ReplyTooLarge,
 }
 
+impl ReadError {
+    /// The reason for the log. It may hold the address, the HTTP status code and the parser
+    /// position, and nothing else from the setting: no token file path and no system error text.
+    pub fn for_log(&self) -> String {
+        match self {
+            Self::NoHome(_) => "HOME is not set to an absolute folder.".into(),
+            Self::TokenMissing(_) => "The token file doesn't exist.".into(),
+            Self::TokenUnreadable(..) => "The token file couldn't be read.".into(),
+            Self::TokenNotFile(_) => "The token file is not a regular file.".into(),
+            Self::TokenTooLarge(_) => "The token file is larger than 64 KiB.".into(),
+            Self::TokenReadPending(_) => "An earlier token file read has not finished.".into(),
+            Self::TokenEmpty(_) => "The token file holds no token.".into(),
+            Self::TokenNotText(_) => "The token file is not valid UTF-8 text.".into(),
+            Self::TokenNotHeader(_) => "The token file holds a character an HTTP header can't carry.".into(),
+            Self::Timeout(_)
+            | Self::Connect(_)
+            | Self::NoReply(_)
+            | Self::BodyFailed(_)
+            | Self::Status(_)
+            | Self::Empty(_)
+            | Self::Unreadable { .. }
+            | Self::SaysTooLarge
+            | Self::ReplyTooLarge => self.to_string(),
+        }
+    }
+}
+
 /// The client for broker reads. It follows no redirect and uses no proxy, so the one request a
 /// read sends goes to the setting's address.
 ///

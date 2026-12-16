@@ -233,7 +233,9 @@ async fn broker_reads_under_process_wide_state() {
     let e = Arc::new(engine(&dir, &replaced, "fictional-token", &token));
     let polling = e.clone();
     let old = tokio::spawn(async move { polling.poll_broker().await });
-    arrived.notified().await;
+    tokio::time::timeout(std::time::Duration::from_secs(10), arrived.notified())
+        .await
+        .expect("the first read never reached the broker");
     e.set_broker(&refusing, &token).unwrap();
     let before = captured.text().len();
     release.notify_one();
@@ -252,4 +254,27 @@ async fn broker_reads_under_process_wide_state() {
         "the current setting's failure: {after}"
     );
     assert!(!after.contains(&replaced), "the replaced address was logged: {after}");
+
+    // A token file problem shows its path on screen, and the log names only the address.
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("fictional-missing-token").display().to_string();
+    let e = engine(&dir, &refusing, "fictional-token", &missing);
+    let before = captured.text().len();
+    e.poll_broker().await;
+    let BrokerView::Failed { error, .. } = e.view().broker else {
+        panic!("a missing token file is not a board: {:?}", e.view().broker);
+    };
+    assert_eq!(error, format!("The Fleet token file {missing} doesn't exist."));
+    let after = captured.text()[before..].to_owned();
+    assert!(
+        after.contains(&format!(
+            "Fleet broker read of {refusing} failed: The token file doesn't exist."
+        )),
+        "{after}"
+    );
+    assert!(
+        !after.contains("fictional-missing-token"),
+        "the log holds the token file path: {after}"
+    );
+    assert!(!captured.text().contains("~/token"), "the log holds a token file path");
 }

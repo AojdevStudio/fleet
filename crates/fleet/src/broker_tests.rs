@@ -574,3 +574,48 @@ proptest! {
         }
     }
 }
+
+/// Every read error, built from one token file and one address.
+fn every_error(file: &TokenFile, address: &BrokerAddress, system: &str) -> Vec<ReadError> {
+    vec![
+        ReadError::NoHome(file.clone()),
+        ReadError::TokenMissing(file.clone()),
+        ReadError::TokenUnreadable(file.clone(), system.to_owned()),
+        ReadError::TokenNotFile(file.clone()),
+        ReadError::TokenTooLarge(file.clone()),
+        ReadError::TokenReadPending(file.clone()),
+        ReadError::TokenEmpty(file.clone()),
+        ReadError::TokenNotText(file.clone()),
+        ReadError::TokenNotHeader(file.clone()),
+        ReadError::Timeout(address.clone()),
+        ReadError::Connect(address.clone()),
+        ReadError::NoReply(address.clone()),
+        ReadError::BodyFailed(address.clone()),
+        ReadError::Status(500),
+        ReadError::Empty(204),
+        ReadError::Unreadable { line: 1, column: 2 },
+        ReadError::SaysTooLarge,
+        ReadError::ReplyTooLarge,
+    ]
+}
+
+proptest! {
+    #![proptest_config(config())]
+
+    /// No logged reason holds the token file path or the system's error text.
+    #[test]
+    fn a_logged_reason_holds_no_token_file_path(
+        text in prop_oneof![after_home().prop_map(|rest| format!("~/{rest}")), "/[a-z]{3,8}/[a-z]{3,8}"],
+        system in "zq[a-z]{4,8}",
+    ) {
+        let Ok(file) = TokenFile::parse(&text) else {
+            return Ok(());
+        };
+        let address = BrokerAddress::parse("https://fleet.example.com").map_err(|e| TestCaseError::fail(e.to_string()))?;
+        for error in every_error(&file, &address, &system) {
+            let logged = error.for_log();
+            prop_assert!(!logged.contains(&file.to_string()), "{:?} logs {}", error, logged);
+            prop_assert!(!logged.contains(&system), "{:?} logs {}", error, logged);
+        }
+    }
+}
