@@ -8,35 +8,93 @@ license.workspace = true
 [[bin]]
 name = "fleet"
 path = "src/main.rs"
+required-features = ["service"]
+
+# These need the service, the worker, the client or the simulator, so a core-only build skips them.
+[[test]]
+name = "config"
+required-features = ["service"]
+
+[[test]]
+name = "fleet"
+required-features = ["service"]
+
+[[test]]
+name = "invariants"
+required-features = ["service"]
+
+[[test]]
+name = "sim"
+required-features = ["service"]
+
+[[test]]
+name = "source"
+required-features = ["service"]
+
+[[example]]
+name = "replay"
+required-features = ["service"]
+
+[features]
+default = ["service"]
+# Everything but the pure `core`: the service, the worker, the client and the `fleet` command.
+# Without it the crate is only `core`, so another crate can use the core's types without SQLite,
+# clap or sysinfo.
+service = [
+    "dep:anyhow",
+    "dep:axum",
+    "dep:clap",
+    "dep:hex",
+    "dep:reqwest",
+    "dep:rusqlite",
+    "dep:rustix",
+    "dep:serde_json",
+    "dep:sha1",
+    "dep:sha2",
+    "dep:sysinfo",
+    "dep:tempfile",
+    "dep:tokio",
+    "dep:tokio-util",
+    "dep:toml",
+    "dep:tracing",
+    "dep:tracing-subscriber",
+    "dep:uuid",
+    "dep:futures",
+    "dep:libc",
+]
 
 [dependencies]
-anyhow = "1"
-axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "query"] }
-clap = { version = "4", features = ["derive", "env"] }
-hex = "0.4"
-reqwest = { workspace = true, features = ["stream"] }
-rusqlite = { version = "0.32", features = ["bundled"] }
-rustix = { version = "1", features = ["fs", "process"] }
 serde.workspace = true
-serde_json.workspace = true
-sha1 = "0.10"
-sha2 = "0.10"
-sysinfo = { version = "0.37", default-features = false, features = ["system"] }
-tempfile.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "signal"] }
-tokio-util = { version = "0.7", features = ["io"] }
-toml = "0.8"
-tracing.workspace = true
-tracing-subscriber.workspace = true
-uuid = { version = "1", features = ["v4"] }
-futures = "0.3"
+anyhow = { version = "1", optional = true }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "query"], optional = true }
+clap = { version = "4", features = ["derive", "env"], optional = true }
+hex = { version = "0.4", optional = true }
+reqwest = { workspace = true, features = ["stream"], optional = true }
+rusqlite = { version = "0.32", features = ["bundled"], optional = true }
+rustix = { version = "1", features = ["fs", "process"], optional = true }
+serde_json = { workspace = true, optional = true }
+sha1 = { version = "0.10", optional = true }
+sha2 = { version = "0.10", optional = true }
+sysinfo = { version = "0.37", default-features = false, features = ["system"], optional = true }
+tempfile = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "signal"], optional = true }
+tokio-util = { version = "0.7", features = ["io"], optional = true }
+toml = { version = "0.8", optional = true }
+tracing = { workspace = true, optional = true }
+tracing-subscriber = { workspace = true, optional = true }
+uuid = { version = "1", features = ["v4"], optional = true }
+futures = { version = "0.3", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-libc = "0.2"
+libc = { version = "0.2", optional = true }
 
 [dev-dependencies]
 proptest = "1.12.0"
+# The core's own property tests read policies written as TOML and check JSON round trips, also
+# without the service.
+serde_json.workspace = true
+toml = "0.8"
 
 [lints]
 workspace = true
