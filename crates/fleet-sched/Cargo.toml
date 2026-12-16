@@ -20,6 +20,10 @@ name = "fleet"
 required-features = ["service"]
 
 [[test]]
+name = "http_safety"
+required-features = ["service"]
+
+[[test]]
 name = "invariants"
 required-features = ["service"]
 
