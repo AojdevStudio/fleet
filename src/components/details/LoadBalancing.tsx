@@ -104,7 +104,7 @@ function Request({ r }: { r: RequestRow }) {
         {r.cells.map((c) => (
           <li key={c.place.environment} data-granted={c.granted || undefined}
             className={`flex items-baseline gap-2 rounded-[5px] px-2 py-0.5 text-[12.5px] ${c.granted ? "bg-accent/10" : ""}`}>
-            <span className={`w-[120px] shrink-0 truncate ${c.granted ? "font-semibold text-accent" : ""}`}><PlaceName place={c.place} /></span>
+            <span className={`w-[120px] shrink-0 break-all ${c.granted ? "font-semibold text-accent" : ""}`}><PlaceName place={c.place} /></span>
             <span className={`whitespace-nowrap ${verdictClass(c.verdict)}`}>{verdictLabel(c.verdict)}</span>
             {c.granted && <span className="sr-only">{T.requests.granted}</span>}
           </li>
@@ -130,7 +130,7 @@ function verdictClass(v: FleetVerdict): string {
 function PlaceName({ place }: { place: Place }) {
   return place.machine
     ? <span title={place.environment}>{place.machine.name}</span>
-    : <span className="font-mono text-[12px]">{place.environment}</span>;
+    : <span className="break-all font-mono text-[12px]">{place.environment}</span>;
 }
 
 /** One line on a machine's pane: its environment's holds, when the board is current or last good. */

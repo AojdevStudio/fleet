@@ -166,7 +166,10 @@ describe("the page, over any board", () => {
       for (const r of b.requests) {
         expect(html).toContain(`>${r.project}<`);
         expect(html).toContain(`>${r.model}<`);
+        // No demo host names these IDs, so each shows whole, and nothing on the page cuts text short.
+        for (const id of Object.keys(r.verdicts)) expect(html).toContain(`>${id}<`);
       }
+      expect(html).not.toMatch(/class="[^"]*\btruncate\b/);
       const aged = b.requests.filter((r) => r.decidedMs <= b.nowMs).length;
       expect(text(html).split(" before the read").length - 1).toBe(aged);
       // The title says Load balancing, and a free or disabled verdict is shown as recorded.

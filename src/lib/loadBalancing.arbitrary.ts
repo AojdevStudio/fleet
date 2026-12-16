@@ -6,7 +6,8 @@ import type { FleetRequestState } from "../bindings/FleetRequestState";
 import type { FleetThreadHost } from "../bindings/FleetThreadHost";
 import type { FleetVerdict } from "../bindings/FleetVerdict";
 
-export const ENVIRONMENTS = ["env-a", "env-b", "env-c", "env-d"] as const;
+/** Two IDs share a long prefix, so a view that cuts an ID short shows them alike. */
+export const ENVIRONMENTS = ["env-a", "env-shared-prefix-0123456789abcdef-1", "env-c", "env-shared-prefix-0123456789abcdef-2"] as const;
 
 /** Compiles only when `List` names every member of `All`. */
 type Complete<All, List extends readonly All[]> = [Exclude<All, List[number]>] extends [never] ? true : false;
