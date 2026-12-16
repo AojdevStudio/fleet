@@ -25,7 +25,7 @@ export const LB_TEXT = {
     /** `failed.last.readAt`. */
     lastBoard: (readAt: string) => `The board below is from the read at ${readAt}.`,
     /** `failed.last` is null. */
-    noLastBoard: "No read under this address has returned a board.",
+    noLastBoard: "No read under this setting has returned a board.",
   },
   requests: {
     heading: "Requests",

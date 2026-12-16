@@ -1,4 +1,4 @@
-/** Any board the broker can send, over four fictional environments, for the property tests. */
+/** Boards shaped like the broker's, over four fictional environments, for the property tests. */
 import fc from "fast-check";
 import type { FleetBoard } from "../bindings/FleetBoard";
 import type { FleetBoardRequest } from "../bindings/FleetBoardRequest";

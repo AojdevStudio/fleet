@@ -92,7 +92,7 @@ function T3Project({ saved }: { saved: string | null }) {
   );
 }
 
-/** The Fleet service whose board Load balancing reads. The token stays in its file. */
+/** The Fleet service address and the path of its token file. The app stores the path, not the token. */
 function BrokerSetting({ saved }: { saved: FleetBrokerSetting | null }) {
   const T = LB_TEXT.settings;
   const [address, setAddress] = useState(saved?.address ?? "");
