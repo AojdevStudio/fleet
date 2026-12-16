@@ -118,8 +118,9 @@ fn assert_safe(address: &BrokerAddress) -> Result<(), TestCaseError> {
 proptest! {
     #![proptest_config(config())]
 
-    /// An address parses exactly when it is HTTPS, or HTTP to 127.0.0.1 or [::1], with no
-    /// userinfo, path, query or fragment. A refusal never repeats the address.
+    /// Over the generated parts, an address parses exactly when it is HTTPS, or HTTP to 127.0.0.1
+    /// or [::1], with no userinfo, query or fragment and an empty or `/` path. A refusal does not
+    /// contain the generated password.
     #[test]
     fn an_address_is_https_or_loopback_http_and_nothing_else(parts in parts()) {
         let text = parts.text();
@@ -473,8 +474,8 @@ fn after_home() -> impl Strategy<Value = String> {
 proptest! {
     #![proptest_config(config())]
 
-    /// A `~/` path parses when what follows names a file inside HOME, and then resolves inside
-    /// HOME. A rest that is empty, absolute or climbs out with `..` is refused.
+    /// A `~/` path parses when the text that follows names a file below HOME, and then resolves to
+    /// a path whose text starts with HOME. A rest that is empty, absolute or uses `..` is refused.
     #[test]
     fn a_path_under_home_resolves_inside_home(rest in after_home()) {
         use std::path::{Component, Path};
@@ -508,24 +509,23 @@ fn a_second_slash_after_the_tilde_is_refused() {
     assert!(TokenFile::parse("~//token").is_err(), "~//token parsed");
 }
 
-/// Every character `str::trim` removes, as the broker trims its token file.
-const WHITE_SPACE: [char; 17] = [
-    ' ', '\t', '\n', '\r', '\u{0B}', '\u{0C}', '\u{85}', '\u{A0}', '\u{1680}', '\u{2000}', '\u{2009}', '\u{200A}',
-    '\u{2028}', '\u{2029}', '\u{202F}', '\u{205F}', '\u{3000}',
-];
-
+/// Up to three characters that `char::is_whitespace` accepts, which is what `str::trim` removes.
 fn white_space() -> impl Strategy<Value = String> {
-    proptest::collection::vec(proptest::sample::select(WHITE_SPACE.to_vec()), 0..4).prop_map(String::from_iter)
+    let chars: Vec<char> = (0..=u32::from(char::MAX))
+        .filter_map(char::from_u32)
+        .filter(|c| c.is_whitespace())
+        .collect();
+    proptest::collection::vec(proptest::sample::select(chars), 0..4).prop_map(String::from_iter)
 }
 
 proptest! {
     #![proptest_config(config())]
 
-    /// For any token and any white space around it that the broker trims, the app sends exactly
-    /// the token the broker reads from the same file.
+    /// For a token of visible ASCII, with spaces and tabs inside, and white space around it that
+    /// `str::trim` removes, the app sends exactly the token the broker reads from the same file.
     #[test]
     fn the_app_sends_the_token_the_broker_reads(
-        token in "[!-~]{1,24}",
+        token in "[!-~]([ -~\t]{0,22}[!-~])?",
         before in white_space(),
         after in white_space(),
     ) {

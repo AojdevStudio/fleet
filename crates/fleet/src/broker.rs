@@ -32,8 +32,8 @@ pub const TOKEN_SCAN_MIN: usize = 16;
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The Fleet service's address: HTTPS, or HTTP to exactly `127.0.0.1` or `[::1]`, with no
-/// username, password, path, query or fragment. [`BrokerAddress::parse`] is the only way to make
-/// one, including from a settings file.
+/// username, password, query or fragment, and the path `/` once the URL is parsed.
+/// [`BrokerAddress::parse`] is the only way to make one, including from a settings file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct BrokerAddress(url::Url);

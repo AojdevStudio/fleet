@@ -23,7 +23,7 @@ use crate::model::Timed;
 pub enum BrokerView {
     #[default]
     NotConfigured,
-    /// No read has finished yet under this address.
+    /// No read has finished yet under the current setting.
     Checking {
         address: String,
     },
