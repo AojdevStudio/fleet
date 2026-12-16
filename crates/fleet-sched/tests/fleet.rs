@@ -154,6 +154,7 @@ impl Fleet {
             .arg(self.path("token"))
             .args(args)
             .env("XDG_CONFIG_HOME", self.path("config"))
+            .env("NO_PROXY", "*")
             .output()
             .unwrap()
     }
@@ -917,6 +918,18 @@ fn logs_of_a_job_never_come_from_another_job() {
     assert_eq!(fleet.wait(second).0, 0);
     let (status, answer) = fleet.get(&format!("/jobs/{second}/logs?attempt={first}.1"));
     assert_eq!(status, 404, "job {second} served the log of job {first}: {answer}");
+}
+
+#[test]
+fn client_keeps_broker_error_sentence() {
+    let mut fleet = configure(QUICK);
+    fleet.start_service();
+    let output = fleet.fleet(fleet.root.path(), &["status", "1"]);
+    assert!(!output.status.success());
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap(),
+        "The service answered 404 Not Found. There is no job 1.\n"
+    );
 }
 
 /// The audit file holds only statements the scheduler accepted.
