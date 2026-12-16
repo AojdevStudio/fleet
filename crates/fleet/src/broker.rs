@@ -28,8 +28,8 @@ pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 #[serde(try_from = "String", into = "String")]
 pub struct BrokerAddress(url::Url);
 
-/// Why an address was refused. None of the sentences repeats the address, so a password typed
-/// into it is never shown or logged.
+/// Why an address was refused. None of the sentences repeats the address, so none of them shows
+/// a password typed into it.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AddressError {
     #[error("The Fleet service address is not a URL: {0}.")]
@@ -156,7 +156,7 @@ impl From<TokenFile> for String {
     }
 }
 
-/// Where the app reads the broker. The token itself is never stored.
+/// Where the app reads the broker. It holds the token file's path, not the token.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, schemars::JsonSchema)]
 #[ts(export, rename = "FleetBrokerSetting")]
 #[serde(rename_all = "camelCase")]
