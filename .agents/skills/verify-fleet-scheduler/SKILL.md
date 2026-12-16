@@ -116,18 +116,22 @@ LocalNeverLaunched. Run the same verify-models command above.
 This is a safety check. It assumes no automatic retry and makes no progress claim
 if the parent disappears. Property tests check the numerical admission rule.
 
-AutomaticDispatch.tla models the handoff in integrations/t3/automatic.patch.
-The T3 event log stores queued and bound tasks. Only a fresh Fleet grant permits
-one launch. Restart before binding loses that permit. The follower reports an
-uncertain launch and keeps the hold. Finish requires terminal evidence. The
-model allows one restart and assumes capacity returns and a fair follower.
-It checks the first launch or a visible exception, not eventual completion.
-It does not model Git, timers, peer access or repair of an ambiguous hold.
-The Duplicate, Early and Drop configs replay a grant, free a live slot and
-lose queued work respectively. The linked peer proof exercises the adapters.
+AutomaticDispatch.tla models one request ID in integrations/t3/automatic.patch:
+the first call and a retry, which can run beside it or after a restart. Each
+call takes the request's lock, reads the recorded tasks, sends one reserve and
+waits for the reply or gives up. Sending, Fleet's commit and the reply are
+separate steps, so a reserve can be committed after its call gave up, and a
+reply can be lost. Only a `launch` the call heard and could use places it on
+the peer, where only the follower launches. Staying here sends nothing more.
 
-Cancel before send leaves a pending withdrawal. A transient broker failure
-preserves it while the follower lives. A restart during withdrawal leaves an
-uncertain hold for investigation. Cancel during a run still needs a terminal
-check, even after another cancel. ForgetStop and ForgetReturn check that
-neither path can declare cancellation settled with a held permit.
+Invariants: OneChild (at most one child per request), FleetNeverLocal (a
+Fleet-recorded task never starts locally), OwnGrantOnly (a call is placed only
+on a launch it heard itself, so a held key never authorizes a launch) and
+CostExplained (a slot held with no child comes only from a grant its call did
+not use, or a restart between recording and launching). Temporal: Starts
+(every call that starts ends, and a delegate starts here or on the peer). The
+cost is real: AutomaticCost.cfg must fail NoCost, the state named HeldNoChild.
+Planted bugs, each failing the named property: LockEarly (OneChild),
+HeldAsGrant (OwnGrantOnly), Fallback (FleetNeverLocal) and Wait (Starts). It
+does not model Git, timers or peer access. The linked peer proof exercises the
+adapters.

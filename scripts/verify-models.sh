@@ -104,9 +104,10 @@ fails ThreadPlacementLost.cfg ThreadPlacement.tla 12 OneGrant
 fails ThreadPlacementRedecide.cfg ThreadPlacement.tla 12 TerminalStays
 fails ThreadPlacementSteal.cfg ThreadPlacement.tla 12 LocalNeverLaunched
 pass AutomaticDispatch.cfg AutomaticDispatch.tla
-fails AutomaticDuplicate.cfg AutomaticDispatch.tla 12 Once
-fails AutomaticEarly.cfg AutomaticDispatch.tla 12 NoEarlyRelease
-fails AutomaticForgetStop.cfg AutomaticDispatch.tla 12 ReleaseRemembered
-fails AutomaticForgetReturn.cfg AutomaticDispatch.tla 12 ReleaseRemembered
-fails AutomaticDrop.cfg AutomaticDispatch.tla 13 Progress
+# Not a planted bug: a slot held with no child is reachable, which is the stated cost.
+fails AutomaticCost.cfg AutomaticDispatch.tla 12 NoCost
+fails AutomaticLockEarly.cfg AutomaticDispatch.tla 12 OneChild
+fails AutomaticHeldAsGrant.cfg AutomaticDispatch.tla 12 OwnGrantOnly
+fails AutomaticFallback.cfg AutomaticDispatch.tla 12 FleetNeverLocal
+fails AutomaticWait.cfg AutomaticDispatch.tla 13 Starts
 echo "verify-models: ok"
