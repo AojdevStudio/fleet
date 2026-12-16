@@ -35,6 +35,24 @@ fn broker() -> Fleet {
     fleet
 }
 
+/// A broker whose store `seed` wrote before the service started.
+fn broker_over(seed: &str) -> Fleet {
+    let mut fleet = configure(STEADY);
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(fleet.path("service.toml"))
+        .unwrap()
+        .write_all(POLICY)
+        .unwrap();
+    std::fs::create_dir_all(fleet.path("service-data")).unwrap();
+    rusqlite::Connection::open(fleet.path("service-data/threads.sqlite3"))
+        .unwrap()
+        .execute_batch(seed)
+        .unwrap();
+    fleet.start_service();
+    fleet
+}
+
 fn now_ms() -> u64 {
     u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis()).unwrap()
 }
@@ -267,4 +285,40 @@ fn a_decision_committed_during_a_read_is_never_dated_after_it() {
     }
     assert_eq!(late["totals"]["future_dated"], 0, "{late}");
     assert_eq!(late["requests"][0]["state"], "waiting", "{late}");
+}
+
+/// The first thread store had no `withdrawn` table. The broker adds it at its next write, so a
+/// read before then has no withdrawn keys.
+#[test]
+fn a_store_from_before_withdrawals_reads_with_none_withdrawn() {
+    let fleet = broker_over(
+        r#"CREATE TABLE requests (
+            key TEXT PRIMARY KEY, project TEXT NOT NULL, model TEXT NOT NULL,
+            environment TEXT, child TEXT UNIQUE, evidence TEXT NOT NULL
+        );
+        INSERT INTO requests VALUES
+            ('old-wait', 'example/repo', 'codex/example', NULL, NULL,
+             '{"now": 1000, "decision": {"target": null, "verdicts": {"east": "busy", "west": "busy"}}}'),
+            ('old-held', 'example/repo', 'codex/example', 'east', NULL,
+             '{"now": 2000, "decision": {"target": null, "verdicts": {"east": {"free": 1}, "west": "busy"}}}');"#,
+    );
+    let read = board(&fleet, "");
+    assert_eq!(keys(&read), ["old-held", "old-wait"], "{read}");
+    assert_eq!(read["holds"], serde_json::json!({"old-held": "east"}), "{read}");
+    assert_eq!(
+        read["totals"],
+        serde_json::json!({"requests": 2, "waiting": 1, "held": 1, "finished": 0, "withdrawn": 0, "future_dated": 0}),
+        "{read}"
+    );
+}
+
+/// The broker creates `requests` and `withdrawn` together, and `withdrawn` refers to `requests`.
+/// A store with other tables and no `requests` is not one the broker wrote, so it is an error,
+/// never an empty board.
+#[test]
+fn a_store_with_tables_but_no_requests_is_an_error() {
+    let fleet = broker_over("CREATE TABLE withdrawn (key TEXT PRIMARY KEY);");
+    let (status, body) = read(&fleet, "", Some("Bearer test-token"));
+    assert_ne!(status, 200, "a store with no requests table answered {body}");
+    assert!(body.to_string().contains("threads.sqlite3"), "{body}");
 }
