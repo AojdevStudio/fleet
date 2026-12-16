@@ -224,21 +224,19 @@ impl Broker {
             }
             Err(e) => return Err(unreadable(e).into()),
         }
-        let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        db.busy_timeout(std::time::Duration::from_secs(2))?;
-        // The read lock lasts only while the raw columns are copied. Parsing and sorting run after.
-        let (now_ms, rows) = snapshot(&db.transaction()?, path, &mut clock)?;
+        // The store's read lock ends when `snapshot` returns. Parsing and sorting run after.
+        let (now_ms, rows) = snapshot(path, &mut clock)?;
         let stored = rows
             .into_iter()
-            .map(|(key, record, decided_ms, verdicts)| {
-                let verdicts: BTreeMap<String, Verdict> = serde_json::from_str(&verdicts).map_err(|e| {
+            .map(|(key, record, evidence)| {
+                let evidence: Evidence = serde_json::from_str(&evidence).map_err(|e| {
                     anyhow::Error::from(e).context(format!("The stored decision for {key} could not be read."))
                 })?;
                 Ok(Stored {
                     key,
                     record,
-                    decided_ms,
-                    verdicts,
+                    decided_ms: evidence.now,
+                    verdicts: evidence.decision.verdicts,
                 })
             })
             .collect::<Result<Vec<_>, ApiError>>()?;
@@ -246,17 +244,29 @@ impl Broker {
     }
 }
 
-/// One stored request as copied from the store: its key, its record, its decision time and its
-/// verdicts as raw JSON.
-type RawRow = (String, Record, u64, String);
+/// One stored request as copied from the store: its key, its record and its evidence as stored.
+type RawRow = (String, Record, String);
 
-/// Copies the raw rows, then reads the clock, both inside `tx`'s snapshot. The snapshot opens at
-/// the first query, so every row copied here committed before `clock` runs.
-fn snapshot(
-    tx: &rusqlite::Transaction<'_>,
-    path: &Path,
-    clock: impl FnOnce() -> Result<u64, ApiError>,
-) -> Result<(u64, Vec<RawRow>), ApiError> {
+/// The parts of a stored decision's evidence the board shows.
+#[derive(Debug, Deserialize)]
+struct Evidence {
+    now: u64,
+    decision: StoredDecision,
+}
+
+#[derive(Debug, Deserialize)]
+struct StoredDecision {
+    verdicts: BTreeMap<String, Verdict>,
+}
+
+/// Opens the store read-only, copies its rows as stored text, then reads the clock, all inside one
+/// snapshot. The snapshot opens at the first query, so every row copied here committed before
+/// `clock` runs. The connection, and with it the read lock, ends when this returns, on success
+/// or error, so nothing the caller does next can hold up a writer.
+fn snapshot(path: &Path, clock: impl FnOnce() -> Result<u64, ApiError>) -> Result<(u64, Vec<RawRow>), ApiError> {
+    let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    db.busy_timeout(std::time::Duration::from_secs(2))?;
+    let tx = db.transaction()?;
     let tables = tx
         .prepare("SELECT name FROM sqlite_master WHERE type='table'")?
         .query_map([], |r| r.get::<_, String>(0))?
@@ -272,9 +282,7 @@ fn snapshot(
     };
     let rows = if tables.contains("requests") {
         tx.prepare(&format!(
-            "SELECT key,project,model,environment,child,{withdrawn},
-                json_extract(evidence,'$.now'), json_extract(evidence,'$.decision.verdicts')
-             FROM requests"
+            "SELECT key,project,model,environment,child,{withdrawn},evidence FROM requests"
         ))?
         .query_map([], |r| {
             Ok((
@@ -287,7 +295,6 @@ fn snapshot(
                     withdrawn: r.get(5)?,
                 },
                 r.get(6)?,
-                r.get(7)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<RawRow>>>()?
