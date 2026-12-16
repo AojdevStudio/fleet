@@ -397,3 +397,24 @@ async fn a_save_right_after_a_read_finishes_starts_a_read_at_once() {
         .unwrap();
     running.abort();
 }
+
+/// Refresh Now during a read: the loop reads again when that read ends, not after the interval.
+#[tokio::test]
+async fn a_refresh_during_a_read_starts_a_read_when_it_ends() {
+    let release = Arc::new(Notify::new());
+    let (slow, mut arrivals) = slow_then_fast(release.clone()).await;
+    let s = loaded(Some(&slow));
+    let refresh = Arc::new(Notify::new());
+    let (engine, waker) = (s.engine.clone(), refresh.clone());
+    let running = tokio::spawn(async move {
+        engine
+            .poll_broker_loop(Duration::from_secs(3600), &waker, || {})
+            .await;
+    });
+    assert_eq!(arrivals.recv().await.unwrap(), 0);
+    refresh.notify_waiters();
+    release.notify_one();
+    let next = tokio::time::timeout(LOST, arrivals.recv()).await;
+    assert_eq!(next.expect("the refresh was lost").unwrap(), 1);
+    running.abort();
+}
