@@ -7,7 +7,8 @@
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
-use fleet_sched::core::board::Board;
+use fleet_sched::core::board::{Board, BoardRequest, RequestState, Totals};
+use fleet_sched::core::threads::{Environment, Host, ThreadPolicy, Verdict};
 use reqwest::header::{AUTHORIZATION, HeaderValue};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -240,6 +241,8 @@ pub enum ReadError {
     Status(u16),
     #[error("The Fleet service sent a board this app can't read (line {line}, column {column}).")]
     Unreadable { line: usize, column: usize },
+    #[error("The Fleet service sent a board that holds its token, so this app did not keep it.")]
+    BoardHoldsToken,
 }
 
 /// The client for broker reads. It follows no redirect and uses no proxy, so the one request a
@@ -259,7 +262,7 @@ pub fn client() -> Result<reqwest::Client, String> {
 
 /// The bearer header from the token file. It reads the file and sends nothing. It reads only a
 /// regular file, so a named pipe or a device is refused before it is opened.
-fn authorization(file: &TokenFile) -> Result<HeaderValue, ReadError> {
+fn authorization(file: &TokenFile) -> Result<(HeaderValue, String), ReadError> {
     let path = file.resolve()?;
     let io = |e: std::io::Error| match e.kind() {
         std::io::ErrorKind::NotFound => ReadError::TokenMissing(file.clone()),
@@ -278,7 +281,90 @@ fn authorization(file: &TokenFile) -> Result<HeaderValue, ReadError> {
     let mut value =
         HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| ReadError::TokenNotHeader(file.clone()))?;
     value.set_sensitive(true);
-    Ok(value)
+    Ok((value, token.to_owned()))
+}
+
+/// Calls `visit` with every string the board holds, after JSON decoding. Each struct is
+/// destructured and each enum matched in full, so a field or a state added to the wire types
+/// fails to compile here until it is visited.
+fn each_string(board: &Board, visit: &mut impl FnMut(&str)) {
+    let Board {
+        now_ms: _,
+        policy,
+        holds,
+        totals,
+        requests,
+    } = board;
+    let ThreadPolicy {
+        cores_per_thread: _,
+        mb_per_thread: _,
+        hosts,
+    } = policy;
+    for (host_id, Host { limit: _, environments }) in hosts {
+        visit(host_id);
+        for (environment_id, environment) in environments {
+            let Environment {
+                limit: _,
+                protect_cores: _,
+                protect_mb: _,
+                projects,
+            } = environment;
+            visit(environment_id);
+            projects.iter().for_each(|project| visit(project));
+        }
+    }
+    for (key, environment) in holds {
+        visit(key);
+        visit(environment);
+    }
+    let Totals {
+        requests: _,
+        waiting: _,
+        held: _,
+        finished: _,
+        withdrawn: _,
+        ran_locally: _,
+        future_dated: _,
+    } = totals;
+    for request in requests {
+        let BoardRequest {
+            key,
+            project,
+            model,
+            state,
+            environment,
+            decided_ms: _,
+            verdicts,
+        } = request;
+        visit(key);
+        visit(project);
+        visit(model);
+        match state {
+            RequestState::Waiting
+            | RequestState::Held
+            | RequestState::Finished
+            | RequestState::Withdrawn
+            | RequestState::RanLocally => {}
+        }
+        environment.iter().for_each(|environment| visit(environment));
+        for (environment_id, verdict) in verdicts {
+            visit(environment_id);
+            match verdict {
+                Verdict::Free(_)
+                | Verdict::Disabled
+                | Verdict::Restricted
+                | Verdict::Missing
+                | Verdict::Stale
+                | Verdict::Pressure
+                | Verdict::NoProject
+                | Verdict::NoModel
+                | Verdict::HostFull
+                | Verdict::Busy
+                | Verdict::Cpu
+                | Verdict::Memory => {}
+            }
+        }
+    }
 }
 
 /// Reads the board once with a client from [`client`]. A token-file error sends no request. The
@@ -290,7 +376,7 @@ fn authorization(file: &TokenFile) -> Result<HeaderValue, ReadError> {
 /// [`ReadError`] for the first step that failed.
 pub async fn read_board(http: &reqwest::Client, setting: &BrokerSetting) -> Result<Board, ReadError> {
     let file = setting.token_file.clone();
-    let authorization = tokio::task::spawn_blocking(move || authorization(&file))
+    let (authorization, token) = tokio::task::spawn_blocking(move || authorization(&file))
         .await
         .map_err(|e| ReadError::TokenUnreadable(setting.token_file.clone(), e.to_string()))??;
     let address = &setting.address;
@@ -314,10 +400,16 @@ pub async fn read_board(http: &reqwest::Client, setting: &BrokerSetting) -> Resu
         return Err(ReadError::Status(status.as_u16()));
     }
     let body = response.bytes().await.map_err(transport)?;
-    serde_json::from_slice(&body).map_err(|e| ReadError::Unreadable {
+    let board: Board = serde_json::from_slice(&body).map_err(|e| ReadError::Unreadable {
         line: e.line(),
         column: e.column(),
-    })
+    })?;
+    let mut holds_token = false;
+    each_string(&board, &mut |text| holds_token |= text.contains(&token));
+    if holds_token {
+        return Err(ReadError::BoardHoldsToken);
+    }
+    Ok(board)
 }
 
 /// Counts saves of the setting. A read lands only under the revision it started in.
