@@ -572,14 +572,19 @@ fn wait_open(latch: &Latch) {
     drop(opened.wait_while(open.lock().unwrap(), |open| !*open).unwrap());
 }
 
-/// While a token read has not returned, a new poll starts no other one and says so. Once the read
-/// returns, the next poll reads.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn one_token_read_at_a_time() {
-    let (address, _arrivals) = fast(1).await;
+/// A token hook that holds the first token read until `held` is dropped and counts every read.
+struct Held {
+    held: Opener,
+    submitted: Arc<AtomicUsize>,
+    /// Receives once when the first read is held.
+    starts: mpsc::UnboundedReceiver<()>,
+    hook: Arc<dyn Fn() + Send + Sync>,
+}
+
+fn hold_first_read() -> Held {
     let latch: Latch = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
     let submitted = Arc::new(AtomicUsize::new(0));
-    let (started, mut starts) = mpsc::unbounded_channel();
+    let (started, starts) = mpsc::unbounded_channel();
     let (held, count) = (Opener(latch.clone()), submitted.clone());
     let hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
         if count.fetch_add(1, Ordering::SeqCst) == 0 {
@@ -587,6 +592,25 @@ async fn one_token_read_at_a_time() {
             wait_open(&latch);
         }
     });
+    Held {
+        held,
+        submitted,
+        starts,
+        hook,
+    }
+}
+
+/// While a token read has not returned, a new poll starts no other one and says so. Once the read
+/// returns, the next poll reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_token_read_at_a_time() {
+    let (address, _arrivals) = fast(1).await;
+    let Held {
+        held,
+        submitted,
+        mut starts,
+        hook,
+    } = hold_first_read();
     let s = loaded_with(Some(&address), |engine| engine.with_token_hook(hook));
     let polling = s.engine.clone();
     let first = tokio::spawn(async move { polling.poll_broker().await });
@@ -617,4 +641,38 @@ async fn one_token_read_at_a_time() {
         "{:?}",
         broker(&s.engine)
     );
+}
+
+/// A token read that never returns, under one setting, holds back no read under the next one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stalled_token_read_does_not_hold_back_a_new_setting() {
+    let (address, _arrivals) = fast(1).await;
+    let Held {
+        held,
+        submitted,
+        mut starts,
+        hook,
+    } = hold_first_read();
+    let s = loaded_with(Some(&address), |engine| engine.with_token_hook(hook));
+    let polling = s.engine.clone();
+    let stalled = tokio::spawn(async move { polling.poll_broker().await });
+    starts.recv().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let other = dir.path().join("token").display().to_string();
+    std::fs::write(&other, TOKEN).unwrap();
+    s.engine.set_broker(&address, &other).unwrap();
+    s.engine.poll_broker().await;
+    assert_eq!(
+        submitted.load(Ordering::SeqCst),
+        2,
+        "the new setting's token was not read"
+    );
+    assert!(!stalled.is_finished(), "the first read returned");
+    assert!(
+        matches!(broker(&s.engine), BrokerView::Current { .. }),
+        "{:?}",
+        broker(&s.engine)
+    );
+    drop(held);
+    stalled.await.unwrap();
 }
