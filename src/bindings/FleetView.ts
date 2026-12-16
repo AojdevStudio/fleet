@@ -49,6 +49,6 @@ pools: RunnerUpPoolsView | null,
 rollout: Array<RolloutRepoView>, 
 /**
  * The Fleet broker's board, for the app only. The Local API has no credential of its own, so
- * it leaves this out of every reply and of its schema.
+ * no read route and no schema entry carries it.
  */
 broker: FleetBroker, };
