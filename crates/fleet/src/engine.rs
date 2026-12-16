@@ -200,10 +200,19 @@ impl Engine {
     /// recovery the app showed counts even if the problem returns before the next poll.
     /// No disk writes: [`Engine::record_cleared`] saves the removals.
     pub fn view(&self) -> FleetView {
+        self.view_of(Board::Built)
+    }
+
+    /// [`Engine::view`] without the Fleet broker's board, for the Local API.
+    pub(crate) fn api_view(&self) -> FleetView {
+        self.view_of(Board::Left)
+    }
+
+    fn view_of(&self, board: Board) -> FleetView {
         let config = self.config();
         let demo = config.demo_mode;
         let mut clears = self.clear_store(&config).locked();
-        let view = self.view_with(config, &clears);
+        let view = self.view_with(config, &clears, board);
         if !demo {
             clears.observe(&view);
         }
@@ -212,7 +221,7 @@ impl Engine {
 
     /// The fleet view with `clears` applied. Callers that change the clears hold their lock
     /// across this, so a view never mixes old and new clears.
-    fn view_with(&self, config: AppConfig, clears: &crate::issues::cleared::ClearStore) -> FleetView {
+    fn view_with(&self, config: AppConfig, clears: &crate::issues::cleared::ClearStore, board: Board) -> FleetView {
         let now = Utc::now();
         if config.demo_mode {
             let (demo_config, mut demo_obs) = demo::dataset(now);
@@ -228,6 +237,9 @@ impl Engine {
                 now,
                 DataSource::Demo,
             );
+            if board == Board::Built {
+                view.broker = (&demo_obs.broker).into();
+            }
             crate::issues::attach(&mut view, |i| clears.is_cleared(i));
             return view;
         }
@@ -235,7 +247,12 @@ impl Engine {
         // Polls read an account's inventory-listed repositories, so the view must count them too.
         let inventory = plan.inventory.as_ref().and_then(|i| i.as_ref().ok());
         let config = orgs::with_inventory_scopes(&config, inventory);
-        let mut view = derive_without_issues(&config, &self.obs.read_locked(), &plan, now, DataSource::Live);
+        let obs = self.obs.read_locked();
+        let mut view = derive_without_issues(&config, &obs, &plan, now, DataSource::Live);
+        if board == Board::Built {
+            view.broker = (&obs.broker).into();
+        }
+        drop(obs);
         self.monitoring
             .locked()
             .attach(&mut view, now, config.desktop_notifications);
@@ -340,6 +357,13 @@ impl Engine {
             .and_then(Result::ok)
             .map(|inventory| inventory.organization.name)
     }
+}
+
+/// Whether a view builds the Fleet broker's board.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Board {
+    Built,
+    Left,
 }
 
 fn save_json(path: &Path, value: &impl serde::Serialize) -> Result<(), EngineError> {

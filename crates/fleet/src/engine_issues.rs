@@ -21,7 +21,7 @@ impl Engine {
     pub fn clear_issue(&self, id: &str, fingerprint: &str) -> Result<(), EngineError> {
         let config = self.config();
         let mut clears = self.clear_store(&config).locked();
-        let view = self.view_with(config, &clears);
+        let view = self.view_with(config, &clears, super::Board::Left);
         let issue = view
             .issues
             .iter()

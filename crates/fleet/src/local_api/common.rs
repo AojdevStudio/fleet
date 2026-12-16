@@ -32,7 +32,7 @@ pub(super) struct Snapshot {
 
 impl Snapshot {
     pub async fn read(engine: Arc<Engine>) -> Result<Self, ApiError> {
-        let view = tokio::task::spawn_blocking(move || engine.view())
+        let view = tokio::task::spawn_blocking(move || engine.api_view())
             .await
             .map_err(|e| ApiError::internal(format!("Couldn't read the fleet: {e}")))?;
         let mut content = public_view(&view)?;

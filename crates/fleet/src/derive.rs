@@ -37,6 +37,7 @@ pub fn derive(
     source: DataSource,
 ) -> FleetView {
     let mut view = derive_without_issues(config, obs, plan, now, source);
+    view.broker = (&obs.broker).into();
     let cleared = match source {
         DataSource::Demo => crate::demo::cleared_issues(),
         DataSource::Live => Default::default(),
@@ -45,7 +46,8 @@ pub fn derive(
     view
 }
 
-/// [`derive`] without attention findings, for callers that attach live monitoring first.
+/// [`derive`] without attention findings and without the Fleet broker's board, for callers that
+/// attach live monitoring first.
 pub(crate) fn derive_without_issues(
     config: &AppConfig,
     obs: &Observations,
@@ -112,7 +114,7 @@ pub(crate) fn derive_without_issues(
         monitoring: crate::monitoring::FleetMonitoring::default(),
         pools,
         rollout,
-        broker: (&obs.broker).into(),
+        broker: crate::broker::view::BrokerView::default(),
     };
     if source == DataSource::Demo {
         crate::monitoring::demo::attach(&mut view, now);
