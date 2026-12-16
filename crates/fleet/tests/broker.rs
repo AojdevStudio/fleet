@@ -517,6 +517,54 @@ async fn raw(answer: &'static str) -> String {
     format!("http://{address}")
 }
 
+/// A fake broker that reads one request on each connection, writes `answer`, then holds the
+/// connection open without sending more.
+async fn stalled(answer: &'static str) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let mut request = [0; 4096];
+                drop(socket.read(&mut request).await);
+                drop(socket.write_all(answer.as_bytes()).await);
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                drop(socket);
+            });
+        }
+    });
+    format!("http://{address}")
+}
+
+/// A service that stalls before its headers and one that stalls inside its body each get a
+/// sentence true for that stall. Both reads run at once, so the test waits the 10 second limit once.
+#[tokio::test]
+async fn a_stall_before_the_headers_and_a_stall_in_the_body_have_their_own_sentences() {
+    let silent = stalled("").await;
+    let partial = stalled("HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\n{\"now_ms\"").await;
+    let (a, b) = (setup(), setup());
+    a.engine.set_broker(&silent, &a.token).unwrap();
+    b.engine.set_broker(&partial, &b.token).unwrap();
+    tokio::join!(a.engine.poll_broker(), b.engine.poll_broker());
+    for (s, sentence) in [
+        (
+            &a,
+            format!("The reply headers from the Fleet service at {silent} didn't arrive within 10 seconds."),
+        ),
+        (
+            &b,
+            format!("The reply from the Fleet service at {partial} didn't finish within 10 seconds."),
+        ),
+    ] {
+        let BrokerView::Failed { error, .. } = broker(&s.engine) else {
+            panic!("a stall was kept: {:?}", broker(&s.engine));
+        };
+        assert_eq!(error, sentence);
+    }
+}
+
 /// Each reply that is not a board has a sentence that holds for it: an empty reply, a length over
 /// the limit that was never read, headers that don't parse, a body that stops short and a body
 /// that is not a board. `{address}` in a sentence stands for the fake's address.
@@ -533,7 +581,7 @@ async fn each_reply_that_is_not_a_board_has_a_sentence_true_for_it() {
         ),
         (
             "HTTP/1.1 200 OK\r\ncontent-length: 9000000\r\n\r\n",
-            "The Fleet service's reply says it is larger than 8 MiB, so this app didn't read it.",
+            "The Fleet service's reply says it is larger than 8 MiB, so this app didn't read its body.",
         ),
         (
             "HTTP/1.1 200 OK\r\nnot a header\r\n\r\n",
@@ -603,7 +651,7 @@ async fn a_token_file_or_a_reply_over_its_limit_is_refused() {
     };
     assert_eq!(
         error,
-        "The Fleet service's reply says it is larger than 8 MiB, so this app didn't read it."
+        "The Fleet service's reply says it is larger than 8 MiB, so this app didn't read its body."
     );
 
     // A reply of up to 64 MiB, sent in 64 KiB pieces with no length up front.

@@ -247,8 +247,12 @@ pub enum ReadError {
     TokenNotText(TokenFile),
     #[error("The Fleet token file {0} holds a character an HTTP header can't carry, such as a line break.")]
     TokenNotHeader(TokenFile),
-    #[error("The Fleet service at {0} didn't answer within {secs} seconds.", secs = REQUEST_TIMEOUT.as_secs())]
+    /// The request's time ran out before the status and headers were read.
+    #[error("The reply headers from the Fleet service at {0} didn't arrive within {secs} seconds.", secs = REQUEST_TIMEOUT.as_secs())]
     Timeout(BrokerAddress),
+    /// The status and headers were read, and the request's time ran out in the body.
+    #[error("The reply from the Fleet service at {0} didn't finish within {secs} seconds.", secs = REQUEST_TIMEOUT.as_secs())]
+    BodyTimeout(BrokerAddress),
     #[error("Couldn't connect to the Fleet service at {0}.")]
     Connect(BrokerAddress),
     /// The request failed before a status and headers were read: the connection closed first, or
@@ -266,7 +270,7 @@ pub enum ReadError {
     #[error("The Fleet service sent a reply this app can't read as a board (line {line}, column {column}).")]
     Unreadable { line: usize, column: usize },
     /// The `Content-Length` header is over the limit, so no body was read.
-    #[error("The Fleet service's reply says it is larger than 8 MiB, so this app didn't read it.")]
+    #[error("The Fleet service's reply says it is larger than 8 MiB, so this app didn't read its body.")]
     SaysTooLarge,
     /// More than the limit arrived.
     #[error("The Fleet service sent a reply larger than 8 MiB.")]
@@ -288,6 +292,7 @@ impl ReadError {
             Self::TokenNotText(_) => "The token file is not valid UTF-8 text.".into(),
             Self::TokenNotHeader(_) => "The token file holds a character an HTTP header can't carry.".into(),
             Self::Timeout(_)
+            | Self::BodyTimeout(_)
             | Self::Connect(_)
             | Self::NoReply(_)
             | Self::BodyFailed(_)
@@ -419,10 +424,12 @@ pub async fn read_board(
         return Ok(None);
     }
     let address = &setting.address;
-    let transport = |otherwise: fn(BrokerAddress) -> ReadError| {
+    // The client's timeout counts from the start of the request, so a timeout in the body means
+    // the whole reply didn't finish in that time.
+    let transport = |timeout: fn(BrokerAddress) -> ReadError, otherwise: fn(BrokerAddress) -> ReadError| {
         move |e: reqwest::Error| {
             if e.is_timeout() {
-                ReadError::Timeout(address.clone())
+                timeout(address.clone())
             } else if e.is_connect() {
                 ReadError::Connect(address.clone())
             } else {
@@ -435,7 +442,7 @@ pub async fn read_board(
         .header(AUTHORIZATION, authorization)
         .send()
         .await
-        .map_err(transport(ReadError::NoReply))?;
+        .map_err(transport(ReadError::Timeout, ReadError::NoReply))?;
     let status = response.status();
     if !status.is_success() {
         return Err(ReadError::Status(status.as_u16()));
@@ -448,7 +455,11 @@ pub async fn read_board(
     }
     let mut response = response;
     let mut body = Vec::new();
-    while let Some(piece) = response.chunk().await.map_err(transport(ReadError::BodyFailed))? {
+    while let Some(piece) = response
+        .chunk()
+        .await
+        .map_err(transport(ReadError::BodyTimeout, ReadError::BodyFailed))?
+    {
         if body.len() + piece.len() > BOARD_MAX {
             return Err(ReadError::ReplyTooLarge);
         }

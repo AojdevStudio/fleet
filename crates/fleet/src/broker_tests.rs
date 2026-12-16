@@ -588,6 +588,7 @@ fn every_error(file: &TokenFile, address: &BrokerAddress, system: &str) -> Vec<R
         ReadError::TokenNotText(file.clone()),
         ReadError::TokenNotHeader(file.clone()),
         ReadError::Timeout(address.clone()),
+        ReadError::BodyTimeout(address.clone()),
         ReadError::Connect(address.clone()),
         ReadError::NoReply(address.clone()),
         ReadError::BodyFailed(address.clone()),
