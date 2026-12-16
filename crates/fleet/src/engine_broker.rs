@@ -46,11 +46,17 @@ impl Engine {
             return;
         };
         let read = async {
-            broker::read_board(&self.broker_http, &self.broker_tokens, &setting, &reading)
+            let current = || self.obs.read_locked().broker.is_current(revision);
+            broker::read_board(&self.broker_http, &self.broker_tokens, &setting, &reading, current)
                 .await
                 .map_err(|e| e.to_string())
         };
-        let result = deadline::within("The Fleet service read", deadline::BROKER, read).await;
+        let result = match deadline::within("The Fleet service read", deadline::BROKER, read).await {
+            // The setting was saved during the token read, so nothing was sent.
+            Ok(None) => return,
+            Ok(Some(board)) => Ok(board),
+            Err(e) => Err(e),
+        };
         if let Err(e) = &result {
             tracing::warn!("Fleet broker read failed: {e}");
         }

@@ -358,7 +358,8 @@ impl TokenReader {
 }
 
 /// Reads the board once with a client from [`client`]. A token-file error sends no request. The
-/// token file is read on a blocking thread.
+/// token file is read on a blocking thread. When `current` is false after the token is read, the
+/// read sends nothing and returns `None`.
 ///
 /// # Errors
 ///
@@ -368,8 +369,12 @@ pub async fn read_board(
     tokens: &TokenReader,
     setting: &BrokerSetting,
     reading: &Arc<AtomicBool>,
-) -> Result<Board, ReadError> {
+    current: impl Fn() -> bool,
+) -> Result<Option<Board>, ReadError> {
     let authorization = tokens.read(&setting.token_file, reading).await?;
+    if !current() {
+        return Ok(None);
+    }
     let address = &setting.address;
     let transport = |e: reqwest::Error| {
         if e.is_timeout() {
@@ -413,6 +418,7 @@ pub async fn read_board(
     })
     .await
     .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))
+    .map(Some)
 }
 
 /// Counts saves of the setting. A read lands only under the revision it started in.
@@ -473,6 +479,11 @@ impl BrokerReads {
                 Some((self.revision, setting.clone(), self.reading.clone()))
             }
         }
+    }
+
+    /// Whether the setting has not been saved since `revision`.
+    pub fn is_current(&self, revision: Revision) -> bool {
+        self.revision == revision
     }
 
     /// Records a finished read if the setting has not been saved since it started. Returns
