@@ -150,13 +150,17 @@ impl TokenFile {
         self.resolve_in(std::env::var_os("HOME").as_deref())
     }
 
-    /// The file's path when `HOME` is `home`.
+    /// The file's path when `HOME` is `home`. An absolute path needs no `HOME`. A path under `~/`
+    /// needs an absolute `HOME`, and an empty or relative one counts as unset.
     pub(crate) fn resolve_in(&self, home: Option<&std::ffi::OsStr>) -> Result<PathBuf, ReadError> {
-        let home = home.ok_or_else(|| ReadError::NoHome(self.clone()))?;
-        Ok(match self {
-            Self::Absolute(path) => path.clone(),
-            Self::UnderHome(rest) => Path::new(home).join(rest),
-        })
+        match self {
+            Self::Absolute(path) => Ok(path.clone()),
+            Self::UnderHome(rest) => home
+                .map(Path::new)
+                .filter(|home| home.is_absolute())
+                .map(|home| home.join(rest))
+                .ok_or_else(|| ReadError::NoHome(self.clone())),
+        }
     }
 }
 
@@ -218,7 +222,7 @@ impl BrokerSetting {
 /// an HTTP status code, or a parser position. Nothing the service sent is part of any of them.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ReadError {
-    #[error("HOME is not set, so the Fleet token file {0} can't be found.")]
+    #[error("HOME is not set to an absolute folder, so the Fleet token file {0} can't be found.")]
     NoHome(TokenFile),
     #[error("The Fleet token file {0} doesn't exist.")]
     TokenMissing(TokenFile),

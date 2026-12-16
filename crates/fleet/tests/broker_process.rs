@@ -149,7 +149,7 @@ async fn broker_reads_under_process_wide_state() {
         };
         assert_eq!(
             error,
-            "HOME is not set, so the Fleet token file ~/token can't be found."
+            "HOME is not set to an absolute folder, so the Fleet token file ~/token can't be found."
         );
         assert_eq!(
             asked.load(Ordering::SeqCst),
