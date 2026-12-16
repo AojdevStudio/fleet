@@ -21,8 +21,11 @@ import { gzipSync } from "node:zlib";
  * 2026-12-16, Load balancing view: the pane, its text table, the machine line and the Fleet service
  * setting grew the JS from 482,160 to 492,405 and the CSS from 34,065 to 34,476. Both budgets sit
  * at the next round step above that.
+ * 2026-12-16, Load balancing review fixes: verdict labels from the broker rules and a settings form
+ * that reads back the stored setting grew the JS from 492,405 to 492,678. No CSS changed. The JS
+ * budget sits at the next round step above that.
  */
-export const BUDGET = { js: 492_500, css: 34_500 };
+export const BUDGET = { js: 493_000, css: 34_500 };
 
 /** Raw and gzip bytes of the JS and CSS files in `<dist>/assets`. */
 export function measureBundle(dist) {
