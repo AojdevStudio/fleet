@@ -32,6 +32,8 @@ ssh = "builder@mac-mini.example.ts.net"
 ssh_transport = "tailscale"
 # Links this machine's Recording row to its PR evidence in Slopalytics.
 slopalytics = "macmini"
+# The machine's T3 environment ID, as the Fleet broker's [threads] policy names it.
+t3_environment = "env-mini-example"
 root = "~/gh-runners/acme"
 service_mode = "launchagent"
 labels = ["fleet", "macos-build", "xcode", "host-mini"]
