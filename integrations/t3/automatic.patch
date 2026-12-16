@@ -20,7 +20,7 @@ index af3b0ebd..210d8aaa 100644
    EnvironmentHandlers.layer,
  ).pipe(Layer.provide(ThreadCommandExecutor.layer));
 diff --git a/apps/server/src/mcp/OrchestratorMcpService.ts b/apps/server/src/mcp/OrchestratorMcpService.ts
-index 27f5f4b6..050a68d0 100644
+index 27f5f4b6..40f29045 100644
 --- a/apps/server/src/mcp/OrchestratorMcpService.ts
 +++ b/apps/server/src/mcp/OrchestratorMcpService.ts
 @@ -1,3 +1,9 @@
@@ -85,12 +85,12 @@ index 27f5f4b6..050a68d0 100644
 +        const entry = requestLocks.get(key) ?? { lock: Semaphore.makeUnsafe(1), users: 0 };
 +        entry.users++;
 +        requestLocks.set(key, entry);
-+        // The turn belongs to a scope of its own. Closing that scope gives the turn back exactly
-+        // once, however the call ends, and RequestAccepted closes it once the task is recorded.
++        // The turn belongs to a scope of its own. takeScoped takes the permit and adds its
++        // release to that scope in one step. Closing the scope gives the turn back exactly once,
++        // however the call ends, and RequestAccepted closes it once the task is recorded.
 +        const turn = yield* Scope.make();
 +        const giveBack = Scope.close(turn, Exit.void);
-+        return yield* restore(Semaphore.take(entry.lock, 1)).pipe(
-+          Effect.andThen(Scope.addFinalizer(turn, Semaphore.release(entry.lock, 1))),
++        return yield* restore(Semaphore.takeScoped(entry.lock, 1).pipe(Scope.provide(turn))).pipe(
 +          Effect.andThen(restore(effect.pipe(Effect.provideService(RequestAccepted, giveBack)))),
 +          Effect.ensuring(
 +            giveBack.pipe(
