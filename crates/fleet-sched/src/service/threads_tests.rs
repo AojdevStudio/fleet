@@ -126,3 +126,105 @@ fn a_failed_snapshot_leaves_no_lock() {
         "a writer is still locked out after the snapshot failed"
     );
 }
+
+/// Reads a store holding the held request in [`STORE`] plus a request named `broken` with
+/// `evidence`, one record per page.
+fn read_with_evidence(evidence: &str) -> Result<Board, ApiError> {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("threads.sqlite3");
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(STORE).unwrap();
+    db.execute(
+        "INSERT INTO requests VALUES ('broken', 'example/repo', 'codex/example', NULL, NULL, ?1)",
+        [evidence],
+    )
+    .unwrap();
+    broker().board(&path, Limit::try_from(1).unwrap(), || Ok(5000))
+}
+
+/// Malformed evidence fails the whole read, never drops the row or fills in a default. Each
+/// broken row here is older than the held one, so it sits outside the one-record page.
+#[test]
+fn evidence_that_is_not_json_fails_the_read() {
+    let read = read_with_evidence("not json at all");
+    assert!(read.is_err(), "the board answered {read:?}");
+}
+
+#[test]
+fn evidence_without_a_time_or_verdicts_fails_the_read() {
+    for evidence in [
+        r#"{"decision": {"target": null, "verdicts": {"east": "busy"}}}"#,
+        r#"{"now": "500", "decision": {"target": null, "verdicts": {"east": "busy"}}}"#,
+        r#"{"now": 500, "decision": {"target": null}}"#,
+        r#"{"now": 500}"#,
+    ] {
+        let read = read_with_evidence(evidence);
+        assert!(read.is_err(), "{evidence} answered {read:?}");
+    }
+}
+
+#[test]
+fn verdicts_of_the_wrong_shape_fail_the_read() {
+    for evidence in [
+        r#"{"now": 500, "decision": {"verdicts": {"east": "sideways"}}}"#,
+        r#"{"now": 500, "decision": {"verdicts": ["east", "busy"]}}"#,
+        r#"{"now": 500, "decision": {"verdicts": "busy"}}"#,
+        r#"{"now": 500, "decision": {"verdicts": 7}}"#,
+    ] {
+        let read = read_with_evidence(evidence);
+        assert!(read.is_err(), "{evidence} answered {read:?}");
+    }
+}
+
+/// The bytes of text a snapshot hands back for its rows.
+fn returned_bytes(rows: &[RawRow]) -> usize {
+    rows.iter()
+        .map(|(key, record, evidence)| {
+            key.len()
+                + record.project.len()
+                + record.model.len()
+                + record.environment.as_ref().map_or(0, String::len)
+                + record.child.as_ref().map_or(0, String::len)
+                + evidence.len()
+        })
+        .sum()
+}
+
+/// A read copies out of SQLite only what the board shows, so its memory does not grow with the
+/// policy each decision's evidence repeats. 50 records whose evidence carries a 200 KiB policy
+/// must come back in a few KiB.
+#[test]
+fn a_snapshot_copies_only_what_the_board_shows() {
+    const RECORDS: usize = 50;
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("threads.sqlite3");
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(STORE).unwrap();
+    let projects: Vec<String> = (0..10_000).map(|i| format!("example/project-{i:05}")).collect();
+    for i in 0..RECORDS {
+        let evidence = serde_json::json!({
+            "policy": {"hosts": {"rack": {"environments": {"east": {"projects": projects}}}}},
+            "now": 2000 + i,
+            "decision": {"target": null, "verdicts": {"east": "busy", "retired": {"free": 2}}}
+        })
+        .to_string();
+        assert!(
+            evidence.len() > 200 * 1024,
+            "the fixture policy is only {} bytes",
+            evidence.len()
+        );
+        db.execute(
+            "INSERT INTO requests VALUES (?1, 'example/repo', 'codex/example', NULL, NULL, ?2)",
+            rusqlite::params![format!("bulk-{i:02}"), evidence],
+        )
+        .unwrap();
+    }
+    let (_, rows) = snapshot(&path, || Ok(5000)).unwrap();
+    assert_eq!(rows.len(), RECORDS + 1);
+    let bytes = returned_bytes(&rows);
+    assert!(
+        bytes < 16 * 1024,
+        "the snapshot returned {bytes} bytes for {} records",
+        rows.len()
+    );
+}
