@@ -100,12 +100,12 @@ function Request({ r }: { r: RequestRow }) {
           {r.ageMs !== null && `, ${T.requests.age(shortDuration(Math.floor(r.ageMs / 1000)))}`}
         </span>
       </div>
-      <ul aria-label={T.requests.verdicts} className="mt-2 grid gap-x-2 sm:ml-[112px] sm:grid-cols-2">
+      <ul aria-label={T.requests.verdicts} className="mt-2 grid grid-cols-[repeat(auto-fill,minmax(260px,1fr))] gap-x-2 lg:ml-[112px]">
         {r.cells.map((c) => (
           <li key={c.place.environment} data-granted={c.granted || undefined}
             className={`flex items-baseline gap-2 rounded-[5px] px-2 py-0.5 text-[12.5px] ${c.granted ? "bg-accent/10" : ""}`}>
-            <span className={`w-[140px] shrink-0 truncate ${c.granted ? "font-semibold text-accent" : ""}`}><PlaceName place={c.place} /></span>
-            <span className={verdictClass(c.verdict)}>{verdictLabel(c.verdict)}</span>
+            <span className={`w-[120px] shrink-0 truncate ${c.granted ? "font-semibold text-accent" : ""}`}><PlaceName place={c.place} /></span>
+            <span className={`whitespace-nowrap ${verdictClass(c.verdict)}`}>{verdictLabel(c.verdict)}</span>
             {c.granted && <span className="sr-only">{T.requests.granted}</span>}
           </li>
         ))}
