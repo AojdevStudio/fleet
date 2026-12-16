@@ -20,19 +20,20 @@ index af3b0ebd..210d8aaa 100644
    EnvironmentHandlers.layer,
  ).pipe(Layer.provide(ThreadCommandExecutor.layer));
 diff --git a/apps/server/src/mcp/OrchestratorMcpService.ts b/apps/server/src/mcp/OrchestratorMcpService.ts
-index 27f5f4b6..43ef2e53 100644
+index 27f5f4b6..ac984d6c 100644
 --- a/apps/server/src/mcp/OrchestratorMcpService.ts
 +++ b/apps/server/src/mcp/OrchestratorMcpService.ts
-@@ -1,3 +1,8 @@
+@@ -1,3 +1,9 @@
 +import { launchCommandId } from "./threadAccess.ts";
 +import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 +import { cleanRevision, fleetProjects } from "../peer/FleetPlacement.ts";
 +import { derive } from "@t3tools/provider-core/server/IdAllocator";
++import * as Scope from "effect/Scope";
 +import * as Semaphore from "effect/Semaphore";
  import {
    CommandId,
    ProviderDriverKind,
-@@ -922,6 +927,12 @@ function stablePart(value: string): string {
+@@ -922,6 +928,12 @@ function stablePart(value: string): string {
    return encodeURIComponent(value);
  }
  
@@ -45,7 +46,7 @@ index 27f5f4b6..43ef2e53 100644
  function stableCommandId(input: {
    readonly scope: McpInvocationScope;
    readonly requestKey: string;
-@@ -1540,6 +1551,67 @@ const make = Effect.gen(function* () {
+@@ -1540,6 +1552,65 @@ const make = Effect.gen(function* () {
    const gitDriver = yield* GitVcsDriver.GitVcsDriver;
    const serverSettings = yield* ServerSettings.ServerSettingsService;
    const remoteDelegation = yield* RemoteDelegation.RemoteDelegation;
@@ -57,32 +58,30 @@ index 27f5f4b6..43ef2e53 100644
 +   * `RequestAccepted` at that point, or when the call ends.
 +   */
 +  const oneTaskPerRequest = <A, E, R>(key: string, effect: Effect.Effect<A, E, R>) =>
-+    Effect.uninterruptibleMask((restore) => {
-+      const entry = requestLocks.get(key) ?? { lock: Semaphore.makeUnsafe(1), users: 0 };
-+      entry.users++;
-+      requestLocks.set(key, entry);
-+      let held = false;
-+      const release = Effect.suspend(() => {
-+        if (!held) return Effect.void;
-+        held = false;
-+        return Semaphore.release(entry.lock, 1);
-+      }).pipe(Effect.asVoid);
-+      return Effect.gen(function* () {
-+        yield* restore(Semaphore.take(entry.lock, 1));
-+        held = true;
-+        return yield* restore(effect.pipe(Effect.provideService(RequestAccepted, release)));
-+      }).pipe(
-+        Effect.ensuring(
-+          release.pipe(
-+            Effect.andThen(
-+              Effect.sync(() => {
-+                if (--entry.users === 0) requestLocks.delete(key);
-+              }),
++    Effect.uninterruptibleMask((restore) =>
++      Effect.gen(function* () {
++        const entry = requestLocks.get(key) ?? { lock: Semaphore.makeUnsafe(1), users: 0 };
++        entry.users++;
++        requestLocks.set(key, entry);
++        // The turn belongs to a scope of its own. Closing that scope gives the turn back exactly
++        // once, however the call ends, and RequestAccepted closes it once the task is recorded.
++        const turn = yield* Scope.make();
++        const giveBack = Scope.close(turn, Exit.void);
++        return yield* restore(Semaphore.take(entry.lock, 1)).pipe(
++          Effect.andThen(Scope.addFinalizer(turn, Semaphore.release(entry.lock, 1))),
++          Effect.andThen(restore(effect.pipe(Effect.provideService(RequestAccepted, giveBack)))),
++          Effect.ensuring(
++            giveBack.pipe(
++              Effect.andThen(
++                Effect.sync(() => {
++                  if (--entry.users === 0) requestLocks.delete(key);
++                }),
++              ),
 +            ),
 +          ),
-+        ),
-+      );
-+    });
++        );
++      }),
++    );
 +  /** With placement on, a call that carries a request ID holds its request's turn. */
 +  const lockRequest = <A, E, R>(
 +    effect: Effect.Effect<A, E, R>,
@@ -113,7 +112,7 @@ index 27f5f4b6..43ef2e53 100644
  
    const requireProject = (projectId: ProjectId) =>
      projects.getById(projectId).pipe(
-@@ -2097,7 +2169,7 @@ const make = Effect.gen(function* () {
+@@ -2097,7 +2168,7 @@ const make = Effect.gen(function* () {
      const open = subagents.filter(
        (task) =>
          task.origin === "app_owned" &&
@@ -122,7 +121,7 @@ index 27f5f4b6..43ef2e53 100644
      );
      const listed = open
        .slice(0, MAX_LISTED_TASKS)
-@@ -2128,7 +2200,10 @@ const make = Effect.gen(function* () {
+@@ -2128,7 +2199,10 @@ const make = Effect.gen(function* () {
          candidate.origin === "app_owned" &&
          candidate.threadId === scope.thread.threadId,
      );
@@ -134,7 +133,7 @@ index 27f5f4b6..43ef2e53 100644
        return yield* taskNotFound(scope, taskId);
      }
      if (task.childThreadId === null) {
-@@ -2426,9 +2501,11 @@ const make = Effect.gen(function* () {
+@@ -2426,9 +2500,11 @@ const make = Effect.gen(function* () {
    ): Effect.fn.Return<OrchestratorMcpDelegateTaskResult, OrchestratorMcpFailure> {
      const status: OrchestratorMcpDelegateTaskResult["status"] =
        task.result === null
@@ -149,7 +148,7 @@ index 27f5f4b6..43ef2e53 100644
          : task.status === "completed" ||
              task.status === "failed" ||
              task.status === "cancelled" ||
-@@ -2471,6 +2548,7 @@ const make = Effect.gen(function* () {
+@@ -2471,6 +2547,7 @@ const make = Effect.gen(function* () {
      }
      return {
        taskId: task.id,
@@ -157,7 +156,7 @@ index 27f5f4b6..43ef2e53 100644
        childThreadId: null,
        ...(task.remoteChild === undefined
          ? {}
-@@ -2695,7 +2773,7 @@ const make = Effect.gen(function* () {
+@@ -2695,7 +2772,7 @@ const make = Effect.gen(function* () {
      return task;
    });
  
@@ -166,7 +165,7 @@ index 27f5f4b6..43ef2e53 100644
      scheduleTask: Effect.fn("OrchestratorMcpService.scheduleTask")(function* (scope, input) {
        const { parent, limits } = yield* loadCaller(scope, ["runs"]);
        const projectId = yield* resolveProjectTarget(parent, input.projectId);
-@@ -3085,16 +3163,48 @@ const make = Effect.gen(function* () {
+@@ -3085,16 +3162,48 @@ const make = Effect.gen(function* () {
  
      capabilities: Effect.fn("OrchestratorMcpService.capabilities")(function* (scope, input = {}) {
        const { parent, limits } = yield* loadCaller(scope, []);
@@ -218,7 +217,7 @@ index 27f5f4b6..43ef2e53 100644
            provider.instanceId,
          );
        const providerInstances = yield* Effect.serviceOption(
-@@ -3190,6 +3300,12 @@ const make = Effect.gen(function* () {
+@@ -3190,6 +3299,12 @@ const make = Effect.gen(function* () {
        const searchTerms =
          input.search?.normalize("NFD").toLowerCase().split(/\s+/).filter(Boolean) ?? [];
        return {
@@ -231,7 +230,7 @@ index 27f5f4b6..43ef2e53 100644
          parentThreadId: parent?.thread.id ?? null,
          inheritedProviderInstanceId: inherited?.instanceId ?? null,
          inheritedModel: inherited?.model ?? null,
-@@ -3215,15 +3331,22 @@ const make = Effect.gen(function* () {
+@@ -3215,15 +3330,22 @@ const make = Effect.gen(function* () {
                  favorite.provider === provider.instanceId &&
                  resolveModelFavoriteSlug([provider], favorite) === model.slug,
              );
@@ -263,7 +262,7 @@ index 27f5f4b6..43ef2e53 100644
            return {
              providerInstanceId: provider.instanceId,
              driverKind: provider.driver,
-@@ -3262,7 +3385,76 @@ const make = Effect.gen(function* () {
+@@ -3262,7 +3384,76 @@ const make = Effect.gen(function* () {
        };
      }),
      delegateTask: Effect.fn("OrchestratorMcpService.delegateTask")(function* (callerScope, input) {
@@ -340,7 +339,7 @@ index 27f5f4b6..43ef2e53 100644
        const environmentId =
          input.target === undefined
            ? undefined
-@@ -3276,6 +3468,7 @@ const make = Effect.gen(function* () {
+@@ -3276,6 +3467,7 @@ const make = Effect.gen(function* () {
            ...(title === undefined ? {} : { title }),
            target: { ...input.target, environmentId },
          });
@@ -348,7 +347,7 @@ index 27f5f4b6..43ef2e53 100644
          return yield* input.mode === "wait"
            ? awaitTask(scope, taskId, taskId, input.timeoutMs)
            : readTask(scope, taskId, false, true);
-@@ -3436,6 +3629,7 @@ const make = Effect.gen(function* () {
+@@ -3436,6 +3628,7 @@ const make = Effect.gen(function* () {
                      ),
                ),
              );
@@ -356,7 +355,7 @@ index 27f5f4b6..43ef2e53 100644
            const taskEvent = result.storedEvents.find(
              (stored) =>
                stored.event.type === "subagent.updated" &&
-@@ -3469,7 +3663,7 @@ const make = Effect.gen(function* () {
+@@ -3469,7 +3662,7 @@ const make = Effect.gen(function* () {
              : restore(readTask(scope, taskId, false, true));
          }),
        );
@@ -365,7 +364,7 @@ index 27f5f4b6..43ef2e53 100644
      taskStatus: Effect.fn("OrchestratorMcpService.taskStatus")(function* (callerScope, taskId) {
        const scope = yield* requireThreadScope(callerScope, "task_status");
        return yield* readTask(scope, taskId, false, true);
-@@ -3485,7 +3679,7 @@ const make = Effect.gen(function* () {
+@@ -3485,7 +3678,7 @@ const make = Effect.gen(function* () {
            (task) =>
              task.id === input.taskId &&
              task.origin === "app_owned" &&
@@ -374,7 +373,7 @@ index 27f5f4b6..43ef2e53 100644
          );
          if (remoteTask === undefined) {
            return yield* taskNotFound(scope, input.taskId);
-@@ -4413,6 +4607,7 @@ const make = Effect.gen(function* () {
+@@ -4413,6 +4606,7 @@ const make = Effect.gen(function* () {
          );
      }),
    });
