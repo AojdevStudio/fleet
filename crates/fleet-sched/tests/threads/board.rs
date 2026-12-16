@@ -1,0 +1,270 @@
+//! `GET /v1/threads`: the broker's read-only board, through the real service on loopback.
+
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use super::{Command, FLEET, Fleet, Read, STEADY, Stdio, Value, Write, configure};
+
+/// One group of two environments, one slot each.
+const POLICY: &[u8] = br#"
+[threads]
+cores_per_thread = 1
+mb_per_thread = 1000
+[threads.hosts.rack]
+limit = 2
+[threads.hosts.rack.environments.east]
+limit = 1
+protect_cores = 0
+protect_mb = 0
+projects = ["example/repo"]
+[threads.hosts.rack.environments.west]
+limit = 1
+protect_cores = 0
+protect_mb = 0
+projects = ["example/repo"]
+"#;
+
+fn broker() -> Fleet {
+    let mut fleet = configure(STEADY);
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(fleet.path("service.toml"))
+        .unwrap()
+        .write_all(POLICY)
+        .unwrap();
+    fleet.start_service();
+    fleet
+}
+
+fn now_ms() -> u64 {
+    u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis()).unwrap()
+}
+
+/// `GET /v1/threads{query}` with `auth` as the whole `Authorization` header, or none.
+fn read(fleet: &Fleet, query: &str, auth: Option<&str>) -> (u16, Value) {
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", fleet.port)).unwrap();
+    let auth = auth
+        .map(|value| format!("Authorization: {value}\r\n"))
+        .unwrap_or_default();
+    write!(
+        stream,
+        "GET /v1/threads{query} HTTP/1.1\r\nHost: 127.0.0.1\r\n{auth}Connection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).unwrap();
+    let (head, body) = answer.split_once("\r\n\r\n").unwrap();
+    let status = head.split(' ').nth(1).unwrap().parse().unwrap();
+    (status, serde_json::from_str(body).unwrap_or(Value::String(body.into())))
+}
+
+fn board(fleet: &Fleet, query: &str) -> Value {
+    let (status, body) = read(fleet, query, Some("Bearer test-token"));
+    assert_eq!(status, 200, "{body}");
+    body
+}
+
+/// Sends one request to the broker through `fleet thread`. Returns whether it succeeded and its
+/// output.
+fn thread(fleet: &Fleet, body: &Value) -> (bool, Value) {
+    let mut child = Command::new(FLEET)
+        .args(["thread", "--server", &fleet.server(), "--token-file"])
+        .arg(fleet.path("token"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    serde_json::to_writer(child.stdin.take().unwrap(), body).unwrap();
+    let out = child.wait_with_output().unwrap();
+    let value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
+    (out.status.success(), value)
+}
+
+fn call(fleet: &Fleet, body: &Value) -> Value {
+    let (ok, value) = thread(fleet, body);
+    assert!(ok, "{body} failed");
+    value
+}
+
+fn reserve(fleet: &Fleet, key: &str) -> Value {
+    let sample = serde_json::json!({
+        "at_ms": now_ms(), "cpu_count": 8, "cpu_used_percent": 10, "available_mb": 8000,
+        "healthy": true, "active": 0, "projects": {"example/repo": "remote"}, "models": ["codex/example"]
+    });
+    let reply = call(
+        fleet,
+        &serde_json::json!({"op": "reserve", "key": key, "project": "example/repo",
+            "model": "codex/example", "samples": {"east": sample, "west": sample}}),
+    );
+    // Each decision gets its own millisecond, so newest first has one order.
+    std::thread::sleep(Duration::from_millis(5));
+    reply
+}
+
+fn keys(board: &Value) -> Vec<&str> {
+    board["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["key"].as_str().unwrap())
+        .collect()
+}
+
+#[test]
+fn the_board_needs_the_token_and_a_limit_from_1_to_500() {
+    let fleet = broker();
+    for auth in [None, Some("Bearer wrong-token"), Some("Basic test-token")] {
+        let (status, body) = read(&fleet, "", auth);
+        assert_eq!(status, 401, "{auth:?} answered {body}");
+    }
+    for query in ["?limit=0", "?limit=501", "?limit=-1"] {
+        let (status, body) = read(&fleet, query, Some("Bearer test-token"));
+        assert_eq!(status, 400, "{query} answered {body}");
+    }
+    for query in ["", "?limit=1", "?limit=500"] {
+        board(&fleet, query);
+    }
+}
+
+/// The board shows each key as `status` does, holds exactly the held keys, pages the newest
+/// first, counts every record whatever the page, and never writes the store.
+#[test]
+fn the_board_shows_what_the_store_holds_and_never_writes_it() {
+    let fleet = broker();
+    let store = fleet.path("service-data/threads.sqlite3");
+    let empty = board(&fleet, "");
+    assert_eq!(empty["requests"], serde_json::json!([]), "{empty}");
+    assert_eq!(empty["holds"], serde_json::json!({}), "{empty}");
+    assert!(!store.exists(), "a read created the store");
+    // A refused first request can leave a store with no tables. That is still no records.
+    let (ok, _) = thread(&fleet, &serde_json::json!({"op": "status", "key": "nobody"}));
+    assert!(!ok, "a status for an unknown key succeeded");
+    assert_eq!(board(&fleet, "")["requests"], serde_json::json!([]));
+
+    assert_eq!(reserve(&fleet, "k1")["state"], "launch");
+    assert_eq!(reserve(&fleet, "k2")["state"], "launch");
+    assert_eq!(reserve(&fleet, "k3")["state"], "waiting");
+    call(
+        &fleet,
+        &serde_json::json!({"op": "finish", "key": "k1", "child": "child-1"}),
+    );
+    let k2 = call(&fleet, &serde_json::json!({"op": "status", "key": "k2"}));
+    call(
+        &fleet,
+        &serde_json::json!({"op": "not_started", "key": "k2", "environment": k2["environment"]}),
+    );
+    assert_eq!(reserve(&fleet, "k4")["state"], "launch");
+
+    let before = std::fs::read(&store).unwrap();
+    let full = board(&fleet, "");
+    assert_eq!(std::fs::read(&store).unwrap(), before, "a read changed the store");
+    assert_eq!(full["policy"]["hosts"]["rack"]["limit"], 2, "{full}");
+    assert_eq!(keys(&full), ["k4", "k3", "k2", "k1"], "{full}");
+    let expected = [
+        ("k4", "held"),
+        ("k3", "waiting"),
+        ("k2", "withdrawn"),
+        ("k1", "finished"),
+    ];
+    let mut holds = serde_json::Map::new();
+    for (request, (key, state)) in full["requests"].as_array().unwrap().iter().zip(expected) {
+        assert_eq!(request["state"], state, "{request}");
+        let status = call(&fleet, &serde_json::json!({"op": "status", "key": key}));
+        let evidence = &status["evidence"];
+        assert_eq!(request["decided_ms"], evidence["now"], "{key}");
+        assert_eq!(request["verdicts"], evidence["decision"]["verdicts"], "{key}");
+        assert_eq!(request["project"], "example/repo");
+        assert_eq!(request["model"], "codex/example");
+        let granted = evidence["decision"]["target"]["environmentId"].clone();
+        assert_eq!(request["environment"], granted, "{key}");
+        if state == "held" {
+            holds.insert(key.into(), granted);
+        }
+    }
+    assert_eq!(full["holds"], Value::Object(holds), "{full}");
+    assert_eq!(
+        full["totals"],
+        serde_json::json!({"requests": 4, "held": 1, "waiting": 1, "stopped_asking": 0, "future_dated": 0}),
+        "{full}"
+    );
+
+    let page = board(&fleet, "?limit=2");
+    assert_eq!(keys(&page), ["k4", "k3"]);
+    assert_eq!(
+        page["totals"], full["totals"],
+        "the limit bounds the page, never the totals"
+    );
+    assert_eq!(
+        page["holds"], full["holds"],
+        "the limit bounds the page, never the holds"
+    );
+}
+
+/// Only a store that is confirmed missing from a data folder that is there reads as the first
+/// run. A store the broker cannot reach is an error, never an empty board.
+#[test]
+fn an_unreadable_store_is_an_error_not_an_empty_board() {
+    use std::os::unix::fs::PermissionsExt;
+    let fleet = broker();
+    let data = fleet.path("service-data");
+    board(&fleet, "");
+    std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let (status, body) = read(&fleet, "", Some("Bearer test-token"));
+    std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_ne!(status, 200, "an unreadable store answered {body}");
+    assert!(body.to_string().contains("threads.sqlite3"), "{body}");
+}
+
+#[test]
+fn a_vanished_data_folder_is_an_error_not_a_first_run() {
+    let fleet = broker();
+    board(&fleet, "");
+    std::fs::rename(fleet.path("service-data"), fleet.path("service-data.moved")).unwrap();
+    let (status, body) = read(&fleet, "", Some("Bearer test-token"));
+    std::fs::rename(fleet.path("service-data.moved"), fleet.path("service-data")).unwrap();
+    assert_ne!(status, 200, "a vanished data folder answered {body}");
+}
+
+/// A decision that commits while a read is in flight is either missing from that read or dated
+/// at or before its `now_ms`, never after it.
+///
+/// The test makes the race happen every time. It takes the store's exclusive lock, so the read
+/// waits at its first query. While the read waits, it records a decision dated now, then commits.
+/// The read then opens its snapshot, sees that decision and reads the clock.
+#[test]
+fn a_decision_committed_during_a_read_is_never_dated_after_it() {
+    let fleet = broker();
+    assert_eq!(reserve(&fleet, "early")["state"], "launch");
+    let mut store = rusqlite::Connection::open(fleet.path("service-data/threads.sqlite3")).unwrap();
+    let lock = store
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Exclusive)
+        .unwrap();
+    let late = std::thread::scope(|scope| {
+        let reader = scope.spawn(|| board(&fleet, ""));
+        // Long enough for the read to reach the store, well short of its busy timeout.
+        std::thread::sleep(Duration::from_millis(300));
+        // What a repeated reserve for a waiting key writes: the same row with a new decision time.
+        lock.execute(
+            "INSERT INTO requests (key,project,model,environment,evidence)
+             SELECT 'late',project,model,NULL,json_set(evidence,'$.now',?1) FROM requests WHERE key='early'",
+            [now_ms()],
+        )
+        .unwrap();
+        lock.commit().unwrap();
+        reader.join().unwrap()
+    });
+    assert_eq!(
+        keys(&late),
+        ["late", "early"],
+        "the read did not span the commit: {late}"
+    );
+    let now = late["now_ms"].as_u64().unwrap();
+    for request in late["requests"].as_array().unwrap() {
+        assert!(
+            request["decided_ms"].as_u64().unwrap() <= now,
+            "{request} is dated after the read at {now}"
+        );
+    }
+    assert_eq!(late["totals"]["future_dated"], 0, "{late}");
+    assert_eq!(late["requests"][0]["state"], "waiting", "{late}");
+}
