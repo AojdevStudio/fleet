@@ -223,8 +223,10 @@ impl BrokerSetting {
     }
 }
 
-/// Why one read found no board. Each sentence is built from this app's own facts: the setting,
-/// an HTTP status code, or a parser position. Nothing the service sent is part of any of them.
+/// Why one read found no board. Each sentence is built from this app's own facts (the setting, its
+/// limits, and the system's error for the token file) and from at most three numbers taken from the
+/// reply: the HTTP status code, and the line and column where the board parser stopped. No text of
+/// the reply appears in any sentence.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ReadError {
     #[error("HOME is not set to an absolute folder, so the Fleet token file {0} can't be found.")]
