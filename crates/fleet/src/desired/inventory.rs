@@ -291,6 +291,7 @@ fn parse_host(raw: &Value, environ: &HashMap<String, String>) -> Result<Host> {
         ssh_transport,
         slopalytics,
         tailnet,
+        t3_environment: None,
         kind,
     })
 }
