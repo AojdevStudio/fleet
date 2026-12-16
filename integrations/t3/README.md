@@ -190,11 +190,12 @@ HTTP 503 on the first return. Cases that lose a grant return its slot by hand
 at the end. After the run every slot ever granted is finished or returned, and
 every `ran_locally` key holds nothing.
 
-Measured on 2026-12-16 over two runs of the loopback proof, `delegate_task`
-took a median 73 ms when the delegate stayed here (range 67 to 79) against
-7 ms for an ordinary delegate (4 to 9), 87 ms when placed on a peer (85 to
-88), 64 ms with the broker down, and about 5025 ms with a broker, five links
-or a token file slower than the deadline. In an earlier timing of each step,
+Measured on 2026-12-16 over two runs of the loopback proof on this patch,
+`delegate_task` took 75 to 103 ms when the delegate stayed here (four calls,
+median 80) against 6 to 12 ms for an ordinary delegate, 73 and 76 ms when
+placed on a peer, 60 ms with the broker down, and 5024 to 5047 ms with a
+broker, five links, a token file or a link store write slower than the
+deadline, or a wall clock stepped back. In an earlier timing of each step,
 sampling took a median 40 ms (peers and this machine read at once), the
 checkout check 16 ms (two Git processes, as before this change) and the
 reservation 2 ms. Over real links the slowest peer read sets the sampling time,
