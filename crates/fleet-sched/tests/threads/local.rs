@@ -26,7 +26,7 @@ projects = ["example/repo"]
 "#;
 
 /// A broker with thread routing on, or off, over the store file `store` when one is given.
-fn broker(routing: bool, store: Option<&Path>) -> Fleet {
+pub(super) fn broker(routing: bool, store: Option<&Path>) -> Fleet {
     let mut fleet = configure(STEADY);
     if routing {
         std::fs::OpenOptions::new()
@@ -44,7 +44,7 @@ fn broker(routing: bool, store: Option<&Path>) -> Fleet {
     fleet
 }
 
-fn fixture(name: &str) -> std::path::PathBuf {
+pub(super) fn fixture(name: &str) -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name)
 }
 
@@ -54,7 +54,7 @@ fn now_ms() -> u64 {
 
 /// Sends one request through `fleet thread`. Returns whether it succeeded, its output and its
 /// error text.
-fn thread(fleet: &Fleet, body: &Value) -> (bool, Value, String) {
+pub(super) fn thread(fleet: &Fleet, body: &Value) -> (bool, Value, String) {
     let mut child = Command::new(FLEET)
         .args(["thread", "--server", &fleet.server(), "--token-file"])
         .arg(fleet.path("token"))
@@ -73,14 +73,14 @@ fn thread(fleet: &Fleet, body: &Value) -> (bool, Value, String) {
     )
 }
 
-fn call(fleet: &Fleet, body: &Value) -> Value {
+pub(super) fn call(fleet: &Fleet, body: &Value) -> Value {
     let (ok, value, error) = thread(fleet, body);
     assert!(ok, "{body} failed: {error}");
     value
 }
 
 /// A reserve with fresh samples for both environments, and `extra` merged into the request.
-fn reserve_body(key: &str, extra: &Value) -> Value {
+pub(super) fn reserve_body(key: &str, extra: &Value) -> Value {
     let sample = serde_json::json!({
         "at_ms": now_ms(), "cpu_count": 8, "cpu_used_percent": 10, "available_mb": 8000,
         "healthy": true, "active": 0, "projects": {"example/repo": "remote"}, "models": ["codex/example"]
@@ -93,7 +93,7 @@ fn reserve_body(key: &str, extra: &Value) -> Value {
     body
 }
 
-fn reserve(fleet: &Fleet, key: &str, extra: &Value) -> Value {
+pub(super) fn reserve(fleet: &Fleet, key: &str, extra: &Value) -> Value {
     let reply = call(fleet, &reserve_body(key, extra));
     // Each decision gets its own millisecond, so newest first has one order.
     std::thread::sleep(Duration::from_millis(5));
