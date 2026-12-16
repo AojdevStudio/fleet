@@ -1,0 +1,357 @@
+//! The Fleet broker's board: the setting that names the broker, one read of `GET /v1/threads`,
+//! and the state the app keeps from those reads.
+//!
+//! The reply is parsed once, here, into the broker's own wire types from `fleet_sched::core`.
+//! What the app shows from them is in [`view`].
+
+use std::time::Duration;
+
+use fleet_sched::core::board::Board;
+use reqwest::header::{AUTHORIZATION, HeaderValue};
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
+use crate::model::{Polled, Timed};
+
+#[path = "broker_view.rs"]
+pub mod view;
+
+/// How many requests one read asks for.
+pub const REQUESTS: u32 = 50;
+/// How long one request to the broker may take.
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The Fleet service's address: HTTPS, or HTTP to exactly `127.0.0.1` or `[::1]`, with no
+/// username, password, path, query or fragment. [`BrokerAddress::parse`] is the only way to make
+/// one, including from a settings file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct BrokerAddress(url::Url);
+
+/// Why an address was refused. None of the sentences repeats the address, so a password typed
+/// into it is never shown or logged.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum AddressError {
+    #[error("The Fleet service address is not a URL: {0}.")]
+    NotUrl(url::ParseError),
+    #[error("The Fleet service address can't hold a username or password. Keep the token in the token file.")]
+    Userinfo,
+    #[error("The Fleet service address must use HTTPS, or HTTP to 127.0.0.1 or [::1].")]
+    Transport,
+    #[error("The Fleet service address can't have a path. Enter only its scheme, host and port.")]
+    Path,
+    #[error("The Fleet service address can't have a query.")]
+    Query,
+    #[error("The Fleet service address can't have a fragment.")]
+    Fragment,
+}
+
+impl BrokerAddress {
+    /// # Errors
+    ///
+    /// The first rule the trimmed address breaks, in the order of [`AddressError`]'s variants.
+    pub fn parse(text: &str) -> Result<Self, AddressError> {
+        let url = url::Url::parse(text.trim()).map_err(AddressError::NotUrl)?;
+        let loopback = match url.host() {
+            Some(url::Host::Ipv4(ip)) => ip == std::net::Ipv4Addr::LOCALHOST,
+            Some(url::Host::Ipv6(ip)) => ip == std::net::Ipv6Addr::LOCALHOST,
+            Some(url::Host::Domain(_)) | None => false,
+        };
+        if !(url.scheme() == "https" || url.scheme() == "http" && loopback) {
+            return Err(AddressError::Transport);
+        }
+        if url.path() != "/" {
+            return Err(AddressError::Path);
+        }
+        if url.query().is_some() {
+            return Err(AddressError::Query);
+        }
+        if url.fragment().is_some() {
+            return Err(AddressError::Fragment);
+        }
+        Ok(Self(url))
+    }
+
+    /// The board's URL under this address.
+    fn board(&self) -> url::Url {
+        let mut url = self.0.clone();
+        url.set_path("/v1/threads");
+        url.set_query(Some(&format!("limit={REQUESTS}")));
+        url
+    }
+}
+
+impl std::fmt::Display for BrokerAddress {
+    /// The scheme, host and port, without the trailing `/`.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0.as_str().trim_end_matches('/'))
+    }
+}
+
+impl TryFrom<String> for BrokerAddress {
+    type Error = AddressError;
+
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        Self::parse(&text)
+    }
+}
+
+impl From<BrokerAddress> for String {
+    fn from(address: BrokerAddress) -> Self {
+        address.to_string()
+    }
+}
+
+/// The path of the file that holds the broker's bearer token: absolute, or under `~/`. The app
+/// stores this path and reads the file at each read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct TokenFile(String);
+
+impl TokenFile {
+    /// # Errors
+    ///
+    /// A sentence when the trimmed path is empty or is neither absolute nor under `~/`.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let path = text.trim();
+        if path.is_empty() {
+            return Err("Enter the path of the Fleet token file.".into());
+        }
+        if !(path.starts_with('/') || path.starts_with("~/")) {
+            return Err("The Fleet token file must be an absolute path or start with ~/.".into());
+        }
+        Ok(Self(path.to_owned()))
+    }
+
+    fn resolve(&self) -> Result<std::path::PathBuf, ReadError> {
+        match self.0.strip_prefix("~/") {
+            Some(rest) => std::env::var_os("HOME")
+                .map(|home| std::path::PathBuf::from(home).join(rest))
+                .ok_or_else(|| ReadError::NoHome(self.clone())),
+            None => Ok(self.0.clone().into()),
+        }
+    }
+}
+
+impl std::fmt::Display for TokenFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl TryFrom<String> for TokenFile {
+    type Error = String;
+
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        Self::parse(&text)
+    }
+}
+
+impl From<TokenFile> for String {
+    fn from(file: TokenFile) -> Self {
+        file.0
+    }
+}
+
+/// Where the app reads the broker. The token itself is never stored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, schemars::JsonSchema)]
+#[ts(export, rename = "FleetBrokerSetting")]
+#[serde(rename_all = "camelCase")]
+pub struct BrokerSetting {
+    #[ts(type = "string")]
+    #[schemars(with = "String")]
+    pub address: BrokerAddress,
+    #[ts(type = "string")]
+    #[schemars(with = "String")]
+    pub token_file: TokenFile,
+}
+
+impl BrokerSetting {
+    /// Both blank is no setting.
+    ///
+    /// # Errors
+    ///
+    /// A sentence when only one is blank, or when either breaks its rule.
+    pub fn parse(address: &str, token_file: &str) -> Result<Option<Self>, String> {
+        match (address.trim().is_empty(), token_file.trim().is_empty()) {
+            (true, true) => Ok(None),
+            (false, false) => Ok(Some(Self {
+                address: BrokerAddress::parse(address).map_err(|e| e.to_string())?,
+                token_file: TokenFile::parse(token_file)?,
+            })),
+            (true, false) | (false, true) => Err("Enter both the Fleet service address and its token file.".into()),
+        }
+    }
+}
+
+/// Why one read found no board. Each sentence is built from this app's own facts: the setting,
+/// an HTTP status code, or a parser position. Nothing the service sent is part of any of them.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ReadError {
+    #[error("HOME is not set, so the Fleet token file {0} can't be found.")]
+    NoHome(TokenFile),
+    #[error("The Fleet token file {0} doesn't exist.")]
+    TokenMissing(TokenFile),
+    #[error("Couldn't read the Fleet token file {0}: {1}.")]
+    TokenUnreadable(TokenFile, String),
+    #[error("The Fleet token file {0} is empty.")]
+    TokenEmpty(TokenFile),
+    #[error("The Fleet token file {0} holds a character an HTTP header can't carry, such as a line break.")]
+    TokenNotHeader(TokenFile),
+    #[error("The Fleet service at {0} didn't answer within {secs} seconds.", secs = REQUEST_TIMEOUT.as_secs())]
+    Timeout(BrokerAddress),
+    #[error("Couldn't connect to the Fleet service at {0}.")]
+    Connect(BrokerAddress),
+    #[error("The answer from the Fleet service at {0} broke off.")]
+    BrokeOff(BrokerAddress),
+    #[error("The Fleet service answered HTTP {0}.")]
+    Status(u16),
+    #[error("The Fleet service sent a board this app can't read (line {line}, column {column}).")]
+    Unreadable { line: usize, column: usize },
+}
+
+/// The client for broker reads. It follows no redirect and uses no proxy, so the one request a
+/// read sends goes to the setting's address.
+///
+/// # Errors
+///
+/// A sentence when the HTTP client can't start.
+pub fn client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .timeout(REQUEST_TIMEOUT)
+        .build()
+        .map_err(|e| format!("Couldn't start the Fleet service client: {e}"))
+}
+
+/// The bearer header from the token file. It reads the file and sends nothing.
+fn authorization(file: &TokenFile) -> Result<HeaderValue, ReadError> {
+    let bytes = std::fs::read(file.resolve()?).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => ReadError::TokenMissing(file.clone()),
+        _ => ReadError::TokenUnreadable(file.clone(), e.to_string()),
+    })?;
+    let token = bytes.trim_ascii();
+    if token.is_empty() {
+        return Err(ReadError::TokenEmpty(file.clone()));
+    }
+    let mut value = std::str::from_utf8(token)
+        .ok()
+        .and_then(|token| HeaderValue::from_str(&format!("Bearer {token}")).ok())
+        .ok_or_else(|| ReadError::TokenNotHeader(file.clone()))?;
+    value.set_sensitive(true);
+    Ok(value)
+}
+
+/// Reads the board once with a client from [`client`]. A token-file error sends no request.
+///
+/// # Errors
+///
+/// [`ReadError`] for the first step that failed.
+pub async fn read_board(http: &reqwest::Client, setting: &BrokerSetting) -> Result<Board, ReadError> {
+    let authorization = authorization(&setting.token_file)?;
+    let address = &setting.address;
+    let transport = |e: reqwest::Error| {
+        if e.is_timeout() {
+            ReadError::Timeout(address.clone())
+        } else if e.is_connect() {
+            ReadError::Connect(address.clone())
+        } else {
+            ReadError::BrokeOff(address.clone())
+        }
+    };
+    let response = http
+        .get(address.board())
+        .header(AUTHORIZATION, authorization)
+        .send()
+        .await
+        .map_err(transport)?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(ReadError::Status(status.as_u16()));
+    }
+    let body = response.bytes().await.map_err(transport)?;
+    serde_json::from_slice(&body).map_err(|e| ReadError::Unreadable {
+        line: e.line(),
+        column: e.column(),
+    })
+}
+
+/// Counts saves of the setting. A read lands only under the revision it started in.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Revision(u64);
+
+/// The broker setting and what its reads found, kept together so a board is never paired with
+/// another setting's address.
+#[derive(Debug, Clone, Default)]
+pub enum BrokerState {
+    #[default]
+    NotConfigured,
+    /// No read has finished yet under this setting.
+    Checking(BrokerSetting),
+    Configured {
+        setting: BrokerSetting,
+        board: Polled<Board>,
+    },
+}
+
+/// The state and the revision of the setting it belongs to.
+#[derive(Debug, Clone, Default)]
+pub struct BrokerReads {
+    revision: Revision,
+    state: BrokerState,
+}
+
+impl BrokerReads {
+    pub fn new(setting: Option<BrokerSetting>) -> Self {
+        Self {
+            revision: Revision::default(),
+            state: setting.map_or(BrokerState::NotConfigured, BrokerState::Checking),
+        }
+    }
+
+    pub fn state(&self) -> &BrokerState {
+        &self.state
+    }
+
+    /// Replaces the setting. The board read under the old one goes in the same step, and no
+    /// read started before this lands.
+    pub fn save(&mut self, setting: Option<BrokerSetting>) {
+        *self = Self {
+            revision: Revision(self.revision.0.wrapping_add(1)),
+            ..Self::new(setting)
+        };
+    }
+
+    /// The setting to read now, and the revision the read must land under.
+    pub fn next_read(&self) -> Option<(Revision, BrokerSetting)> {
+        match &self.state {
+            BrokerState::NotConfigured => None,
+            BrokerState::Checking(setting) | BrokerState::Configured { setting, .. } => {
+                Some((self.revision, setting.clone()))
+            }
+        }
+    }
+
+    /// Records a finished read if the setting has not been saved since it started. Returns
+    /// whether it landed.
+    pub fn land(&mut self, revision: Revision, result: Result<Timed<Board>, Timed<String>>) -> bool {
+        self.state = match std::mem::take(&mut self.state) {
+            BrokerState::NotConfigured => return false,
+            BrokerState::Checking(setting) => {
+                let mut board = Polled::default();
+                board.record(result);
+                BrokerState::Configured { setting, board }
+            }
+            BrokerState::Configured { setting, mut board } => {
+                board.record(result);
+                BrokerState::Configured { setting, board }
+            }
+        };
+        true
+    }
+}
+
+#[cfg(test)]
+#[path = "broker_tests.rs"]
+mod tests;
