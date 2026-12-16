@@ -310,11 +310,9 @@ fn authorization(file: &TokenFile) -> Result<HeaderValue, ReadError> {
     Ok(value)
 }
 
-/// Reads the token file on a blocking thread, one read at a time. While a read has not returned,
-/// as on a stalled file system, a new read submits nothing.
+/// Reads the token file on a blocking thread.
 #[derive(Clone, Default)]
 pub struct TokenReader {
-    reading: Arc<AtomicBool>,
     /// Runs on the blocking thread before each read, so a test can hold a read.
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) before_read: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -336,12 +334,13 @@ impl std::fmt::Debug for TokenReader {
 }
 
 impl TokenReader {
-    async fn read(&self, file: &TokenFile) -> Result<HeaderValue, ReadError> {
-        if self.reading.swap(true, Ordering::SeqCst) {
+    /// While a read under the same `reading` flag has not returned, submits nothing.
+    async fn read(&self, file: &TokenFile, reading: &Arc<AtomicBool>) -> Result<HeaderValue, ReadError> {
+        if reading.swap(true, Ordering::SeqCst) {
             return Err(ReadError::TokenReadPending(file.clone()));
         }
         // Clears the flag when the blocking job ends.
-        let done = Done(self.reading.clone());
+        let done = Done(reading.clone());
         let owned = file.clone();
         #[cfg(any(test, feature = "test-support"))]
         let before_read = self.before_read.clone();
@@ -368,8 +367,9 @@ pub async fn read_board(
     http: &reqwest::Client,
     tokens: &TokenReader,
     setting: &BrokerSetting,
+    reading: &Arc<AtomicBool>,
 ) -> Result<Board, ReadError> {
-    let authorization = tokens.read(&setting.token_file).await?;
+    let authorization = tokens.read(&setting.token_file, reading).await?;
     let address = &setting.address;
     let transport = |e: reqwest::Error| {
         if e.is_timeout() {
@@ -437,6 +437,8 @@ pub enum BrokerState {
 #[derive(Debug, Clone, Default)]
 pub struct BrokerReads {
     revision: Revision,
+    /// Set while a token read under this setting has not returned. Each save makes a new one.
+    reading: Arc<AtomicBool>,
     state: BrokerState,
 }
 
@@ -444,6 +446,7 @@ impl BrokerReads {
     pub fn new(setting: Option<BrokerSetting>) -> Self {
         Self {
             revision: Revision::default(),
+            reading: Arc::default(),
             state: setting.map_or(BrokerState::NotConfigured, BrokerState::Checking),
         }
     }
@@ -461,12 +464,13 @@ impl BrokerReads {
         };
     }
 
-    /// The setting to read now, and the revision the read must land under.
-    pub fn next_read(&self) -> Option<(Revision, BrokerSetting)> {
+    /// The setting to read now, the revision the read must land under, and the setting's flag
+    /// for a token read that has not returned.
+    pub fn next_read(&self) -> Option<(Revision, BrokerSetting, Arc<AtomicBool>)> {
         match &self.state {
             BrokerState::NotConfigured => None,
             BrokerState::Checking(setting) | BrokerState::Configured { setting, .. } => {
-                Some((self.revision, setting.clone()))
+                Some((self.revision, setting.clone(), self.reading.clone()))
             }
         }
     }

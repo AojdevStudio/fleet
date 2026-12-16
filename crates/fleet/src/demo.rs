@@ -251,7 +251,7 @@ pub fn dataset(now: DateTime<Utc>) -> (AppConfig, Observations) {
                     .expect("the demo broker setting parses")
                     .expect("the demo broker setting is set");
             let mut reads = crate::broker::BrokerReads::new(Some(setting));
-            let (revision, _) = reads.next_read().expect("a saved setting has a read");
+            let (revision, _, _) = reads.next_read().expect("a saved setting has a read");
             reads.land(revision, Ok(Timed::new(ago(4), broker_board(now))));
             reads
         },

@@ -42,11 +42,11 @@ impl Engine {
     /// Reads the board once under the current setting. The result lands only if the setting was
     /// not saved again while the read ran.
     pub async fn poll_broker(&self) {
-        let Some((revision, setting)) = self.obs.read_locked().broker.next_read() else {
+        let Some((revision, setting, reading)) = self.obs.read_locked().broker.next_read() else {
             return;
         };
         let read = async {
-            broker::read_board(&self.broker_http, &self.broker_tokens, &setting)
+            broker::read_board(&self.broker_http, &self.broker_tokens, &setting, &reading)
                 .await
                 .map_err(|e| e.to_string())
         };

@@ -215,7 +215,7 @@ proptest! {
                     finished.clear();
                 }
                 Step::Start => {
-                    if let Some((revision, read_setting)) = reads.next_read() {
+                    if let Some((revision, read_setting, _)) = reads.next_read() {
                         prop_assert_eq!(Some(&read_setting), setting.map(|n| &settings[n]));
                         running.push((revision, epoch, next_id));
                         next_id += 1;
