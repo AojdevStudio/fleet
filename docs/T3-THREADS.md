@@ -88,8 +88,9 @@ environment IDs. Inspect each machine's verdict in the response.
 ### Let the caller keep the work
 
 A caller that can run the work on its own machine may add
-`"local": "<its environment ID>"` to a reserve. The ID is 1 to 200 bytes with no
-surrounding whitespace, and it need not be in the policy. Fleet then never
+`"local": "<its environment ID>"` to a reserve. The ID is a string of 1 to 200
+bytes with no surrounding whitespace, and it need not be in the policy. An
+explicit `null` is refused. Leave the field out to use the old path. Fleet then never
 answers `waiting`. It decides as usual. If its choice is another environment, it
 grants that environment and answers `launch` as usual. If its choice is the
 `local` environment, or no machine qualifies, it saves the decision with every
@@ -101,10 +102,17 @@ verdict, holds nothing and ends the key:
 
 `ran_locally` means Fleet left the request to the caller's own machine and
 holds nothing for it. Fleet does not know whether a child started there. A
-request without `local` behaves exactly as before.
+valid request without `local` gets the same decision, the same reply and the
+same stored record as before. The text of a refusal can differ. For example,
+the error for an unknown field now lists `local` among the expected fields.
 
 Update the broker before any caller that sends `local`, because an older broker
-refuses the unknown field.
+refuses the unknown field. Fleet creates the `ran_locally` table with its first
+`ran_locally` record, so until then the store is exactly what an older broker
+writes. After it, running an older broker against that store is not supported.
+An older broker does not read the table, so it takes a `ran_locally` key for
+`waiting`. A plain reserve on that key then decides again and can grant a slot
+and launch work for a request that had already ended on the caller's machine.
 
 Fleet refuses a request before it writes anything. An unknown field, another
 project or model for a known key, a malformed key, `local` or model, and thread
