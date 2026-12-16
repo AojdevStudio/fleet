@@ -137,6 +137,9 @@ fn build(file: ServiceFile, classes: Vec<ClassListing>) -> Result<ServiceConfig,
     if file.threads.as_ref().is_some_and(|t| !t.unique_environments()) {
         return fail("Supply unique T3 environment ids and nonempty host, environment and project names.");
     }
+    if file.threads.as_ref().is_some_and(|t| !t.valid_providers()) {
+        return fail("Supply nonempty T3 provider names without surrounding whitespace or slashes.");
+    }
     Ok(ServiceConfig {
         threads: file.threads,
         listen: file.listen,

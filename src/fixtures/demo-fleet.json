@@ -3581,6 +3581,7 @@
         "policy": {
           "coresPerThread": 2,
           "mbPerThread": 2000,
+          "providers": {},
           "hosts": {
             "dev-box": {
               "limit": 2,
@@ -3630,6 +3631,13 @@
           "parent-2a77/research-1": "env-mini-02",
           "parent-6c20/review-1": "env-studio"
         },
+        "providers": [
+          {
+            "provider": "demo",
+            "limit": null,
+            "holds": 2
+          }
+        ],
         "totals": {
           "requests": 6,
           "waiting": 1,

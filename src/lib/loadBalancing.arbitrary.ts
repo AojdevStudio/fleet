@@ -18,7 +18,7 @@ export type StatesComplete = Assert<Complete<FleetRequestState, typeof STATES>>;
 
 type PlainKind = Exclude<FleetVerdict["kind"], "free">;
 export const PLAIN_KINDS = [
-  "disabled", "restricted", "missing", "stale", "pressure", "noProject", "noModel", "hostFull", "busy", "cpu", "memory",
+  "disabled", "restricted", "missing", "stale", "pressure", "noProject", "noModel", "providerLimit", "hostFull", "busy", "cpu", "memory",
 ] as const satisfies readonly PlainKind[];
 export type PlainKindsComplete = Assert<Complete<PlainKind, typeof PLAIN_KINDS>>;
 
@@ -70,8 +70,9 @@ export const board: fc.Arbitrary<FleetBoard> = fc
     const count = (state: FleetRequestState) => listed.filter((r) => r.state === state).length;
     return {
       nowMs,
-      policy: { coresPerThread: 1, mbPerThread: 1000, hosts },
+      policy: { coresPerThread: 1, mbPerThread: 1000, providers: {}, hosts },
       holds,
+      providers: [],
       totals: {
         requests: listed.length + futureDated,
         waiting: count("waiting"),

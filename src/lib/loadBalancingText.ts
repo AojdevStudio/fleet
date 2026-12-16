@@ -99,6 +99,7 @@ export function stateLabel(state: FleetRequestState): string {
  * | pressure | 172 sample's `healthy` is false, or its CPU use is over 100 | Sample unhealthy or CPU over 100% |
  * | noProject | 175 sample maps the project to nothing or to blank text | No project in sample |
  * | noModel | 178 sample's models lack provider/model | Model not in sample |
+ * | providerLimit | fleet-wide active holds for the provider reach its limit, which may be 0 | Provider limit reached |
  * | hostFull | 181 holds on the policy host's environments reach its limit, which may be 0 | Shared limit reached |
  * | busy | 186 limit minus active minus held is 0 | Environment limit reached |
  * | cpu | 192 unused cores (by CPU use), less protected cores, per thread, less held, is 0 | Not enough CPU |
@@ -113,6 +114,7 @@ export const VERDICT_RULES = {
   pressure: "if !s.healthy || s.cpu_used_percent > 100 {",
   noProject: "if s.projects.get(i.project).is_none_or(|p| p.trim().is_empty()) {",
   noModel: 'if !s.models.contains(&format!("{}/{}", i.provider, i.model)) {',
+  providerLimit: "if provider_free == Some(0) {",
   hostFull: "if host_free == 0 {",
   busy: "if room == 0 {",
   cpu: "if cpu == 0 {",
@@ -139,6 +141,8 @@ export function verdictLabel(verdict: FleetVerdict): string {
       return "No project in sample";
     case "noModel":
       return "Model not in sample";
+    case "providerLimit":
+      return "Provider limit reached";
     case "hostFull":
       return "Shared limit reached";
     case "busy":

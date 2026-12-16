@@ -8,7 +8,7 @@ use proptest::prelude::*;
 use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
 
 use super::*;
-use crate::core::threads::{Environment, Host, Request, Transition};
+use crate::core::threads::{Environment, Holds, Host, Request, Transition, provider_of};
 
 const IDS: [&str; 5] = ["east", "west", "north", "south", "retired"];
 
@@ -34,6 +34,7 @@ fn verdict() -> impl Strategy<Value = Verdict> {
         Just(Verdict::Pressure),
         Just(Verdict::NoProject),
         Just(Verdict::NoModel),
+        Just(Verdict::ProviderLimit),
         Just(Verdict::HostFull),
         Just(Verdict::Busy),
         Just(Verdict::Cpu),
@@ -68,11 +69,13 @@ fn policy() -> impl Strategy<Value = ThreadPolicy> {
     (
         1..=u32::MAX,
         1..=u32::MAX,
+        prop::collection::btree_map("[a-z]{1,4}", any::<u32>(), 0..3),
         prop::collection::btree_map("[a-z]{1,4}", host, 0..3),
     )
-        .prop_map(|(cores, mb, hosts)| ThreadPolicy {
+        .prop_map(|(cores, mb, providers, hosts)| ThreadPolicy {
             cores_per_thread: NonZeroU32::new(cores).unwrap_or(NonZeroU32::MIN),
             mb_per_thread: NonZeroU32::new(mb).unwrap_or(NonZeroU32::MIN),
+            providers,
             hosts,
         })
 }
@@ -187,6 +190,28 @@ proptest! {
             .filter_map(|(s, _)| Some((s.key.clone(), s.record.environment.clone()?)))
             .collect();
         let future = count(stored.iter().filter(|s| s.decided_ms > now).count());
+        let mut expected_provider_holds: BTreeMap<String, u32> = BTreeMap::new();
+        for (s, state) in stored.iter().zip(&states) {
+            if *state == RequestState::Held {
+                let entry = expected_provider_holds
+                    .entry(provider_of(&s.record.model).to_owned())
+                    .or_default();
+                *entry = entry.saturating_add(1);
+            }
+        }
+        let expected_providers: Vec<BoardProvider> = policy
+            .providers
+            .keys()
+            .chain(expected_provider_holds.keys())
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .map(|provider| BoardProvider {
+                limit: policy.providers.get(&provider).copied(),
+                holds: expected_provider_holds.get(&provider).copied().unwrap_or_default(),
+                provider,
+            })
+            .collect();
         let board = Board::build(policy, now, stored.clone(), limit);
         prop_assert_eq!(board.totals, Totals {
             requests: count(stored.len()),
@@ -198,6 +223,7 @@ proptest! {
             future_dated: future,
         });
         prop_assert_eq!(board.holds, holds);
+        prop_assert_eq!(board.providers, expected_providers);
         for request in &board.requests {
             let Some(s) = stored.iter().find(|s| s.key == request.key) else {
                 return Err(TestCaseError::fail(format!("{} was never stored", request.key)));
@@ -252,7 +278,7 @@ proptest! {
         for s in &stored {
             let status = Request::Status { key: s.key.clone() };
             let transition = policy
-                .transition(&status, Some(s.record.clone()), None, &BTreeMap::new(), now, 0)
+                .transition(&status, Some(s.record.clone()), None, &Holds::default(), now, 0)
                 .map_err(TestCaseError::fail)?;
             let Transition::Read(reply) = transition else {
                 return Err(TestCaseError::fail(format!("status changed {}", s.key)));

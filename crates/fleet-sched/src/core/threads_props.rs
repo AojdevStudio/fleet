@@ -269,6 +269,7 @@ fn main_transition<'a>(
         .split_once('/')
         .filter(|(p, s)| !p.is_empty() && !s.is_empty())
         .ok_or("Name the provider and model as provider/model.")?;
+    let empty_providers = BTreeMap::new();
     Ok(Transition::Save {
         project,
         model,
@@ -278,6 +279,7 @@ fn main_transition<'a>(
             model: slug,
             samples,
             held,
+            provider_held: &empty_providers,
             now: NOW,
             stale_ms: STALE_MS,
         }),
@@ -285,7 +287,11 @@ fn main_transition<'a>(
 }
 
 fn run(request: &Request, record: Option<Record>, owner: Option<&str>, held: &BTreeMap<String, u32>) -> Value {
-    summary(policy().transition(request, record, owner, held, NOW, STALE_MS))
+    let holds = Holds {
+        environments: held.clone(),
+        providers: BTreeMap::new(),
+    };
+    summary(policy().transition(request, record, owner, &holds, NOW, STALE_MS))
 }
 
 proptest! {
@@ -385,6 +391,244 @@ proptest! {
                 run(&request, record, None, &held),
                 json!({"refused": "Name the local environment in 1 to 200 bytes without surrounding whitespace."})
             ),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum CapOp {
+    Reserve { key: usize, provider: usize, local: bool },
+    Finish { key: usize },
+    Withdraw { key: usize },
+}
+
+const CAP_PROVIDERS: [&str; 4] = ["alpha", "beta", "zero", "uncapped"];
+
+fn cap_ops() -> impl Strategy<Value = Vec<CapOp>> {
+    prop::collection::vec(
+        prop_oneof![
+            5 => (0..12usize, 0..CAP_PROVIDERS.len(), prop::bool::weighted(0.25))
+                .prop_map(|(key, provider, local)| CapOp::Reserve { key, provider, local }),
+            2 => (0..12usize).prop_map(|key| CapOp::Finish { key }),
+            2 => (0..12usize).prop_map(|key| CapOp::Withdraw { key }),
+        ],
+        1..60,
+    )
+}
+
+proptest! {
+    #![proptest_config(config())]
+
+    /// Across arbitrary reserve, finish, and withdraw sequences over multiple idle hosts and
+    /// environments with abundant machine capacity, active holds for every capped provider never
+    /// exceed `policy.providers[provider]`. Completing or withdrawing frees a hold immediately.
+    #[test]
+    fn provider_caps_never_exceed_configured_limits_across_sequences(
+        alpha_limit in 0u32..=4,
+        beta_limit in 0u32..=4,
+        ops in cap_ops(),
+    ) {
+        let mut policy: ThreadPolicy = toml::from_str(
+            r#"
+            cores_per_thread = 1
+            mb_per_thread = 1000
+            [hosts.rack]
+            limit = 16
+            [hosts.rack.environments.east]
+            limit = 8
+            protect_cores = 0
+            protect_mb = 0
+            projects = ["repo"]
+            [hosts.rack.environments.west]
+            limit = 8
+            protect_cores = 0
+            protect_mb = 0
+            projects = ["repo"]
+            [hosts.desk]
+            limit = 16
+            [hosts.desk.environments.north]
+            limit = 8
+            protect_cores = 0
+            protect_mb = 0
+            projects = ["repo"]
+            "#,
+        )
+        .unwrap_or_else(|e| panic!("valid policy: {e}"));
+        policy.providers.insert("alpha".into(), alpha_limit);
+        policy.providers.insert("beta".into(), beta_limit);
+        policy.providers.insert("zero".into(), 0);
+
+        let all_models: BTreeSet<String> = CAP_PROVIDERS.iter().map(|p| format!("{p}/model")).collect();
+        let healthy_sample = Sample {
+            at_ms: NOW,
+            active: 0,
+            cpu_count: 32,
+            cpu_used_percent: 0,
+            available_mb: 64_000,
+            healthy: true,
+            projects: BTreeMap::from([("repo".into(), "proj".into())]),
+            models: all_models,
+        };
+        let samples = BTreeMap::from([
+            ("east".into(), healthy_sample.clone()),
+            ("west".into(), healthy_sample.clone()),
+            ("north".into(), healthy_sample),
+        ]);
+
+        let mut records: BTreeMap<String, Record> = BTreeMap::new();
+        let mut child_seq = 0u32;
+
+        for op in ops {
+            let mut holds = Holds::default();
+            for rec in records.values() {
+                if let StoredState::Held { environment } = rec.state() {
+                    holds.add(environment.to_owned(), &rec.model);
+                }
+            }
+
+            match op {
+                CapOp::Reserve { key, provider, local } => {
+                    let key_name = format!("k-{key}");
+                    let existing = records.get(&key_name).cloned();
+                    // Keep model stable for an existing key so we exercise retries on waiting keys.
+                    let model = existing
+                        .as_ref()
+                        .map_or_else(|| format!("{}/model", CAP_PROVIDERS[provider]), |r| r.model.clone());
+                    let provider_name = provider_of(&model).to_owned();
+                    let was_fresh = existing.as_ref().is_none_or(|r| r.state() == StoredState::Waiting);
+                    let at_cap = policy.providers.get(&provider_name).is_some_and(|&lim| {
+                        holds.providers.get(&provider_name).copied().unwrap_or_default() >= lim
+                    });
+
+                    let request = Request::Reserve {
+                        key: key_name.clone(),
+                        project: "repo".into(),
+                        model: model.clone(),
+                        samples: samples.clone(),
+                        local: local.then(|| "laptop".into()),
+                    };
+                    let transition = policy
+                        .transition(&request, existing, None, &holds, NOW, STALE_MS)
+                        .map_err(TestCaseError::fail)?;
+
+                    match transition {
+                        Transition::Save { decision, .. } => {
+                            if was_fresh && at_cap {
+                                prop_assert!(decision.target.is_none(), "granted over cap for {}", provider_name);
+                                for verdict in decision.verdicts.values() {
+                                    prop_assert_eq!(verdict, &Verdict::ProviderLimit);
+                                }
+                            } else if was_fresh && !local {
+                                prop_assert!(
+                                    decision.target.is_some(),
+                                    "abundant machine slots should grant {}",
+                                    provider_name
+                                );
+                            }
+                            records.insert(
+                                key_name,
+                                Record {
+                                    project: "repo".into(),
+                                    model,
+                                    environment: decision.target.map(|t| t.environment_id),
+                                    child: None,
+                                    withdrawn: false,
+                                    ran_locally: None,
+                                },
+                            );
+                        }
+                        Transition::Local { environment, decision, .. } => {
+                            prop_assert!(local);
+                            prop_assert_eq!(decision.target, None);
+                            if was_fresh && at_cap {
+                                for verdict in decision.verdicts.values() {
+                                    prop_assert_eq!(verdict, &Verdict::ProviderLimit);
+                                }
+                            }
+                            records.insert(
+                                key_name,
+                                Record {
+                                    project: "repo".into(),
+                                    model,
+                                    environment: None,
+                                    child: None,
+                                    withdrawn: false,
+                                    ran_locally: Some(environment.to_owned()),
+                                },
+                            );
+                        }
+                        Transition::Read(_) => {}
+                        other => return Err(TestCaseError::fail(format!("unexpected reserve transition: {other:?}"))),
+                    }
+                }
+                CapOp::Finish { key } => {
+                    let key_name = format!("k-{key}");
+                    let Some(existing) = records.get(&key_name).cloned() else {
+                        continue;
+                    };
+                    if !matches!(existing.state(), StoredState::Held { .. }) {
+                        continue;
+                    }
+                    child_seq += 1;
+                    let child = format!("child-{child_seq}");
+                    let request = Request::Finish {
+                        key: key_name.clone(),
+                        child: child.clone(),
+                    };
+                    let transition = policy
+                        .transition(&request, Some(existing), None, &holds, NOW, STALE_MS)
+                        .map_err(TestCaseError::fail)?;
+                    let Transition::Release { .. } = transition else {
+                        return Err(TestCaseError::fail(format!("expected release, got {transition:?}")));
+                    };
+                    if let Some(rec) = records.get_mut(&key_name) {
+                        rec.child = Some(child);
+                    }
+                }
+                CapOp::Withdraw { key } => {
+                    let key_name = format!("k-{key}");
+                    let Some(existing) = records.get(&key_name).cloned() else {
+                        continue;
+                    };
+                    let StoredState::Held { environment } = existing.state() else {
+                        continue;
+                    };
+                    let request = Request::NotStarted {
+                        key: key_name.clone(),
+                        environment: environment.to_owned(),
+                    };
+                    let transition = policy
+                        .transition(&request, Some(existing), None, &holds, NOW, STALE_MS)
+                        .map_err(TestCaseError::fail)?;
+                    let Transition::Withdraw = transition else {
+                        return Err(TestCaseError::fail(format!("expected withdraw, got {transition:?}")));
+                    };
+                    if let Some(rec) = records.get_mut(&key_name) {
+                        rec.withdrawn = true;
+                    }
+                }
+            }
+
+            // Invariant: active holds per provider never exceed the configured cap.
+            let mut active_by_provider: BTreeMap<String, u32> = BTreeMap::new();
+            for rec in records.values() {
+                if matches!(rec.state(), StoredState::Held { .. }) {
+                    *active_by_provider
+                        .entry(provider_of(&rec.model).to_owned())
+                        .or_default() += 1;
+                }
+            }
+            for (provider, &limit) in &policy.providers {
+                let held = active_by_provider.get(provider).copied().unwrap_or_default();
+                prop_assert!(
+                    held <= limit,
+                    "provider {} held {} > limit {}",
+                    provider,
+                    held,
+                    limit
+                );
+            }
+            prop_assert_eq!(active_by_provider.get("zero").copied().unwrap_or_default(), 0);
         }
     }
 }
