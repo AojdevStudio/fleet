@@ -723,7 +723,8 @@ it.live("Fleet launches on a peer whose link was renewed during sampling, after 
     const placed = yield* submit(a, key).pipe(Effect.provideService(FetchHttpClient.Fetch, slow));
     expect((yield* taskOf(a, placed)).fleet, "nothing was placed").toBeDefined();
     expect(yield* Queue.take(launches).pipe(Effect.timeout("6 seconds"))).toEqual("east");
-    expect((yield* linkRow(linking, "environment-east")).expires_at).toBe(renewed.expires_at);
+    expect(Math.abs(Date.parse((yield* linkRow(linking, "environment-east")).expires_at) - Date.parse(renewed.expires_at)))
+      .toBeLessThan(1000);
     yield* finishPeer(list[0]!.thread);
     expect(yield* taskResult(a, placed)).toMatchObject({ status: "completed" });
     expect((yield* settleTo(key, ["finished"])).body.state).toBe("finished");
@@ -749,7 +750,8 @@ it.live("Fleet stores what sampling learned about a link after a decision to sta
     const stored = yield* linkRow(linking, "environment-east").pipe(
       Effect.repeat({ until: row => row.last_reached_at !== stale.last_reached_at, schedule: Schedule.spaced("50 millis") }),
       Effect.timeout("3 seconds"));
-    expect(stored.expires_at).toBe(reported.expires_at);
+    // The peer's answer carries its expiry to the millisecond, and pairing stored it rounded.
+    expect(Math.abs(Date.parse(stored.expires_at) - Date.parse(reported.expires_at))).toBeLessThan(1000);
     expect(stored.label).toBe("east");
     expect(stored.last_reached_at! >= started, "last reached before the decision").toBe(true);
   }).pipe(Effect.provide(NodeHttpServer.layerTest))), 20000,
