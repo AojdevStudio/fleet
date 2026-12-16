@@ -260,8 +260,9 @@ pub fn client() -> Result<reqwest::Client, String> {
         .map_err(|e| format!("Couldn't start the Fleet service client: {e}"))
 }
 
-/// The bearer header from the token file. It reads the file and sends nothing. It reads only a
-/// regular file, so a named pipe or a device is refused before it is opened.
+/// The bearer header and the token from the token file. It reads the file and sends nothing. A
+/// path that is not a regular file, such as a directory or a named pipe, is refused before it is
+/// opened.
 fn authorization(file: &TokenFile) -> Result<(HeaderValue, String), ReadError> {
     let path = file.resolve()?;
     let io = |e: std::io::Error| match e.kind() {
@@ -368,8 +369,7 @@ fn each_string(board: &Board, visit: &mut impl FnMut(&str)) {
 }
 
 /// Reads the board once with a client from [`client`]. A token-file error sends no request. The
-/// token file is read on a blocking thread, so a file that stalls holds only that thread, and a
-/// deadline around this future ends the read.
+/// token file is read on a blocking thread.
 ///
 /// # Errors
 ///
