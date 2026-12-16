@@ -1110,7 +1110,7 @@ index 00000000..19830b35
 +    ),
 +  );
 diff --git a/apps/server/src/peer/RemoteDelegation.ts b/apps/server/src/peer/RemoteDelegation.ts
-index bafad208..209e65cf 100644
+index bafad208..4f833346 100644
 --- a/apps/server/src/peer/RemoteDelegation.ts
 +++ b/apps/server/src/peer/RemoteDelegation.ts
 @@ -1,3 +1,23 @@
@@ -1520,7 +1520,7 @@ index bafad208..209e65cf 100644
            }),
          }),
          Effect.tapError(() => noDefect),
-@@ -910,6 +1149,218 @@ const make = Effect.gen(function* () {
+@@ -910,6 +1149,231 @@ const make = Effect.gen(function* () {
        );
      });
  
@@ -1529,76 +1529,74 @@ index bafad208..209e65cf 100644
 +    Effect.map((nanos) => Number(nanos / 1_000_000n)),
 +  );
 +
++  /** One peer's sample: its project, Fleet capabilities, machine and active threads. */
++  const readPeer = (
++    scope: ThreadScope,
++    projectId: ProjectId,
++    intent: NonNullable<OrchestrationV2Subagent["fleet"]>,
++    selection: NonNullable<OrchestrationV2Subagent["modelSelection"]>,
++    peer: Effect.Success<
++      ReturnType<PeerForwarding.PeerForwarding["Service"]["links"]>
++    >["links"][number],
++  ) =>
++    Effect.gen(function* () {
++      const id = peer.environmentId;
++
++      const project = yield* resolveRemoteProject(scope, id, projectId, undefined, intent.project);
++      const caps = yield* forwarding.call(scope, FleetInspectTool, id, {
++        fleetProjectId: project,
++        search: selection.model,
++      });
++      const at_ms = yield* Clock.currentTimeMillis;
++      const [env, list] = yield* Effect.all(
++        [
++          forwarding.call(scope, EnvironmentToolkit.tools.t3_environment_read, id, {}),
++          forwarding.call(scope, ThreadListTool, id, {
++            allProjects: true,
++            includeSubagents: true,
++            statuses: ["preparing", "queued", "starting", "running", "waiting"],
++            limit: 1,
++          }),
++        ],
++        { concurrency: "unbounded" },
++      );
++      const m = env.machine;
++      if (
++        env.environmentId !== id ||
++        !m ||
++        m.cpuUsedPercent === null ||
++        caps.fleetRevision !== intent.revision
++      )
++        return;
++      const provider = caps.providers.find((p) => p.providerInstanceId === selection.instanceId);
++      const eligible =
++        provider?.canRunChildTask &&
++        provider.models.some((model) => model.id === selection.model) &&
++        (!provider.runtimeModes?.length || provider.runtimeModes.includes(intent.runtimeMode));
++      return {
++        id,
++        project,
++        label: peer.label,
++        sample: toSample(
++          { at_ms, active: list.total, machine: { ...m, cpuUsedPercent: m.cpuUsedPercent } },
++          { key: intent.project, id: project },
++          eligible ? selection.instanceId + "/" + selection.model : undefined,
++        ),
++      } satisfies Candidate;
++    });
++
 +  const observe = Effect.fn("RemoteDelegation.observe")(function* (
 +    scope: ThreadScope,
 +    projectId: ProjectId,
 +    intent: NonNullable<OrchestrationV2Subagent["fleet"]>,
 +    selection: NonNullable<OrchestrationV2Subagent["modelSelection"]>,
-+    /** Every read ends by this time, in milliseconds on the monotonic clock. */
-+    deadline: number,
 +  ) {
-+    const remaining = monotonicMs.pipe(Effect.map((now) => Math.max(0, deadline - now)));
-+    const { links: peers } = yield* forwarding.links(scope).pipe(Effect.timeout(yield* remaining));
++    const { links: peers } = yield* forwarding.links(scope);
 +    const reads = yield* Effect.forEach(
 +      peers.filter((p) => p.access === "full-access" && p.status === "reachable"),
 +      (peer) =>
-+        Effect.gen(function* () {
-+          const id = peer.environmentId;
-+
-+          const project = yield* resolveRemoteProject(
-+            scope,
-+            id,
-+            projectId,
-+            undefined,
-+            intent.project,
-+          );
-+          const caps = yield* forwarding.call(scope, FleetInspectTool, id, {
-+            fleetProjectId: project,
-+            search: selection.model,
-+          });
-+          const at_ms = yield* Clock.currentTimeMillis;
-+          const [env, list] = yield* Effect.all(
-+            [
-+              forwarding.call(scope, EnvironmentToolkit.tools.t3_environment_read, id, {}),
-+              forwarding.call(scope, ThreadListTool, id, {
-+                allProjects: true,
-+                includeSubagents: true,
-+                statuses: ["preparing", "queued", "starting", "running", "waiting"],
-+                limit: 1,
-+              }),
-+            ],
-+            { concurrency: "unbounded" },
-+          );
-+          const m = env.machine;
-+          if (
-+            env.environmentId !== id ||
-+            !m ||
-+            m.cpuUsedPercent === null ||
-+            caps.fleetRevision !== intent.revision
-+          )
-+            return;
-+          const provider = caps.providers.find(
-+            (p) => p.providerInstanceId === selection.instanceId,
-+          );
-+          const eligible =
-+            provider?.canRunChildTask &&
-+            provider.models.some((model) => model.id === selection.model) &&
-+            (!provider.runtimeModes?.length || provider.runtimeModes.includes(intent.runtimeMode));
-+          // A timer can fire late, so the clock decides whether this read came in time.
-+          if ((yield* monotonicMs) >= deadline) return;
-+          return {
-+            id,
-+            project,
-+            label: peer.label,
-+            sample: toSample(
-+              { at_ms, active: list.total, machine: { ...m, cpuUsedPercent: m.cpuUsedPercent } },
-+              { key: intent.project, id: project },
-+              eligible ? selection.instanceId + "/" + selection.model : undefined,
-+            ),
-+          } satisfies Candidate;
-+        }).pipe(
-+          // A read that starts late gets only what is left, never a fresh timer.
-+          (read) => Effect.flatMap(remaining, (ms) => Effect.timeout(read, ms)),
++        readPeer(scope, projectId, intent, selection, peer).pipe(
++          Effect.timeout("8 seconds"),
 +          Effect.orElseSucceed(() => undefined),
 +        ),
 +      { concurrency: 4 },
@@ -1680,14 +1678,29 @@ index bafad208..209e65cf 100644
 +          eligible ? model : undefined,
 +        );
 +      });
++      /** Whether a read that finishes now came inside the sampling bound. */
++      const inTime = monotonicMs.pipe(Effect.map((now) => sampledInTime(started, now)));
++      // Peers share the sampling bound, and each sample counts only if it finished inside it.
++      const samplePeers = Effect.gen(function* () {
++        const { links } = yield* forwarding.links(scope);
++        // A list that arrives after the bound starts no peer read.
++        if (!(yield* inTime)) return [];
++        const reads = yield* Effect.forEach(
++          links.filter((p) => p.access === "full-access" && p.status === "reachable"),
++          (peer) =>
++            within(
++              readPeer(scope, projectId, intent, selection, peer).pipe(
++                Effect.flatMap((sample) => Effect.map(inTime, (ok) => (ok ? sample : undefined))),
++              ),
++              undefined,
++              sampledBy,
++            ),
++          { concurrency: 4 },
++        );
++        return reads.filter((r) => r !== undefined);
++      });
 +      const [peers, local] = yield* Effect.all(
-+        [
-+          // Each read inside is bounded by the end of sampling.
-+          observe(scope, projectId, intent, selection, sampledBy).pipe(
-+            Effect.orElseSucceed(() => []),
-+          ),
-+          within(readHere, undefined, sampledBy),
-+        ],
++        [within(samplePeers, [], sampledBy), within(readHere, undefined, sampledBy)],
 +        { concurrency: "unbounded" },
 +      );
 +      const reply =
@@ -1739,7 +1752,7 @@ index bafad208..209e65cf 100644
    /**
     * One wait on the task's thread there; true once the task here is done.
     * A task completed here first (cancelled, or its parent stopped) is
-@@ -922,6 +1373,206 @@ const make = Effect.gen(function* () {
+@@ -922,6 +1386,206 @@ const make = Effect.gen(function* () {
    ) {
      const sequence = yield* threads.getThreadEventSequence(parentThreadId);
      const { thread, task } = yield* readTask(parentThreadId, taskId);
@@ -1780,7 +1793,7 @@ index bafad208..209e65cf 100644
 +      const granted = grants.get(taskId);
 +      const candidates = granted
 +        ? [granted.peer]
-+        : yield* snapshot(scope, thread.projectId, intent, selection, (yield* monotonicMs) + 8_000);
++        : yield* snapshot(scope, thread.projectId, intent, selection);
 +      if ((yield* readTask(parentThreadId, taskId)).task?.result !== null) return true;
 +      // The grant decided at submit, else a task an older version queued to wait for capacity.
 +      const reply = granted
@@ -1946,7 +1959,7 @@ index bafad208..209e65cf 100644
      if (task?.remoteChild === undefined) return true;
      const remote = task.remoteChild;
      const scope = followScope(
-@@ -932,6 +1583,31 @@ const make = Effect.gen(function* () {
+@@ -932,6 +1596,31 @@ const make = Effect.gen(function* () {
      // machine or before a restart: it still has to be stopped there. So
      // does one its parent here was stopped after, for what followed there.
      if (task.result !== null) {
@@ -1978,7 +1991,7 @@ index bafad208..209e65cf 100644
        if (
          remote.stoppedThere === false ||
          ((task.status === "cancelled" || task.status === "interrupted") &&
-@@ -950,6 +1626,18 @@ const make = Effect.gen(function* () {
+@@ -950,6 +1639,18 @@ const make = Effect.gen(function* () {
              }),
            ),
          );
@@ -1997,7 +2010,7 @@ index bafad208..209e65cf 100644
          yield* complete(
            parentThreadId,
            taskId,
-@@ -1028,6 +1716,12 @@ const make = Effect.gen(function* () {
+@@ -1028,6 +1729,12 @@ const make = Effect.gen(function* () {
      // A task recorded without its run waits on the thread's latest; a
      // thread there with none has nothing left to wait for.
      if (waited.runId === null) {
@@ -2010,7 +2023,7 @@ index bafad208..209e65cf 100644
        const reply = yield* lastReply(scope, remote, null);
        yield* complete(
          parentThreadId,
-@@ -1075,12 +1769,21 @@ const make = Effect.gen(function* () {
+@@ -1075,12 +1782,21 @@ const make = Effect.gen(function* () {
        resultRun.status === "failed",
        resultRun.status === "completed",
      );
@@ -2033,7 +2046,7 @@ index bafad208..209e65cf 100644
        undefined,
        result.executedModel,
      );
-@@ -1131,8 +1834,27 @@ const make = Effect.gen(function* () {
+@@ -1131,8 +1847,27 @@ const make = Effect.gen(function* () {
            },
          }),
          Effect.ensuring(
@@ -2062,7 +2075,7 @@ index bafad208..209e65cf 100644
            }),
          ),
        );
-@@ -1140,6 +1862,25 @@ const make = Effect.gen(function* () {
+@@ -1140,6 +1875,25 @@ const make = Effect.gen(function* () {
  
    const cancel: RemoteDelegation["Service"]["cancel"] = Effect.fn("RemoteDelegation.cancel")(
      function* (scope, task, input) {
@@ -2088,7 +2101,7 @@ index bafad208..209e65cf 100644
        const remote = task.remoteChild;
        if (remote === undefined) {
          return yield* new OrchestratorMcpFailure({
-@@ -1156,15 +1897,19 @@ const make = Effect.gen(function* () {
+@@ -1156,15 +1910,19 @@ const make = Effect.gen(function* () {
        if (task.result !== null) {
          // Best effort: the result stands whether or not the stop gets there.
          yield* stopThere(there, remote, key, reason).pipe(
@@ -2116,7 +2129,7 @@ index bafad208..209e65cf 100644
            ),
            Effect.ignoreCause({ log: true }),
          );
-@@ -1190,7 +1935,7 @@ const make = Effect.gen(function* () {
+@@ -1190,7 +1948,7 @@ const make = Effect.gen(function* () {
          unstopped === undefined
            ? cancelled
            : `${cancelled} It could not be stopped in ${remote.label} and may still run there: ${unstopped}`,
@@ -2125,7 +2138,7 @@ index bafad208..209e65cf 100644
          remote.stopCount,
        ).pipe(
          Effect.tapError((cause) =>
-@@ -1277,7 +2022,7 @@ const make = Effect.gen(function* () {
+@@ -1277,7 +2035,7 @@ const make = Effect.gen(function* () {
        }).pipe(Effect.ignoreCause({ log: true })),
      );
  
