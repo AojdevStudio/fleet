@@ -547,7 +547,7 @@ async fn a_refresh_right_after_a_read_finishes_starts_a_read_at_once() {
 }
 
 /// A token file over 64 KiB is refused before any request, and a reply over 8 MiB is refused
-/// while it is received: the app stops reading a long reply near the limit.
+/// while it is received: of a 64 MiB reply, the fake hands out less than 24 MiB.
 #[tokio::test]
 async fn a_token_file_or_a_reply_over_its_limit_is_refused() {
     const KIB: usize = 1024;
