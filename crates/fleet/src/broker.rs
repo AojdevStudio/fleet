@@ -261,14 +261,14 @@ fn authorization(file: &TokenFile) -> Result<HeaderValue, ReadError> {
         std::io::ErrorKind::NotFound => ReadError::TokenMissing(file.clone()),
         _ => ReadError::TokenUnreadable(file.clone(), e.to_string()),
     })?;
-    let token = bytes.trim_ascii();
+    // The broker's rule: the file as UTF-8, without the white space `str::trim` removes.
+    let text = std::str::from_utf8(&bytes).map_err(|_| ReadError::TokenNotHeader(file.clone()))?;
+    let token = text.trim();
     if token.is_empty() {
         return Err(ReadError::TokenEmpty(file.clone()));
     }
-    let mut value = std::str::from_utf8(token)
-        .ok()
-        .and_then(|token| HeaderValue::from_str(&format!("Bearer {token}")).ok())
-        .ok_or_else(|| ReadError::TokenNotHeader(file.clone()))?;
+    let mut value =
+        HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| ReadError::TokenNotHeader(file.clone()))?;
     value.set_sensitive(true);
     Ok(value)
 }
