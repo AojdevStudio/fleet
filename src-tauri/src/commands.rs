@@ -35,12 +35,14 @@ type EngineState<'a> = State<'a, Arc<Engine>>;
 pub fn refresh(engine: &Engine, poller: &Poller) {
     engine.reload_gh_credentials();
     poller.refresh.notify_waiters();
+    engine.refresh_broker();
 }
 
 pub fn switch_demo_mode(app: &AppHandle, engine: &Engine, poller: &Poller, on: bool) -> Result<()> {
     engine.set_demo_mode(on)?;
     if !on {
         poller.refresh.notify_waiters();
+        engine.refresh_broker();
     }
     emit_view(app, engine);
     Ok(())

@@ -350,19 +350,14 @@ async fn a_read_started_before_a_save_never_lands_under_the_new_setting() {
 /// Runs the engine's poll loop with an interval no test waits for, so only a wake starts a read.
 fn spawn_loop(engine: &Arc<Engine>, after_read: impl FnMut() + Send + 'static) -> tokio::task::JoinHandle<()> {
     let engine = engine.clone();
-    tokio::spawn(async move {
-        let never = Notify::new();
-        engine
-            .poll_broker_loop(Duration::from_secs(3600), &never, after_read)
-            .await;
-    })
+    tokio::spawn(async move { engine.poll_broker_loop(Duration::from_secs(3600), after_read).await })
 }
 
 /// How long a wake may take before the test calls it lost. Only a failure waits this long.
 const LOST: Duration = Duration::from_secs(10);
 
 #[tokio::test]
-async fn a_save_during_a_read_starts_a_read_at_once() {
+async fn a_save_during_a_read_starts_a_read_when_it_ends() {
     let release = Arc::new(Notify::new());
     let (slow, mut slow_arrivals) = slow_then_fast(release.clone()).await;
     let (other, mut other_arrivals) = fast(3).await;
@@ -404,15 +399,9 @@ async fn a_refresh_during_a_read_starts_a_read_when_it_ends() {
     let release = Arc::new(Notify::new());
     let (slow, mut arrivals) = slow_then_fast(release.clone()).await;
     let s = loaded(Some(&slow));
-    let refresh = Arc::new(Notify::new());
-    let (engine, waker) = (s.engine.clone(), refresh.clone());
-    let running = tokio::spawn(async move {
-        engine
-            .poll_broker_loop(Duration::from_secs(3600), &waker, || {})
-            .await;
-    });
+    let running = spawn_loop(&s.engine, || {});
     assert_eq!(arrivals.recv().await.unwrap(), 0);
-    refresh.notify_waiters();
+    s.engine.refresh_broker();
     release.notify_one();
     let next = tokio::time::timeout(LOST, arrivals.recv()).await;
     assert_eq!(next.expect("the refresh was lost").unwrap(), 1);

@@ -3,7 +3,6 @@
 use std::time::Duration;
 
 use chrono::Utc;
-use tokio::sync::Notify;
 
 use super::{Engine, EngineError, deadline};
 use crate::broker::{self, BrokerSetting};
@@ -63,10 +62,16 @@ impl Engine {
         );
     }
 
-    /// Reads the board every `period`, and at once after a save or a `refresh`. `after_read`
-    /// runs after each read, before the wait. A save's wake is kept until this loop waits, so a
-    /// save while a read runs, or between a read and the wait, starts the next read at once.
-    pub async fn poll_broker_loop(&self, period: Duration, refresh: &Notify, mut after_read: impl FnMut()) {
+    /// Asks [`Engine::poll_broker_loop`] for a read, as Refresh Now does.
+    pub fn refresh_broker(&self) {
+        self.broker_wake.notify_one();
+    }
+
+    /// Reads the board, then waits `period` after the read finishes, or until a save or
+    /// [`Engine::refresh_broker`] wakes it. `after_read` runs after each read, before the wait. A
+    /// wake is kept until this loop waits, so a save or refresh while a read runs, or between a
+    /// read and the wait, starts the next read when that read ends.
+    pub async fn poll_broker_loop(&self, period: Duration, mut after_read: impl FnMut()) {
         loop {
             if self.reads_broker() {
                 self.poll_broker().await;
@@ -75,7 +80,6 @@ impl Engine {
             tokio::select! {
                 () = tokio::time::sleep(period) => {}
                 () = self.broker_wake.notified() => {}
-                () = refresh.notified() => {}
             }
         }
     }
