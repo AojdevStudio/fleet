@@ -431,7 +431,7 @@ async fn a_named_pipe_as_token_file_has_its_sentence_and_frees_the_poll() {
             .success()
     );
     let (finished, mut reads) = mpsc::unbounded_channel();
-    let running = spawn_loop(&s.engine, move || drop(finished.send(())));
+    let running = spawn_loop(&s.engine, move || finished.send(()).unwrap());
     s.engine.set_broker(&good, &fifo.display().to_string()).unwrap();
     // Longer than the read deadline, so a read the deadline ends still reports here.
     if tokio::time::timeout(Duration::from_secs(20), reads.recv())
