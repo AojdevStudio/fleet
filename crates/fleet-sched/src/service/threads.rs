@@ -57,7 +57,7 @@ pub(super) async fn board(
             .threads
             .as_ref()
             .ok_or_else(|| ApiError::bad_request("Thread routing is disabled."))?;
-        broker.board(&app.data.join("threads.sqlite3"), limit).map(Json)
+        broker.board(&app.data.join("threads.sqlite3"), limit, now_ms).map(Json)
     })
     .await
     .map_err(anyhow::Error::from)?
@@ -186,10 +186,14 @@ impl Broker {
         })
     }
 
-    /// Reads the store in one snapshot and never writes it. The clock is read inside that
-    /// snapshot, after it opens, so every record in it was decided at or before `now_ms` unless
-    /// the clock stepped back.
-    fn board(&self, path: &Path, limit: Limit) -> Result<Board, ApiError> {
+    /// Reads the store in one snapshot and never writes it. `clock` is the broker's clock. Only
+    /// [`snapshot`] reads it while records exist, and does so with the snapshot open.
+    fn board(
+        &self,
+        path: &Path,
+        limit: Limit,
+        clock: impl FnOnce() -> Result<u64, ApiError>,
+    ) -> Result<Board, ApiError> {
         // The first reservation creates the store in the data folder. So only a store confirmed
         // missing from a data folder that is there is the first run. Any other failure to look,
         // such as a folder the broker can't enter or one that vanished, is an error.
@@ -201,7 +205,8 @@ impl Broker {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let folder = path.parent().unwrap_or(path);
                 return match std::fs::metadata(folder) {
-                    Ok(meta) if meta.is_dir() => Ok(Board::build(self.policy.clone(), now_ms()?, Vec::new(), limit)),
+                    // No store, so no records to date against the clock.
+                    Ok(meta) if meta.is_dir() => Ok(Board::build(self.policy.clone(), clock()?, Vec::new(), limit)),
                     Ok(_) => Err(anyhow::anyhow!("The data folder {} is not a folder.", folder.display()).into()),
                     Err(e) => Err(unreadable(e).into()),
                 };
@@ -210,53 +215,8 @@ impl Broker {
         }
         let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         db.busy_timeout(std::time::Duration::from_secs(2))?;
-        let tx = db.transaction()?;
-        // The snapshot opens at this first read.
-        let tables = tx
-            .prepare("SELECT name FROM sqlite_master WHERE type='table'")?
-            .query_map([], |r| r.get::<_, String>(0))?
-            .collect::<rusqlite::Result<BTreeSet<_>>>()?;
-        // The broker creates `requests` and `withdrawn` in one transaction, and the first stores
-        // had only `requests`. So a store with no tables holds no records (a refused first request
-        // can leave one), a store with no `withdrawn` has no withdrawn keys, and a store with
-        // tables but no `requests` was not written by the broker.
-        let withdrawn = if tables.contains("withdrawn") {
-            "EXISTS(SELECT 1 FROM withdrawn WHERE withdrawn.key=requests.key)"
-        } else {
-            "0"
-        };
-        let rows = if tables.contains("requests") {
-            tx.prepare(&format!(
-                "SELECT key,project,model,environment,child,{withdrawn},
-                    json_extract(evidence,'$.now'), json_extract(evidence,'$.decision.verdicts')
-                 FROM requests"
-            ))?
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    Record {
-                        project: r.get(1)?,
-                        model: r.get(2)?,
-                        environment: r.get(3)?,
-                        child: r.get(4)?,
-                        withdrawn: r.get(5)?,
-                    },
-                    r.get::<_, u64>(6)?,
-                    r.get::<_, String>(7)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-        } else if tables.is_empty() {
-            Vec::new()
-        } else {
-            return Err(anyhow::anyhow!(
-                "The thread store {} has no requests table. Fleet did not write it.",
-                path.display()
-            )
-            .into());
-        };
-        let now_ms = now_ms()?;
-        drop(tx);
+        // The read lock lasts only while the raw columns are copied. Parsing and sorting run after.
+        let (now_ms, rows) = snapshot(&db.transaction()?, path, clock)?;
         let stored = rows
             .into_iter()
             .map(|(key, record, decided_ms, verdicts)| {
@@ -274,3 +234,64 @@ impl Broker {
         Ok(Board::build(self.policy.clone(), now_ms, stored, limit))
     }
 }
+
+/// One stored request as copied from the store: its key, its record, its decision time and its
+/// verdicts as raw JSON.
+type RawRow = (String, Record, u64, String);
+
+/// Copies the raw rows, then reads the clock, both inside `tx`'s snapshot. The snapshot opens at
+/// the first query, so every row copied here committed before `clock` runs.
+fn snapshot(
+    tx: &rusqlite::Transaction<'_>,
+    path: &Path,
+    clock: impl FnOnce() -> Result<u64, ApiError>,
+) -> Result<(u64, Vec<RawRow>), ApiError> {
+    let tables = tx
+        .prepare("SELECT name FROM sqlite_master WHERE type='table'")?
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<BTreeSet<_>>>()?;
+    // The broker creates `requests` and `withdrawn` in one transaction, and the first stores had
+    // only `requests`. So a store with no tables holds no records (a refused first request can
+    // leave one), a store with no `withdrawn` has no withdrawn keys, and a store with tables but
+    // no `requests` was not written by the broker.
+    let withdrawn = if tables.contains("withdrawn") {
+        "EXISTS(SELECT 1 FROM withdrawn WHERE withdrawn.key=requests.key)"
+    } else {
+        "0"
+    };
+    let rows = if tables.contains("requests") {
+        tx.prepare(&format!(
+            "SELECT key,project,model,environment,child,{withdrawn},
+                json_extract(evidence,'$.now'), json_extract(evidence,'$.decision.verdicts')
+             FROM requests"
+        ))?
+        .query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                Record {
+                    project: r.get(1)?,
+                    model: r.get(2)?,
+                    environment: r.get(3)?,
+                    child: r.get(4)?,
+                    withdrawn: r.get(5)?,
+                },
+                r.get(6)?,
+                r.get(7)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<RawRow>>>()?
+    } else if tables.is_empty() {
+        Vec::new()
+    } else {
+        return Err(anyhow::anyhow!(
+            "The thread store {} has no requests table. Fleet did not write it.",
+            path.display()
+        )
+        .into());
+    };
+    Ok((clock()?, rows))
+}
+
+#[cfg(test)]
+#[path = "threads_tests.rs"]
+mod tests;

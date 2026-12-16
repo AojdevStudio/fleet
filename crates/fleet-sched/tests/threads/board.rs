@@ -243,50 +243,6 @@ fn a_vanished_data_folder_is_an_error_not_a_first_run() {
     assert_ne!(status, 200, "a vanished data folder answered {body}");
 }
 
-/// A decision that commits while a read is in flight is either missing from that read or dated
-/// at or before its `now_ms`, never after it.
-///
-/// The test makes the race happen every time. It takes the store's exclusive lock, so the read
-/// waits at its first query. While the read waits, it records a decision dated now, then commits.
-/// The read then opens its snapshot, sees that decision and reads the clock.
-#[test]
-fn a_decision_committed_during_a_read_is_never_dated_after_it() {
-    let fleet = broker();
-    assert_eq!(reserve(&fleet, "early")["state"], "launch");
-    let mut store = rusqlite::Connection::open(fleet.path("service-data/threads.sqlite3")).unwrap();
-    let lock = store
-        .transaction_with_behavior(rusqlite::TransactionBehavior::Exclusive)
-        .unwrap();
-    let late = std::thread::scope(|scope| {
-        let reader = scope.spawn(|| board(&fleet, ""));
-        // Long enough for the read to reach the store, well short of its busy timeout.
-        std::thread::sleep(Duration::from_millis(300));
-        // What a repeated reserve for a waiting key writes: the same row with a new decision time.
-        lock.execute(
-            "INSERT INTO requests (key,project,model,environment,evidence)
-             SELECT 'late',project,model,NULL,json_set(evidence,'$.now',?1) FROM requests WHERE key='early'",
-            [now_ms()],
-        )
-        .unwrap();
-        lock.commit().unwrap();
-        reader.join().unwrap()
-    });
-    assert_eq!(
-        keys(&late),
-        ["late", "early"],
-        "the read did not span the commit: {late}"
-    );
-    let now = late["now_ms"].as_u64().unwrap();
-    for request in late["requests"].as_array().unwrap() {
-        assert!(
-            request["decided_ms"].as_u64().unwrap() <= now,
-            "{request} is dated after the read at {now}"
-        );
-    }
-    assert_eq!(late["totals"]["future_dated"], 0, "{late}");
-    assert_eq!(late["requests"][0]["state"], "waiting", "{late}");
-}
-
 /// The first thread store had no `withdrawn` table. The broker adds it at its next write, so a
 /// read before then has no withdrawn keys.
 #[test]
