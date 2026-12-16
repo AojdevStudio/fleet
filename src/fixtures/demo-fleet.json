@@ -524,6 +524,7 @@
           "sshTransport": "tailscale",
           "slopalytics": "aojdevlinux",
           "tailnet": null,
+          "t3Environment": null,
           "kind": "machine"
         },
         "plan": [
@@ -736,6 +737,7 @@
           "sshTransport": "openssh",
           "slopalytics": null,
           "tailnet": null,
+          "t3Environment": null,
           "kind": "runner"
         },
         "plan": [],
@@ -929,6 +931,7 @@
           "sshTransport": "openssh",
           "slopalytics": null,
           "tailnet": null,
+          "t3Environment": null,
           "kind": "vps"
         },
         "plan": [],
@@ -1127,6 +1130,7 @@
           "sshTransport": "openssh",
           "slopalytics": "macbook",
           "tailnet": null,
+          "t3Environment": null,
           "kind": "machine"
         },
         "plan": [],
@@ -1479,6 +1483,7 @@
           "sshTransport": "openssh",
           "slopalytics": "aojdevmac-m5",
           "tailnet": null,
+          "t3Environment": null,
           "kind": "machine"
         },
         "plan": [
@@ -1641,6 +1646,7 @@
           "sshTransport": "openssh",
           "slopalytics": null,
           "tailnet": null,
+          "t3Environment": null,
           "kind": "machine"
         },
         "plan": [
@@ -1844,6 +1850,7 @@
           "sshTransport": "openssh",
           "slopalytics": null,
           "tailnet": null,
+          "t3Environment": null,
           "kind": "node"
         },
         "plan": [],
@@ -2037,6 +2044,7 @@
           "sshTransport": "openssh",
           "slopalytics": null,
           "tailnet": null,
+          "t3Environment": null,
           "kind": "storage"
         },
         "plan": [],
@@ -2548,6 +2556,7 @@
           "sshTransport": "openssh",
           "slopalytics": "macmini",
           "tailnet": null,
+          "t3Environment": null,
           "kind": "machine"
         },
         "plan": [
@@ -2889,6 +2898,7 @@
           "sshTransport": "openssh",
           "slopalytics": null,
           "tailnet": null,
+          "t3Environment": null,
           "kind": "machine"
         },
         "plan": [
@@ -3560,5 +3570,201 @@
       "safeToRetire": false,
       "oldRunners": []
     }
-  ]
+  ],
+  "broker": {
+    "state": "current",
+    "address": "https://fleet.demo.example:7480",
+    "read": {
+      "readAt": "2026-10-03T11:59:56Z",
+      "board": {
+        "nowMs": 1791028796000,
+        "policy": {
+          "coresPerThread": 2,
+          "mbPerThread": 2000,
+          "hosts": {
+            "dev-box": {
+              "limit": 2,
+              "environments": {
+                "env-dev-box": {
+                  "limit": 2,
+                  "protectCores": 2,
+                  "protectMb": 3000,
+                  "projects": [
+                    "example.org/team/api",
+                    "example.org/team/web"
+                  ]
+                }
+              }
+            },
+            "mac-mini-02": {
+              "limit": 2,
+              "environments": {
+                "env-mini-02": {
+                  "limit": 2,
+                  "protectCores": 2,
+                  "protectMb": 3000,
+                  "projects": [
+                    "example.org/team/api",
+                    "example.org/team/web"
+                  ]
+                }
+              }
+            },
+            "studio": {
+              "limit": 3,
+              "environments": {
+                "env-studio": {
+                  "limit": 3,
+                  "protectCores": 2,
+                  "protectMb": 3000,
+                  "projects": [
+                    "example.org/team/api",
+                    "example.org/team/web"
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "holds": {
+          "parent-2a77/research-1": "env-mini-02",
+          "parent-6c20/review-1": "env-studio"
+        },
+        "totals": {
+          "requests": 6,
+          "waiting": 1,
+          "held": 2,
+          "finished": 1,
+          "withdrawn": 1,
+          "ranLocally": 1,
+          "futureDated": 0
+        },
+        "requests": [
+          {
+            "key": "parent-b7e3/review-2",
+            "project": "example.org/team/api",
+            "model": "demo/model-beta",
+            "state": "waiting",
+            "environment": null,
+            "decidedMs": 1791028791000,
+            "verdicts": {
+              "env-dev-box": {
+                "kind": "noProject"
+              },
+              "env-mini-02": {
+                "kind": "hostFull"
+              },
+              "env-studio": {
+                "kind": "busy"
+              }
+            }
+          },
+          {
+            "key": "parent-6c20/review-1",
+            "project": "example.org/team/web",
+            "model": "demo/model-alpha",
+            "state": "held",
+            "environment": "env-studio",
+            "decidedMs": 1791028680000,
+            "verdicts": {
+              "env-dev-box": {
+                "kind": "cpu"
+              },
+              "env-mini-02": {
+                "kind": "free",
+                "slots": 1
+              },
+              "env-studio": {
+                "kind": "free",
+                "slots": 2
+              }
+            }
+          },
+          {
+            "key": "parent-2a77/research-1",
+            "project": "example.org/team/api",
+            "model": "demo/model-alpha",
+            "state": "held",
+            "environment": "env-mini-02",
+            "decidedMs": 1791028500000,
+            "verdicts": {
+              "env-dev-box": {
+                "kind": "memory"
+              },
+              "env-mini-02": {
+                "kind": "free",
+                "slots": 2
+              },
+              "env-studio": {
+                "kind": "free",
+                "slots": 1
+              }
+            }
+          },
+          {
+            "key": "parent-91c4/review-2",
+            "project": "example.org/team/web",
+            "model": "demo/model-beta",
+            "state": "finished",
+            "environment": "env-studio",
+            "decidedMs": 1791026400000,
+            "verdicts": {
+              "env-dev-box": {
+                "kind": "free",
+                "slots": 1
+              },
+              "env-mini-02": {
+                "kind": "stale"
+              },
+              "env-studio": {
+                "kind": "free",
+                "slots": 3
+              }
+            }
+          },
+          {
+            "key": "parent-3d55/research-2",
+            "project": "example.org/team/api",
+            "model": "demo/model-beta",
+            "state": "ranLocally",
+            "environment": "env-dev-box",
+            "decidedMs": 1791025800000,
+            "verdicts": {
+              "env-dev-box": {
+                "kind": "free",
+                "slots": 2
+              },
+              "env-mini-02": {
+                "kind": "free",
+                "slots": 1
+              },
+              "env-studio": {
+                "kind": "busy"
+              }
+            }
+          },
+          {
+            "key": "parent-1f08/review-1",
+            "project": "example.org/team/web",
+            "model": "demo/model-alpha",
+            "state": "withdrawn",
+            "environment": "env-mini-02",
+            "decidedMs": 1791024900000,
+            "verdicts": {
+              "env-dev-box": {
+                "kind": "restricted"
+              },
+              "env-mini-02": {
+                "kind": "free",
+                "slots": 2
+              },
+              "env-studio": {
+                "kind": "missing"
+              }
+            }
+          }
+        ]
+      }
+    }
+  }
 }

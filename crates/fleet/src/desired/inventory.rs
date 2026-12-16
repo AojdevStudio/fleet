@@ -242,6 +242,11 @@ fn parse_host(raw: &Value, environ: &HashMap<String, String>) -> Result<Host> {
         Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
         Some(_) => return err(format!("{id}: tailnet must be a non-empty string")),
     };
+    let t3_environment = match data.get("t3_environment") {
+        None => None,
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        Some(_) => return err(format!("{id}: t3_environment must be a non-empty string")),
+    };
     let platform = required_string(data, "platform")?;
     let root = required_string(data, "root")?;
     let service_mode = required_string(data, "service_mode")?;
@@ -291,6 +296,7 @@ fn parse_host(raw: &Value, environ: &HashMap<String, String>) -> Result<Host> {
         ssh_transport,
         slopalytics,
         tailnet,
+        t3_environment,
         kind,
     })
 }
@@ -317,6 +323,8 @@ struct Declared<'a> {
     host_ids: HashSet<&'a str>,
     /// Each Slopalytics machine names one host.
     slopalytics: HashSet<SlopalyticsMachine>,
+    /// Each T3 environment names one host.
+    t3_environments: HashSet<&'a str>,
     /// Inventory and legacy runner names share one namespace on GitHub.
     names: HashSet<&'a str>,
     /// Inventory and legacy runner directories, normalized, per host.
@@ -408,6 +416,15 @@ fn validate_host<'a>(host: &'a Host, declared: &mut Declared<'a>) -> Result<()> 
             "{}: slopalytics {} names another host too",
             host.id,
             repr(machine.as_str())
+        ));
+    }
+    if let Some(environment) = &host.t3_environment
+        && !declared.t3_environments.insert(environment)
+    {
+        return err(format!(
+            "{}: t3_environment {} names another host too",
+            host.id,
+            repr(environment)
         ));
     }
     if !host.platform.service_modes().contains(&host.service_mode) {

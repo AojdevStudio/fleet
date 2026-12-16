@@ -32,10 +32,10 @@ pub(super) struct Snapshot {
 
 impl Snapshot {
     pub async fn read(engine: Arc<Engine>) -> Result<Self, ApiError> {
-        let view = tokio::task::spawn_blocking(move || engine.view())
+        let view = tokio::task::spawn_blocking(move || engine.api_view())
             .await
             .map_err(|e| ApiError::internal(format!("Couldn't read the fleet: {e}")))?;
-        let mut content = serde_json::to_value(&view).map_err(|e| ApiError::internal(e.to_string()))?;
+        let mut content = public_view(&view)?;
         content
             .as_object_mut()
             .expect("FleetView serializes as an object")
@@ -45,6 +45,17 @@ impl Snapshot {
             view: Arc::new(view),
         })
     }
+}
+
+/// The view as the Local API serves it: without the Fleet broker's records. The API has no
+/// credential of its own, and those records are not its to share.
+pub(super) fn public_view(view: &FleetView) -> Result<Value, ApiError> {
+    let mut content = serde_json::to_value(view).map_err(|e| ApiError::internal(e.to_string()))?;
+    content
+        .as_object_mut()
+        .expect("FleetView serializes as an object")
+        .remove("broker");
+    Ok(content)
 }
 
 fn fingerprint(value: &Value) -> String {

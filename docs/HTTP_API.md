@@ -18,12 +18,15 @@ credentials; log reads return runner diagnostic output as written by the runner.
 installs, registers, restarts, retires or decommissions runners, mints runner tokens, or changes
 host configuration.
 
+The API has no credential of its own. No read route and no schema entry carries the `broker`
+field of the app's FleetView, which holds the Fleet broker's board.
+
 ## Routes
 
 | Route | Filters and result |
 | --- | --- |
 | `GET /` | Capabilities, limits and semantics |
-| `GET /v1/fleet` | Complete FleetView, including `issues` and `tailnetDevices` |
+| `GET /v1/fleet` | FleetView, including `issues` and `tailnetDevices`, without `broker` |
 | `GET /v1/summary` | Summary (with `hostsByKind`, the host count per kind), organization and tailnet status |
 | `GET /v1/machines` | The inventory's hosts; `kind` (`machine`, `node`, `vps`, `storage` or `runner`), `os`, `connection`, `q`, `after`, `limit` |
 | `GET /v1/machines/{id}` | One machine |

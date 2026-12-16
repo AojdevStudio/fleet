@@ -28,6 +28,8 @@ pub mod deadline {
     /// The coordinator read and a tart read on another Mac.
     pub const POOLS: Duration = Duration::from_secs(75);
     pub const SLOPALYTICS: Duration = Duration::from_secs(15);
+    /// The Fleet broker's board.
+    pub const BROKER: Duration = Duration::from_secs(15);
     /// For each GitHub account.
     pub const GITHUB_RUNNERS: Duration = Duration::from_secs(60);
     /// For each GitHub account.
@@ -82,6 +84,12 @@ pub struct Engine {
     pool_source: Arc<dyn crate::runner_up::PoolSource>,
     /// Reads the Slopalytics API for the Recording rows.
     http: reqwest::Client,
+    /// Reads the Fleet broker: see [`crate::broker::client`].
+    broker_http: reqwest::Client,
+    /// Reads the broker's token file: see [`crate::broker::TokenReader`].
+    broker_tokens: crate::broker::TokenReader,
+    /// The broker poll's wake, from a save or a refresh. It keeps one wake while no poll waits.
+    broker_wake: tokio::sync::Notify,
     machine_poll: tokio::sync::Mutex<()>,
     /// One job scan at a time, so a slower older scan never replaces a newer one.
     job_poll: tokio::sync::Mutex<()>,
@@ -103,6 +111,8 @@ impl std::fmt::Debug for Engine {
     }
 }
 
+#[path = "engine_broker.rs"]
+mod broker;
 #[path = "engine_desired.rs"]
 pub mod desired;
 
@@ -131,10 +141,14 @@ impl Engine {
         };
         let monitoring = crate::monitoring::MonitorStore::load(config_path.with_file_name("monitoring.json"));
         let clears = crate::issues::cleared::ClearStore::load(config_path.with_file_name("cleared-issues.json"));
+        let broker = crate::broker::BrokerReads::new(config.broker.clone());
         Ok(Self {
             config_path,
             config: RwLock::new(config),
-            obs: RwLock::new(Observations::default()),
+            obs: RwLock::new(Observations {
+                broker,
+                ..Observations::default()
+            }),
             secrets,
             github: Mutex::new(HashMap::new()),
             tailscale_status: Box::new(|| Box::pin(tailscale::status())),
@@ -147,6 +161,9 @@ impl Engine {
             http: reqwest::Client::builder()
                 .build()
                 .map_err(|e| EngineError::Storage(format!("Couldn't start the HTTP client: {e}")))?,
+            broker_http: crate::broker::client().map_err(EngineError::Storage)?,
+            broker_tokens: crate::broker::TokenReader::default(),
+            broker_wake: tokio::sync::Notify::new(),
             machine_poll: tokio::sync::Mutex::new(()),
             job_poll: tokio::sync::Mutex::new(()),
             desired_refresh_gate: tokio::sync::Mutex::new(()),
@@ -186,10 +203,19 @@ impl Engine {
     /// recovery the app showed counts even if the problem returns before the next poll.
     /// No disk writes: [`Engine::record_cleared`] saves the removals.
     pub fn view(&self) -> FleetView {
+        self.view_of(Board::Built)
+    }
+
+    /// [`Engine::view`] without the Fleet broker's board, for the Local API.
+    pub(crate) fn api_view(&self) -> FleetView {
+        self.view_of(Board::Left)
+    }
+
+    fn view_of(&self, board: Board) -> FleetView {
         let config = self.config();
         let demo = config.demo_mode;
         let mut clears = self.clear_store(&config).locked();
-        let view = self.view_with(config, &clears);
+        let view = self.view_with(config, &clears, board);
         if !demo {
             clears.observe(&view);
         }
@@ -198,7 +224,7 @@ impl Engine {
 
     /// The fleet view with `clears` applied. Callers that change the clears hold their lock
     /// across this, so a view never mixes old and new clears.
-    fn view_with(&self, config: AppConfig, clears: &crate::issues::cleared::ClearStore) -> FleetView {
+    fn view_with(&self, config: AppConfig, clears: &crate::issues::cleared::ClearStore, board: Board) -> FleetView {
         let now = Utc::now();
         if config.demo_mode {
             let (demo_config, mut demo_obs) = demo::dataset(now);
@@ -214,6 +240,9 @@ impl Engine {
                 now,
                 DataSource::Demo,
             );
+            if board == Board::Built {
+                view.broker = (&demo_obs.broker).into();
+            }
             crate::issues::attach(&mut view, |i| clears.is_cleared(i));
             return view;
         }
@@ -221,7 +250,12 @@ impl Engine {
         // Polls read an account's inventory-listed repositories, so the view must count them too.
         let inventory = plan.inventory.as_ref().and_then(|i| i.as_ref().ok());
         let config = orgs::with_inventory_scopes(&config, inventory);
-        let mut view = derive_without_issues(&config, &self.obs.read_locked(), &plan, now, DataSource::Live);
+        let obs = self.obs.read_locked();
+        let mut view = derive_without_issues(&config, &obs, &plan, now, DataSource::Live);
+        if board == Board::Built {
+            view.broker = (&obs.broker).into();
+        }
+        drop(obs);
         self.monitoring
             .locked()
             .attach(&mut view, now, config.desktop_notifications);
@@ -326,6 +360,13 @@ impl Engine {
             .and_then(Result::ok)
             .map(|inventory| inventory.organization.name)
     }
+}
+
+/// Whether a view builds the Fleet broker's board.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Board {
+    Built,
+    Left,
 }
 
 fn save_json(path: &Path, value: &impl serde::Serialize) -> Result<(), EngineError> {

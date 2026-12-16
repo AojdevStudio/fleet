@@ -48,9 +48,7 @@ pub(super) async fn summary(Extension(s): Extension<Snapshot>, Parameters(_): Pa
     Json(json!({ "summary": s.view.summary, "orgs": s.view.orgs, "tailnet": s.view.tailnet }))
 }
 pub(super) async fn fleet(Extension(s): Extension<Snapshot>, Parameters(_): Parameters<NoQuery>) -> Reply {
-    serde_json::to_value(&*s.view)
-        .map(Json)
-        .map_err(|e| ApiError::internal(e.to_string()))
+    super::common::public_view(&s.view).map(Json)
 }
 /// runner-up central pools; `null` when the inventory names no coordinator.
 pub(super) async fn pools(Extension(s): Extension<Snapshot>, Parameters(_): Parameters<NoQuery>) -> Json<Value> {

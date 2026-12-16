@@ -51,6 +51,16 @@ pub fn start(app: AppHandle, engine: Arc<Engine>) -> Poller {
     spawn_loop(&app, &engine, &refresh, Duration::from_secs(20), live, |e| async move {
         e.poll_github_runners().await
     });
+    // The Fleet broker's board. Its own loop with its own wake, which keeps a save or a refresh
+    // sent during a read: see `Engine::poll_broker_loop`.
+    {
+        let (app, engine) = (app.clone(), engine.clone());
+        tauri::async_runtime::spawn(async move {
+            engine
+                .poll_broker_loop(Duration::from_secs(20), || emit_view(&app, &engine))
+                .await;
+        });
+    }
     spawn_loop(&app, &engine, &refresh, Duration::from_secs(45), live, |e| async move {
         e.poll_github_jobs().await
     });

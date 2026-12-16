@@ -577,6 +577,29 @@ proptest! {
         }
     }
 
+    /// `t3_environment` is an optional non-blank ID, read back trimmed, and each ID names one host.
+    #[test]
+    fn t3_environment_names_one_host_per_id(value in "[ a-z0-9-]{0,12}", twice in any::<bool>()) {
+        let linked = |id: &str| format!(
+            "\n[[hosts]]\nid = \"{id}\"\nplatform = \"linux-x64\"\nssh = \"{id}\"\nroot = \"~/gh-runners/acme\"\n\
+             service_mode = \"systemd\"\nt3_environment = \"{value}\"\n"
+        );
+        let text = format!("{}{}{}", base(), linked("one"), if twice { linked("two") } else { String::new() });
+        let trimmed = value.trim();
+        match load(&text) {
+            Ok(inventory) => {
+                prop_assert!(!trimmed.is_empty() && !twice);
+                prop_assert_eq!(inventory.find_host("one").unwrap().t3_environment.as_deref(), Some(trimmed));
+                prop_assert_eq!(inventory.find_host("test").unwrap().t3_environment.as_deref(), None);
+            }
+            Err(e) if trimmed.is_empty() => prop_assert_eq!(e.0, "one: t3_environment must be a non-empty string"),
+            Err(e) => {
+                prop_assert!(twice);
+                prop_assert_eq!(e.0, format!("two: t3_environment '{trimmed}' names another host too"));
+            }
+        }
+    }
+
     /// `kind` is optional and defaults to a machine. A string parses only as one of the five
     /// kinds, and each kind written out reads back as itself.
     #[test]

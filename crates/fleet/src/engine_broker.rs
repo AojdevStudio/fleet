@@ -1,0 +1,99 @@
+//! The Fleet broker's board: the setting, one read, and the poll loop that a save wakes.
+
+use std::time::Duration;
+
+use chrono::Utc;
+
+use super::{Engine, EngineError, deadline};
+use crate::broker::{self, BrokerSetting};
+use crate::model::Timed;
+use crate::sync::RwLockExt;
+
+impl Engine {
+    /// The saved broker setting.
+    pub fn broker_setting(&self) -> Option<BrokerSetting> {
+        self.config().broker
+    }
+
+    /// Saves the broker setting. Both blank removes it. The board read under the old setting is
+    /// dropped in the same step, and the poll loop is woken to read the new one.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::Invalid`] with the sentence from [`BrokerSetting::parse`], or
+    /// [`EngineError::Storage`] when the settings file can't be written.
+    pub fn set_broker(&self, address: &str, token_file: &str) -> Result<(), EngineError> {
+        let setting = BrokerSetting::parse(address, token_file).map_err(EngineError::Invalid)?;
+        // The observation lock spans the save, so the setting and its board change in one step.
+        let mut obs = self.obs.write_locked();
+        self.update_config(|c| c.broker = setting.clone())?;
+        obs.broker.save(setting);
+        drop(obs);
+        self.broker_wake.notify_one();
+        self.view_changed();
+        Ok(())
+    }
+
+    /// Live data reads the broker when a setting is saved. Demo data shows a fictional board.
+    pub fn reads_broker(&self) -> bool {
+        !self.config().demo_mode && self.obs.read_locked().broker.next_read().is_some()
+    }
+
+    /// Reads the board once under the current setting. The result lands only if the setting was
+    /// not saved again while the read ran.
+    pub async fn poll_broker(&self) {
+        let Some((revision, setting, reading)) = self.obs.read_locked().broker.next_read() else {
+            return;
+        };
+        let read = async {
+            let current = || self.obs.read_locked().broker.is_current(revision);
+            broker::read_board(&self.broker_http, &self.broker_tokens, &setting, &reading, current)
+                .await
+                .map_err(|e| e.to_string())
+        };
+        let result = match deadline::within("The Fleet service read", deadline::BROKER, read).await {
+            // The setting was saved during the token read, so nothing was sent.
+            Ok(None) => return,
+            Ok(Some(board)) => Ok(board),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = &result {
+            tracing::warn!("Fleet broker read failed: {e}");
+        }
+        let now = Utc::now();
+        self.obs.write_locked().broker.land(
+            revision,
+            result.map(|b| Timed::new(now, b)).map_err(|e| Timed::new(now, e)),
+        );
+    }
+
+    /// Runs `hook` on the blocking thread before each token file read, so a test can hold one.
+    /// The app is built without `test-support`, so it can't call this.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_token_hook(mut self, hook: std::sync::Arc<dyn Fn() + Send + Sync>) -> Self {
+        self.broker_tokens.before_read = Some(hook);
+        self
+    }
+
+    /// Asks [`Engine::poll_broker_loop`] for a read, as Refresh Now does.
+    pub fn refresh_broker(&self) {
+        self.broker_wake.notify_one();
+    }
+
+    /// Reads the board, then waits `period` after the read finishes, or until a save or
+    /// [`Engine::refresh_broker`] wakes it. `after_read` runs after each read, before the wait. A
+    /// wake is kept until this loop waits, so a save or refresh while a read runs, or between a
+    /// read and the wait, starts the next read when that read ends.
+    pub async fn poll_broker_loop(&self, period: Duration, mut after_read: impl FnMut()) {
+        loop {
+            if self.reads_broker() {
+                self.poll_broker().await;
+                after_read();
+            }
+            tokio::select! {
+                () = tokio::time::sleep(period) => {}
+                () = self.broker_wake.notified() => {}
+            }
+        }
+    }
+}
