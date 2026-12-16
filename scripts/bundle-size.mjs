@@ -16,8 +16,10 @@ import { gzipSync } from "node:zlib";
  * Raw bytes, measured on origin/main 2026-12-11 at 460,171 (JS) and 33,207 (CSS), with about 2 % headroom.
  * 2026-12-15, host kinds: the demo fixture gained four hosts (+16 KB JS) and the kind groups added code
  * (+2.4 KB JS, +77 B CSS), measured at 479,602 (JS) and 34,065 (CSS). The budget sits just above that.
+ * 2026-12-16, broker board: the demo fixture gained a thread board (the JSON grew by 5.8 KB), measured at
+ * 482,143 (JS). No CSS changed. The JS budget sits just above that.
  */
-export const BUDGET = { js: 482_000, css: 34_200 };
+export const BUDGET = { js: 484_500, css: 34_200 };
 
 /** Raw and gzip bytes of the JS and CSS files in `<dist>/assets`. */
 export function measureBundle(dist) {
