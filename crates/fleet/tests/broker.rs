@@ -18,7 +18,8 @@ use futures::StreamExt;
 use serde_json::json;
 use tokio::sync::{Notify, mpsc};
 
-const TOKEN: &str = "fictional-token";
+/// 16 characters, the shortest token the app looks for in a board.
+const TOKEN: &str = "fictional-tokens";
 
 /// A board as the broker writes it, told apart by its `now_ms`.
 fn board(id: u64) -> serde_json::Value {
@@ -501,7 +502,7 @@ async fn a_board_that_holds_the_token_is_refused() {
             put(&mut sent);
             let text = sent.to_string();
             let text = if escaped {
-                text.replace(TOKEN, "\\u0066ictional-\\u0074oken")
+                text.replace(TOKEN, "\\u0066ictional-\\u0074okens")
             } else {
                 text
             };
@@ -684,4 +685,16 @@ async fn one_token_read_at_a_time() {
         "{:?}",
         broker(&s.engine)
     );
+}
+
+/// A token under 16 characters is not looked for in the board: the broker accepts the token `a`,
+/// and a board that names the machine `rack` is kept.
+#[tokio::test]
+async fn a_short_token_is_used_and_not_looked_for_in_the_board() {
+    let (address, _arrivals) = fast(1).await;
+    let s = loaded(Some(&address));
+    std::fs::write(&s.token, "a").unwrap();
+    s.engine.poll_broker().await;
+    let (_, read) = current(&s.engine);
+    assert!(read.board.policy.hosts.contains_key("rack"));
 }
