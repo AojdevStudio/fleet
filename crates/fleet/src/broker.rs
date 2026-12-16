@@ -9,8 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use fleet_sched::core::board::{Board, BoardRequest, RequestState, Totals};
-use fleet_sched::core::threads::{Environment, Host, ThreadPolicy, Verdict};
+use fleet_sched::core::board::Board;
 use reqwest::header::{AUTHORIZATION, HeaderValue};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -26,8 +25,6 @@ pub const REQUESTS: u32 = 50;
 pub const TOKEN_FILE_MAX: u64 = 64 * 1024;
 /// A reply larger than this many bytes is refused.
 pub const BOARD_MAX: usize = 8 * 1024 * 1024;
-/// The shortest token, in characters, that the app looks for in a board.
-pub const TOKEN_SCAN_MIN: usize = 16;
 /// How long one request to the broker may take.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -258,8 +255,6 @@ pub enum ReadError {
     Unreadable { line: usize, column: usize },
     #[error("The Fleet service sent a board larger than 8 MiB.")]
     BoardTooLarge,
-    #[error("The Fleet service sent a board that holds its token, so this app did not keep it.")]
-    BoardHoldsToken,
 }
 
 /// The client for broker reads. It follows no redirect and uses no proxy, so the one request a
@@ -277,10 +272,10 @@ pub fn client() -> Result<reqwest::Client, String> {
         .map_err(|e| format!("Couldn't start the Fleet service client: {e}"))
 }
 
-/// The bearer header and the token from the token file. It reads the file and sends nothing. A
+/// The bearer header from the token file. It reads the file and sends nothing. A
 /// path that is not a regular file, such as a directory or a named pipe, is refused before it is
 /// opened.
-fn authorization(file: &TokenFile) -> Result<(HeaderValue, String), ReadError> {
+fn authorization(file: &TokenFile) -> Result<HeaderValue, ReadError> {
     let path = file.resolve()?;
     let io = |e: std::io::Error| match e.kind() {
         std::io::ErrorKind::NotFound => ReadError::TokenMissing(file.clone()),
@@ -312,90 +307,7 @@ fn authorization(file: &TokenFile) -> Result<(HeaderValue, String), ReadError> {
     let mut value =
         HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| ReadError::TokenNotHeader(file.clone()))?;
     value.set_sensitive(true);
-    Ok((value, token.to_owned()))
-}
-
-/// Calls `visit` with every string the board holds, after JSON decoding. Each struct is
-/// destructured and each enum matched in full, so a field or a state added to the wire types
-/// fails to compile here until it is visited.
-fn each_string(board: &Board, visit: &mut impl FnMut(&str)) {
-    let Board {
-        now_ms: _,
-        policy,
-        holds,
-        totals,
-        requests,
-    } = board;
-    let ThreadPolicy {
-        cores_per_thread: _,
-        mb_per_thread: _,
-        hosts,
-    } = policy;
-    for (host_id, Host { limit: _, environments }) in hosts {
-        visit(host_id);
-        for (environment_id, environment) in environments {
-            let Environment {
-                limit: _,
-                protect_cores: _,
-                protect_mb: _,
-                projects,
-            } = environment;
-            visit(environment_id);
-            projects.iter().for_each(|project| visit(project));
-        }
-    }
-    for (key, environment) in holds {
-        visit(key);
-        visit(environment);
-    }
-    let Totals {
-        requests: _,
-        waiting: _,
-        held: _,
-        finished: _,
-        withdrawn: _,
-        ran_locally: _,
-        future_dated: _,
-    } = totals;
-    for request in requests {
-        let BoardRequest {
-            key,
-            project,
-            model,
-            state,
-            environment,
-            decided_ms: _,
-            verdicts,
-        } = request;
-        visit(key);
-        visit(project);
-        visit(model);
-        match state {
-            RequestState::Waiting
-            | RequestState::Held
-            | RequestState::Finished
-            | RequestState::Withdrawn
-            | RequestState::RanLocally => {}
-        }
-        environment.iter().for_each(|environment| visit(environment));
-        for (environment_id, verdict) in verdicts {
-            visit(environment_id);
-            match verdict {
-                Verdict::Free(_)
-                | Verdict::Disabled
-                | Verdict::Restricted
-                | Verdict::Missing
-                | Verdict::Stale
-                | Verdict::Pressure
-                | Verdict::NoProject
-                | Verdict::NoModel
-                | Verdict::HostFull
-                | Verdict::Busy
-                | Verdict::Cpu
-                | Verdict::Memory => {}
-            }
-        }
-    }
+    Ok(value)
 }
 
 /// Reads the token file on a blocking thread, one read at a time. While a read has not returned,
@@ -424,7 +336,7 @@ impl std::fmt::Debug for TokenReader {
 }
 
 impl TokenReader {
-    async fn read(&self, file: &TokenFile) -> Result<(HeaderValue, String), ReadError> {
+    async fn read(&self, file: &TokenFile) -> Result<HeaderValue, ReadError> {
         if self.reading.swap(true, Ordering::SeqCst) {
             return Err(ReadError::TokenReadPending(file.clone()));
         }
@@ -457,7 +369,7 @@ pub async fn read_board(
     tokens: &TokenReader,
     setting: &BrokerSetting,
 ) -> Result<Board, ReadError> {
-    let (authorization, token) = tokens.read(&setting.token_file).await?;
+    let authorization = tokens.read(&setting.token_file).await?;
     let address = &setting.address;
     let transport = |e: reqwest::Error| {
         if e.is_timeout() {
@@ -492,21 +404,12 @@ pub async fn read_board(
         }
         body.extend_from_slice(&piece);
     }
-    // The parse and the token scan run on a blocking thread.
+    // The parse runs on a blocking thread.
     tokio::task::spawn_blocking(move || {
-        let board: Board = serde_json::from_slice(&body).map_err(|e| ReadError::Unreadable {
+        serde_json::from_slice(&body).map_err(|e| ReadError::Unreadable {
             line: e.line(),
             column: e.column(),
-        })?;
-        // A shorter token is not looked for, because a match with it proves nothing.
-        let mut holds_token = false;
-        if token.chars().count() >= TOKEN_SCAN_MIN {
-            each_string(&board, &mut |text| holds_token |= text.contains(&token));
-        }
-        if holds_token {
-            return Err(ReadError::BoardHoldsToken);
-        }
-        Ok(board)
+        })
     })
     .await
     .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))

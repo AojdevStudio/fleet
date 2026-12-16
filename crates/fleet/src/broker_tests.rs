@@ -535,7 +535,7 @@ proptest! {
         let expected = fleet_sched::service::read_token(&path).unwrap();
         prop_assert_eq!(&expected, &token);
         let file = TokenFile::parse(&path.display().to_string()).unwrap();
-        let (sent, _) = authorization(&file).unwrap();
+        let sent = authorization(&file).unwrap();
         let bearer = format!("Bearer {expected}");
         prop_assert_eq!(sent.as_bytes(), bearer.as_bytes());
     }
