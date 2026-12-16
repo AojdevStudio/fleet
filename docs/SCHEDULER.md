@@ -1,6 +1,8 @@
 # Fleet scheduler: design
 
-Status: prototype design, revision 2, 2026-12-12. Nothing here is deployed.
+Status: prototype design, revision 2, 2026-12-12. The workload side (`fleet serve` with workers)
+is not deployed. Since 2026-12-15 a thread broker for [thread placement](T3-THREADS.md) has run
+on one fleet machine.
 
 Fleet's scheduler lets an agent say what a piece of work is and lets Fleet pick the machine.
 It reserves capacity before the work starts, runs the work on the exact source state, returns

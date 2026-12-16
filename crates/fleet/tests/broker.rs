@@ -454,7 +454,7 @@ async fn a_named_pipe_as_token_file_has_its_sentence_and_frees_the_poll() {
     s.engine.set_broker(&good, &s.token).unwrap();
     tokio::time::timeout(LOST, arrivals.recv())
         .await
-        .expect("the good setting was not read")
+        .expect("the later setting was not read")
         .unwrap();
     running.abort();
 }
