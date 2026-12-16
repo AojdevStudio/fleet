@@ -67,3 +67,27 @@ fn the_clock_is_read_while_the_snapshot_is_open() {
     writer.busy_timeout(std::time::Duration::ZERO).unwrap();
     writer.execute_batch("BEGIN EXCLUSIVE; ROLLBACK;").unwrap();
 }
+
+/// A first reserve can commit between the board's look for the store and its clock read. The
+/// board then reads that store through its snapshot, so it never answers "nothing" with a clock
+/// taken after the store had a record. The clock call itself commits the record, so no sleep
+/// decides the order.
+#[test]
+fn a_store_created_while_the_first_run_reads_the_clock_is_read() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("threads.sqlite3");
+    let created = Cell::new(false);
+    let clock = || {
+        if !created.replace(true) {
+            Connection::open(&path).unwrap().execute_batch(STORE).unwrap();
+        }
+        Ok(5000)
+    };
+    let board = broker().board(&path, Limit::default(), clock).unwrap();
+    assert!(created.get(), "the board never read the clock");
+    assert_eq!(
+        board.totals.requests, 1,
+        "the board answered nothing after a grant: {board:?}"
+    );
+    assert_eq!(board.holds.get("held").map(String::as_str), Some("east"));
+}
