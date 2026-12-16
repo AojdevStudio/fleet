@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 import type { FleetBroker } from "../../bindings/FleetBroker";
 import type { FleetView } from "../../bindings/FleetView";
 import { board, PLAIN_KINDS, STATES } from "../../lib/loadBalancing.arbitrary";
-import { LB_TEXT, stateLabel, verdictLabel } from "../../lib/loadBalancingText";
+import { LB_TEXT, stateLabel, VERDICT_RULES, verdictLabel } from "../../lib/loadBalancingText";
 import { previewFleet } from "../../lib/preview";
 import { LoadBalancingDetail, MachineLoadLine } from "./LoadBalancing";
 
@@ -57,6 +57,22 @@ describe("the text table", () => {
       const body = source.slice(source.indexOf(`export function ${fn}`)).split("\n}\n")[0];
       expect(body, fn).toContain("switch (");
       expect(body, fn).not.toMatch(/\bdefault\s*:/);
+    }
+  });
+});
+
+describe("the verdict labels", () => {
+  it("each pair with the one broker rule that records that verdict", () => {
+    const lines = readFileSync("crates/fleet-sched/src/core/threads.rs", "utf8").split("\n").map((l) => l.trim());
+    for (const [kind, rule] of Object.entries(VERDICT_RULES)) {
+      if (kind === "free") {
+        expect(lines, kind).toContain(rule);
+        continue;
+      }
+      const name = kind[0].toUpperCase() + kind.slice(1);
+      const returns = lines.flatMap((l, i) => (l === `return Verdict::${name};` ? [i] : []));
+      expect(returns, kind).toHaveLength(1);
+      expect(lines[returns[0] - 1], kind).toBe(rule);
     }
   });
 });
