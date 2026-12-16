@@ -51,8 +51,9 @@ pub enum Request {
         model: String,
         samples: BTreeMap<String, Sample>,
         /// The caller's own environment. With it the key never waits. When Fleet would pick
-        /// this environment, or none, it leaves the work to the caller and ends the key.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        /// this environment, or none, it leaves the work to the caller and ends the key. Only an
+        /// absent field means none. An explicit `null` is refused like any other malformed name.
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
         local: Option<String>,
     },
     Finish {
@@ -67,6 +68,11 @@ pub enum Request {
     Status {
         key: String,
     },
+}
+
+/// Reads a field that is there as a string. `#[serde(default)]` covers the absent field.
+fn present<'de, D: serde::Deserializer<'de>>(field: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(field).map(Some)
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
