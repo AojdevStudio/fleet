@@ -7,6 +7,9 @@ CDPATH='' cd -- "$(dirname "$0")/.."
 node scripts/check-vite-advisory.mjs
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
+# A crate may build the scheduler's pure core alone. A workspace build always adds the rest.
+cargo clippy -p fleet-sched --no-default-features --lib --tests -- -D warnings
+cargo test -p fleet-sched --no-default-features
 cargo test --workspace
 pnpm typecheck
 pnpm test

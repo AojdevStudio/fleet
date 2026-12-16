@@ -4,7 +4,7 @@ use std::num::NonZeroU32;
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ThreadPolicy {
     pub cores_per_thread: NonZeroU32,
@@ -12,14 +12,14 @@ pub struct ThreadPolicy {
     pub hosts: BTreeMap<String, Host>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Host {
     pub limit: u32,
     pub environments: BTreeMap<String, Environment>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Environment {
     pub limit: u32,
@@ -74,7 +74,7 @@ pub struct Target {
     pub model: String,
 }
 
-#[derive(Debug, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Verdict {
     Disabled,
@@ -190,13 +190,36 @@ impl ThreadPolicy {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct Record {
     pub project: String,
     pub model: String,
     pub environment: Option<String>,
     pub child: Option<String>,
     pub withdrawn: bool,
+}
+
+/// Where a stored key stands. `status` and the board both classify a record through
+/// [`Record::state`], so a new state fails to compile in each until it is handled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StoredState<'a> {
+    Waiting,
+    Held { environment: &'a str },
+    Finished { environment: &'a str, child: &'a str },
+    Withdrawn,
+}
+
+impl Record {
+    pub(crate) fn state(&self) -> StoredState<'_> {
+        if self.withdrawn {
+            return StoredState::Withdrawn;
+        }
+        match (self.environment.as_deref(), self.child.as_deref()) {
+            (Some(environment), Some(child)) => StoredState::Finished { environment, child },
+            (Some(environment), None) => StoredState::Held { environment },
+            (None, Some(_) | None) => StoredState::Waiting,
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -277,32 +300,44 @@ impl ThreadPolicy {
                     Transition::Withdraw
                 });
             }
-            if saved.withdrawn {
-                return if matches!(request, Request::Finish { .. }) {
-                    Err("A withdrawn permit has no child.")
-                } else {
-                    Ok(Transition::Read(Reply::Withdrawn))
-                };
-            }
+            let state = saved.state();
             if let Request::Finish { child, .. } = request {
-                let environment = saved.environment.ok_or("A waiting request has no child to finish.")?;
+                let (environment, prior) = match state {
+                    StoredState::Withdrawn => return Err("A withdrawn permit has no child."),
+                    StoredState::Waiting => return Err("A waiting request has no child to finish."),
+                    StoredState::Held { environment } => (environment, None),
+                    StoredState::Finished { environment, child } => (environment, Some(child)),
+                };
                 if child.trim() != child
                     || child.is_empty()
                     || child_owner.is_some_and(|owner| owner != key)
-                    || saved.child.as_ref().is_some_and(|prior| prior != child)
+                    || prior.is_some_and(|prior| prior != child)
                 {
                     return Err("Supply a unique terminal child ID without surrounding whitespace.");
                 }
-                return Ok(Transition::Release { environment, child });
+                return Ok(Transition::Release {
+                    environment: environment.to_owned(),
+                    child,
+                });
             }
-            if let Some(environment) = saved.environment {
-                return Ok(Transition::Read(match saved.child {
-                    Some(child) => Reply::Finished { environment, child },
-                    None => Reply::Held { environment },
-                }));
-            }
-            if matches!(request, Request::Status { .. }) {
-                return Ok(Transition::Read(Reply::Pending));
+            match state {
+                StoredState::Withdrawn => return Ok(Transition::Read(Reply::Withdrawn)),
+                StoredState::Held { environment } => {
+                    return Ok(Transition::Read(Reply::Held {
+                        environment: environment.to_owned(),
+                    }));
+                }
+                StoredState::Finished { environment, child } => {
+                    return Ok(Transition::Read(Reply::Finished {
+                        environment: environment.to_owned(),
+                        child: child.to_owned(),
+                    }));
+                }
+                StoredState::Waiting if matches!(request, Request::Status { .. }) => {
+                    return Ok(Transition::Read(Reply::Pending));
+                }
+                // A reserve for a waiting key decides again below.
+                StoredState::Waiting => {}
             }
         }
         let Request::Reserve {
