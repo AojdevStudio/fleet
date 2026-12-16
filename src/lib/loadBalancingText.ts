@@ -19,7 +19,8 @@ export const LB_TEXT = {
   status: {
     notConfigured: "No Fleet service address is set.",
     toSettings: "Go to Settings",
-    checking: (address: string) => `No read of ${address} has finished yet.`,
+    /** `checking` holds a setting, so a new token file for the same address starts over. */
+    checking: (address: string) => `No read under the saved setting for ${address} has finished yet.`,
     current: (address: string, readAt: string) => `Read ${address} at ${readAt}.`,
     failed: (address: string, failedAt: string) => `The latest read of ${address} failed at ${failedAt}.`,
     /** `failed.last.readAt`. */
