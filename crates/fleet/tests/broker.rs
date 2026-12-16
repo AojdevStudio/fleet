@@ -519,3 +519,22 @@ async fn a_board_that_holds_the_token_is_refused() {
         }
     }
 }
+
+/// Refresh Now in the instant after a read finishes, before the loop waits: the next read starts
+/// without the interval.
+#[tokio::test]
+async fn a_refresh_right_after_a_read_finishes_starts_a_read_at_once() {
+    let (address, mut arrivals) = fast(1).await;
+    let s = loaded(Some(&address));
+    let (engine, mut refreshed) = (s.engine.clone(), false);
+    let running = spawn_loop(&s.engine, move || {
+        if !refreshed {
+            refreshed = true;
+            engine.refresh_broker();
+        }
+    });
+    assert_eq!(arrivals.recv().await.unwrap(), 0);
+    let next = tokio::time::timeout(LOST, arrivals.recv()).await;
+    assert_eq!(next.expect("the refresh was lost").unwrap(), 1);
+    running.abort();
+}
