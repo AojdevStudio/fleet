@@ -14,6 +14,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use fleet::broker::view::{BoardRead, BrokerView};
 use fleet::engine::{Engine, MemorySecrets};
+use futures::StreamExt;
 use serde_json::json;
 use tokio::sync::{Notify, mpsc};
 
@@ -537,4 +538,70 @@ async fn a_refresh_right_after_a_read_finishes_starts_a_read_at_once() {
     let next = tokio::time::timeout(LOST, arrivals.recv()).await;
     assert_eq!(next.expect("the refresh was lost").unwrap(), 1);
     running.abort();
+}
+
+/// A token file over 64 KiB is refused before any request, and a reply over 8 MiB is refused
+/// while it is received: the app stops reading a long reply near the limit.
+#[tokio::test]
+async fn a_token_file_or_a_reply_over_its_limit_is_refused() {
+    const KIB: usize = 1024;
+    let seen = Seen::default();
+    let counter = seen.clone();
+    let address = common::serve(Router::new().fallback(move |headers: HeaderMap| {
+        let counter = counter.clone();
+        async move {
+            counter.record(&headers);
+            reply(StatusCode::OK, board(1).to_string())
+        }
+    }))
+    .await;
+    let s = setup();
+    std::fs::write(&s.token, "a".repeat(64 * KIB + 1)).unwrap();
+    s.engine.set_broker(&address, &s.token).unwrap();
+    s.engine.poll_broker().await;
+    let BrokerView::Failed { error, .. } = broker(&s.engine) else {
+        panic!("a large token file was used: {:?}", broker(&s.engine));
+    };
+    assert_eq!(error, format!("The Fleet token file {} is larger than 64 KiB.", s.token));
+    assert_eq!(seen.count(), 0, "a request was sent");
+
+    // Just over the limit, in one reply.
+    let over = format!("{{\"now_ms\": 1, \"pad\": \"{}\"}}", "a".repeat(8 * KIB * KIB));
+    let address = common::serve(Router::new().fallback(move || {
+        let over = over.clone();
+        async move { reply(StatusCode::OK, over) }
+    }))
+    .await;
+    let s = setup();
+    s.engine.set_broker(&address, &s.token).unwrap();
+    s.engine.poll_broker().await;
+    let BrokerView::Failed { error, .. } = broker(&s.engine) else {
+        panic!("a large reply was kept: {:?}", broker(&s.engine));
+    };
+    assert_eq!(error, "The Fleet service sent a board larger than 8 MiB.");
+
+    // A reply of up to 64 MiB, sent in 64 KiB pieces with no length up front.
+    let handed = Arc::new(AtomicUsize::new(0));
+    let count = handed.clone();
+    let address = common::serve(Router::new().fallback(move || {
+        let count = count.clone();
+        async move {
+            let pieces = futures::stream::iter(0..1024).map(move |n| {
+                count.fetch_add(64 * KIB, Ordering::SeqCst);
+                let piece = if n == 0 { "{\"pad\": \"".to_owned() } else { String::new() };
+                Ok::<_, std::convert::Infallible>(piece + &"a".repeat(64 * KIB))
+            });
+            Response::new(axum::body::Body::from_stream(pieces))
+        }
+    }))
+    .await;
+    let s = setup();
+    s.engine.set_broker(&address, &s.token).unwrap();
+    s.engine.poll_broker().await;
+    let BrokerView::Failed { error, .. } = broker(&s.engine) else {
+        panic!("a long reply was kept: {:?}", broker(&s.engine));
+    };
+    assert_eq!(error, "The Fleet service sent a board larger than 8 MiB.");
+    let sent = handed.load(Ordering::SeqCst);
+    assert!(sent < 24 * KIB * KIB, "the app read {sent} bytes of a reply it refuses at 8 MiB");
 }
