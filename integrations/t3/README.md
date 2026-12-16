@@ -31,9 +31,9 @@ The upstream MIT notice is in [LICENSE](LICENSE).
    the reservation get what is left of the 5. T3 measures both on the
    monotonic clock, so a step of the wall clock neither lengthens nor shortens
    them. It reads up to four reachable full-access links at once and this
-   machine at the same time. For each it gets the repository key, exact clean commit, provider
-   instance, model, runtime mode, active thread count, disk, CPU, available
-   memory and pressure. This machine's readings go through the same conversion
+   machine at the same time. For each it gets the repository key, exact clean
+   commit, provider instance, model, runtime mode, active thread count, disk,
+   CPU, available memory and pressure. This machine's readings go through the same conversion
    as a peer's. Its eligibility comes from the checks an ordinary local
    delegate runs, including the project's provider switch. If this machine's
    own read fails or times out, the delegate stays here and no reservation is
@@ -85,8 +85,8 @@ nothing returns it automatically:
   slot stays held for investigation, as before.
 
 Each costs one slot of placement capacity, never a second child. A grant that
-a cancelled task never launched goes back on its own with `not_started`. To return a lost slot, follow
-[Find and return a lost slot](#find-and-return-a-lost-slot).
+a cancelled task never launched goes back on its own with `not_started`. To
+return a lost slot, follow [Find and return a lost slot](#find-and-return-a-lost-slot).
 
 An explicit environment or project, a driver selection, worktree isolation,
 other roles, a linked parent, tool overrides, a dirty or unreadable checkout,
