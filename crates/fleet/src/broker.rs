@@ -127,11 +127,16 @@ impl TokenFile {
     }
 
     fn resolve(&self) -> Result<std::path::PathBuf, ReadError> {
+        std::env::var_os("HOME")
+            .map(|home| self.resolve_in(std::path::Path::new(&home)))
+            .ok_or_else(|| ReadError::NoHome(self.clone()))
+    }
+
+    /// The file's path when the home folder is `home`.
+    pub(crate) fn resolve_in(&self, home: &std::path::Path) -> std::path::PathBuf {
         match self.0.strip_prefix("~/") {
-            Some(rest) => std::env::var_os("HOME")
-                .map(|home| std::path::PathBuf::from(home).join(rest))
-                .ok_or_else(|| ReadError::NoHome(self.clone())),
-            None => Ok(self.0.clone().into()),
+            Some(rest) => home.join(rest),
+            None => self.0.clone().into(),
         }
     }
 }

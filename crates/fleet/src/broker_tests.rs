@@ -459,3 +459,48 @@ proptest! {
         prop_assert_eq!(serde_json::to_value(back(&shown)).unwrap(), sent);
     }
 }
+
+/// The part after `~/`, built from names, `.`, `..`, empty parts and slashes.
+fn after_home() -> impl Strategy<Value = String> {
+    proptest::collection::vec(proptest::sample::select(vec!["token", "fleet", ".", "..", "", "a b"]), 0..4)
+        .prop_flat_map(|parts| (Just(parts.join("/")), any::<bool>()))
+        .prop_map(|(rest, rooted)| if rooted { format!("/{rest}") } else { rest })
+}
+
+proptest! {
+    #![proptest_config(config())]
+
+    /// A `~/` path parses when what follows names a file inside HOME, and then resolves inside
+    /// HOME. A rest that is empty, absolute or climbs out with `..` is refused.
+    #[test]
+    fn a_path_under_home_resolves_inside_home(rest in after_home()) {
+        use std::path::{Component, Path};
+        let home = Path::new("/Users/fictional");
+        let text = format!("~/{rest}");
+        let inside = Path::new(&rest).components().all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+            && Path::new(&rest).components().any(|c| matches!(c, Component::Normal(_)));
+        match TokenFile::parse(&text) {
+            Ok(file) => {
+                prop_assert!(inside, "{} parsed", text);
+                let resolved = file.resolve_in(home);
+                let below = resolved.strip_prefix(home);
+                prop_assert!(below.is_ok(), "{} resolved to {}", text, resolved.display());
+                prop_assert!(below.unwrap().components().all(|c| matches!(c, Component::Normal(_) | Component::CurDir)));
+                prop_assert_eq!(TokenFile::parse(&file.to_string()).unwrap(), file);
+            }
+            Err(error) => {
+                prop_assert!(!inside, "{} was refused: {}", text, error);
+                prop_assert_eq!(
+                    error,
+                    "The Fleet token file after ~/ must name a file inside your home folder, with no .. and no second /."
+                );
+            }
+        }
+    }
+}
+
+/// The reviewer's case: `~//token` once resolved to `/token`, outside HOME.
+#[test]
+fn a_second_slash_after_the_tilde_is_refused() {
+    assert!(TokenFile::parse("~//token").is_err(), "~//token parsed");
+}
