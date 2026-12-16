@@ -9,14 +9,18 @@ how many slots each environment holds.
 - `lb-row` adds a `Load balancing` row to the Fleet group. Its trailing text is the read state,
   or the held count the broker gave.
 - `lb-status` shows one line under the title: not set up, checking, read at a time, or a failed
-  read. A failed read also shows the app's sentence and the last good board's read time.
+  read. A failed read also shows the app's sentence, then the last good board's read time, or a
+  line that no read under this setting has returned a board.
 - `lb-requests` lists the requests newest first, with project and model in full, the recorded
   state, the machine or raw environment ID, and the decision time. The broker's totals sit above
   the list.
 - `lb-verdicts` shows each request's verdict per environment, the granted one marked.
-- `lb-slots` shows `N of M held` per environment.
-- `lb-machine` shows one held line on a machine's pane when its host names a T3 environment.
-- `lb-settings` saves the Fleet service address and the token file path in Settings.
+- `lb-slots` shows `N of M held` per policy environment, and `N held, not in the policy` for a
+  hold on an environment the policy does not name.
+- `lb-machine` shows one held line on a machine's pane when its host names a T3 environment and
+  the board is current or last good.
+- `lb-settings` saves the Fleet service address and the token file path in Settings. After a
+  save the form shows the setting the app stored. A failed save or remove keeps the draft.
 
 ## How to get to it (user POV)
 
@@ -60,4 +64,5 @@ Preconditions:
   counts and names, not times.
 - Settings fields are disabled in the preview. A save runs only in the desktop app, and a
   refused address or path shows the app's sentence as is.
-- With demo data the desktop app shows the same fictional board and reads no broker.
+- With demo data the desktop app shows the same fictional board and starts no broker read. A read
+  already under way checks for demo data once, just before it sends its request.
