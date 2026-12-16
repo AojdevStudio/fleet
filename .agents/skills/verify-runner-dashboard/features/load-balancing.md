@@ -10,7 +10,7 @@ how many slots each environment holds.
   or the held count the broker gave.
 - `lb-status` shows one line under the title: not set up, checking, read at a time, or a failed
   read. A failed read also shows the app's sentence, then the last good board's read time, or a
-  line that no read under this setting has returned a board.
+  line that no read under the saved setting has returned a board.
 - `lb-requests` lists the requests newest first, with project and model in full, the recorded
   state, the machine or raw environment ID, and the decision time. The broker's totals sit above
   the list.

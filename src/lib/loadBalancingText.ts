@@ -22,11 +22,12 @@ export const LB_TEXT = {
     /** `checking` holds a setting, so a new token file for the same address starts over. */
     checking: (address: string) => `No read under the saved setting for ${address} has finished yet.`,
     current: (address: string, readAt: string) => `Read ${address} at ${readAt}.`,
-    failed: (address: string, failedAt: string) => `The latest read of ${address} failed at ${failedAt}.`,
+    /** The latest read that landed, which is under the saved setting. */
+    failed: (address: string, failedAt: string) => `The latest read under the saved setting for ${address} failed at ${failedAt}.`,
     /** `failed.last.readAt`. */
     lastBoard: (readAt: string) => `The board below is from the read at ${readAt}.`,
     /** `failed.last` is null. */
-    noLastBoard: "No read under this setting has returned a board.",
+    noLastBoard: "No read under the saved setting has returned a board.",
   },
   requests: {
     heading: "Requests",
