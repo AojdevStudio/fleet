@@ -108,10 +108,10 @@ replace("""      threads: Context.get(here, ThreadManagement.ThreadManagementSer
 """, """      threads: Context.get(here, ThreadManagement.ThreadManagementService),
       settings: Context.get(here, ServerSettings.ServerSettingsService),
 """)
-# The laptop can run an ordinary local delegate with the parent's model.
+# The laptop can run an ordinary local delegate with the parent's model, or with gpt-5.5.
 replace("""      Layer.provide(McpToolkitSupport.layerMcpToolkitSupport),
 """, """      Layer.provide(ProviderRegistryMock.layer([{...boxClaude, instanceId, driver,
-        models:[{...boxClaude.models[0]!, slug:modelSelection.model}]}])),
+        models:[{...boxClaude.models[0]!, slug:modelSelection.model}, {...boxClaude.models[0]!, slug:"gpt-5.5"}]}])),
       Layer.provide(ProviderAdapterRegistry.layerFromAdapters([adapter])),
       Layer.provide(McpToolkitSupport.layerMcpToolkitSupport),
 """)
