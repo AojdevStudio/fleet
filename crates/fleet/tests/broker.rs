@@ -452,3 +452,56 @@ async fn a_named_pipe_as_token_file_has_its_sentence_and_frees_the_poll() {
         .unwrap();
     running.abort();
 }
+
+/// A valid board that holds the token anywhere, plainly or JSON-escaped, is refused with a fixed
+/// sentence, and nothing of it reaches the view.
+#[tokio::test]
+async fn a_board_that_holds_the_token_is_refused() {
+    let places: [(&str, fn(&mut serde_json::Value)); 8] = [
+        ("project", |b| b["requests"][0]["project"] = json!(TOKEN)),
+        ("model", |b| b["requests"][0]["model"] = json!(format!("demo/{TOKEN}-model"))),
+        ("key", |b| b["requests"][0]["key"] = json!(TOKEN)),
+        ("environment", |b| {
+            b["holds"]["k1"] = json!(TOKEN);
+            b["requests"][0]["environment"] = json!(TOKEN);
+        }),
+        ("verdict", |b| b["requests"][0]["verdicts"] = json!({ TOKEN: "busy" })),
+        ("host", |b| b["policy"]["hosts"] = json!({ TOKEN: b["policy"]["hosts"]["rack"].clone() })),
+        ("policy environment", |b| {
+            let rack = &mut b["policy"]["hosts"]["rack"]["environments"];
+            *rack = json!({ TOKEN: rack["env-box"].clone() });
+        }),
+        ("policy project", |b| {
+            b["policy"]["hosts"]["rack"]["environments"]["env-box"]["projects"] = json!([TOKEN]);
+        }),
+    ];
+    let body = Arc::new(Mutex::new(String::new()));
+    let served = body.clone();
+    let address = common::serve(Router::new().fallback(move || {
+        let served = served.clone();
+        async move { reply(StatusCode::OK, served.lock().unwrap().clone()) }
+    }))
+    .await;
+    for (place, put) in places {
+        for escaped in [false, true] {
+            let mut sent = board(1);
+            put(&mut sent);
+            let text = sent.to_string();
+            let text = if escaped { text.replace(TOKEN, "\\u0066ictional-\\u0074oken") } else { text };
+            *body.lock().unwrap() = text;
+            let s = setup();
+            s.engine.set_broker(&address, &s.token).unwrap();
+            s.engine.poll_broker().await;
+            let shown = serde_json::to_string(&s.engine.view()).unwrap();
+            assert!(!shown.contains(TOKEN), "{place}, escaped {escaped}: the view shows the token");
+            let BrokerView::Failed { error, last, .. } = broker(&s.engine) else {
+                panic!("{place}, escaped {escaped}: kept {:?}", broker(&s.engine));
+            };
+            assert_eq!(
+                error,
+                "The Fleet service sent a board that holds its token, so this app did not keep it."
+            );
+            assert_eq!(last, None);
+        }
+    }
+}
