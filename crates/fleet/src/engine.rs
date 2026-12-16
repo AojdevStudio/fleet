@@ -86,6 +86,8 @@ pub struct Engine {
     http: reqwest::Client,
     /// Reads the Fleet broker: see [`crate::broker::client`].
     broker_http: reqwest::Client,
+    /// Reads the broker's token file: see [`crate::broker::TokenReader`].
+    broker_tokens: crate::broker::TokenReader,
     /// A save's wake for the broker poll. It keeps one wake while no poll waits.
     broker_wake: tokio::sync::Notify,
     machine_poll: tokio::sync::Mutex<()>,
@@ -160,6 +162,7 @@ impl Engine {
                 .build()
                 .map_err(|e| EngineError::Storage(format!("Couldn't start the HTTP client: {e}")))?,
             broker_http: crate::broker::client().map_err(EngineError::Storage)?,
+            broker_tokens: crate::broker::TokenReader::default(),
             broker_wake: tokio::sync::Notify::new(),
             machine_poll: tokio::sync::Mutex::new(()),
             job_poll: tokio::sync::Mutex::new(()),

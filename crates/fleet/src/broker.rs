@@ -5,6 +5,7 @@
 //! What the app shows from them is in [`view`].
 
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use fleet_sched::core::board::{Board, BoardRequest, RequestState, Totals};
@@ -392,17 +393,49 @@ fn each_string(board: &Board, visit: &mut impl FnMut(&str)) {
     }
 }
 
+/// Reads the token file on a blocking thread.
+#[derive(Clone, Default)]
+pub struct TokenReader {
+    /// Runs on the blocking thread before each read, so a test can hold a read.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) before_read: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl std::fmt::Debug for TokenReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TokenReader").finish_non_exhaustive()
+    }
+}
+
+impl TokenReader {
+    async fn read(&self, file: &TokenFile) -> Result<(HeaderValue, String), ReadError> {
+        let owned = file.clone();
+        #[cfg(any(test, feature = "test-support"))]
+        let before_read = self.before_read.clone();
+        tokio::task::spawn_blocking(move || {
+            #[cfg(any(test, feature = "test-support"))]
+            if let Some(hook) = before_read {
+                hook();
+            }
+            authorization(&owned)
+        })
+        .await
+        .map_err(|e| ReadError::TokenUnreadable(file.clone(), e.to_string()))?
+    }
+}
+
 /// Reads the board once with a client from [`client`]. A token-file error sends no request. The
 /// token file is read on a blocking thread.
 ///
 /// # Errors
 ///
 /// [`ReadError`] for the first step that failed.
-pub async fn read_board(http: &reqwest::Client, setting: &BrokerSetting) -> Result<Board, ReadError> {
-    let file = setting.token_file.clone();
-    let (authorization, token) = tokio::task::spawn_blocking(move || authorization(&file))
-        .await
-        .map_err(|e| ReadError::TokenUnreadable(setting.token_file.clone(), e.to_string()))??;
+pub async fn read_board(
+    http: &reqwest::Client,
+    tokens: &TokenReader,
+    setting: &BrokerSetting,
+) -> Result<Board, ReadError> {
+    let (authorization, token) = tokens.read(&setting.token_file).await?;
     let address = &setting.address;
     let transport = |e: reqwest::Error| {
         if e.is_timeout() {

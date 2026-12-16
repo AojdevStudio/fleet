@@ -53,6 +53,11 @@ fn setup() -> Setup {
 /// An engine loaded from a settings file that already names `address`, as after a restart. No
 /// save ran, so no wake is stored.
 fn loaded(address: Option<&str>) -> Setup {
+    loaded_with(address, |engine| engine)
+}
+
+/// [`loaded`], with `configure` applied to the engine before it is shared.
+fn loaded_with(address: Option<&str>, configure: impl FnOnce(Engine) -> Engine) -> Setup {
     let dir = tempfile::tempdir().unwrap();
     let token = dir.path().join("token");
     std::fs::write(&token, format!("{TOKEN}\n")).unwrap();
@@ -62,7 +67,7 @@ fn loaded(address: Option<&str>) -> Setup {
     std::fs::write(dir.path().join("config.json"), config.to_string()).unwrap();
     let engine = Engine::load(dir.path().join("config.json"), Arc::new(MemorySecrets::default())).unwrap();
     Setup {
-        engine: Arc::new(engine),
+        engine: Arc::new(configure(engine)),
         token,
         _dir: dir,
     }
@@ -613,5 +618,70 @@ async fn a_token_file_or_a_reply_over_its_limit_is_refused() {
     assert!(
         sent < 24 * KIB * KIB,
         "the app read {sent} bytes of a reply it refuses at 8 MiB"
+    );
+}
+
+type Latch = Arc<(Mutex<bool>, std::sync::Condvar)>;
+
+/// Opens the latch when dropped, so a failing test still frees a held read and the runtime can
+/// shut down.
+struct Opener(Latch);
+
+impl Drop for Opener {
+    fn drop(&mut self) {
+        *self.0.0.lock().unwrap() = true;
+        self.0.1.notify_all();
+    }
+}
+
+fn wait_open(latch: &Latch) {
+    let (open, opened) = &**latch;
+    drop(opened.wait_while(open.lock().unwrap(), |open| !*open).unwrap());
+}
+
+/// While a token read has not returned, a new poll starts no other one and says so. Once the read
+/// returns, the next poll reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_token_read_at_a_time() {
+    let (address, _arrivals) = fast(1).await;
+    let latch: Latch = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let submitted = Arc::new(AtomicUsize::new(0));
+    let (started, mut starts) = mpsc::unbounded_channel();
+    let (held, count) = (Opener(latch.clone()), submitted.clone());
+    let hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        if count.fetch_add(1, Ordering::SeqCst) == 0 {
+            started.send(()).unwrap();
+            wait_open(&latch);
+        }
+    });
+    let s = loaded_with(Some(&address), |engine| engine.with_token_hook(hook));
+    let polling = s.engine.clone();
+    let first = tokio::spawn(async move { polling.poll_broker().await });
+    starts.recv().await.unwrap();
+    s.engine.poll_broker().await;
+    s.engine.poll_broker().await;
+    assert_eq!(
+        submitted.load(Ordering::SeqCst),
+        1,
+        "a poll read the token while one was held"
+    );
+    let BrokerView::Failed { error, .. } = broker(&s.engine) else {
+        panic!("a poll behind a held read: {:?}", broker(&s.engine));
+    };
+    assert_eq!(
+        error,
+        format!(
+            "The earlier read of the Fleet token file {} has not finished, so this read sent nothing.",
+            s.token
+        )
+    );
+    drop(held);
+    first.await.unwrap();
+    s.engine.poll_broker().await;
+    assert_eq!(submitted.load(Ordering::SeqCst), 2);
+    assert!(
+        matches!(broker(&s.engine), BrokerView::Current { .. }),
+        "{:?}",
+        broker(&s.engine)
     );
 }

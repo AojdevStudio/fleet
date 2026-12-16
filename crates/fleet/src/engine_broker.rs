@@ -47,7 +47,7 @@ impl Engine {
             return;
         };
         let read = async {
-            broker::read_board(&self.broker_http, &setting)
+            broker::read_board(&self.broker_http, &self.broker_tokens, &setting)
                 .await
                 .map_err(|e| e.to_string())
         };
@@ -60,6 +60,14 @@ impl Engine {
             revision,
             result.map(|b| Timed::new(now, b)).map_err(|e| Timed::new(now, e)),
         );
+    }
+
+    /// Runs `hook` on the blocking thread before each token file read, so a test can hold one.
+    /// The app is built without `test-support`, so it can't call this.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_token_hook(mut self, hook: std::sync::Arc<dyn Fn() + Send + Sync>) -> Self {
+        self.broker_tokens.before_read = Some(hook);
+        self
     }
 
     /// Asks [`Engine::poll_broker_loop`] for a read, as Refresh Now does.
