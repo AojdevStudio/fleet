@@ -496,7 +496,7 @@ it.live("Fleet runs a retry with another model here after a lost grant, and leav
   }).pipe(Effect.provide(NodeHttpServer.layerTest))), 20000,
 );
 
-it.live("Fleet starts a delegate here inside the deadline while the shared database's writer is held", () =>
+it.live("Fleet starts a delegate here once, late, while a link write holds the shared database's writer", () =>
   Effect.scoped(Effect.gen(function* () {
     peerCpu = 1; laptopCpu = 0.1;
     const list = yield* peers(["east"]);
@@ -508,30 +508,68 @@ it.live("Fleet starts a delegate here inside the deadline while the shared datab
     const a = yield* makeLaptop(shared, offers, linking);
     yield* linkAll(a, list);
     yield* seedParent(a);
-    // Any update of a link now holds the writer for seconds, inside the write itself.
+    const stale = "2026-01-01T00:00:00.000Z";
+    yield* setLinkRow(linking, "environment-east", { ...(yield* linkRow(linking, "environment-east")), last_reached_at: stale });
+    // From here on, any update of a link holds the writer for seconds, inside the write itself.
     const observer = yield* Effect.acquireRelease(Effect.sync(() => new DatabaseSync(file)), db => Effect.sync(() => db.close()));
     observer.exec("PRAGMA busy_timeout = 20000");
     observer.exec("CREATE TABLE fleet_burn(x)");
     observer.exec("WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 700) INSERT INTO fleet_burn SELECT x FROM n");
     observer.exec(`CREATE TRIGGER fleet_hold_writer AFTER UPDATE ON peer_environment_links BEGIN
       SELECT count(*) FROM fleet_burn a, fleet_burn b, fleet_burn c WHERE a.x + b.x + c.x >= 0; END`);
-    // data_version changes when another connection commits, so it counts T3's writes.
-    const version = () => (observer.prepare("PRAGMA data_version").get() as { data_version: number }).data_version;
-    let atReserve: number | undefined;
-    const watched: typeof fetch = async (url, init) => {
-      if (String(url) === server && (await new Response(init?.body).text()).includes('"op":"reserve"')) atReserve = version();
-      return fetch(url, init);
-    };
     const key = crypto.randomUUID();
-    const before = version();
-    const [id, ms] = yield* timed(submit(a, key).pipe(Effect.provideService(FetchHttpClient.Fetch, watched)));
-    console.info("Writer held by any link update: delegate_task (ms)", ms);
-    expect(ms).toBeLessThan(5600);
+    yield* sends(key, 0, "the link write that had begun finishes past the deadline, so no reserve is sent");
+    const [id, ms] = yield* timed(submit(a, key));
+    // The deadline does not bound a write that has begun: the delegate starts late, here, once.
+    console.info("Link write holding the writer: delegate_task (ms)", ms);
     yield* expectOrdinary(a, id);
-    expect(atReserve, "no reserve was sent").toBeDefined();
-    expect(atReserve, "the decision wrote to T3's database").toBe(before);
-    expect((yield* stateOf(key)).body.state).toBe("ran_locally");
-  }).pipe(Effect.provide(NodeHttpServer.layerTest))), 40000,
+    expect((yield* a.orchestrator.getThreadProjection(parentThreadId)).subagents).toHaveLength(1);
+    // Nothing the read learned is lost.
+    yield* linkRow(linking, "environment-east").pipe(
+      Effect.repeat({ until: row => row.last_reached_at !== stale, schedule: Schedule.spaced("100 millis") }),
+      Effect.timeout("20 seconds"));
+  }).pipe(Effect.provide(NodeHttpServer.layerTest))), 60000,
+);
+
+it.live("Fleet samples a healthy peer for queued work after four peers stall", () =>
+  Effect.scoped(Effect.gen(function* () {
+    peerCpu = 0.1; laptopCpu = 1;
+    // Four peers whose links answer but whose machine reads take 8 s, linked before east.
+    const list = yield* peers(["a1", "a2", "a3", "a4", "east"]);
+    for (const name of ["a1", "a2", "a3", "a4"]) slowPeers.set("environment-" + name, 8000);
+    yield* Effect.addFinalizer(() => Effect.sync(() => slowPeers.clear()));
+    const east = list.find(p => p.name === "east")!.thread;
+    const launches = yield* Queue.unbounded<string>();
+    yield* Ref.set(east.afterLaunch, Queue.offer(launches, "east").pipe(Effect.asVoid));
+    const { offers, db, linking } = yield* newLaptop();
+    const a = yield* makeLaptop(db, offers, linking);
+    yield* linkAll(a, list);
+    yield* seedParent(a);
+    const older = yield* queueAsOlderPatch(a);
+    yield* a.remote.start().pipe(Effect.provideService(Scope.Scope, yield* Effect.scope));
+    expect(yield* Queue.take(launches).pipe(Effect.timeout("25 seconds"))).toEqual("east");
+    yield* finishPeer(east);
+    expect(yield* taskResult(a, older)).toMatchObject({ status: "completed" });
+  }).pipe(Effect.provide(NodeHttpServer.layerTest))), 60000,
+);
+
+it.live("Fleet starts no peer read when its link list arrives after the sampling bound", () =>
+  Effect.scoped(Effect.gen(function* () {
+    peerCpu = 0.1; laptopCpu = 1;
+    const list = yield* peers(["east"]);
+    const { offers, db, linking } = yield* newLaptop();
+    const a = yield* makeLaptop(db, offers, linking);
+    yield* linkAll(a, list);
+    yield* seedParent(a);
+    // The list read wakes 10 ms before the bound and holds the event loop past it.
+    Object.assign(linksRead, { sleepMs: FleetPlacement.SAMPLE_BUDGET_MS - 10, holdMs: 40 });
+    yield* Effect.addFinalizer(() => Effect.sync(() => Object.assign(linksRead, { sleepMs: 0, holdMs: 0 })));
+    const before = peerCalls;
+    const [id, ms] = yield* timed(submit(a, crypto.randomUUID()));
+    console.info("Link list after the bound: delegate_task (ms)", ms, "peer calls", peerCalls - before);
+    expect(peerCalls - before, "a peer read started after the bound").toBe(0);
+    yield* expectOrdinary(a, id);
+  }).pipe(Effect.provide(NodeHttpServer.layerTest))), 20000,
 );
 
 it.live("Fleet starts a delegate here when a ran_locally reply arrives at the edge of the deadline", () =>
@@ -564,8 +602,8 @@ it.live("Fleet places on a fast peer when another peer's read stalls", () =>
     const a = yield* makeLaptop(db, offers, linking);
     yield* linkAll(a, list);
     yield* seedParent(a);
-    Object.assign(slowPeer, { id: "environment-west", ms: 8000 });
-    yield* Effect.addFinalizer(() => Effect.sync(() => Object.assign(slowPeer, { id: "", ms: 0 })));
+    slowPeers.set("environment-west", 8000);
+    yield* Effect.addFinalizer(() => Effect.sync(() => slowPeers.clear()));
     const key = crypto.randomUUID();
     const [placed, ms] = yield* timed(submit(a, key));
     console.info("East fast, west stalled: delegate_task (ms)", ms);

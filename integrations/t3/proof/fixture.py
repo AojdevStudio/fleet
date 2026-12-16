@@ -55,7 +55,11 @@ const brokerRequests = () => readFileSync(process.env.FLEET_REQUEST_LOG!, "utf8"
 let failLinks = 0;
 /** How long each peer takes to read its machine, and one peer that takes longer. */
 let peerDelayMs = 0;
-const slowPeer = { id: "", ms: 0 };
+const slowPeers = new Map<string, number>();
+/** How long the laptop's read of its links waits, then how long it holds the event loop. */
+const linksRead = { sleepMs: 0, holdMs: 0 };
+/** Calls the laptop makes to its peers' tools. */
+let peerCalls = 0;
 /** Run just before and just after the laptop records a task placed on a peer. */
 let beforeRemoteRecord: Effect.Effect<void> = Effect.void;
 let afterRemoteRecord: Effect.Effect<void> = Effect.void;
@@ -158,7 +162,7 @@ replace('    McpHttpServer.layerProjectRegistration,', '''
           machineReads++;
           onPeerRead();
           const reading = readings(peerCpu);
-          const delay = slowPeer.id === id ? slowPeer.ms : peerDelayMs;
+          const delay = (id === undefined ? undefined : slowPeers.get(id)) ?? peerDelayMs;
           return delay > 0 ? Effect.sleep(delay).pipe(Effect.as(reading)) : Effect.succeed(reading);
         }),
         readPressure: Effect.succeed(CALM_HOST_PRESSURE),
@@ -172,8 +176,12 @@ replace('Layer.provideMerge(PeerForwarding.layer),', '''
       links: (scope) => failLinks > 0
         ? Effect.suspend(() => { failLinks--;
             return Effect.fail(new OrchestratorMcpFailure({code:"orchestration_error",message:"Injected link read failure."})); })
-        : real.links(scope),
-      call: (scope,tool,id,args) => failPeerRead === id && tool.name === "t3_environment_read"
+        : linksRead.sleepMs + linksRead.holdMs === 0 ? real.links(scope)
+        : Effect.sleep(linksRead.sleepMs).pipe(Effect.andThen(real.links(scope)), Effect.tap(() => Effect.sync(() => {
+            const until = performance.now() + linksRead.holdMs;
+            while (performance.now() < until);
+          }))),
+      call: (scope,tool,id,args) => (peerCalls++, failPeerRead === id && tool.name === "t3_environment_read")
         ? Effect.fail(new OrchestratorMcpFailure({code:"orchestration_error",message:"Injected peer read failure."}))
         :
       real.call(scope,tool,id,args).pipe(Effect.tap(() => {

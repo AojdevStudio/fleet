@@ -99,7 +99,7 @@ projects = ["github.com/acme/app"]
                 print(t["title"], t["status"], t["failureMessages"][:1])
             sys.exit(0)
         withdraw = bool(os.getenv("FLEET_WITHDRAW"))
-        assert len(tests)==31 + withdraw, [(r["title"],r["status"]) for r in tests]
+        assert len(tests)==33 + withdraw, [(r["title"],r["status"]) for r in tests]
         failed=[t for t in tests if t["status"]!="passed"]
         for t in tests:
             print(t["title"], t["status"],t["duration"],t["failureMessages"][:1])
