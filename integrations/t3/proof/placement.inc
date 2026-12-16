@@ -753,7 +753,7 @@ it.live("Fleet stores what sampling learned about a link after a decision to sta
       Effect.timeout("3 seconds"));
     // The peer's answer carries its expiry to the millisecond, and pairing stored it rounded.
     expect(Math.abs(Date.parse(stored.expires_at) - Date.parse(reported.expires_at))).toBeLessThan(1000);
-    expect(stored.label).toBe("east");
+    expect(stored.label).toEqual("east");
     expect(stored.last_reached_at! >= started, "last reached before the decision").toBe(true);
   }).pipe(Effect.provide(NodeHttpServer.layerTest))), 20000,
 );
