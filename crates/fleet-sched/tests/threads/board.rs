@@ -184,7 +184,7 @@ fn the_board_shows_what_the_store_holds_and_never_writes_it() {
     assert_eq!(full["holds"], Value::Object(holds), "{full}");
     assert_eq!(
         full["totals"],
-        serde_json::json!({"requests": 4, "held": 1, "waiting": 1, "stopped_asking": 0, "future_dated": 0}),
+        serde_json::json!({"requests": 4, "waiting": 1, "held": 1, "finished": 1, "withdrawn": 1, "future_dated": 0}),
         "{full}"
     );
 
