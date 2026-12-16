@@ -562,7 +562,10 @@ async fn a_token_file_or_a_reply_over_its_limit_is_refused() {
     let BrokerView::Failed { error, .. } = broker(&s.engine) else {
         panic!("a large token file was used: {:?}", broker(&s.engine));
     };
-    assert_eq!(error, format!("The Fleet token file {} is larger than 64 KiB.", s.token));
+    assert_eq!(
+        error,
+        format!("The Fleet token file {} is larger than 64 KiB.", s.token)
+    );
     assert_eq!(seen.count(), 0, "a request was sent");
 
     // Just over the limit, in one reply.
@@ -588,7 +591,11 @@ async fn a_token_file_or_a_reply_over_its_limit_is_refused() {
         async move {
             let pieces = futures::stream::iter(0..1024).map(move |n| {
                 count.fetch_add(64 * KIB, Ordering::SeqCst);
-                let piece = if n == 0 { "{\"pad\": \"".to_owned() } else { String::new() };
+                let piece = if n == 0 {
+                    "{\"pad\": \"".to_owned()
+                } else {
+                    String::new()
+                };
                 Ok::<_, std::convert::Infallible>(piece + &"a".repeat(64 * KIB))
             });
             Response::new(axum::body::Body::from_stream(pieces))
@@ -603,5 +610,8 @@ async fn a_token_file_or_a_reply_over_its_limit_is_refused() {
     };
     assert_eq!(error, "The Fleet service sent a board larger than 8 MiB.");
     let sent = handed.load(Ordering::SeqCst);
-    assert!(sent < 24 * KIB * KIB, "the app read {sent} bytes of a reply it refuses at 8 MiB");
+    assert!(
+        sent < 24 * KIB * KIB,
+        "the app read {sent} bytes of a reply it refuses at 8 MiB"
+    );
 }

@@ -20,6 +20,10 @@ pub mod view;
 
 /// How many requests one read asks for.
 pub const REQUESTS: u32 = 50;
+/// The largest token file the app reads, in bytes.
+pub const TOKEN_FILE_MAX: u64 = 64 * 1024;
+/// The largest reply the app takes as a board, in bytes.
+pub const BOARD_MAX: usize = 8 * 1024 * 1024;
 /// How long one request to the broker may take.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -230,6 +234,8 @@ pub enum ReadError {
     TokenUnreadable(TokenFile, String),
     #[error("The Fleet token file {0} is not a regular file.")]
     TokenNotFile(TokenFile),
+    #[error("The Fleet token file {0} is larger than 64 KiB.")]
+    TokenTooLarge(TokenFile),
     #[error("The Fleet token file {0} is empty.")]
     TokenEmpty(TokenFile),
     #[error("The Fleet token file {0} holds a character an HTTP header can't carry, such as a line break.")]
@@ -244,6 +250,8 @@ pub enum ReadError {
     Status(u16),
     #[error("The Fleet service sent a board this app can't read (line {line}, column {column}).")]
     Unreadable { line: usize, column: usize },
+    #[error("The Fleet service sent a board larger than 8 MiB.")]
+    BoardTooLarge,
     #[error("The Fleet service sent a board that holds its token, so this app did not keep it.")]
     BoardHoldsToken,
 }
@@ -272,10 +280,23 @@ fn authorization(file: &TokenFile) -> Result<(HeaderValue, String), ReadError> {
         std::io::ErrorKind::NotFound => ReadError::TokenMissing(file.clone()),
         _ => ReadError::TokenUnreadable(file.clone(), e.to_string()),
     };
-    if !std::fs::metadata(&path).map_err(io)?.is_file() {
+    let metadata = std::fs::metadata(&path).map_err(io)?;
+    if !metadata.is_file() {
         return Err(ReadError::TokenNotFile(file.clone()));
     }
-    let bytes = std::fs::read(&path).map_err(io)?;
+    if metadata.len() > TOKEN_FILE_MAX {
+        return Err(ReadError::TokenTooLarge(file.clone()));
+    }
+    // The cap holds even if the file grew after the size check.
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(
+        &mut std::io::Read::take(std::fs::File::open(&path).map_err(io)?, TOKEN_FILE_MAX + 1),
+        &mut bytes,
+    )
+    .map_err(io)?;
+    if bytes.len() as u64 > TOKEN_FILE_MAX {
+        return Err(ReadError::TokenTooLarge(file.clone()));
+    }
     // The broker's rule: the file as UTF-8, without the white space `str::trim` removes.
     let text = std::str::from_utf8(&bytes).map_err(|_| ReadError::TokenNotHeader(file.clone()))?;
     let token = text.trim();
@@ -402,17 +423,35 @@ pub async fn read_board(http: &reqwest::Client, setting: &BrokerSetting) -> Resu
     if !status.is_success() {
         return Err(ReadError::Status(status.as_u16()));
     }
-    let body = response.bytes().await.map_err(transport)?;
-    let board: Board = serde_json::from_slice(&body).map_err(|e| ReadError::Unreadable {
-        line: e.line(),
-        column: e.column(),
-    })?;
-    let mut holds_token = false;
-    each_string(&board, &mut |text| holds_token |= text.contains(&token));
-    if holds_token {
-        return Err(ReadError::BoardHoldsToken);
+    if response
+        .content_length()
+        .is_some_and(|length| length > BOARD_MAX as u64)
+    {
+        return Err(ReadError::BoardTooLarge);
     }
-    Ok(board)
+    let mut response = response;
+    let mut body = Vec::new();
+    while let Some(piece) = response.chunk().await.map_err(transport)? {
+        if body.len() + piece.len() > BOARD_MAX {
+            return Err(ReadError::BoardTooLarge);
+        }
+        body.extend_from_slice(&piece);
+    }
+    // On a blocking thread, so a deadline around this future can end the wait for it.
+    tokio::task::spawn_blocking(move || {
+        let board: Board = serde_json::from_slice(&body).map_err(|e| ReadError::Unreadable {
+            line: e.line(),
+            column: e.column(),
+        })?;
+        let mut holds_token = false;
+        each_string(&board, &mut |text| holds_token |= text.contains(&token));
+        if holds_token {
+            return Err(ReadError::BoardHoldsToken);
+        }
+        Ok(board)
+    })
+    .await
+    .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))
 }
 
 /// Counts saves of the setting. A read lands only under the revision it started in.
