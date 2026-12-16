@@ -34,7 +34,8 @@ impl Engine {
         Ok(())
     }
 
-    /// Live data reads the broker when a setting is saved. Demo data shows a fictional board.
+    /// Live data reads the broker when a setting is saved. Demo data shows a fictional board, and the
+    /// poll loop starts no read while it is on.
     pub fn reads_broker(&self) -> bool {
         !self.config().demo_mode && self.obs.read_locked().broker.next_read().is_some()
     }
@@ -46,14 +47,15 @@ impl Engine {
             return;
         };
         let read = async {
-            let current = || self.obs.read_locked().broker.is_current(revision);
+            // Checked once, after the token read and before the request is sent.
+            let current = || !self.config().demo_mode && self.obs.read_locked().broker.is_current(revision);
             Ok::<_, String>(
                 broker::read_board(&self.broker_http, &self.broker_tokens, &setting, &reading, current).await,
             )
         };
         // The screen gets the whole sentence. The log gets a reason with no token file path.
         let result = match deadline::within("The Fleet service read", deadline::BROKER, read).await {
-            // The setting was saved during the token read, so nothing was sent.
+            // The setting was saved, or demo data turned on, during the token read. Nothing was sent.
             Ok(Ok(None)) => return,
             Ok(Ok(Some(board))) => Ok(board),
             Ok(Err(e)) => Err((e.to_string(), e.for_log())),

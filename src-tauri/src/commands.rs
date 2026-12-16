@@ -222,7 +222,8 @@ pub fn get_broker_setting(engine: EngineState) -> Option<fleet::broker::BrokerSe
 }
 
 /// Both blank removes the setting. The engine wakes the broker poll, which reads the new setting
-/// with live data. With demo data the poll reads no broker.
+/// with live data. With demo data the poll starts no read, and a read under way checks for demo
+/// data once, just before it sends its request.
 #[tauri::command]
 pub fn set_broker_setting(app: AppHandle, engine: EngineState, address: String, token_file: String) -> Result<()> {
     engine.set_broker(&address, &token_file)?;

@@ -487,9 +487,9 @@ async fn a_refresh_right_after_a_read_finishes_starts_a_read_at_once() {
     running.abort();
 }
 
-/// With demo data the poll loop reads no broker, even with an address saved.
+/// With demo data the poll loop starts no read, even with an address saved.
 #[test]
-fn demo_data_reads_no_broker() {
+fn demo_data_starts_no_broker_read() {
     let s = loaded(Some("http://127.0.0.1:9"));
     assert!(s.engine.reads_broker());
     s.engine.set_demo_mode(true).unwrap();
@@ -827,4 +827,27 @@ async fn a_read_sends_nothing_to_a_broker_replaced_during_its_token_read() {
     first.await.unwrap();
     assert!(old_arrivals.try_recv().is_err(), "the old broker received a request");
     assert_eq!(broker(&s.engine), BrokerView::Checking { address: new });
+}
+
+/// Demo data turned on while a live read waits for its token file: the read sends nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_read_sends_nothing_once_demo_data_is_on() {
+    let (address, mut arrivals) = fast(1).await;
+    let Held {
+        held, mut starts, hook, ..
+    } = hold_first_read();
+    let s = loaded_with(Some(&address), |engine| engine.with_token_hook(hook));
+    let polling = s.engine.clone();
+    let first = tokio::spawn(async move { polling.poll_broker().await });
+    tokio::time::timeout(LOST, starts.recv())
+        .await
+        .expect("the token read never started")
+        .unwrap();
+    s.engine.set_demo_mode(true).unwrap();
+    drop(held);
+    first.await.unwrap();
+    assert!(
+        arrivals.try_recv().is_err(),
+        "the broker received a request with demo data on"
+    );
 }
