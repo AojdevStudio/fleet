@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 
 use super::{ApiError, App};
 use crate::core::board::{Board, Limit, Stored};
-use crate::core::threads::{Record, Reply, Request, ThreadPolicy, Transition, Verdict};
+use crate::core::threads::{Decision, Record, Reply, Request, ThreadPolicy, Transition, Verdict};
 
 #[derive(Debug)]
 pub(super) struct Broker {
@@ -95,11 +95,15 @@ impl Broker {
             key TEXT PRIMARY KEY, project TEXT NOT NULL, model TEXT NOT NULL,
             environment TEXT, child TEXT UNIQUE, evidence TEXT NOT NULL
         );
-        CREATE TABLE IF NOT EXISTS withdrawn (key TEXT PRIMARY KEY REFERENCES requests(key))",
+        CREATE TABLE IF NOT EXISTS withdrawn (key TEXT PRIMARY KEY REFERENCES requests(key));
+        CREATE TABLE IF NOT EXISTS ran_locally (
+            key TEXT PRIMARY KEY REFERENCES requests(key), environment TEXT NOT NULL
+        )",
         )?;
         let record = tx
             .query_row(
-                "SELECT project,model,environment,child,EXISTS(SELECT 1 FROM withdrawn WHERE key=?1) FROM requests WHERE key=?1",
+                "SELECT project,model,environment,child,EXISTS(SELECT 1 FROM withdrawn WHERE key=?1),
+                    (SELECT environment FROM ran_locally WHERE key=?1) FROM requests WHERE key=?1",
                 [key],
                 |r| {
                     Ok(Record {
@@ -108,6 +112,7 @@ impl Broker {
                         environment: r.get(2)?,
                         child: r.get(3)?,
                         withdrawn: r.get(4)?,
+                        ran_locally: r.get(5)?,
                     })
                 },
             )
@@ -133,6 +138,20 @@ impl Broker {
             .policy
             .transition(request, record, owner.as_deref(), &held, now, self.stale_ms)
             .map_err(ApiError::bad_request)?;
+        let evidence_of = |decision: &Decision| {
+            json!({
+                "request": request, "policy": self.policy, "held": held,
+                "now": now, "stale_ms": self.stale_ms, "decision": decision
+            })
+            .to_string()
+        };
+        let save = |project: &str, model: &str, environment: Option<&str>, evidence: String| {
+            tx.execute(
+                "INSERT INTO requests (key,project,model,environment,evidence) VALUES (?1,?2,?3,?4,?5)
+                ON CONFLICT(key) DO UPDATE SET environment=excluded.environment,evidence=excluded.evidence",
+                params![key, project, model, environment, evidence],
+            )
+        };
         let reply = match transition {
             Transition::Read(reply) => reply,
             Transition::Withdraw => {
@@ -151,16 +170,8 @@ impl Broker {
                 model,
                 decision,
             } => {
-                let environment = decision.target.as_ref().map(|t| &t.environment_id);
-                let evidence = json!({
-                    "request": request, "policy": self.policy, "held": held,
-                    "now": now, "stale_ms": self.stale_ms, "decision": decision
-                });
-                tx.execute(
-                    "INSERT INTO requests (key,project,model,environment,evidence) VALUES (?1,?2,?3,?4,?5)
-                    ON CONFLICT(key) DO UPDATE SET environment=excluded.environment,evidence=excluded.evidence",
-                    params![key, project, model, environment, evidence.to_string()],
-                )?;
+                let environment = decision.target.as_ref().map(|t| t.environment_id.as_str());
+                save(project, model, environment, evidence_of(&decision))?;
                 match decision.target {
                     Some(target) => Reply::Launch {
                         target,
@@ -169,6 +180,21 @@ impl Broker {
                     None => Reply::Waiting {
                         verdicts: decision.verdicts,
                     },
+                }
+            }
+            Transition::Local {
+                project,
+                model,
+                environment,
+                decision,
+            } => {
+                save(project, model, None, evidence_of(&decision))?;
+                tx.execute(
+                    "INSERT INTO ran_locally (key,environment) VALUES (?1,?2)",
+                    [key, environment],
+                )?;
+                Reply::RanLocally {
+                    environment: environment.to_owned(),
                 }
             }
         };
@@ -264,19 +290,25 @@ fn snapshot(path: &Path, clock: impl FnOnce() -> Result<u64, ApiError>) -> Resul
         .prepare("SELECT name FROM sqlite_master WHERE type='table'")?
         .query_map([], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<BTreeSet<_>>>()?;
-    // The broker creates `requests` and `withdrawn` in one transaction, and the first stores had
-    // only `requests`. So a store with no tables holds no records (a refused first request can
-    // leave one), a store with no `withdrawn` has no withdrawn keys, and a store with tables but
-    // no `requests` was not written by the broker.
+    // The broker creates `requests`, `withdrawn` and `ran_locally` in one transaction, the first
+    // stores had only `requests`, and later ones no `ran_locally`. So a store with no tables holds
+    // no records (a refused first request can leave one), a store with no `withdrawn` has no
+    // withdrawn keys, one with no `ran_locally` has no key left to its caller, and a store with
+    // tables but no `requests` was not written by the broker.
     let withdrawn = if tables.contains("withdrawn") {
         "EXISTS(SELECT 1 FROM withdrawn WHERE withdrawn.key=requests.key)"
     } else {
         "0"
     };
+    let ran_locally = if tables.contains("ran_locally") {
+        "(SELECT environment FROM ran_locally WHERE ran_locally.key=requests.key)"
+    } else {
+        "NULL"
+    };
     let rows = if tables.contains("requests") {
         tx.prepare(&format!(
             "SELECT key,project,model,environment,child,{withdrawn},
-                json_extract(evidence,'$.now'),json_extract(evidence,'$.decision.verdicts')
+                json_extract(evidence,'$.now'),json_extract(evidence,'$.decision.verdicts'),{ran_locally}
              FROM requests"
         ))?
         .query_map([], |r| {
@@ -288,6 +320,7 @@ fn snapshot(path: &Path, clock: impl FnOnce() -> Result<u64, ApiError>) -> Resul
                     environment: r.get(3)?,
                     child: r.get(4)?,
                     withdrawn: r.get(5)?,
+                    ran_locally: r.get(8)?,
                 },
                 r.get(6)?,
                 r.get(7)?,
