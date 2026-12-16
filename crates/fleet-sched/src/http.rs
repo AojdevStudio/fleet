@@ -20,7 +20,7 @@ pub enum CallError {
     Service {
         /// The HTTP status.
         status: u16,
-        /// The service's sentence.
+        /// The status and any safe error detail.
         message: String,
     },
     /// The service could not be reached or the answer broke off.
@@ -54,12 +54,19 @@ pub struct Api {
 
 impl Api {
     /// A client for the service at `base`, such as `http://build-01:7480`.
+    ///
+    /// # Panics
+    /// Panics if the HTTP client cannot initialize.
     #[must_use]
     pub fn new(base: &str, token: String) -> Api {
         Api {
             base: base.trim_end_matches('/').to_owned(),
             token,
-            http: reqwest::Client::new(),
+            http: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .build()
+                .expect("Fleet could not initialize its HTTP client."),
         }
     }
 
@@ -91,9 +98,15 @@ impl Api {
         if status.is_success() {
             return Ok(response);
         }
-        let text = response.text().await.unwrap_or_default();
-        let message = serde_json::from_str::<ErrorBody>(&text)
-            .map_or_else(|_| format!("The service answered {status}: {text}"), |body| body.error);
+        let message = if status.is_redirection() {
+            format!("The service answered with a redirect ({status}).")
+        } else if let Ok(ErrorBody { error }) = response.json().await
+            && !error.contains(&self.token)
+        {
+            format!("The service answered {status}. {error}")
+        } else {
+            format!("The service answered {status}.")
+        };
         Err(CallError::Service {
             status: status.as_u16(),
             message,
