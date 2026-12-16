@@ -46,16 +46,23 @@ struct Setup {
 
 /// An engine with a temporary config, a missing inventory and a token file holding [`TOKEN`].
 fn setup() -> Setup {
+    loaded(None)
+}
+
+/// An engine loaded from a settings file that already names `address`, as after a restart. No
+/// save ran, so no wake is stored.
+fn loaded(address: Option<&str>) -> Setup {
     let dir = tempfile::tempdir().unwrap();
-    let engine = Engine::load(dir.path().join("config.json"), Arc::new(MemorySecrets::default())).unwrap();
-    engine
-        .set_inventory_path(Some(dir.path().join("missing.toml").display().to_string()))
-        .unwrap();
     let token = dir.path().join("token");
     std::fs::write(&token, format!("{TOKEN}\n")).unwrap();
+    let token = token.display().to_string();
+    let broker = address.map(|address| json!({ "address": address, "tokenFile": token }));
+    let config = json!({ "inventoryPath": dir.path().join("missing.toml"), "broker": broker });
+    std::fs::write(dir.path().join("config.json"), config.to_string()).unwrap();
+    let engine = Engine::load(dir.path().join("config.json"), Arc::new(MemorySecrets::default())).unwrap();
     Setup {
         engine: Arc::new(engine),
-        token: token.display().to_string(),
+        token,
         _dir: dir,
     }
 }
@@ -359,8 +366,7 @@ async fn a_save_during_a_read_starts_a_read_at_once() {
     let release = Arc::new(Notify::new());
     let (slow, mut slow_arrivals) = slow_then_fast(release.clone()).await;
     let (other, mut other_arrivals) = fast(3).await;
-    let s = setup();
-    s.engine.set_broker(&slow, &s.token).unwrap();
+    let s = loaded(Some(&slow));
     let running = spawn_loop(&s.engine, || {});
     slow_arrivals.recv().await.unwrap();
     s.engine.set_broker(&other, &s.token).unwrap();
@@ -376,8 +382,7 @@ async fn a_save_during_a_read_starts_a_read_at_once() {
 async fn a_save_right_after_a_read_finishes_starts_a_read_at_once() {
     let (first, _first_arrivals) = fast(1).await;
     let (other, mut other_arrivals) = fast(3).await;
-    let s = setup();
-    s.engine.set_broker(&first, &s.token).unwrap();
+    let s = loaded(Some(&first));
     // The hook runs after the first read lands and before the loop waits: the window to prove.
     let (engine, token, mut saved) = (s.engine.clone(), s.token.clone(), false);
     let running = spawn_loop(&s.engine, move || {
