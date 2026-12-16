@@ -49,3 +49,17 @@ it.effect.prop("Fleet decides a peer only for a launch elsewhere inside the budg
   expect(placed._tag).toBe(placeable ? "Peer" : "Here");
   if (placed._tag === "Peer") expect(placed.peer.id).toBe(environment);
 }), { arbitrary: { runs: Number(process.env.FLEET_PROP_RUNS ?? 500) } });
+
+// The edge of the budget, every run: 4,999 ms may place on a peer and 5,000 ms may not.
+it.effect("Fleet decides at the edge of the budget", () => Effect.sync(() => {
+  const east = "environment-east" as typeof laptop.environmentId;
+  const input = {
+    here: laptop.environmentId,
+    reply: { state: "launch", target: { environmentId: east, projectId: boxProject,
+      providerInstanceId: modelSelection.instanceId, model: modelSelection.model } } as const,
+    peers: [{ id: east, project: boxProject, label: "east" }],
+    selection: modelSelection,
+  };
+  expect(decideUnderTest({ ...input, elapsedMs: FleetPlacement.PLACEMENT_BUDGET_MS - 1 })._tag).toBe("Peer");
+  expect(decideUnderTest({ ...input, elapsedMs: FleetPlacement.PLACEMENT_BUDGET_MS })._tag).toBe("Here");
+}));

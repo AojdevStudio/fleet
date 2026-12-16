@@ -22,12 +22,15 @@ import * as Schema from "effect/Schema";
 import * as Clock from "effect/Clock";
 import * as Scope from "effect/Scope";
 import * as Fiber from "effect/Fiber";
+import * as Scheduler from "effect/Scheduler";
+import * as Exit from "effect/Exit";
 import * as Duration from "effect/Duration";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { closeSync, constants, mkdtempSync, openSync, readFileSync, renameSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 let failReply = false;
 let machineReads = 0;
 // CPU in use on every peer and on the laptop, as a fraction. Each test sets both.
@@ -42,20 +45,26 @@ let failLaptopReads = 0;
 /** A peer whose machine read fails. */
 let failPeerRead: string | undefined;
 
-// Every request T3 sends the broker, by key, so a test can check what followed a decision.
+// Every request of T3's that the broker answered, by key, so a test can check what followed a
+// decision. A request that never reached the broker is not counted.
 const realFetch = globalThis.fetch;
 const brokerRequests: Array<{ readonly op: string; readonly key: string }> = [];
 globalThis.fetch = (async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
   if (String(input) !== process.env.T3_FLEET_SERVER + "/v1/threads") return realFetch(input, init);
   const body = await new Response(init?.body).text();
   const { op, key } = JSON.parse(body) as { op: string; key: string };
+  const response = await realFetch(input, { ...init, body });
   brokerRequests.push({ op, key });
-  return realFetch(input, { ...init, body });
+  return response;
 }) as typeof fetch;
 /** Reads of this parent's links that fail. */
 let failLinks = 0;
-/** How long each peer takes to read its machine. */
+/** How long each peer takes to read its machine, and one peer that takes longer. */
 let peerDelayMs = 0;
+const slowPeer = { id: "", ms: 0 };
+/** Run just before and just after the laptop records a task placed on a peer. */
+let beforeRemoteRecord: Effect.Effect<void> = Effect.void;
+let afterRemoteRecord: Effect.Effect<void> = Effect.void;
 /** Runs as each peer reads its machine, during the laptop's sampling. */
 let onPeerRead = () => {};
 /** Ordinary local accepts held back, and for how long. */
@@ -101,6 +110,9 @@ replace("""      Layer.provideMerge(layerThreads),
             : command.type === "delegated_task.request" && slowAccept.remaining > 0
               ? Effect.suspend(() => { slowAccept.remaining--; slowAccept.started();
                   return Effect.sleep(slowAccept.ms).pipe(Effect.andThen(real.dispatch(command))); })
+            : command.type === "delegated_task.remote.request"
+              ? Effect.suspend(() => beforeRemoteRecord).pipe(Effect.andThen(real.dispatch(command)),
+                  Effect.tap(() => Effect.suspend(() => afterRemoteRecord)))
               : real.dispatch(command) }))).pipe(Layer.provide(layerThreads))),
       Layer.provideMerge(layerThreads),
 """)
@@ -143,7 +155,8 @@ replace('    McpHttpServer.layerProjectRegistration,', '''
           machineReads++;
           onPeerRead();
           const reading = readings(peerCpu);
-          return peerDelayMs > 0 ? Effect.sleep(peerDelayMs).pipe(Effect.as(reading)) : Effect.succeed(reading);
+          const delay = slowPeer.id === id ? slowPeer.ms : peerDelayMs;
+          return delay > 0 ? Effect.sleep(delay).pipe(Effect.as(reading)) : Effect.succeed(reading);
         }),
         readPressure: Effect.succeed(CALM_HOST_PRESSURE),
       })),
@@ -167,6 +180,7 @@ replace('Layer.provideMerge(PeerForwarding.layer),', '''
       }))
     });
   })).pipe(Layer.provide(PeerForwarding.layer))),''')
+replace("const makeLaptop = (", "const makeLaptopBase = (")
 cases = (root / 'placement.inc').read_text() + (root / 'decide.inc').read_text()
 # Planted mutants of the decision, one per condition, which the property must catch.
 launched = 'input.reply?.state === "launch" ? input.reply.target : undefined'
