@@ -1,7 +1,7 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import type { FleetBroker } from "../bindings/FleetBroker";
-import { board, ENVIRONMENTS } from "./loadBalancing.arbitrary";
+import { boards, ENVIRONMENTS } from "./loadBalancing.arbitrary";
 import { boardModel, machineLine, shownBoard } from "./loadBalancing";
 
 const RUNS = { numRuns: 300 };
@@ -11,7 +11,7 @@ const READ_AT = "2026-10-03T12:00:00Z";
 const MACHINES = new Map([["env-a", { id: "ts:a", name: "studio" }], ["env-c", { id: "ts:c", name: "mac-mini-02" }]]);
 
 /** The board as each state that has one carries it. */
-const withBoard = board.chain((b) =>
+const withBoard = boards.chain((b) =>
   fc.constantFrom<FleetBroker>(
     { state: "current", address: ADDRESS, read: { readAt: READ_AT, board: b } },
     { state: "failed", address: ADDRESS, error: "The Fleet service answered HTTP 500.", failedAt: "2026-10-03T12:05:00Z", last: { readAt: READ_AT, board: b } },
@@ -20,7 +20,7 @@ const withBoard = board.chain((b) =>
 
 describe("the load balancing model, over any board", () => {
   it("counts each environment's holds exactly, and lists every environment that has one", () => {
-    fc.assert(fc.property(board, (b) => {
+    fc.assert(fc.property(boards, (b) => {
       const model = boardModel({ read: { readAt: READ_AT, board: b }, stale: false }, MACHINES);
       for (const slot of model.slots) {
         expect(slot.held).toBe(Object.values(b.holds).filter((e) => e === slot.place.environment).length);
@@ -31,7 +31,7 @@ describe("the load balancing model, over any board", () => {
   });
 
   it("derives no count that is negative or more than the record holds", () => {
-    fc.assert(fc.property(board, (b) => {
+    fc.assert(fc.property(boards, (b) => {
       const model = boardModel({ read: { readAt: READ_AT, board: b }, stale: false }, MACHINES);
       const holds = Object.keys(b.holds).length;
       for (const slot of model.slots) {
@@ -49,14 +49,14 @@ describe("the load balancing model, over any board", () => {
   });
 
   it("keeps every request's project and model whole, in the broker's order", () => {
-    fc.assert(fc.property(board, (b) => {
+    fc.assert(fc.property(boards, (b) => {
       const model = boardModel({ read: { readAt: READ_AT, board: b }, stale: false }, MACHINES);
       expect(model.requests.map((r) => [r.key, r.project, r.model])).toEqual(b.requests.map((r) => [r.key, r.project, r.model]));
     }), RUNS);
   });
 
   it("has an age exactly when the decision is not after the read, on the broker's clock", () => {
-    fc.assert(fc.property(board, (b) => {
+    fc.assert(fc.property(boards, (b) => {
       const model = boardModel({ read: { readAt: READ_AT, board: b }, stale: false }, MACHINES);
       model.requests.forEach((r, i) => {
         const decided = b.requests[i].decidedMs;
@@ -67,7 +67,7 @@ describe("the load balancing model, over any board", () => {
   });
 
   it("marks only the environment the broker granted, never a caller's own one", () => {
-    fc.assert(fc.property(board, (b) => {
+    fc.assert(fc.property(boards, (b) => {
       const model = boardModel({ read: { readAt: READ_AT, board: b }, stale: false }, MACHINES);
       model.requests.forEach((r, i) => {
         const record = b.requests[i];

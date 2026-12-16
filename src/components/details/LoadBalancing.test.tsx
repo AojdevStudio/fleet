@@ -4,7 +4,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import type { FleetBroker } from "../../bindings/FleetBroker";
 import type { FleetView } from "../../bindings/FleetView";
-import { board, PLAIN_KINDS, STATES } from "../../lib/loadBalancing.arbitrary";
+import { boards, PLAIN_KINDS, STATES } from "../../lib/loadBalancing.arbitrary";
 import { LB_TEXT, stateLabel, VERDICT_RULES, verdictLabel } from "../../lib/loadBalancingText";
 import { previewFleet } from "../../lib/preview";
 import { LoadBalancingDetail, MachineLoadLine } from "./LoadBalancing";
@@ -84,7 +84,8 @@ describe("no part of this view writes its own words", () => {
       .replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, "")
       .replace(/^import .*$/gm, "")
       .replace(/className=(?:"[^"]*"|\{`[^`]*`\})/g, "")
-      .match(/"[A-Za-z][^"\n]*\s[A-Za-z][^"\n]*"|`[A-Za-z][^`\n]*\s[A-Za-z][^`\n]*`|>\s*[A-Za-z][^<>{}\n]*\s[A-Za-z][^<>{}\n]*</g)
+      // Two words in quotes, any capitalized literal (one word too), or any JSX text.
+      .match(/"[A-Za-z][^"\n]*\s[A-Za-z][^"\n]*"|`[A-Za-z][^`\n]*\s[A-Za-z][^`\n]*`|["'`][A-Z][^"'`\n]*["'`]|>\s*[A-Za-z][^<>{}\n]*</g)
       // A class list is lowercase tokens with a dash or bracket, never prose.
       ?.filter((s) => !(/^["`][a-z0-9:\-[\]/.%()_ ]+["`]$/.test(s) && /[-[]/.test(s))) ?? [];
   const section = (file: string, start: string, end: string) => {
@@ -161,7 +162,7 @@ describe("the read status", () => {
 
 describe("the page, over any board", () => {
   it("renders every request's project and model whole, and an age only for a decision not after the read", () => {
-    fc.assert(fc.property(board, (b) => {
+    fc.assert(fc.property(boards, (b) => {
       const html = page({ state: "current", address: "https://fleet.example.com", read: { readAt: "2026-10-03T12:00:00Z", board: b } });
       for (const r of b.requests) {
         expect(html).toContain(`>${r.project}<`);

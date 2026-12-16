@@ -84,3 +84,24 @@ export const board: fc.Arbitrary<FleetBoard> = fc
       requests: listed,
     };
   });
+
+/** A board whose holds and totals follow from its requests, as one broker snapshot gives them. */
+export const consistentBoard: fc.Arbitrary<FleetBoard> = board.map((b) => {
+  const count = (state: FleetRequestState) => b.requests.filter((r) => r.state === state).length;
+  return {
+    ...b,
+    holds: Object.fromEntries(b.requests.flatMap((r) => (r.state === "held" && r.environment !== null ? [[r.key, r.environment] as const] : []))),
+    totals: {
+      requests: b.requests.length,
+      waiting: count("waiting"),
+      held: count("held"),
+      finished: count("finished"),
+      withdrawn: count("withdrawn"),
+      ranLocally: count("ranLocally"),
+      futureDated: b.requests.filter((r) => r.decidedMs > b.nowMs).length,
+    },
+  };
+});
+
+/** Independent parts, or a consistent board. */
+export const boards = fc.oneof(board, consistentBoard);
