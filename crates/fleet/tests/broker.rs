@@ -407,3 +407,39 @@ async fn a_refresh_during_a_read_starts_a_read_when_it_ends() {
     assert_eq!(next.expect("the refresh was lost").unwrap(), 1);
     running.abort();
 }
+
+/// Fails the test after freeing a read stuck on `fifo`, so the runtime can shut down.
+fn fail_after_freeing(fifo: &std::path::Path, message: String) -> ! {
+    let fifo = fifo.to_owned();
+    std::thread::spawn(move || drop(std::fs::OpenOptions::new().write(true).open(fifo)));
+    panic!("{message}");
+}
+
+/// A token file that is a named pipe gets its own sentence and does not hold the poll loop, so a
+/// later save of a good setting is read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_named_pipe_as_token_file_has_its_sentence_and_frees_the_poll() {
+    let (good, mut arrivals) = fast(1).await;
+    let s = loaded(None);
+    let dir = tempfile::tempdir().unwrap();
+    let fifo = dir.path().join("pipe");
+    assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+    let (finished, mut reads) = mpsc::unbounded_channel();
+    let running = spawn_loop(&s.engine, move || drop(finished.send(())));
+    s.engine.set_broker(&good, &fifo.display().to_string()).unwrap();
+    // Longer than the read deadline, so a read the deadline ends still reports here.
+    if tokio::time::timeout(Duration::from_secs(20), reads.recv()).await.is_err() {
+        fail_after_freeing(&fifo, "the read never finished".into());
+    }
+    let expected = format!("The Fleet token file {} is not a regular file.", fifo.display());
+    match broker(&s.engine) {
+        BrokerView::Failed { error, .. } if error == expected => {}
+        other => fail_after_freeing(&fifo, format!("{other:?}")),
+    }
+    s.engine.set_broker(&good, &s.token).unwrap();
+    tokio::time::timeout(LOST, arrivals.recv())
+        .await
+        .expect("the good setting was not read")
+        .unwrap();
+    running.abort();
+}
