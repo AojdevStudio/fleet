@@ -95,15 +95,26 @@ impl Broker {
             key TEXT PRIMARY KEY, project TEXT NOT NULL, model TEXT NOT NULL,
             environment TEXT, child TEXT UNIQUE, evidence TEXT NOT NULL
         );
-        CREATE TABLE IF NOT EXISTS withdrawn (key TEXT PRIMARY KEY REFERENCES requests(key));
-        CREATE TABLE IF NOT EXISTS ran_locally (
-            key TEXT PRIMARY KEY REFERENCES requests(key), environment TEXT NOT NULL
-        )",
+        CREATE TABLE IF NOT EXISTS withdrawn (key TEXT PRIMARY KEY REFERENCES requests(key))",
         )?;
+        // Only the first local decision creates `ran_locally`, so a store that never had one is
+        // written exactly as an older broker would write it. A missing table holds no such key.
+        let has_local = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='ran_locally')",
+            [],
+            |r| r.get::<_, bool>(0),
+        )?;
+        let ran_locally = if has_local {
+            "(SELECT environment FROM ran_locally WHERE key=?1)"
+        } else {
+            "NULL"
+        };
         let record = tx
             .query_row(
-                "SELECT project,model,environment,child,EXISTS(SELECT 1 FROM withdrawn WHERE key=?1),
-                    (SELECT environment FROM ran_locally WHERE key=?1) FROM requests WHERE key=?1",
+                &format!(
+                    "SELECT project,model,environment,child,EXISTS(SELECT 1 FROM withdrawn WHERE key=?1),
+                    {ran_locally} FROM requests WHERE key=?1"
+                ),
                 [key],
                 |r| {
                     Ok(Record {
@@ -189,6 +200,11 @@ impl Broker {
                 decision,
             } => {
                 save(project, model, None, evidence_of(&decision))?;
+                tx.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS ran_locally (
+                    key TEXT PRIMARY KEY REFERENCES requests(key), environment TEXT NOT NULL
+                )",
+                )?;
                 tx.execute(
                     "INSERT INTO ran_locally (key,environment) VALUES (?1,?2)",
                     [key, environment],
