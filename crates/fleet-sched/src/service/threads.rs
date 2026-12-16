@@ -1,6 +1,6 @@
 //! One transaction checks and holds a T3 slot. Only a new reservation returns a launch target.
 //! The board reads what the broker recorded, in one snapshot, and never writes.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -211,20 +211,26 @@ impl Broker {
         let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         db.busy_timeout(std::time::Duration::from_secs(2))?;
         let tx = db.transaction()?;
-        // The snapshot opens at this first read. A refused first request can leave a store with
-        // no tables yet, which holds no records.
-        let tables: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='requests')",
-            [],
-            |r| r.get(0),
-        )?;
-        let rows = if tables {
-            tx.prepare(
-                "SELECT key,project,model,environment,child,
-                    EXISTS(SELECT 1 FROM withdrawn WHERE withdrawn.key=requests.key),
+        // The snapshot opens at this first read.
+        let tables = tx
+            .prepare("SELECT name FROM sqlite_master WHERE type='table'")?
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<BTreeSet<_>>>()?;
+        // The broker creates `requests` and `withdrawn` in one transaction, and the first stores
+        // had only `requests`. So a store with no tables holds no records (a refused first request
+        // can leave one), a store with no `withdrawn` has no withdrawn keys, and a store with
+        // tables but no `requests` was not written by the broker.
+        let withdrawn = if tables.contains("withdrawn") {
+            "EXISTS(SELECT 1 FROM withdrawn WHERE withdrawn.key=requests.key)"
+        } else {
+            "0"
+        };
+        let rows = if tables.contains("requests") {
+            tx.prepare(&format!(
+                "SELECT key,project,model,environment,child,{withdrawn},
                     json_extract(evidence,'$.now'), json_extract(evidence,'$.decision.verdicts')
-                 FROM requests",
-            )?
+                 FROM requests"
+            ))?
             .query_map([], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
@@ -240,8 +246,14 @@ impl Broker {
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?
-        } else {
+        } else if tables.is_empty() {
             Vec::new()
+        } else {
+            return Err(anyhow::anyhow!(
+                "The thread store {} has no requests table. Fleet did not write it.",
+                path.display()
+            )
+            .into());
         };
         let now_ms = now_ms()?;
         drop(tx);
