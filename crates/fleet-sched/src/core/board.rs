@@ -87,17 +87,6 @@ pub enum RequestState {
     Withdrawn,
 }
 
-impl From<StoredState<'_>> for RequestState {
-    fn from(state: StoredState<'_>) -> Self {
-        match state {
-            StoredState::Waiting => Self::Waiting,
-            StoredState::Held { .. } => Self::Held,
-            StoredState::Finished { .. } => Self::Finished,
-            StoredState::Withdrawn => Self::Withdrawn,
-        }
-    }
-}
-
 /// One stored request: its record and its last decision.
 #[derive(Debug, Clone)]
 pub(crate) struct Stored {
@@ -114,21 +103,31 @@ impl Board {
         let mut requests: Vec<BoardRequest> = stored
             .into_iter()
             .map(|s| {
-                let state = RequestState::from(s.record.state());
                 let bump = |n: &mut u32| *n = n.saturating_add(1);
                 bump(&mut totals.requests);
                 if s.decided_ms > now_ms {
                     bump(&mut totals.future_dated);
                 }
-                bump(match state {
-                    RequestState::Waiting => &mut totals.waiting,
-                    RequestState::Held => &mut totals.held,
-                    RequestState::Finished => &mut totals.finished,
-                    RequestState::Withdrawn => &mut totals.withdrawn,
-                });
-                if let StoredState::Held { environment } = s.record.state() {
-                    holds.insert(s.key.clone(), environment.to_owned());
-                }
+                // One match gives each stored state its board state, its count and any hold.
+                let state = match s.record.state() {
+                    StoredState::Waiting => {
+                        bump(&mut totals.waiting);
+                        RequestState::Waiting
+                    }
+                    StoredState::Held { environment } => {
+                        bump(&mut totals.held);
+                        holds.insert(s.key.clone(), environment.to_owned());
+                        RequestState::Held
+                    }
+                    StoredState::Finished { .. } => {
+                        bump(&mut totals.finished);
+                        RequestState::Finished
+                    }
+                    StoredState::Withdrawn => {
+                        bump(&mut totals.withdrawn);
+                        RequestState::Withdrawn
+                    }
+                };
                 BoardRequest {
                     key: s.key,
                     project: s.record.project,
