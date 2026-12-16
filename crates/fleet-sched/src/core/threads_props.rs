@@ -362,16 +362,25 @@ proptest! {
         }
     }
 
-    /// A malformed `local` is refused before anything else is decided, on any key.
+    /// A malformed `local` is refused before anything is read or decided, on any key: an explicit
+    /// `null` or a number when the request is parsed, a string of the wrong shape by the core.
     #[test]
     fn a_malformed_local_is_refused(
-        record in any_record(), samples in samples(),
-        held in held(), local in prop_oneof![Just(String::new()), Just(" east".to_owned()), Just("east\n".to_owned()), Just("x".repeat(201))],
+        record in any_record(), samples in samples(), held in held(),
+        local in prop_oneof![
+            Just(json!(null)), Just(json!(7)), Just(json!("")), Just(json!(" east")),
+            Just(json!("east\n")), Just(json!("x".repeat(201))),
+        ],
     ) {
-        let result = run(&reserve(record.as_ref(), samples, Some(local)), record, None, &held);
-        prop_assert_eq!(
-            result,
-            json!({"refused": "Name the local environment in 1 to 200 bytes without surrounding whitespace."})
-        );
+        let mut body = serde_json::to_value(reserve(record.as_ref(), samples, None))
+            .map_err(|e| TestCaseError::fail(e.to_string()))?;
+        body["local"] = local.clone();
+        match serde_json::from_value::<Request>(body) {
+            Err(_) => prop_assert!(!local.is_string(), "{} was refused as JSON", local),
+            Ok(request) => prop_assert_eq!(
+                run(&request, record, None, &held),
+                json!({"refused": "Name the local environment in 1 to 200 bytes without surrounding whitespace."})
+            ),
+        }
     }
 }

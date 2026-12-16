@@ -229,6 +229,8 @@ fn a_refused_local_reserve_leaves_the_store_as_it_was() {
         reserve_body("new", &serde_json::json!({"local": ""})),
         reserve_body("new", &serde_json::json!({"local": " laptop"})),
         reserve_body("new", &serde_json::json!({"local": 7})),
+        reserve_body("new", &serde_json::json!({"local": null})),
+        reserve_body("known", &serde_json::json!({"local": null})),
         reserve_body("new", &serde_json::json!({"local": "laptop", "model": "no-provider"})),
     ];
     for body in &refusals {
