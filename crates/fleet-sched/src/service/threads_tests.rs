@@ -176,16 +176,53 @@ fn verdicts_of_the_wrong_shape_fail_the_read() {
     }
 }
 
+/// A time or verdict map of another JSON type fails the read. None is converted to a SQL value
+/// that happens to fit: `false` is not time 0, and a string holding an object is not that object.
+#[test]
+fn a_time_or_verdicts_of_another_json_type_fail_the_read() {
+    let cases = [
+        r#"{"now": false, "decision": {"verdicts": {"east": "busy"}}}"#,
+        r#"{"now": true, "decision": {"verdicts": {"east": "busy"}}}"#,
+        r#"{"now": "500", "decision": {"verdicts": {"east": "busy"}}}"#,
+        r#"{"now": 500, "decision": {"verdicts": "{\"east\": \"busy\"}"}}"#,
+        r#"{"now": 500, "decision": {"verdicts": null}}"#,
+    ];
+    let accepted: Vec<&str> = cases.into_iter().filter(|e| read_with_evidence(e).is_ok()).collect();
+    assert!(accepted.is_empty(), "the board read {accepted:?}");
+}
+
+/// The broker writes evidence with `serde_json`, which is strict JSON. SQLite also reads JSON5,
+/// so evidence that is only JSON5 is not something the broker wrote, and it fails the read.
+#[test]
+fn evidence_that_is_only_json5_fails_the_read() {
+    let cases = [
+        r#"{now: 500, decision: {verdicts: {east: 'busy'}}}"#,
+        r#"{"now": 500, "decision": {"verdicts": {"east": "busy"},},}"#,
+        r#"{"now": 0x1F4, "decision": {"verdicts": {"east": "busy"}}}"#,
+        r#"{"now": 500, /* note */ "decision": {"verdicts": {"east": "busy"}}}"#,
+    ];
+    let accepted: Vec<&str> = cases.into_iter().filter(|e| read_with_evidence(e).is_ok()).collect();
+    assert!(accepted.is_empty(), "the board read {accepted:?}");
+}
+
 /// The bytes of text a snapshot hands back for its rows.
 fn returned_bytes(rows: &[RawRow]) -> usize {
     rows.iter()
-        .map(|(key, record, _, verdicts)| {
-            key.len()
-                + record.project.len()
-                + record.model.len()
-                + record.environment.as_ref().map_or(0, String::len)
-                + record.child.as_ref().map_or(0, String::len)
-                + verdicts.len()
+        .map(|(key, record, decided_ms, verdicts)| {
+            [
+                Some(key),
+                Some(&record.project),
+                Some(&record.model),
+                record.environment.as_ref(),
+                record.child.as_ref(),
+                record.ran_locally.as_ref(),
+                decided_ms.as_ref(),
+                verdicts.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            .map(String::len)
+            .sum::<usize>()
         })
         .sum()
 }

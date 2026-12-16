@@ -205,7 +205,7 @@ fn the_board_shows_what_the_store_holds_and_never_writes_it() {
     assert_eq!(full["holds"], Value::Object(holds), "{full}");
     assert_eq!(
         full["totals"],
-        serde_json::json!({"requests": 4, "waiting": 1, "held": 1, "finished": 1, "withdrawn": 1, "future_dated": 0}),
+        serde_json::json!({"requests": 4, "waiting": 1, "held": 1, "finished": 1, "withdrawn": 1, "ran_locally": 0, "future_dated": 0}),
         "{full}"
     );
 
@@ -266,7 +266,7 @@ fn a_store_from_before_withdrawals_reads_with_none_withdrawn() {
     assert_eq!(read["holds"], serde_json::json!({"old-held": "east"}), "{read}");
     assert_eq!(
         read["totals"],
-        serde_json::json!({"requests": 2, "waiting": 1, "held": 1, "finished": 0, "withdrawn": 0, "future_dated": 0}),
+        serde_json::json!({"requests": 2, "waiting": 1, "held": 1, "finished": 0, "withdrawn": 0, "ran_locally": 0, "future_dated": 0}),
         "{read}"
     );
 }

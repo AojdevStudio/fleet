@@ -85,13 +85,15 @@ fn record() -> impl Strategy<Value = Record> {
         prop::option::of(id()),
         prop::option::of("child-[0-9]{1,2}"),
         any::<bool>(),
+        prop::option::of(id()),
     )
-        .prop_map(|(project, model, environment, child, withdrawn)| Record {
+        .prop_map(|(project, model, environment, child, withdrawn, ran_locally)| Record {
             project,
             model,
             environment,
             child,
             withdrawn,
+            ran_locally,
         })
 }
 
@@ -131,6 +133,8 @@ fn limit() -> impl Strategy<Value = Limit> {
 fn expected(r: &Record) -> RequestState {
     if r.withdrawn {
         RequestState::Withdrawn
+    } else if r.ran_locally.is_some() {
+        RequestState::RanLocally
     } else if r.environment.is_some() && r.child.is_some() {
         RequestState::Finished
     } else if r.environment.is_some() {
@@ -190,6 +194,7 @@ proptest! {
             held: of(RequestState::Held),
             finished: of(RequestState::Finished),
             withdrawn: of(RequestState::Withdrawn),
+            ran_locally: of(RequestState::RanLocally),
             future_dated: future,
         });
         prop_assert_eq!(board.holds, holds);

@@ -102,8 +102,17 @@ ThreadPlacement.tla tracks two distinct keys racing for one host slot in
 A repeated key or a refused request stutters. Finish assumes a trusted parent has
 confirmed the terminal child. Restart preserves the ledger. ChangeCapacity includes
 stale reads, loss of a link, and a VM shrinking below its last free slot.
+KeepLocal is a reserve with `local` whose choice is the caller's own machine, or
+no machine. It ends the key in ran_locally, holding nothing, with no capacity
+guard, since Fleet may choose the caller's machine whatever the capacity. A
+reserve with `local` whose choice is the shared host is Grant.
 The model checks HostBound, FreshOnly and OneGrant. The Split, Stale and Lost
-configs break each one respectively. Run the same verify-models command above.
+configs break each one respectively. It also checks TerminalStays (an ended key
+stays ended across retries, capacity changes and a restart) and
+LocalNeverLaunched (an ended key never launched, so a held key is never ended).
+The Redecide config lets an ended key be granted again and breaks
+TerminalStays. The Steal config lets KeepLocal end a held key and breaks
+LocalNeverLaunched. Run the same verify-models command above.
 This is a safety check. It assumes no automatic retry and makes no progress claim
 if the parent disappears. Property tests check the numerical admission rule.
 

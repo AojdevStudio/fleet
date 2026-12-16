@@ -56,6 +56,7 @@ pub struct Totals {
     pub held: u32,
     pub finished: u32,
     pub withdrawn: u32,
+    pub ran_locally: u32,
     /// Requests decided after `now_ms`, as when the broker's clock stepped back.
     pub future_dated: u32,
 }
@@ -66,7 +67,8 @@ pub struct BoardRequest {
     pub project: String,
     pub model: String,
     pub state: RequestState,
-    /// The environment the broker granted, whether the key still holds it or not.
+    /// The environment the broker granted, whether the key still holds it or not. For a key in
+    /// `ran_locally`, the caller's own environment, which holds nothing.
     pub environment: Option<String>,
     /// The time of the last decision the broker recorded for this key, in Unix milliseconds. A
     /// refused request records nothing. A key that holds a slot keeps the decision that granted it.
@@ -85,6 +87,9 @@ pub enum RequestState {
     Held,
     Finished,
     Withdrawn,
+    /// The broker left the request to the caller's own machine and holds nothing for it. Whether a
+    /// child started there is unknown to the broker.
+    RanLocally,
 }
 
 /// One stored request: its record and its last decision.
@@ -108,24 +113,30 @@ impl Board {
                 if s.decided_ms > now_ms {
                     bump(&mut totals.future_dated);
                 }
-                // One match gives each stored state its board state, its count and any hold.
-                let state = match s.record.state() {
+                // One match gives each stored state its board state, its count, its environment and
+                // any hold.
+                let granted = s.record.environment.clone();
+                let (state, environment) = match s.record.state() {
                     StoredState::Waiting => {
                         bump(&mut totals.waiting);
-                        RequestState::Waiting
+                        (RequestState::Waiting, granted)
                     }
                     StoredState::Held { environment } => {
                         bump(&mut totals.held);
                         holds.insert(s.key.clone(), environment.to_owned());
-                        RequestState::Held
+                        (RequestState::Held, granted)
                     }
                     StoredState::Finished { .. } => {
                         bump(&mut totals.finished);
-                        RequestState::Finished
+                        (RequestState::Finished, granted)
                     }
                     StoredState::Withdrawn => {
                         bump(&mut totals.withdrawn);
-                        RequestState::Withdrawn
+                        (RequestState::Withdrawn, granted)
+                    }
+                    StoredState::RanLocally { environment } => {
+                        bump(&mut totals.ran_locally);
+                        (RequestState::RanLocally, Some(environment.to_owned()))
                     }
                 };
                 BoardRequest {
@@ -133,7 +144,7 @@ impl Board {
                     project: s.record.project,
                     model: s.record.model,
                     state,
-                    environment: s.record.environment,
+                    environment,
                     decided_ms: s.decided_ms,
                     verdicts: s.verdicts,
                 }
