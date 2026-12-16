@@ -8,8 +8,9 @@ use serde::{Deserialize, Serialize};
 
 use super::threads::{Record, ThreadPolicy, Verdict};
 
-/// A waiting request that has not asked for this long has stopped asking. T3 asks again about
-/// every 5 seconds while it waits, so a minute of silence means it gave up.
+/// A waiting request that has not asked for this long has stopped asking. The patched T3 waits at
+/// most 5 seconds between asks, plus the time it takes to read the machines, so a minute of
+/// silence means it gave up.
 pub const ASKING_MS: u64 = 60_000;
 
 /// How many requests one read lists, from 1 to [`Limit::MAX`].

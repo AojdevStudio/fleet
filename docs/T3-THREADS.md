@@ -120,3 +120,56 @@ A trusted dispatcher that can prove it never started the child may send
 The named environment must match the hold. The key stays `withdrawn` across
 restarts and can never launch again. Never infer this from a timeout, a missing
 thread or an empty result. A withdrawn key has no child to finish.
+
+## Read the board
+
+`GET /v1/threads?limit=50` shows what the broker recorded. It needs the same
+bearer token as every other route. It reads the store and never writes it.
+With no `[threads]` section it fails with `Thread routing is disabled.`
+
+- `now_ms` is the broker's clock, read inside the same database snapshot as the
+  records. Measure every age from `now_ms`, never from the reader's own clock.
+- `policy` is the `[threads]` section in force: the per-thread budgets, each
+  group with its limit, and each environment with its limit.
+- `holds` names every key that holds a slot, with its environment. It is
+  complete, whatever the limit.
+- `totals` counts every stored request, whatever the limit: `requests`,
+  `held`, `waiting`, `stopped_asking`, and `future_dated` (requests decided
+  after `now_ms`).
+- `requests` lists the newest decisions first, at most `limit` (1 to 500,
+  default 50). Each has its `key`, `project`, `model`, `state`, the
+  `environment` the broker granted (`null` if none), `decided_ms` and the
+  `verdicts` of that decision, by environment ID.
+
+`decided_ms` is the time of the broker's last decision for the key. For a
+waiting key, every new reserve is a new decision, so it is also when the parent
+last asked. For a key that holds a slot, a repeated reserve returns the saved
+hold and changes nothing, so it stays the time the slot was granted. The
+verdicts are a record of that decision. They can name environments the policy
+no longer has.
+
+The broker sets each `state`, so a reader shows it as is:
+
+- `waiting`: no slot yet, and decided less than 60 seconds before `now_ms`.
+  The patched T3 waits at most five seconds between asks, plus the time it
+  takes to read the machines.
+- `stopped_asking`: no slot, and no ask for 60 seconds or more. The record
+  stays but holds no slot.
+- `age_unknown`: no slot, and decided after `now_ms`, as when the broker's
+  clock stepped back. It counts only in `future_dated`.
+- `held`, `finished` or `withdrawn`: what `status` answers for the key. A
+  granted launch is `held` from the moment it was granted.
+
+Read the board with care:
+
+- A board that reads does not mean any T3 server is sending requests. The
+  broker answers it while no request reaches it (an unpatched T3, no projects
+  opted in, or a wrong token, refused before anything is recorded) and while
+  every limit is zero.
+- The broker has no live machine readings. It takes none of its own, and the
+  samples a parent sends are not kept on the board.
+- `holds` against a limit is not what admission would grant. Admission also
+  counts each machine's active threads and its live reading, and the group
+  limit is shared.
+- A held slot means the broker granted it, not that T3 started the child. T3
+  may have lost the reply.
