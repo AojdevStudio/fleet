@@ -25,6 +25,10 @@ slopalytics: SlopalyticsMachine | null,
  */
 tailnet: string | null, 
 /**
+ * The machine's T3 environment ID, as the thread broker's `[threads]` policy names it.
+ */
+t3Environment: string | null, 
+/**
  * What role the host plays. Defaults to a physical machine.
  */
 kind: FleetHostKind, };
