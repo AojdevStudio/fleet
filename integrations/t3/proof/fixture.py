@@ -19,7 +19,7 @@ import * as HostResources from "../resourceTelemetry/HostResources.ts";
 import * as McpSignIn from "../mcpApps/McpSignIn.ts";
 import * as FleetPlacement from "./FleetPlacement.ts";
 import * as Schema from "effect/Schema";
-import * as FileSystem from "effect/FileSystem";
+import * as Clock from "effect/Clock";
 import * as Fiber from "effect/Fiber";
 import * as Duration from "effect/Duration";
 import { createHash } from "node:crypto";
@@ -51,13 +51,12 @@ globalThis.fetch = (async (input: Parameters<typeof fetch>[0], init?: Parameters
   brokerRequests.push({ op, key });
   return realFetch(input, { ...init, body });
 }) as typeof fetch;
-/** While set, removals, and writes too, that the laptop's placement makes never end. */
-let stallRemovals = false;
-let stallWrites = false;
 /** Reads of this parent's links that fail. */
 let failLinks = 0;
 /** How long each peer takes to read its machine. */
 let peerDelayMs = 0;
+/** Runs as each peer reads its machine, during the laptop's sampling. */
+let onPeerRead = () => {};
 /** Ordinary local accepts held back, and for how long. */
 const slowAccept = { remaining: 0, ms: 0, started: () => {} };
 /** Ordinary local accepts that fail. */
@@ -81,13 +80,6 @@ replace("""        RemoteDelegation.layer.pipe(
               : Effect.succeed(readings(laptopCpu))),
             readPressure: Effect.succeed(CALM_HOST_PRESSURE),
           })),
-          Layer.provide(Layer.effect(FileSystem.FileSystem, Effect.map(FileSystem.FileSystem, real =>
-            FileSystem.FileSystem.of({...real,
-              writeFileString: (path, data, options) => stallWrites ? Effect.never : real.writeFileString(path, data, options),
-              rename: (from, to) => stallWrites ? Effect.never : real.rename(from, to),
-              remove: (path, options) => stallRemovals || stallWrites ? Effect.never : real.remove(path, options),
-              makeDirectory: (path, options) => stallWrites ? Effect.never : real.makeDirectory(path, options),
-            })))),
 """)
 # laptop: RemoteDelegation's read of a parent's Fleet task can fail
 replace("""                  getThreadEventSequence: (threadId: ThreadId) =>""", """                  getThreadRecords: ((threadId, kinds, options) =>
@@ -148,6 +140,7 @@ replace('    McpHttpServer.layerProjectRegistration,', '''
       Layer.provide(Layer.mock(HostResources.HostResources)({
         read: Effect.suspend(() => {
           machineReads++;
+          onPeerRead();
           const reading = readings(peerCpu);
           return peerDelayMs > 0 ? Effect.sleep(peerDelayMs).pipe(Effect.as(reading)) : Effect.succeed(reading);
         }),

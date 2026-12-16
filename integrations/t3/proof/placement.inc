@@ -16,13 +16,6 @@ const timed = <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.gen(function* 
 });
 const taskOf = (env: Laptop, id: NodeId) =>
   env.orchestrator.getThreadProjection(parentThreadId).pipe(Effect.map(p => p.subagents.find(t => t.id === id)!));
-/** A delegate that took T3's ordinary local path: a child here and no Fleet state at all. */
-const expectOrdinary = (env: Laptop, id: NodeId) => taskOf(env, id).pipe(Effect.map(task => {
-  expect(task.fleet, "Fleet state on a task that stayed here").toBeUndefined();
-  expect(task.remoteChild).toBeUndefined();
-  expect(task.childThreadId, "no child started here").not.toBeNull();
-  return task;
-}));
 const server = process.env.T3_FLEET_SERVER + "/v1/threads";
 // The test's own requests go around the log of what T3 sends, with the broker's own token.
 const brokerToken = readFileSync(process.env.T3_FLEET_TOKEN_FILE!, "utf8").trim();
@@ -47,6 +40,28 @@ const sentFor = (clientRequestId: string) =>
 const expectQuiet = (clientRequestId: string, expected: ReadonlyArray<string>) =>
   Effect.sleep("2500 millis").pipe(Effect.andThen(Effect.sync(() =>
     expect(sentFor(clientRequestId), "a request followed a decision to stay here").toEqual(expected))));
+/** Request IDs that stayed here in the running case, not yet checked. */
+const stayed = new Set<string>();
+/**
+ * A delegate that took T3's ordinary local path: a child here and no Fleet state at all. The
+ * first one in a scope also adds a finalizer that runs before the case's laptop stops: after a
+ * retry's back-off, every request ID that stayed here must have nothing but reserves sent for it.
+ */
+const expectOrdinary = (env: Laptop, id: NodeId, clientRequestId: string) => Effect.gen(function* () {
+  if (stayed.size === 0)
+    yield* Effect.addFinalizer(() => Effect.sleep("2500 millis").pipe(Effect.andThen(Effect.sync(() => {
+      const ids = [...stayed];
+      stayed.clear();
+      for (const requestId of ids)
+        expect(sentFor(requestId).filter(op => op !== "reserve"), "a request followed a decision to stay here").toEqual([]);
+    }))));
+  stayed.add(clientRequestId);
+  const task = yield* taskOf(env, id);
+  expect(task.fleet, "Fleet state on a task that stayed here").toBeUndefined();
+  expect(task.remoteChild).toBeUndefined();
+  expect(task.childThreadId, "no child started here").not.toBeNull();
+  return task;
+});
 /** The operator's step for a slot held with no child: return it by hand. */
 const returnByHand = (clientRequestId: string, environment: string) =>
   broker({ op: "not_started", key: placementKey(clientRequestId), environment }).pipe(
@@ -86,7 +101,7 @@ it.live("Fleet starts a delegate here at once when no peer has the parent's comm
     const key = crypto.randomUUID();
     const [stayed, stayMs] = yield* timed(submit(a, key));
     console.info("No peer has the commit: delegate_task (ms)", stayMs, "ordinary delegate_task (ms)", ordinaryMs);
-    yield* expectOrdinary(a, stayed);
+    yield* expectOrdinary(a, stayed, key);
     yield* expectQuiet(key, ["reserve"]);
     expect(yield* submit(a, key)).toBe(stayed);
     // Cancel, parent Stop and restart behave as they do for the ordinary control.
@@ -118,7 +133,7 @@ it.live("Fleet starts a delegate here when this machine is idle and the peers ar
     const [stayed, stayMs] = yield* timed(submit(a, key));
     const [, ordinaryMs] = yield* timed(delegate(a, crypto.randomUUID()));
     console.info("Stay here, ran_locally: delegate_task (ms)", stayMs, "ordinary delegate_task (ms)", ordinaryMs);
-    yield* expectOrdinary(a, stayed);
+    yield* expectOrdinary(a, stayed, key);
     const status = (yield* stateOf(key)).body;
     expect(status).toMatchObject({ state: "ran_locally", environment: laptop.environmentId });
     const verdicts = status.evidence.decision.verdicts;
@@ -143,7 +158,7 @@ it.live("Fleet starts a delegate here within the budget when the broker is down 
       String(url) === server ? Promise.reject(new TypeError("fetch failed")) : fetch(url, init);
     const downKey = crypto.randomUUID();
     const [first, downMs] = yield* timed(submit(a, downKey).pipe(Effect.provideService(FetchHttpClient.Fetch, down)));
-    yield* expectOrdinary(a, first);
+    yield* expectOrdinary(a, first, downKey);
     expect(downMs).toBeLessThan(2000);
     // The broker grants east, then its answer arrives after the budget has run out.
     let delayed = false;
@@ -158,7 +173,7 @@ it.live("Fleet starts a delegate here within the budget when the broker is down 
     const key = crypto.randomUUID();
     const [second, slowMs] = yield* timed(submit(a, key).pipe(Effect.provideService(FetchHttpClient.Fetch, slow)));
     console.info("Broker down: delegate_task (ms)", downMs, "broker slower than the budget (ms)", slowMs);
-    yield* expectOrdinary(a, second);
+    yield* expectOrdinary(a, second, key);
     expect(slowMs).toBeLessThan(5600);
     // The grant nobody launched stays held, and nothing more is sent for it.
     yield* expectQuiet(downKey, []);
@@ -192,7 +207,7 @@ it.live("Fleet sends nothing for a lost grant, also after a restart", () =>
       yield* linkAll(a, list);
       yield* seedParent(a);
       const id = yield* submit(a, key).pipe(Effect.provideService(FetchHttpClient.Fetch, lost));
-      yield* expectOrdinary(a, id);
+      yield* expectOrdinary(a, id, key);
       expect(away).toBe(true);
       return id;
     }));
@@ -203,7 +218,7 @@ it.live("Fleet sends nothing for a lost grant, also after a restart", () =>
     yield* expectQuiet(key, ["reserve"]);
     console.info("Fleet proof: requests for a lost grant across a restart:", JSON.stringify(sentFor(key)));
     expect((yield* stateOf(key)).body.evidence, "the hold changed").toEqual(before.evidence);
-    yield* expectOrdinary(restarted, stayed);
+    yield* expectOrdinary(restarted, stayed, key);
     expect(yield* Ref.get(list[0]!.thread.launched)).toBeNull();
     yield* returnByHand(key, "environment-east");
   }).pipe(Effect.provide(NodeHttpServer.layerTest))), 20000,
@@ -293,8 +308,10 @@ const budgetCase = (name: string, links: number, step: (a: Laptop) => Effect.Eff
       expect(ms).toBeLessThan(5600);
     }).pipe(Effect.provide(NodeHttpServer.layerTest))), 30000,
   );
-const timedHere = (a: Laptop) => timed(submit(a, crypto.randomUUID())).pipe(
-  Effect.tap(([id]) => expectOrdinary(a, id)), Effect.map(([, ms]) => ms));
+const timedHere = (a: Laptop) => Effect.suspend(() => {
+  const key = crypto.randomUUID();
+  return timed(submit(a, key)).pipe(Effect.tap(([id]) => expectOrdinary(a, id, key)), Effect.map(([, ms]) => ms));
+});
 
 budgetCase("Fleet stays inside the budget with five slow links", 5, a =>
   Effect.sync(() => { peerDelayMs = 8000; }).pipe(Effect.andThen(timedHere(a)),
@@ -339,11 +356,12 @@ it.live("Fleet keeps a delegate here when its own read fails, and still picks a 
       return fetch(url, init);
     };
     failLaptopReads = 1;
-    const stayed = yield* submit(a, crypto.randomUUID()).pipe(Effect.provideService(FetchHttpClient.Fetch, counted));
+    const stayedKey = crypto.randomUUID();
+    const stayed = yield* submit(a, stayedKey).pipe(Effect.provideService(FetchHttpClient.Fetch, counted));
     failLaptopReads = 0;
     console.info("Fleet proof: reserves sent after a failed local read:", reserves);
     expect(reserves, "a reserve was sent without this machine's reading").toBe(0);
-    yield* expectOrdinary(a, stayed);
+    yield* expectOrdinary(a, stayed, stayedKey);
     // A peer whose read fails is only not a candidate. West fails, east is chosen.
     failPeerRead = "environment-west";
     const key = crypto.randomUUID();
@@ -387,11 +405,11 @@ it.live("Fleet stays here when the broker refuses, and sends nothing more", () =
       return fetch(url, body.includes('"op":"reserve"') ? { ...init, body: body.replace('{"op":"reserve"', '{"op":"reserve","unknown":1') } : init);
     };
     const first = crypto.randomUUID();
-    yield* expectOrdinary(a, yield* submit(a, first).pipe(Effect.provideService(FetchHttpClient.Fetch, unknown)));
+    yield* expectOrdinary(a, yield* submit(a, first).pipe(Effect.provideService(FetchHttpClient.Fetch, unknown)), first);
     // A key Fleet already knows for another project.
     const second = crypto.randomUUID();
     yield* broker({ op: "reserve", key: placementKey(second), project: "example.org/other", model: "codex/gpt-5.4", samples: {} });
-    yield* expectOrdinary(a, yield* submit(a, second));
+    yield* expectOrdinary(a, yield* submit(a, second), second);
     yield* expectQuiet(first, ["reserve"]);
     yield* expectQuiet(second, ["reserve"]);
     expect((yield* stateOf(first)).status, "Fleet recorded the refused request").toBe(400);
@@ -410,7 +428,7 @@ it.live("Fleet sends nothing more for a lost grant after the token changes", () 
     const key = crypto.randomUUID();
     const tokenFile = process.env.T3_FLEET_TOKEN_FILE!;
     const stayed = yield* submit(a, key).pipe(Effect.provideService(FetchHttpClient.Fetch, losingFirstReply()));
-    yield* expectOrdinary(a, stayed);
+    yield* expectOrdinary(a, stayed, key);
     const before = (yield* stateOf(key)).body;
     expect(before).toMatchObject({ state: "held", environment: "environment-east" });
     // The token rotates, so any further request from T3 would be refused before Fleet reads the key.
@@ -440,8 +458,11 @@ it.live("Fleet runs a retry with another model here after a lost grant, and leav
     expect(first.isError).toBe(true);
     const before = (yield* stateOf(key)).body;
     expect(before).toMatchObject({ state: "held", environment: "environment-east" });
-    yield* a.call("delegate_task", { task: "Read the repository and summarize it.", role: "research", clientRequestId: key,
+    const retry = yield* a.call("delegate_task", { task: "Read the repository and summarize it.", role: "research", clientRequestId: key,
       target: { providerInstanceId: instanceId, model: "gpt-5.5" } });
+    expect(retry.isError, JSON.stringify(retry.content)).toBe(false);
+    const child = yield* expectOrdinary(a, (retry.structuredContent as { taskId: NodeId }).taskId, key);
+    expect(child.modelSelection?.model).toBe("gpt-5.5");
     yield* expectQuiet(key, ["reserve", "reserve"]);
     console.info("Fleet proof: requests for a retry with another model:", JSON.stringify(sentFor(key)));
     expect((yield* stateOf(key)).body.evidence, "the first hold changed").toEqual(before.evidence);
@@ -450,27 +471,48 @@ it.live("Fleet runs a retry with another model here after a lost grant, and leav
   }).pipe(Effect.provide(NodeHttpServer.layerTest))), 20000,
 );
 
-it.live("Fleet starts a delegate here within the deadline while its data folder stalls", () =>
+/**
+ * While set, every write of a link's outcome, which T3 makes after each answered peer call, runs on
+ * for 8 seconds and cannot be interrupted, as a write T3's SQLite worker has posted runs to the end.
+ */
+let stallLinkWrites = false;
+/** The laptop's links, as PeerLinks.testkit builds them, with the link store's outcome write stallable. */
+const stallableLinking = () => PeerMcpClient.layer.pipe(
+  Layer.provideMerge(Layer.effect(PeerLinks.PeerLinks, Effect.map(PeerLinks.PeerLinks, real => PeerLinks.PeerLinks.of({ ...real,
+    recordOutcome: (environmentId, outcome) => Effect.suspend(() => stallLinkWrites
+      ? Effect.uninterruptible(Effect.sleep("8 seconds")).pipe(Effect.andThen(real.recordOutcome(environmentId, outcome)))
+      : real.recordOutcome(environmentId, outcome)),
+  }))).pipe(Layer.provideMerge(PeerLinks.layer))),
+  Layer.provideMerge(ServerSettings.layerTest()),
+  Layer.provideMerge(SqlitePersistence.layerMemory),
+  Layer.provideMerge(ServerSecretStore.layer),
+  Layer.provide(FetchHttpClient.layer),
+  Layer.provide(Layer.succeed(PeerLinks.LoopbackHost, (host) => host === "localhost")),
+  Layer.provideMerge(Layer.succeed(ServerEnvironment.ServerEnvironment, {
+    getEnvironmentId: Effect.succeed(laptop.environmentId),
+    getDescriptor: Effect.succeed(laptop),
+  })),
+  Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-peer-link-here-" })),
+  Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+  Layer.fresh,
+);
+
+it.live("Fleet starts a delegate here within the deadline while the link store's write stalls", () =>
   Effect.scoped(Effect.gen(function* () {
+    peerCpu = 0.1; laptopCpu = 1;
     const list = yield* peers(["east"]);
-    const { offers, db, linking } = yield* newLaptop();
-    const a = yield* makeLaptop(db, offers, linking);
+    const offers = yield* SubscriptionRef.make<ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>>([]);
+    const db = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+    const a = yield* makeLaptop(db, offers, yield* stallableLinking().pipe(Layer.build));
     yield* linkAll(a, list);
     yield* seedParent(a);
-    yield* Effect.addFinalizer(() => Effect.sync(() => { stallRemovals = false; stallWrites = false; }));
-    // ran_locally, with removals stalled, then with writes stalled too.
-    peerCpu = 1; laptopCpu = 0.1;
-    stallRemovals = true;
-    const [one, removalsMs] = yield* timed(submit(a, crypto.randomUUID()));
-    yield* expectOrdinary(a, one);
-    stallWrites = true;
-    const [two, writesMs] = yield* timed(submit(a, crypto.randomUUID()));
-    yield* expectOrdinary(a, two);
-    // A lost grant.
-    peerCpu = 0.1; laptopCpu = 1;
-    const lostKey = crypto.randomUUID();
-    const [three, lostMs] = yield* timed(submit(a, lostKey).pipe(Effect.provideService(FetchHttpClient.Fetch, losingFirstReply())));
-    yield* expectOrdinary(a, three);
+    yield* Effect.addFinalizer(() => Effect.sync(() => { stallLinkWrites = false; }));
+    // Each answered peer call, the links read and every sample, is followed by a write that stalls.
+    stallLinkWrites = true;
+    const stalledKey = crypto.randomUUID();
+    const [one, stalledMs] = yield* timed(submit(a, stalledKey));
+    stallLinkWrites = false;
+    yield* expectOrdinary(a, one, stalledKey);
     // ran_locally that arrives at the edge of the deadline.
     peerCpu = 1; laptopCpu = 0.1;
     const edge: typeof fetch = async (url, init) => {
@@ -478,12 +520,122 @@ it.live("Fleet starts a delegate here within the deadline while its data folder 
       if (String(url) === server) await new Promise(resolve => setTimeout(resolve, 4800));
       return reply;
     };
-    const [four, edgeMs] = yield* timed(submit(a, crypto.randomUUID()).pipe(Effect.provideService(FetchHttpClient.Fetch, edge)));
-    yield* expectOrdinary(a, four);
-    console.info("Stalled data folder: removals (ms)", removalsMs, "writes (ms)", writesMs, "lost grant (ms)", lostMs, "edge reply (ms)", edgeMs);
-    for (const ms of [removalsMs, writesMs, lostMs, edgeMs]) expect(ms).toBeLessThan(5600);
-    yield* returnByHand(lostKey, "environment-east");
+    const edgeKey = crypto.randomUUID();
+    const [two, edgeMs] = yield* timed(submit(a, edgeKey).pipe(Effect.provideService(FetchHttpClient.Fetch, edge)));
+    yield* expectOrdinary(a, two, edgeKey);
+    console.info("Stalled link store write (ms)", stalledMs, "edge reply (ms)", edgeMs);
+    for (const ms of [stalledMs, edgeMs]) expect(ms).toBeLessThan(5600);
+    expect(yield* Ref.get(list[0]!.thread.launched)).toBeNull();
   }).pipe(Effect.provide(NodeHttpServer.layerTest))), 40000,
+);
+
+/** The wall clock as T3 reads it, stepped back by `back` milliseconds. Sleeps and the monotonic clock stay real. */
+const steppedClock = (real: Clock.Clock, step: { back: number }): Clock.Clock => ({
+  currentTimeMillisUnsafe: () => real.currentTimeMillisUnsafe() - step.back,
+  currentTimeMillis: Effect.sync(() => real.currentTimeMillisUnsafe() - step.back),
+  currentTimeNanosUnsafe: () => real.currentTimeNanosUnsafe() - BigInt(step.back) * 1_000_000n,
+  currentTimeNanos: Effect.sync(() => real.currentTimeNanosUnsafe() - BigInt(step.back) * 1_000_000n),
+  monotonicTimeNanosUnsafe: () => real.monotonicTimeNanosUnsafe(),
+  monotonicTimeNanos: real.monotonicTimeNanos,
+  sleep: duration => real.sleep(duration),
+});
+
+it.live("Fleet keeps the deadline in real time when the wall clock steps back during the decision", () =>
+  Effect.scoped(Effect.gen(function* () {
+    peerCpu = 0.1; laptopCpu = 1;
+    const list = yield* peers(["east"]);
+    const { offers, db, linking } = yield* newLaptop();
+    const a = yield* makeLaptop(db, offers, linking);
+    yield* linkAll(a, list);
+    yield* seedParent(a);
+    // The wall clock steps back 3 seconds while east is sampled, and the grant arrives 6 real seconds later.
+    const step = { back: 0 };
+    onPeerRead = () => { step.back = 3000; };
+    yield* Effect.addFinalizer(() => Effect.sync(() => { onPeerRead = () => {}; }));
+    const slow: typeof fetch = async (url, init) => {
+      if (String(url) !== server) return fetch(url, init);
+      const reserve = (await new Response(init?.body).text()).includes('"op":"reserve"');
+      const reply = await fetch(url, init);
+      if (reserve) await new Promise(resolve => setTimeout(resolve, 6000));
+      return reply;
+    };
+    const key = crypto.randomUUID();
+    const clock = steppedClock(yield* Clock.Clock, step);
+    const [id, ms] = yield* timed(submit(a, key).pipe(
+      Effect.provideService(FetchHttpClient.Fetch, slow), Effect.provideService(Clock.Clock, clock)));
+    console.info("Wall clock stepped back 3 s: delegate_task (ms)", ms);
+    expect(step.back, "the clock never stepped").toBe(3000);
+    expect(ms).toBeLessThan(5600);
+    yield* expectOrdinary(a, id, key);
+    expect((yield* stateOf(key)).body).toMatchObject({ state: "held", environment: "environment-east" });
+    expect(yield* Ref.get(list[0]!.thread.launched)).toBeNull();
+    yield* returnByHand(key, "environment-east");
+  }).pipe(Effect.provide(NodeHttpServer.layerTest))), 20000,
+);
+
+/** The broker's board, read with the operator's token. */
+const board = Effect.promise(() => realFetch(server + "?limit=500", { headers: { authorization: "Bearer " + brokerToken } })
+  .then(r => r.json() as Promise<{ holds: Record<string, string>; requests: ReadonlyArray<{ key: string; state: string; environment: string | null }> }>));
+/**
+ * The README's recovery steps. Read the board, read each of this parent's tasks with task_status,
+ * and keep every held key that no unfinished task names as its placementKey. Check each with
+ * status, then return it with not_started for the environment it holds. Returns the keys returned.
+ */
+const returnLostGrants = (env: Laptop) => Effect.gen(function* () {
+  const { holds } = yield* board;
+  const tasks = (yield* env.orchestrator.getThreadProjection(parentThreadId)).subagents;
+  const named = new Set<string>();
+  for (const task of tasks) {
+    const status = (yield* env.call("task_status", { taskId: task.id })).structuredContent as { placementKey?: string; status: string };
+    if (status.placementKey !== undefined && !["completed", "failed", "cancelled", "interrupted"].includes(status.status))
+      named.add(status.placementKey);
+  }
+  const lost = Object.keys(holds).filter(key => !named.has(key));
+  for (const key of lost) {
+    const status = (yield* broker({ op: "status", key })).body;
+    expect(status, "a lost grant that is not held").toMatchObject({ state: "held", environment: holds[key] });
+    expect((yield* broker({ op: "not_started", key, environment: holds[key] })).body.state).toBe("withdrawn");
+  }
+  return lost;
+});
+
+it.live("Fleet returns a lost grant's slot by the recovery steps on the board", () =>
+  Effect.scoped(Effect.gen(function* () {
+    peerCpu = 0.1; laptopCpu = 1;
+    const list = yield* peers(["east"]);
+    const launches = yield* Queue.unbounded<string>();
+    yield* Ref.set(list[0]!.thread.afterLaunch, Queue.offer(launches, "east").pipe(Effect.asVoid));
+    const { offers, db, linking } = yield* newLaptop();
+    const a = yield* makeLaptop(db, offers, linking);
+    yield* linkAll(a, list);
+    yield* seedParent(a);
+    // Two lost grants fill east, whose limit is 2, so the next delegate has no peer.
+    const lost = [crypto.randomUUID(), crypto.randomUUID()];
+    for (const key of lost) {
+      const id = yield* submit(a, key).pipe(Effect.provideService(FetchHttpClient.Fetch, losingFirstReply()));
+      yield* expectOrdinary(a, id, key);
+      // T3 shows no key for a delegate that stayed here, so the board is the only way to find the grant.
+      expect((yield* a.call("task_status", { taskId: id })).structuredContent).not.toHaveProperty("placementKey");
+    }
+    const full = crypto.randomUUID();
+    yield* expectOrdinary(a, yield* submit(a, full), full);
+    expect((yield* stateOf(full)).body.state, "east still had room").toBe("ran_locally");
+    // The first walk finds both: no task here names either key.
+    const firstWalk = yield* returnLostGrants(a);
+    expect(firstWalk.sort()).toEqual(lost.map(placementKey).sort());
+    // The slots are back: a delegate is placed on east.
+    const placedKey = crypto.randomUUID();
+    const placed = yield* submit(a, placedKey);
+    expect(yield* Queue.take(launches)).toBe("east");
+    // A running child accounts for its own hold, so a second walk returns nothing.
+    expect(Object.keys((yield* board).holds)).toContain(placementKey(placedKey));
+    expect(yield* returnLostGrants(a)).toEqual([]);
+    yield* finishPeer(list[0]!.thread);
+    expect(yield* taskResult(a, placed)).toMatchObject({ status: "completed" });
+    expect((yield* taskOf(a, placed)).remoteChild?.environmentId).toBe("environment-east");
+    expect((yield* settleTo(placedKey, ["finished"])).body.state).toBe("finished");
+    expect((yield* board).holds).toEqual({});
+  }).pipe(Effect.provide(NodeHttpServer.layerTest))), 30000,
 );
 
 it.live("Fleet gives a provider the project disables a not-eligible local verdict", () =>
@@ -583,7 +735,11 @@ it.live("Fleet spreads a burst, starts the overflow here, and resumes an older q
       yield* linkTo(a.links,west,"full-access");
       yield* seedParent(a);
       const start = performance.now();
-      const ids = yield* Effect.forEach([1,2,3], () => submit(a,crypto.randomUUID()), {concurrency:"unbounded"});
+      const requestIds = new Map<NodeId, string>();
+      const ids = yield* Effect.forEach([1,2,3], () => Effect.suspend(() => {
+        const requestId = crypto.randomUUID();
+        return submit(a, requestId).pipe(Effect.tap(id => Effect.sync(() => requestIds.set(id, requestId))));
+      }), {concurrency:"unbounded"});
       console.info("Three acknowledgements (ms)",performance.now()-start);
       const hosts = [yield* Queue.take(launches), yield* Queue.take(launches)];
       console.info("Two remote launches (ms)", performance.now()-start,"peer samples", machineReads);
@@ -598,7 +754,7 @@ it.live("Fleet spreads a burst, starts the overflow here, and resumes an older q
       expect(tasks.filter(t=>t.remoteChild).map(t=>t.remoteChild?.runId)).toEqual([boxRunId,boxRunId]);
       const overflow = tasks.filter(t=>!t.remoteChild);
       expect(overflow).toHaveLength(1);
-      yield* expectOrdinary(a, overflow[0]!.id);
+      yield* expectOrdinary(a, overflow[0]!.id, requestIds.get(overflow[0]!.id)!);
       expect(yield* Queue.size(launches)).toBe(0);
       const free = tasks.find(t=>t.remoteChild?.environmentId==="environment-east")!.id;
       const older = yield* queueAsOlderPatch(a);
