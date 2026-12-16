@@ -18,5 +18,12 @@ function shiftTimestamps<T>(value: T, deltaMs: number): T {
 /** Browser-only preview: the demo fixture with timestamps moved to now. */
 export function previewFleet(): FleetView {
   const view = fixture as unknown as FleetView;
-  return shiftTimestamps(view, Date.now() - Date.parse(view.generatedAt));
+  const deltaMs = Date.now() - Date.parse(view.generatedAt);
+  const shifted = shiftTimestamps(view, deltaMs);
+  const { broker } = shifted;
+  if (broker.state !== "current") return shifted;
+  // The broker's clock is in Unix milliseconds, which the pass above leaves alone.
+  const { board } = broker.read;
+  const requests = board.requests.map((r) => ({ ...r, decidedMs: r.decidedMs + deltaMs }));
+  return { ...shifted, broker: { ...broker, read: { ...broker.read, board: { ...board, nowMs: board.nowMs + deltaMs, requests } } } };
 }
