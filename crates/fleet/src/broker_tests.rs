@@ -507,3 +507,36 @@ proptest! {
 fn a_second_slash_after_the_tilde_is_refused() {
     assert!(TokenFile::parse("~//token").is_err(), "~//token parsed");
 }
+
+/// Every character `str::trim` removes, as the broker trims its token file.
+const WHITE_SPACE: [char; 17] = [
+    ' ', '\t', '\n', '\r', '\u{0B}', '\u{0C}', '\u{85}', '\u{A0}', '\u{1680}', '\u{2000}', '\u{2009}', '\u{200A}',
+    '\u{2028}', '\u{2029}', '\u{202F}', '\u{205F}', '\u{3000}',
+];
+
+fn white_space() -> impl Strategy<Value = String> {
+    proptest::collection::vec(proptest::sample::select(WHITE_SPACE.to_vec()), 0..4).prop_map(String::from_iter)
+}
+
+proptest! {
+    #![proptest_config(config())]
+
+    /// For any token and any white space around it that the broker trims, the app sends exactly
+    /// the token the broker reads from the same file.
+    #[test]
+    fn the_app_sends_the_token_the_broker_reads(
+        token in "[!-~]{1,24}",
+        before in white_space(),
+        after in white_space(),
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("token");
+        std::fs::write(&path, format!("{before}{token}{after}")).unwrap();
+        let expected = fleet_sched::service::read_token(&path).unwrap();
+        prop_assert_eq!(&expected, &token);
+        let file = TokenFile::parse(&path.display().to_string()).unwrap();
+        let sent = authorization(&file).unwrap();
+        let bearer = format!("Bearer {expected}");
+        prop_assert_eq!(sent.as_bytes(), bearer.as_bytes());
+    }
+}
