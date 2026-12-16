@@ -6,6 +6,7 @@
 
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use fleet_sched::core::board::{Board, BoardRequest, RequestState, Totals};
@@ -237,6 +238,8 @@ pub enum ReadError {
     TokenNotFile(TokenFile),
     #[error("The Fleet token file {0} is larger than 64 KiB.")]
     TokenTooLarge(TokenFile),
+    #[error("The earlier read of the Fleet token file {0} has not finished, so this read sent nothing.")]
+    TokenReadPending(TokenFile),
     #[error("The Fleet token file {0} is empty.")]
     TokenEmpty(TokenFile),
     #[error("The Fleet token file {0} holds a character an HTTP header can't carry, such as a line break.")]
@@ -393,12 +396,23 @@ fn each_string(board: &Board, visit: &mut impl FnMut(&str)) {
     }
 }
 
-/// Reads the token file on a blocking thread.
+/// Reads the token file on a blocking thread, one read at a time. While a read has not returned,
+/// as on a stalled file system, a new read submits nothing.
 #[derive(Clone, Default)]
 pub struct TokenReader {
+    reading: Arc<AtomicBool>,
     /// Runs on the blocking thread before each read, so a test can hold a read.
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) before_read: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+/// Marks the token read finished when dropped.
+struct Done(Arc<AtomicBool>);
+
+impl Drop for Done {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
 }
 
 impl std::fmt::Debug for TokenReader {
@@ -409,10 +423,16 @@ impl std::fmt::Debug for TokenReader {
 
 impl TokenReader {
     async fn read(&self, file: &TokenFile) -> Result<(HeaderValue, String), ReadError> {
+        if self.reading.swap(true, Ordering::SeqCst) {
+            return Err(ReadError::TokenReadPending(file.clone()));
+        }
+        // Clears the flag when the blocking job ends, even when nothing waits for it any more.
+        let done = Done(self.reading.clone());
         let owned = file.clone();
         #[cfg(any(test, feature = "test-support"))]
         let before_read = self.before_read.clone();
         tokio::task::spawn_blocking(move || {
+            let _done = done;
             #[cfg(any(test, feature = "test-support"))]
             if let Some(hook) = before_read {
                 hook();
