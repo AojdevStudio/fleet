@@ -421,8 +421,8 @@ fn fail_after_freeing(fifo: &std::path::Path, message: String) -> ! {
     panic!("{message}");
 }
 
-/// A token file that is a named pipe gets its own sentence and does not hold the poll loop, so a
-/// later save of a good setting is read.
+/// A token file that is a named pipe gets its own sentence and does not hold the poll loop: after
+/// a later save of a regular token file, the fake broker receives a request.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_named_pipe_as_token_file_has_its_sentence_and_frees_the_poll() {
     let (good, mut arrivals) = fast(1).await;

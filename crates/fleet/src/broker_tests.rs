@@ -521,8 +521,9 @@ fn white_space() -> impl Strategy<Value = String> {
 proptest! {
     #![proptest_config(config())]
 
-    /// For a token of visible ASCII, with spaces and tabs inside, and white space around it that
-    /// `str::trim` removes, the app sends exactly the token the broker reads from the same file.
+    /// For a token of 1 to 24 visible ASCII characters, with spaces and tabs allowed inside, and up
+    /// to three characters on each side that `str::trim` removes, the app sends exactly the token
+    /// the broker reads from the same file.
     #[test]
     fn the_app_sends_the_token_the_broker_reads(
         token in "[!-~]([ -~\t]{0,22}[!-~])?",
