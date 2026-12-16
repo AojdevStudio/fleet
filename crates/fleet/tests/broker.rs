@@ -262,7 +262,7 @@ async fn each_token_file_problem_has_its_own_sentence_and_sends_nothing() {
         ),
         (
             dir.path().display().to_string(),
-            format!("Couldn't read the Fleet token file {}: ", dir.path().display()),
+            format!("The Fleet token file {} is not a regular file.", dir.path().display()),
         ),
         (locked.clone(), format!("Couldn't read the Fleet token file {locked}: ")),
     ];
@@ -423,12 +423,21 @@ async fn a_named_pipe_as_token_file_has_its_sentence_and_frees_the_poll() {
     let s = loaded(None);
     let dir = tempfile::tempdir().unwrap();
     let fifo = dir.path().join("pipe");
-    assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
     let (finished, mut reads) = mpsc::unbounded_channel();
     let running = spawn_loop(&s.engine, move || drop(finished.send(())));
     s.engine.set_broker(&good, &fifo.display().to_string()).unwrap();
     // Longer than the read deadline, so a read the deadline ends still reports here.
-    if tokio::time::timeout(Duration::from_secs(20), reads.recv()).await.is_err() {
+    if tokio::time::timeout(Duration::from_secs(20), reads.recv())
+        .await
+        .is_err()
+    {
         fail_after_freeing(&fifo, "the read never finished".into());
     }
     let expected = format!("The Fleet token file {} is not a regular file.", fifo.display());

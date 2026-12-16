@@ -224,6 +224,8 @@ pub enum ReadError {
     TokenMissing(TokenFile),
     #[error("Couldn't read the Fleet token file {0}: {1}.")]
     TokenUnreadable(TokenFile, String),
+    #[error("The Fleet token file {0} is not a regular file.")]
+    TokenNotFile(TokenFile),
     #[error("The Fleet token file {0} is empty.")]
     TokenEmpty(TokenFile),
     #[error("The Fleet token file {0} holds a character an HTTP header can't carry, such as a line break.")]
@@ -255,12 +257,18 @@ pub fn client() -> Result<reqwest::Client, String> {
         .map_err(|e| format!("Couldn't start the Fleet service client: {e}"))
 }
 
-/// The bearer header from the token file. It reads the file and sends nothing.
+/// The bearer header from the token file. It reads the file and sends nothing. It reads only a
+/// regular file, so a named pipe or a device is refused before it is opened.
 fn authorization(file: &TokenFile) -> Result<HeaderValue, ReadError> {
-    let bytes = std::fs::read(file.resolve()?).map_err(|e| match e.kind() {
+    let path = file.resolve()?;
+    let io = |e: std::io::Error| match e.kind() {
         std::io::ErrorKind::NotFound => ReadError::TokenMissing(file.clone()),
         _ => ReadError::TokenUnreadable(file.clone(), e.to_string()),
-    })?;
+    };
+    if !std::fs::metadata(&path).map_err(io)?.is_file() {
+        return Err(ReadError::TokenNotFile(file.clone()));
+    }
+    let bytes = std::fs::read(&path).map_err(io)?;
     // The broker's rule: the file as UTF-8, without the white space `str::trim` removes.
     let text = std::str::from_utf8(&bytes).map_err(|_| ReadError::TokenNotHeader(file.clone()))?;
     let token = text.trim();
@@ -273,13 +281,18 @@ fn authorization(file: &TokenFile) -> Result<HeaderValue, ReadError> {
     Ok(value)
 }
 
-/// Reads the board once with a client from [`client`]. A token-file error sends no request.
+/// Reads the board once with a client from [`client`]. A token-file error sends no request. The
+/// token file is read on a blocking thread, so a file that stalls holds only that thread, and a
+/// deadline around this future ends the read.
 ///
 /// # Errors
 ///
 /// [`ReadError`] for the first step that failed.
 pub async fn read_board(http: &reqwest::Client, setting: &BrokerSetting) -> Result<Board, ReadError> {
-    let authorization = authorization(&setting.token_file)?;
+    let file = setting.token_file.clone();
+    let authorization = tokio::task::spawn_blocking(move || authorization(&file))
+        .await
+        .map_err(|e| ReadError::TokenUnreadable(setting.token_file.clone(), e.to_string()))??;
     let address = &setting.address;
     let transport = |e: reqwest::Error| {
         if e.is_timeout() {
