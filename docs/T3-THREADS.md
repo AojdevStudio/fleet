@@ -102,21 +102,25 @@ verdict, holds nothing and ends the key:
 
 `ran_locally` means Fleet left the request to the caller's own machine and
 holds nothing for it. Fleet does not know whether a child started there. A
-valid request without `local` gets the same decision, the same reply and the
-same stored record as before. The text of a refusal can differ. For example,
-the error for an unknown field now lists `local` among the expected fields.
+valid request without `local`, on a key that is not `ran_locally`, gets the
+same decision, the same reply and the same stored record as before. The text
+of a refusal can differ. For example, the error for an unknown field now lists
+`local` among the expected fields.
 
 Update the broker before any caller that sends `local`, because an older broker
-refuses the unknown field. Fleet creates the `ran_locally` table with its first
-`ran_locally` record, so until then the store is exactly what an older broker
-writes. After it, running an older broker against that store is not supported.
-An older broker does not read the table, so it takes a `ran_locally` key for
-`waiting`. A plain reserve on that key then decides again and can grant a slot
-and launch work for a request that had already ended on the caller's machine.
+refuses the unknown field. Fleet creates the `ran_locally` table in the same
+write as its first `ran_locally` record. A reserve that carries `local` saves
+that field with its stored request, also when Fleet grants another environment
+and no `ran_locally` record exists yet. After the first `ran_locally` record,
+running an older broker against that store is not supported. An older broker
+does not read the table, so it takes a `ran_locally` key for `waiting`. A plain
+reserve on that key then decides again and can grant a slot and launch work for
+a request that had already ended on the caller's machine.
 
-Fleet refuses a request before it writes anything. An unknown field, another
+Fleet refuses a request before it writes any record. An unknown field, another
 project or model for a known key, a malformed key, `local` or model, and thread
-routing switched off all leave the store as it was.
+routing switched off all leave the stored records as they were. A refused first
+request to a new broker can leave an empty store file.
 
 ## Act on the reply
 
@@ -129,8 +133,10 @@ routing switched off all leave the store as it was.
   with fresh samples and the same key. The parent drives retries. No background
   process launches waiting work, and no ordering guarantee applies.
 - `ran_locally` means run the work on the caller's own machine. The key is
-  final. A later `reserve` or `status` on it returns the same reply, and
-  `finish` and `not_started` on it are refused, since it holds nothing.
+  final. A later `reserve` with the same project and model returns the same
+  state and environment. A `reserve` with another project or model is refused.
+  `status` returns the state and environment with the saved evidence. `finish`
+  and `not_started` on it are refused, since it holds nothing.
 - `held` or `finished` means do not launch. Query the last decision with
   `echo '{"op":"status","key":"parent-42/research-1"}' | fleet thread`.
   Stored targets in evidence are historical.
@@ -216,5 +222,5 @@ Read the board with care:
   verdict maps, not with the size of the policy.
 - A store from before withdrawals, with no `withdrawn` table, reads with no
   withdrawn keys. A store with no `ran_locally` table reads with no keys in
-  that state. The broker adds both tables at its next write. A store with
-  tables but no `requests` table is an error.
+  that state, and the broker creates that table with its first `ran_locally`
+  record. A store with tables but no `requests` table is an error.
