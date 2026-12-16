@@ -851,3 +851,18 @@ async fn a_read_sends_nothing_once_demo_data_is_on() {
         "the broker received a request with demo data on"
     );
 }
+
+/// A new token file for the same address is a new setting: the board read under the old one goes,
+/// and the view is checking again, so a sentence about it names the setting, not the address.
+#[tokio::test]
+async fn a_new_token_file_for_the_same_address_checks_again() {
+    let (address, _arrivals) = fast(1).await;
+    let s = setup();
+    s.engine.set_broker(&address, &s.token).unwrap();
+    s.engine.poll_broker().await;
+    current(&s.engine);
+    let other = format!("{}-other", s.token);
+    std::fs::write(&other, TOKEN).unwrap();
+    s.engine.set_broker(&address, &other).unwrap();
+    assert_eq!(broker(&s.engine), BrokerView::Checking { address });
+}
