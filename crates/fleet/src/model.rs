@@ -438,14 +438,29 @@ pub struct GhRunner {
     pub repository: Option<String>,
 }
 
+/// Why one repository's job scan was skipped or incomplete.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, schemars::JsonSchema)]
+#[ts(export, rename = "FleetJobScanIssue")]
+#[serde(rename_all = "camelCase")]
+pub struct JobScanIssue {
+    /// Repository name (`owner/repo`).
+    pub repo: String,
+    /// Plain-English reason this repository was not fully scanned.
+    pub reason: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct JobScan {
     /// When the scan began. A queued job may start while the scan runs, so its
     /// wait is counted only up to here.
     pub started_at: DateTime<Utc>,
     pub repos_scanned: Vec<String>,
+    /// Repositories skipped automatically because GitHub reports zero Actions workflows in them.
+    pub repos_without_workflows: Vec<String>,
     /// True when repositories, runs, or jobs were skipped by a cap or access failure.
     pub truncated: bool,
+    /// Repositories that could not be scanned completely, with the exact reason for each.
+    pub issues: Vec<JobScanIssue>,
     pub jobs: Vec<GhJob>,
 }
 
@@ -864,7 +879,11 @@ pub struct OrgStatusView {
     pub runners_as_of: Option<DateTime<Utc>>,
     pub jobs_as_of: Option<DateTime<Utc>>,
     pub repos_scanned: u32,
+    #[serde(default)]
+    pub repos_skipped_no_workflows: Vec<String>,
     pub jobs_truncated: bool,
+    #[serde(default)]
+    pub job_scan_issues: Vec<JobScanIssue>,
     /// Both reads' errors, for the account's status.
     pub error: Option<String>,
     /// The latest runner read's error, beside `runners_as_of`.

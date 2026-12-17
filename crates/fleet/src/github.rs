@@ -26,7 +26,9 @@ use reqwest::header::{ACCEPT, ETAG, HeaderMap, IF_NONE_MATCH, LINK, USER_AGENT};
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::model::{AccountKind, GhJob, GhRunner, JobPullRequest, JobScan, PRIORITY_LABEL, RateLimit, RepoScope};
+use crate::model::{
+    AccountKind, GhJob, GhRunner, JobPullRequest, JobScan, JobScanIssue, PRIORITY_LABEL, RateLimit, RepoScope,
+};
 use crate::sync::MutexExt;
 
 pub const API_VERSION: &str = "2026-03-10";
@@ -119,6 +121,8 @@ pub struct GithubClient {
     rate: Mutex<Option<RateLimit>>,
     /// `owner/repo` → whether GitHub reported it archived, and when. See [`ARCHIVED_FOR`].
     archived: Mutex<HashMap<String, (bool, std::time::Instant)>>,
+    /// `owner/repo` → whether GitHub reported at least one Actions workflow, and when.
+    has_workflows: Mutex<HashMap<String, (bool, std::time::Instant)>>,
 }
 
 /// How long a repository's archived answer is reused. A repository is archived rarely, and reading
@@ -128,6 +132,12 @@ const ARCHIVED_FOR: Duration = Duration::from_secs(60 * 60);
 /// How long a poll waits for a repository's archived answer. A slower answer counts as not
 /// archived, so it never holds up the runner or job read beside it.
 const ARCHIVED_WAIT: Duration = Duration::from_secs(3);
+
+/// How long a repository's workflow presence (`total_count > 0`) is reused before re-checking.
+const WORKFLOWS_FOR: Duration = Duration::from_secs(60 * 60);
+
+/// How long a poll waits for a repository's workflow count before falling through to run reads.
+const WORKFLOWS_WAIT: Duration = Duration::from_secs(3);
 
 /// The token is never shown.
 impl std::fmt::Debug for GithubClient {
@@ -150,6 +160,7 @@ impl GithubClient {
             cache: Mutex::new(EtagCache::default()),
             rate: Mutex::new(None),
             archived: Mutex::new(HashMap::new()),
+            has_workflows: Mutex::new(HashMap::new()),
         }
     }
 
@@ -375,9 +386,14 @@ impl GithubClient {
                     truncated: false,
                 });
             }
-            // An empty page with an advertised continuation is incomplete too.
+            // An empty page after an advertised next link is incomplete. Without a next link,
+            // GitHub reached the real end of a filtered collection (e.g. `jobs?filter=latest`
+            // where `total_count` still counts earlier attempts).
             if count == 0 {
-                return Ok(Collection { items, truncated: true });
+                return Ok(Collection {
+                    items,
+                    truncated: response.has_next,
+                });
             }
         }
         Ok(Collection { items, truncated: true })
@@ -517,6 +533,50 @@ impl GithubClient {
             .locked()
             .get(&format!("{owner}/{repo}").to_lowercase())
             .is_some_and(|(archived, _)| *archived)
+    }
+
+    /// True only when a fresh cached check proved `owner/repo` has zero Actions workflows.
+    fn known_without_workflows(&self, owner: &str, repo: &str) -> bool {
+        let key = format!("{owner}/{repo}").to_lowercase();
+        self.has_workflows
+            .locked()
+            .get(&key)
+            .is_some_and(|(has, at)| !*has && at.elapsed() < WORKFLOWS_FOR)
+    }
+
+    /// Checks whether `owner/repo` has zero GitHub Actions workflows, caching the result for
+    /// [`WORKFLOWS_FOR`]. Failures or timeouts return `false` without caching so normal run reads
+    /// still report real access errors.
+    async fn has_no_workflows(&self, owner: &str, repo: &str) -> bool {
+        let key = format!("{owner}/{repo}").to_lowercase();
+        if let Some((has, at)) = self.has_workflows.locked().get(&key)
+            && at.elapsed() < WORKFLOWS_FOR
+        {
+            return !*has;
+        }
+        let Ok(Ok(page)) = tokio::time::timeout(
+            WORKFLOWS_WAIT,
+            self.get(&format!("/repos/{owner}/{repo}/actions/workflows?per_page=1")),
+        )
+        .await
+        else {
+            return false;
+        };
+        let Some(total) = page.body["total_count"].as_u64() else {
+            return false;
+        };
+        let has = total > 0;
+        self.has_workflows
+            .locked()
+            .insert(key, (has, std::time::Instant::now()));
+        !has
+    }
+
+    fn record_has_workflows(&self, owner: &str, repo: &str) {
+        self.has_workflows.locked().insert(
+            format!("{owner}/{repo}").to_lowercase(),
+            (true, std::time::Instant::now()),
+        );
     }
 
     async fn repo_runners(&self, owner: &str, repo: &str) -> Result<Vec<GhRunner>, GithubError> {
@@ -667,8 +727,21 @@ impl GithubClient {
         kind: AccountKind,
         scope: &RepoScope,
     ) -> Result<JobScan, GithubError> {
+        enum SkipReason {
+            None,
+            Archived,
+            NoWorkflows,
+        }
+        enum RepoScan {
+            SkippedNoWorkflows(String),
+            Scanned {
+                repo: String,
+                jobs: Vec<GhJob>,
+                issue: Option<JobScanIssue>,
+            },
+        }
+
         let started_at = chrono::Utc::now();
-        let mut truncated = false;
         // A listed repository can be archived. Account lists leave archived ones out already.
         let listed = matches!(scope, RepoScope::Selected { .. });
         let repos = match scope {
@@ -677,37 +750,89 @@ impl GithubClient {
             RepoScope::Recent { max_repos } => self.account_repos(org, kind, *max_repos as usize).await?,
         };
 
-        let results: Vec<Result<Collection<GhJob>, GithubError>> = stream::iter(repos.iter().cloned())
+        let results: Vec<(String, Result<RepoScan, GithubError>)> = stream::iter(repos.iter().cloned())
             .map(|repo| async move {
-                // An archived repository runs no workflows. It still counts as read. The archived
-                // read and both run reads go out together, so a repository costs one round trip
-                // before its jobs are read, not two. A failed run read drops the other one, and
-                // an archived answer drops both.
-                let archived = std::pin::pin!(async { listed && self.archived(org, &repo).await });
-                let runs = std::pin::pin!(async {
-                    futures::try_join!(self.runs(org, &repo, "in_progress"), self.runs(org, &repo, "queued"))
-                });
-                let runs = match futures::future::select(archived, runs).await {
-                    Either::Left((true, _)) => None,
-                    Either::Left((false, runs)) => Some(runs.await),
-                    Either::Right((runs, archived)) => (!archived.await).then_some(runs),
-                };
-                let Some(runs) = runs else {
-                    return Ok(Collection {
-                        items: Vec::new(),
-                        truncated: false,
+                if self.known_without_workflows(org, &repo) {
+                    return (repo.clone(), Ok(RepoScan::SkippedNoWorkflows(repo)));
+                }
+                // Check archived (when listed) and workflow presence beside the run reads so a
+                // repository still costs one round trip. An archived or workflow-less answer drops
+                // the run reads immediately.
+                let runs = {
+                    let skip = std::pin::pin!(async {
+                        if listed && self.archived(org, &repo).await {
+                            return SkipReason::Archived;
+                        }
+                        if self.has_no_workflows(org, &repo).await {
+                            return SkipReason::NoWorkflows;
+                        }
+                        SkipReason::None
                     });
+                    let runs = std::pin::pin!(async {
+                        futures::try_join!(self.runs(org, &repo, "in_progress"), self.runs(org, &repo, "queued"))
+                    });
+                    match futures::future::select(skip, runs).await {
+                        Either::Left((SkipReason::Archived, _)) => Ok(None),
+                        Either::Left((SkipReason::NoWorkflows, _)) => Err(SkipReason::NoWorkflows),
+                        Either::Left((SkipReason::None, runs)) => Ok(Some(runs.await)),
+                        Either::Right((runs, skip)) => match runs {
+                            Err(e) => Ok(Some(Err(e))),
+                            Ok((active, queued)) => {
+                                if !active.items.is_empty() || !queued.items.is_empty() {
+                                    self.record_has_workflows(org, &repo);
+                                    Ok(Some(Ok((active, queued))))
+                                } else {
+                                    match skip.await {
+                                        SkipReason::Archived => Ok(None),
+                                        SkipReason::NoWorkflows => Err(SkipReason::NoWorkflows),
+                                        SkipReason::None => Ok(Some(Ok((active, queued)))),
+                                    }
+                                }
+                            }
+                        },
+                    }
                 };
-                let (active, queued) = runs?;
-                let mut truncated = active.truncated || queued.truncated;
+                let runs = match runs {
+                    Err(SkipReason::NoWorkflows) => {
+                        return (repo.clone(), Ok(RepoScan::SkippedNoWorkflows(repo)));
+                    }
+                    Err(_) | Ok(None) => {
+                        return (
+                            repo.clone(),
+                            Ok(RepoScan::Scanned {
+                                repo,
+                                jobs: Vec::new(),
+                                issue: None,
+                            }),
+                        );
+                    }
+                    Ok(Some(runs)) => runs,
+                };
+                let (active, queued) = match runs {
+                    Ok(pair) => pair,
+                    Err(e) => return (repo, Err(e)),
+                };
+                let mut issue_reason: Option<String> = if active.truncated || queued.truncated {
+                    Some(format!(
+                        "More than {} active or queued workflow runs",
+                        MAX_RUN_PAGES * 50
+                    ))
+                } else {
+                    None
+                };
                 let mut runs = active.items;
                 runs.extend(queued.items);
                 runs.sort_unstable_by_key(|r| r.id);
                 runs.dedup_by_key(|r| r.id);
                 let mut jobs = Vec::new();
                 for run in &runs {
-                    let batch = self.run_jobs(org, &repo, run.id).await?;
-                    truncated |= batch.truncated;
+                    let batch = match self.run_jobs(org, &repo, run.id).await {
+                        Ok(batch) => batch,
+                        Err(e) => return (repo, Err(e)),
+                    };
+                    if batch.truncated && issue_reason.is_none() {
+                        issue_reason = Some(format!("A workflow run has more than {} jobs", MAX_JOB_PAGES * 100));
+                    }
                     jobs.extend(
                         batch
                             .items
@@ -725,34 +850,72 @@ impl GithubClient {
                         job.pull_request = job_pull_request(job, run, &pulls);
                     }
                 }
-                Ok(Collection { items: jobs, truncated })
+                let issue = issue_reason.map(|reason| JobScanIssue {
+                    repo: format!("{org}/{repo}"),
+                    reason,
+                });
+                (repo.clone(), Ok(RepoScan::Scanned { repo, jobs, issue }))
             })
             .buffer_unordered(CONCURRENCY)
             .collect()
             .await;
 
+        let mut repos_scanned = Vec::new();
+        let mut repos_without_workflows = Vec::new();
+        let mut issues = Vec::new();
         let mut jobs = Vec::new();
         let mut first_err = None;
-        for r in results {
+        for (repo, r) in results {
             match r {
-                Ok(j) => {
-                    truncated |= j.truncated;
-                    jobs.extend(j.items);
+                Ok(RepoScan::SkippedNoWorkflows(name)) => {
+                    repos_without_workflows.push(name);
                 }
-                // A repo we can't read (e.g. token not granted to it) shouldn't
-                // hide the others; mark the scan incomplete instead.
-                Err(GithubError::NotFound(_)) | Err(GithubError::Forbidden(_)) => truncated = true,
+                Ok(RepoScan::Scanned {
+                    repo: name,
+                    jobs: batch,
+                    issue,
+                }) => {
+                    repos_scanned.push(name);
+                    if let Some(issue) = issue {
+                        issues.push(issue);
+                    }
+                    jobs.extend(batch);
+                }
+                // A repo we can't read (e.g. token not granted to it or Actions disabled) shouldn't
+                // hide the others; record the exact repository and reason instead.
+                Err(GithubError::Forbidden(msg)) => {
+                    repos_scanned.push(repo.clone());
+                    issues.push(JobScanIssue {
+                        repo: format!("{org}/{repo}"),
+                        reason: format!("No access (403): {msg}"),
+                    });
+                }
+                Err(GithubError::NotFound(msg)) => {
+                    repos_scanned.push(repo.clone());
+                    issues.push(JobScanIssue {
+                        repo: format!("{org}/{repo}"),
+                        reason: format!("Not found or Actions disabled (404): {msg}"),
+                    });
+                }
                 Err(e) => first_err = first_err.or(Some(e)),
             }
         }
         if let Some(e) = first_err {
             return Err(e);
         }
+        // Keep the repository order from the scope list for deterministic snapshots/tests.
+        let order: HashMap<&str, usize> = repos.iter().enumerate().map(|(i, r)| (r.as_str(), i)).collect();
+        repos_scanned.sort_by_key(|r| order.get(r.as_str()).copied().unwrap_or(usize::MAX));
+        repos_without_workflows.sort();
+        issues.sort_by(|a, b| a.repo.cmp(&b.repo));
         jobs.sort_by_key(|j| j.id);
+        let truncated = !issues.is_empty();
         Ok(JobScan {
             started_at,
-            repos_scanned: repos,
+            repos_scanned,
+            repos_without_workflows,
             truncated,
+            issues,
             jobs,
         })
     }
@@ -1682,5 +1845,129 @@ mod tests {
             GithubClient::new(&base, "t").account_kind("acme").await,
             AccountKind::Organization
         );
+    }
+
+    #[tokio::test]
+    async fn filtered_jobs_with_higher_total_count_and_no_next_link_is_not_truncated() {
+        let router = Router::new()
+            .route(
+                "/repos/{org}/{repo}/actions/runs",
+                get(|Query(q): Query<HashMap<String, String>>| async move {
+                    let runs = if q["status"] == "in_progress" {
+                        json!([{"id": 42}])
+                    } else {
+                        json!([])
+                    };
+                    Json(json!({"total_count": 1, "workflow_runs": runs}))
+                }),
+            )
+            .route(
+                "/repos/{org}/{repo}/actions/runs/{run}/jobs",
+                get(|Query(q): Query<HashMap<String, String>>| async move {
+                    let page: u64 = q["page"].parse().unwrap();
+                    let jobs = if page == 1 {
+                        json!([{"id": 100, "run_id": 42, "name": "build", "status": "in_progress", "labels": ["self-hosted"]}])
+                    } else {
+                        json!([])
+                    };
+                    // Re-runs can report total_count across attempts while filter=latest returns only latest.
+                    Json(json!({"total_count": 4, "jobs": jobs}))
+                }),
+            );
+        let base = serve(router).await;
+        let scope = RepoScope::Selected {
+            repos: vec!["web".into()],
+        };
+        let scan = GithubClient::new(&base, "t").scan_jobs("acme", &scope).await.unwrap();
+        assert!(
+            !scan.truncated,
+            "no next link and empty page 2 should not falsely truncate"
+        );
+        assert!(scan.issues.is_empty());
+        assert_eq!(scan.jobs.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn zero_workflow_repos_are_skipped_and_cached() {
+        let run_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits = run_hits.clone();
+        let router = Router::new()
+            .route(
+                "/orgs/{org}/repos",
+                get(|| async { Json(json!([{"name": "app"}, {"name": "notes-meta"}])) }),
+            )
+            .route(
+                "/repos/{org}/{repo}/actions/workflows",
+                get(|Path((_org, repo)): Path<(String, String)>| async move {
+                    let total = if repo == "notes-meta" { 0 } else { 3 };
+                    Json(json!({"total_count": total, "workflows": []}))
+                }),
+            )
+            .route(
+                "/repos/{org}/{repo}/actions/runs",
+                get(move |Path((_org, repo)): Path<(String, String)>| {
+                    let hits = hits.clone();
+                    async move {
+                        if repo == "notes-meta" {
+                            hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        Json(json!({"total_count": 0, "workflow_runs": []}))
+                    }
+                }),
+            );
+        let base = serve(router).await;
+        let client = GithubClient::new(&base, "t");
+        let first = client
+            .scan_jobs("acme", &RepoScope::Recent { max_repos: 10 })
+            .await
+            .unwrap();
+        assert_eq!(first.repos_scanned, vec!["app"]);
+        assert_eq!(first.repos_without_workflows, vec!["notes-meta"]);
+        assert!(!first.truncated);
+
+        let before_second = run_hits.load(std::sync::atomic::Ordering::SeqCst);
+        let second = client
+            .scan_jobs("acme", &RepoScope::Recent { max_repos: 10 })
+            .await
+            .unwrap();
+        assert_eq!(second.repos_without_workflows, vec!["notes-meta"]);
+        assert_eq!(
+            run_hits.load(std::sync::atomic::Ordering::SeqCst),
+            before_second,
+            "second scan must not hit actions/runs for cached zero-workflow repo"
+        );
+    }
+
+    #[tokio::test]
+    async fn inaccessible_repos_report_exact_repo_and_reason() {
+        let router = Router::new()
+            .route(
+                "/orgs/{org}/repos",
+                get(|| async { Json(json!([{"name": "good"}, {"name": "locked"}, {"name": "gone"}])) }),
+            )
+            .route(
+                "/repos/{org}/{repo}/actions/runs",
+                get(|Path((_org, repo)): Path<(String, String)>| async move {
+                    match repo.as_str() {
+                        "locked" => (
+                            AxStatus::FORBIDDEN,
+                            Json(json!({"message": "Resource not accessible by personal access token"})),
+                        ),
+                        "gone" => (AxStatus::NOT_FOUND, Json(json!({"message": "Not Found"}))),
+                        _ => (AxStatus::OK, Json(json!({"total_count": 0, "workflow_runs": []}))),
+                    }
+                }),
+            );
+        let base = serve(router).await;
+        let scan = GithubClient::new(&base, "t")
+            .scan_jobs("acme", &RepoScope::Recent { max_repos: 10 })
+            .await
+            .unwrap();
+        assert!(scan.truncated);
+        assert_eq!(scan.issues.len(), 2);
+        assert_eq!(scan.issues[0].repo, "acme/gone");
+        assert!(scan.issues[0].reason.contains("404"), "{}", scan.issues[0].reason);
+        assert_eq!(scan.issues[1].repo, "acme/locked");
+        assert!(scan.issues[1].reason.contains("403"), "{}", scan.issues[1].reason);
     }
 }

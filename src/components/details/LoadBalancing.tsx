@@ -1,16 +1,21 @@
 import { useMutation } from "@tanstack/react-query";
+import { useState } from "react";
 import type { FleetBroker } from "../../bindings/FleetBroker";
 import type { FleetRequestState } from "../../bindings/FleetRequestState";
 import type { FleetVerdict } from "../../bindings/FleetVerdict";
 import type { FleetView } from "../../bindings/FleetView";
 import type { MachineView } from "../../bindings/MachineView";
+import { useConfig } from "../../hooks";
 import { shortDuration } from "../../lib/format";
 import { boardModel, environmentMachines, machineLine, shownBoard, type BoardModel, type Place, type RequestRow } from "../../lib/loadBalancing";
 import { LB_TEXT, placeLabel, stateLabel, verdictLabel } from "../../lib/loadBalancingText";
-import { commands, emitEvent, isLive, isTauri } from "../../lib/tauri";
+import { brokerSetupBrief } from "../../lib/t3";
+import { commands, isLive } from "../../lib/tauri";
+import { BrokerSetting } from "../../settings/BrokerSetting";
 import { useUi } from "../../store";
 import { Icon } from "../icons";
 import { Button, Callout, EmptyLine, ErrorText, Section } from "../ui";
+import { FixWithAgent } from "./SendToT3";
 import { List, PageHeader } from "./shared";
 
 const T = LB_TEXT;
@@ -22,47 +27,62 @@ function moment(at: string | number): string {
 
 export function LoadBalancingDetail({ view }: { view: FleetView }) {
   const { broker } = view;
+  const { data: config } = useConfig();
+  const [editing, setEditing] = useState(false);
   const shown = shownBoard(broker);
+  const saved = config?.broker ?? null;
+  const showForm = broker.state === "notConfigured" || broker.state === "failed" || editing;
+
   return (
     <div>
       <PageHeader
         title={T.title}
         icon={<Icon name="balance" size={18} />}
+        status={
+          broker.state !== "notConfigured" && (
+            <Button small variant="ghost" onClick={() => setEditing((v) => !v)}>
+              {editing ? T.status.closeEditor : T.status.editConnection}
+            </Button>
+          )
+        }
         subtitle={<span className="selectable">{statusLine(broker)}</span>}
       />
-      {broker.state === "notConfigured" && <SetUp />}
       {broker.state === "failed" && (
         <Callout tone="bad" title={broker.error}>
           {broker.last ? T.status.lastBoard(moment(broker.last.readAt)) : T.status.noLastBoard}
-          <TryAgain view={view} />
+          <TryAgain view={view} broker={broker} />
         </Callout>
+      )}
+      {showForm && (
+        <div data-lb-setup className="mt-5 max-w-[620px]">
+          {broker.state === "notConfigured" && (
+            <div className="mb-3 text-[13px]">
+              <h2 className="font-semibold">{T.setup.heading}</h2>
+              <p className="mt-1 text-ink-2">{T.setup.intro}</p>
+            </div>
+          )}
+          <BrokerSetting saved={saved} view={view} embedded onConnected={() => setEditing(false)} />
+        </div>
       )}
       {shown && <Board model={boardModel(shown, environmentMachines(view.machines))} />}
     </div>
   );
 }
 
-/** The steps to give the app an address. The app knows it has none, and nothing about any T3 server. */
-function SetUp() {
-  return (
-    <div data-lb-setup className="mt-6 max-w-[620px] text-[13px]">
-      <h2 className="font-semibold">{T.setup.heading}</h2>
-      <ol className="mt-2 list-decimal space-y-1 pl-5 text-ink-2">
-        {T.setup.steps.map((step) => <li key={step}>{step}</li>)}
-      </ol>
-      <div className="mt-4">
-        <Button small variant="primary" disabled={!isTauri} onClick={() => emitEvent("open-settings")}>{T.status.toSettings}</Button>
-      </div>
-    </div>
-  );
-}
-
-/** Asks for a new read through the app's refresh, the path Check now takes. */
-function TryAgain({ view }: { view: FleetView }) {
+/** Asks for a new read through the app's refresh, or hands the failure to an agent. */
+function TryAgain({ view, broker }: { view: FleetView; broker: Extract<FleetBroker, { state: "failed" }> }) {
   const retry = useMutation({ mutationFn: commands.refreshNow });
   return (
-    <div className="mt-2 flex flex-wrap items-center gap-3">
+    <div className="mt-2 flex flex-wrap items-center gap-2">
       <Button small disabled={!isLive(view) || retry.isPending} onClick={() => retry.mutate()}>{T.status.tryAgain}</Button>
+      <FixWithAgent
+        view={view}
+        sendKey={`broker-failed:${broker.address}`}
+        title={T.settings.fixTitle}
+        label={T.settings.fixWithAgent}
+        tooltip={T.settings.fixTooltip}
+        buildBrief={() => brokerSetupBrief(view, broker.address, "", broker.error, Date.now())}
+      />
       {retry.isError && <ErrorText error={retry.error} />}
     </div>
   );

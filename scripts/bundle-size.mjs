@@ -27,8 +27,12 @@ import { gzipSync } from "node:zlib";
  * 2026-12-17, Load balancing mock B parts: the set-up steps, Try again, the shared limits, the waiting
  * count, the machine line's link and a preview switch for the broker state grew the JS from 492,791 to
  * 495,309 and the CSS from 34,476 to 34,629. Both budgets sit at the next round step above that.
+ * 2026-12-17, Settings and Load balancing UX redesign: inline Load balancing setup with Test & Save,
+ * native macOS sidebar Settings, T3 Code readiness, GitHub per-repo scan diagnostics, Checks-off node
+ * banner with Enable checks and Fix with agent briefs grew the JS from 495,309 to 509,052 and the CSS
+ * from 34,629 to 35,094. Both budgets sit at the next round step above that.
  */
-export const BUDGET = { js: 496_000, css: 35_000 };
+export const BUDGET = { js: 511_000, css: 36_000 };
 
 /** Raw and gzip bytes of the JS and CSS files in `<dist>/assets`. */
 export function measureBundle(dist) {

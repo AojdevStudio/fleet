@@ -68,7 +68,9 @@ impl Fixture {
                 JobScan {
                     started_at: at,
                     repos_scanned: vec!["web".into()],
+                    repos_without_workflows: Vec::new(),
                     truncated: false,
+                    issues: Vec::new(),
                     jobs,
                 },
             )));

@@ -269,7 +269,9 @@ pub fn dataset(now: DateTime<Utc>) -> (AppConfig, Observations) {
                 "infra".into(),
                 "desktop".into(),
             ],
+            repos_without_workflows: vec!["notes-meta".into()],
             truncated: false,
+            issues: Vec::new(),
             jobs,
         },
     )));

@@ -113,6 +113,7 @@ impl std::fmt::Debug for Engine {
 
 #[path = "engine_broker.rs"]
 mod broker;
+pub use broker::BrokerTestSummary;
 #[path = "engine_desired.rs"]
 pub mod desired;
 

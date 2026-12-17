@@ -118,6 +118,7 @@ pub fn run() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(
             tauri_plugin_window_state::Builder::default()
@@ -185,8 +186,14 @@ pub fn run() {
             commands::send_issue_to_t3,
             commands::open_t3_thread,
             commands::set_t3_project,
+            commands::get_t3_status,
             commands::get_broker_setting,
             commands::set_broker_setting,
+            commands::test_broker_setting,
+            commands::pick_token_file,
+            commands::pick_folder,
+            commands::reveal_inventory_file,
+            commands::set_host_enabled,
             commands::get_local_api_status,
             commands::get_gh_status,
             commands::use_gh_for_org,

@@ -1,7 +1,8 @@
 import { useState } from "react";
 import type { FleetView } from "../bindings/FleetView";
 import type { MachineView } from "../bindings/MachineView";
-import { Button, Card, EmptyLine } from "../components/ui";
+import { Button, Card, EmptyLine, Pill } from "../components/ui";
+import { machineStatus } from "../lib/status";
 import { isLive } from "../lib/tauri";
 import { defaultMachineName, MachinePreferencesForm } from "../components/MachinePreferencesForm";
 import { CopyValue } from "../components/CopyValue";
@@ -23,11 +24,15 @@ export function MachinePreferences({ view }: { view: FleetView }) {
 function MachineRow({ machine: m, editable }: { machine: MachineView; editable: boolean }) {
   const [editing, setEditing] = useState(false);
   const originalName = defaultMachineName(m);
+  const st = machineStatus(m.connection);
   return (
     <div className="px-3 py-2">
       <div className="grid min-h-[36px] grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] items-center gap-4">
         <div className="min-w-0">
-          <div className="truncate font-medium" title={m.displayName}>{m.displayName}</div>
+          <div className="flex items-center gap-2">
+            <span className="truncate font-medium" title={m.displayName}>{m.displayName}</span>
+            <Pill tone={st.tone} hollow={st.hollow}>{st.label}</Pill>
+          </div>
           <div className="mt-0.5 truncate text-[11.5px] text-ink-3" title={m.host}>
             {m.displayName !== originalName ? `${originalName} · ` : ""}<CopyValue value={m.host} label="Address" truncate />
           </div>

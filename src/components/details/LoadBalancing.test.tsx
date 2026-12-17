@@ -124,7 +124,7 @@ describe("no part of this view writes its own words", () => {
       model: readFileSync("src/lib/loadBalancing.ts", "utf8"),
       sidebar: section("src/components/Sidebar.tsx", 'kind: "load-balancing"', "\n"),
       breadcrumb: section("src/components/DetailPane.tsx", 'selection.kind === "load-balancing"', "\n"),
-      settings: section("src/settings/GeneralSettings.tsx", "function BrokerSetting", "\n/**"),
+      settings: readFileSync("src/settings/BrokerSetting.tsx", "utf8"),
     };
     for (const [name, source] of Object.entries(sources)) expect(prose(source), name).toEqual([]);
   });
@@ -135,13 +135,16 @@ describe("the read status", () => {
   const demo = base.broker;
   if (demo.state !== "current") throw new Error(`the demo board is ${demo.state}`);
 
-  it("shows the steps to set it up and points to Settings when no address is set, and shows no board", () => {
+  it("shows the inline setup form and Fix with agent when no address is set, and shows no board", () => {
     const html = page({ state: "notConfigured" });
     const shown = text(html);
     expect(shown).toContain(LB_TEXT.status.notConfigured);
     expect(shown).toContain(LB_TEXT.setup.heading);
-    for (const step of LB_TEXT.setup.steps) expect(shown).toContain(step);
-    expect(html).toContain(`>${LB_TEXT.status.toSettings}<`);
+    expect(shown).toContain(LB_TEXT.setup.intro);
+    expect(html).toContain(`aria-label="${LB_TEXT.settings.addressLabel}"`);
+    expect(html).toContain(`aria-label="${LB_TEXT.settings.tokenLabel}"`);
+    expect(shown).toContain(LB_TEXT.settings.save);
+    expect(shown).toContain(LB_TEXT.settings.fixWithAgent);
     for (const name of ["Requests", "Slots", "Shared limits"]) expect(html).not.toContain(`data-section="${name}"`);
     expect(html).not.toContain(`>${LB_TEXT.status.tryAgain}<`);
   });

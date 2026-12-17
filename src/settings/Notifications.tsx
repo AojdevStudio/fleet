@@ -8,7 +8,7 @@ export function Notifications({ enabled, demo }: { enabled: boolean; demo: boole
   });
   const test = useMutation({ mutationFn: () => commands.testDesktopNotification() });
   return <>
-    <h2 className="mt-5 text-[13px] font-semibold">Monitoring and notifications</h2>
+    <h2 className="text-[13px] font-semibold">Monitoring and notifications</h2>
     <p className="mt-1 text-[12px] text-ink-2">
       Alerts appear in the dashboard after 3 minutes offline or disk space below 10% on two checks at least a minute apart.
       Disk alerts clear at 12% free. History is saved on this Mac for 30 days, up to 5,000 events, while the app is running.

@@ -1,24 +1,27 @@
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { useState } from "react";
+import type { FleetView } from "../bindings/FleetView";
 import type { OrgAuth } from "../bindings/OrgAuth";
 import type { OrgConfig } from "../bindings/OrgConfig";
 import type { OrgStatusView } from "../bindings/OrgStatusView";
 import type { RepoScope } from "../bindings/RepoScope";
-import { Button, Card, ErrorText, Pill, TimeAgo } from "../components/ui";
+import { FixWithAgent } from "../components/details/SendToT3";
+import { Button, Callout, Card, ErrorText, Pill, TimeAgo } from "../components/ui";
 import { CopyValue } from "../components/CopyValue";
+import { githubScanBrief } from "../lib/t3";
 import { commands, isTauri } from "../lib/tauri";
 
-export function GitHubSettings({ orgs, status }: { orgs: OrgConfig[]; status: OrgStatusView[] }) {
+export function GitHubSettings({ orgs, status, view }: { orgs: OrgConfig[]; status: OrgStatusView[]; view: FleetView }) {
   const statusFor = (login: string) => status.find((o) => o.login.toLowerCase() === login.toLowerCase());
   return (
     <>
       <h2 className="text-[13px] font-semibold">GitHub organizations</h2>
       <p className="mt-1 text-[12px] text-ink-2">
-        Read-only. Tokens are stored in your macOS Keychain and never sent to runner machines.
+        Read-only. Repositories with zero Actions workflows are skipped automatically, and ETag caching keeps unchanged polls at zero rate-limit cost.
       </p>
-      <div className="mt-3 space-y-2">
+      <div className="mt-3 space-y-2.5">
         {orgs.map((o) => (
-          <OrgRow key={o.login} org={o} status={statusFor(o.login)} />
+          <OrgRow key={o.login} org={o} status={statusFor(o.login)} view={view} />
         ))}
       </div>
       <AddOrg />
@@ -37,10 +40,12 @@ function scopeText(s: RepoScope): string {
   }
 }
 
-function OrgRow({ org, status }: { org: OrgConfig; status?: OrgStatusView }) {
+function OrgRow({ org, status, view }: { org: OrgConfig; status?: OrgStatusView; view: FleetView }) {
   const [mode, setMode] = useState<"view" | "token" | "scope" | "remove">("view");
   const [token, setToken] = useState("");
   const [scope, setScope] = useState<RepoScope>(org.repoScope);
+  const issues = status?.jobScanIssues ?? [];
+  const skippedNoWorkflows = status?.reposSkippedNoWorkflows ?? [];
   const save = useMutation({
     mutationFn: (command: () => Promise<void>) => command(),
     onSuccess: () => {
@@ -80,13 +85,46 @@ function OrgRow({ org, status }: { org: OrgConfig; status?: OrgStatusView }) {
       </div>
       <div className="mt-1 break-words text-[11.5px] text-ink-2">
         {org.auth === "ghCli" ? "Signed in with the GitHub CLI (gh)" : "Token in Keychain"} · Jobs: {scopeText(org.repoScope)}
+        {status?.jobsAsOf && ` (${status.reposScanned} watched`}
+        {status?.jobsAsOf && skippedNoWorkflows.length > 0 && `, ${skippedNoWorkflows.length} skipped with no workflows`}
+        {status?.jobsAsOf && ")"}
         {status?.runnersAsOf && <> · runners checked <TimeAgo iso={status.runnersAsOf} /></>}
         {status?.rateLimit && ` · API ${status.rateLimit.remaining}/${status.rateLimit.limit} left`}
       </div>
-      {status?.error && <div className="mt-1 break-words text-[11.5px] text-bad selectable">{status.error}</div>}
-      {status?.jobsTruncated && (
-        <div className="mt-1 text-[11.5px] text-warn">Some repositories couldn't be scanned for jobs (no access, or too many runs or jobs).</div>
+      {skippedNoWorkflows.length > 0 && (
+        <details className="mt-1.5 text-[11.5px] text-ink-3">
+          <summary className="cursor-pointer hover:text-ink-2">
+            {skippedNoWorkflows.length} {skippedNoWorkflows.length === 1 ? "repository" : "repositories"} skipped (0 workflows)
+          </summary>
+          <div className="mono mt-1 break-words text-ink-2 selectable">{skippedNoWorkflows.join(", ")}</div>
+        </details>
       )}
+      {status?.error && <div className="mt-1 break-words text-[11.5px] text-bad selectable">{status.error}</div>}
+      {issues.length > 0 ? (
+        <Callout
+          tone="warn"
+          className="mt-2.5"
+          title={`${issues.length} ${issues.length === 1 ? "repository" : "repositories"} had a job scan issue`}
+        >
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <ul className="min-w-0 flex-1 space-y-1 text-[11.5px]">
+              {issues.map((issue) => (
+                <li key={issue.repo} className="break-words">
+                  <span className="mono font-medium text-ink">{issue.repo}</span>: {issue.reason}
+                </li>
+              ))}
+            </ul>
+            <FixWithAgent
+              view={view}
+              sendKey={`gh-scan:${org.login}:${issues.map((i) => i.repo).join(",")}`}
+              title={`Fix GitHub scan issues for ${org.login}`}
+              buildBrief={() => githubScanBrief(view, org.login, issues, Date.now())}
+            />
+          </div>
+        </Callout>
+      ) : status?.jobsTruncated ? (
+        <div className="mt-1 text-[11.5px] text-warn">Some repositories couldn't be scanned for jobs (no access, or too many runs or jobs).</div>
+      ) : null}
 
       {mode === "token" && (
         <form className="mt-3 flex gap-2" onSubmit={(e) => { e.preventDefault(); save.mutate(() => commands.updateOrgToken(org.login, token)); }}>

@@ -41,7 +41,7 @@ export function MachineFacts({ m, inFleet, tailnetAsOf = null }: { m: MachineVie
     );
     if (h.serviceAccount) inventory.push(["Account", h.serviceAccount, h.serviceAccount]);
     inventory.push(["Labels", <span className="flex flex-wrap gap-1">{h.labels.map((l) => <Label key={l}>{l}</Label>)}</span>]);
-    if (!h.enabled) inventory.push(["Status", "Disabled"]);
+    if (!h.enabled) inventory.push(["SSH checks", "Off (enabled = false)"]);
   }
 
   return (

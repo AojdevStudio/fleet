@@ -217,6 +217,13 @@ pub fn set_t3_project(engine: EngineState, project: Option<String>) -> Result<()
 }
 
 #[tauri::command]
+pub async fn get_t3_status(engine: EngineState<'_>) -> Result<fleet::t3::T3Status> {
+    let config = engine.config();
+    let org = engine.inventory_org();
+    Ok(fleet::t3::status(config.t3_project.as_deref(), org.as_deref()).await)
+}
+
+#[tauri::command]
 pub fn get_broker_setting(engine: EngineState) -> Option<fleet::broker::BrokerSetting> {
     engine.broker_setting()
 }
@@ -229,6 +236,75 @@ pub fn set_broker_setting(app: AppHandle, engine: EngineState, address: String, 
     engine.set_broker(&address, &token_file)?;
     emit_view(&app, &engine);
     Ok(())
+}
+
+#[tauri::command]
+pub async fn test_broker_setting(
+    engine: EngineState<'_>,
+    address: String,
+    token_file: String,
+) -> Result<fleet::engine::BrokerTestSummary> {
+    Ok(engine.test_broker(&address, &token_file).await?)
+}
+
+#[tauri::command]
+pub async fn set_host_enabled(
+    app: AppHandle,
+    engine: EngineState<'_>,
+    poller: State<'_, Poller>,
+    host_id: String,
+    enabled: bool,
+) -> Result<()> {
+    engine.set_host_enabled(&host_id, enabled).await?;
+    emit_view(&app, &engine);
+    if enabled {
+        poller.refresh.notify_waiters();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn pick_token_file(app: AppHandle) -> Result<Option<String>> {
+    use tauri_plugin_dialog::DialogExt;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .file()
+        .set_title("Choose Fleet service token file")
+        .set_can_create_directories(false)
+        .pick_file(move |picked| {
+            let path = picked.and_then(|p| p.into_path().ok()).map(shorten_home);
+            let _ = tx.send(path);
+        });
+    Ok(rx.await.ok().flatten())
+}
+
+#[tauri::command]
+pub async fn pick_folder(app: AppHandle) -> Result<Option<String>> {
+    use tauri_plugin_dialog::DialogExt;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .file()
+        .set_title("Choose default T3 Code project folder")
+        .pick_folder(move |picked| {
+            let path = picked.and_then(|p| p.into_path().ok()).map(shorten_home);
+            let _ = tx.send(path);
+        });
+    Ok(rx.await.ok().flatten())
+}
+
+#[tauri::command]
+pub fn reveal_inventory_file(engine: EngineState) -> Result<()> {
+    let path = engine.inventory_path();
+    tauri_plugin_opener::reveal_item_in_dir(&path).map_err(|e| AppError::Invalid(e.to_string()))
+}
+
+fn shorten_home(path: std::path::PathBuf) -> String {
+    if let Some(home) = std::env::var_os("HOME")
+        && let Ok(rest) = path.strip_prefix(std::path::Path::new(&home))
+    {
+        return format!("~/{}", rest.display());
+    }
+    path.display().to_string()
 }
 
 #[tauri::command]

@@ -18,7 +18,8 @@ export const LB_TEXT = {
   /** One line under the title, from `FleetBroker`. */
   status: {
     notConfigured: "No Fleet service address is set.",
-    toSettings: "Go to Settings",
+    editConnection: "Edit connection",
+    closeEditor: "Close",
     /** `failed`: asks for a new read through the app's refresh, as Check now does. */
     tryAgain: "Try again",
     /** `checking` holds a setting, so a new token file for the same address starts over. */
@@ -72,12 +73,8 @@ export const LB_TEXT = {
    * app reads both from the General settings' Fleet service form.
    */
   setup: {
-    heading: "How to set it up",
-    steps: [
-      "Find the address of a Fleet service whose config has a [threads] section.",
-      "Save that service's bearer token in a file on this Mac.",
-      "In Settings, under General, enter the address and the path of the token file in Fleet service, then select Save.",
-    ],
+    heading: "Connect to a Fleet service",
+    intro: "Enter the address of a Fleet service whose config has a [threads] section and the token file on this Mac.",
   },
   /** Marks a board from `failed.last` wherever it shows. */
   readAt: (readAt: string) => `read at ${readAt}`,
@@ -85,11 +82,21 @@ export const LB_TEXT = {
     heading: "Fleet service",
     intro: "With live data, this app reads the board of the Fleet service at this address. It stores the path of the token file, never the token.",
     addressLabel: "Fleet service address",
-    addressPlaceholder: "Address, such as https://fleet.example.com",
+    addressHint: "HTTPS address of a Fleet service with a [threads] section, or http://127.0.0.1 for a local service.",
+    addressPlaceholder: "https://fleet.example.com",
     tokenLabel: "Token file",
-    tokenPlaceholder: "Path of the token file",
-    save: "Save",
-    remove: "Remove",
+    tokenHint: "Path to the bearer token file on this Mac. Only the path is saved.",
+    tokenPlaceholder: "~/.config/fleet/token",
+    browse: "Browse",
+    save: "Test & Save",
+    testing: "Testing…",
+    saveAnyway: "Save anyway",
+    remove: "Disconnect",
+    testOk: (environments: number, held: number) =>
+      `Verified: ${environments} ${environments === 1 ? "environment" : "environments"}, ${held} held.`,
+    fixWithAgent: "Fix with agent",
+    fixTitle: "Configure Fleet service",
+    fixTooltip: "Send this connection state to a T3 Code agent",
   },
 } as const;
 

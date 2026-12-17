@@ -121,6 +121,55 @@ impl T3Paths {
     }
 }
 
+/// Live readiness of the local `t3` CLI and the default project `Fix with agent` resolves to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct T3Status {
+    pub installed: bool,
+    pub t3_path: Option<String>,
+    /// The folder or project ID Fleet uses when a finding has no repository checkout.
+    pub resolved_project: Option<String>,
+    /// True when `resolved_project` came from the user's Settings override rather than auto-detection.
+    pub using_override: bool,
+    /// Plain-English problem if `t3` isn't installed or the configured fallback folder is missing.
+    pub problem: Option<String>,
+}
+
+/// Checks whether `t3` is installed and which fallback project `Fix with agent` will use.
+pub async fn status(configured_project: Option<&str>, inventory_org: Option<&str>) -> T3Status {
+    let using_override = configured_project.is_some_and(|p| !p.trim().is_empty());
+    let paths = match T3Paths::find() {
+        Ok(paths) => paths,
+        Err(err) => {
+            return T3Status {
+                installed: false,
+                t3_path: None,
+                resolved_project: None,
+                using_override,
+                problem: Some(err.to_string()),
+            };
+        }
+    };
+    let t3_path = Some(paths.t3.display().to_string());
+    match issue_project(&paths, None, configured_project, inventory_org).await {
+        Ok(project) => T3Status {
+            installed: true,
+            t3_path,
+            resolved_project: Some(project),
+            using_override,
+            problem: None,
+        },
+        Err(err) => T3Status {
+            installed: true,
+            t3_path,
+            resolved_project: None,
+            using_override,
+            problem: Some(err.to_string()),
+        },
+    }
+}
+
 /// Starts a T3 Code thread in the project for `repo` (`owner/name`). The brief goes
 /// to `t3` on stdin and the title as one argument, never through a shell.
 pub async fn start_thread(paths: &T3Paths, repo: &str, title: &str, brief: &str) -> Result<T3Handoff, T3Error> {

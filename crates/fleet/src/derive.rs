@@ -625,7 +625,15 @@ fn org_statuses(config: &AppConfig, obs: &Observations) -> Vec<OrgStatusView> {
                     .and_then(|o| o.jobs.last_good())
                     .map(|j| count_u32(j.value.repos_scanned.len()))
                     .unwrap_or(0),
+                repos_skipped_no_workflows: o
+                    .and_then(|o| o.jobs.last_good())
+                    .map(|j| j.value.repos_without_workflows.clone())
+                    .unwrap_or_default(),
                 jobs_truncated: o.and_then(|o| o.jobs.last_good()).is_some_and(|j| j.value.truncated),
+                job_scan_issues: o
+                    .and_then(|o| o.jobs.last_good())
+                    .map(|j| j.value.issues.clone())
+                    .unwrap_or_default(),
                 error: o.and_then(|o| match (o.runners.error(), o.jobs.error()) {
                     (Some(runners), Some(jobs)) => Some(format!("Runners: {} Jobs: {}", runners.value, jobs.value)),
                     (Some(error), None) | (None, Some(error)) => Some(error.value.clone()),
