@@ -132,13 +132,15 @@ Two failures keep a granted slot held with no child: the Fleet task cannot be
 recorded after a usable launch (RecordFails, the call takes its grant back and
 fails), and the launch handshake fails before the launch is sent
 (HandshakeFails, the follower then reads held, finds no prior launch and fails
-the task, as on main).
+the task, as on main). One failure returns the slot: the peer refuses the
+launch because it no longer holds the parent's commit (Refused, the follower
+sends `not_started` and fails the task).
 
 Invariants: OneChild (at most one child per request), FleetNeverLocal (a
 Fleet-recorded task never starts locally), OwnGrantOnly (a call is placed only
 on a launch it heard itself, so a held key never authorizes a launch) and
-FailsOnlyNamed (a Fleet task fails only after a failed handshake or a restart
-before its launch) and CostExplained (a slot held with no child, HeldNoChild, is reached only through
+FailsOnlyNamed (a Fleet task fails only after a failed handshake, a restart
+before its launch or a refused launch) and CostExplained (a slot held with no child, HeldNoChild, is reached only through
 a named path: a lost reply, an unusable launch, a failed record, a failed
 handshake or a restart before the launch). Temporal: Starts (every call that
 starts ends, and a call that returned a task has a child here, a launch on the
@@ -148,7 +150,8 @@ NoCostByRecord and NoCostByHandshake, which show each new path reaching
 HeldNoChild on its own. Planted bugs, each failing the named property:
 LockEarly (OneChild), HeldAsGrant (OwnGrantOnly), Fallback (FleetNeverLocal),
 DropGrant (CostExplained), PublishLate (FailsOnlyNamed, the record before the
-publish) and Wait (Starts). It does not model Git, timers, peer access or
+publish), RefuseKeeps (CostExplained, a refusal that keeps the slot held) and
+Wait (Starts). It does not model Git, timers, peer access or
 whether a launched child is still running. The request lock is one variable
 that a call takes and gives back in one step, so the model does not cover an
 interrupt while a call takes or gives back its request's turn. It does not
