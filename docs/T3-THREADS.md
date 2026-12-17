@@ -13,12 +13,13 @@ default. An unmodified T3 installation does not call Fleet automatically.
 The parent's checkout must be clean, because uncommitted edits cannot travel. A
 peer qualifies when its repository holds the parent's commit, on any branch,
 clean or dirty. It needs a T3 project for the repository and a remote that
-serves the commit without asking for credentials. The first delegate after a
-push stays on the parent's machine, and the peer fetches the commit for the
-next one. A placed child runs in a new worktree at the commit, which the peer's
-own cleanup settings remove. A child whose worktree setup fails fails the
-delegate, which never falls back to the parent's machine. The prototype's
-README lists [what a peer needs and what it costs](../integrations/t3/README.md#what-a-peer-needs).
+serves the commit without asking for credentials. A delegate whose commit a
+peer does not hold yet stays on the parent's machine, and the peer fetches the
+commit for a later one. A placed child runs in a new worktree at the commit,
+which the peer's own cleanup settings remove. A child whose worktree setup
+fails fails the delegate, which never falls back to the parent's machine. The
+prototype's README lists [what a peer needs and what it
+costs](../integrations/t3/README.md#what-a-peer-needs).
 
 The rest of this page describes the lower-level protocol for a trusted caller
 that drives each step itself. Fleet never sees the prompt. Direct launches,

@@ -133,12 +133,13 @@ checkout can be on any branch, clean or dirty. It needs:
 - The patched T3. A peer on the older patch never qualifies for a parent on
   this one. Patch the parent and every peer.
 
-When a full-access parent's inspect finds the commit missing, the peer starts
-one fetch of that commit from its primary remote. Nothing waits for it, and
-that decision leaves the peer out. So the first delegate after a push stays
-here and the peer fetches the commit. A later delegate from the same commit
-can be placed there. The fetch adds objects only and moves no ref. A
-read-only caller's inspect starts no fetch.
+When the inspect of a parent whose link is not read-only finds the commit
+missing, the peer starts one fetch of that commit from its primary remote.
+Nothing waits for it, and that decision leaves the peer out. So a delegate
+whose commit the peer does not hold yet stays here, and the peer fetches the
+commit. A later delegate from the same commit can be placed there. The fetch
+adds objects only and moves no ref. A read-only caller's inspect starts no
+fetch.
 
 The costs:
 
@@ -149,10 +150,10 @@ The costs:
   any worktree thread a full-access link starts.
 - A worktree whose setup fails fails the delegate. It never falls back to
   this machine. The folder stays for the peer's cleanup.
-- A parent on an unpushed commit costs each sampled peer one failed fetch per
-  placement decision. The delegate stays here.
-- An inspect call from a full-access parent can start a network fetch on the
-  peer.
+- A parent on an unpushed commit costs a peer one failed fetch each time the
+  parent samples it for that commit. The delegate stays here.
+- An inspect call from a parent whose link is not read-only can start a
+  network fetch on the peer.
 
 ## Isolated verification
 
