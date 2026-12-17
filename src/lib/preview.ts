@@ -25,5 +25,14 @@ export function previewFleet(): FleetView {
   // The broker's clock is in Unix milliseconds, which the pass above leaves alone.
   const { board } = broker.read;
   const requests = board.requests.map((r) => ({ ...r, decidedMs: r.decidedMs + deltaMs }));
-  return { ...shifted, broker: { ...broker, read: { ...broker.read, board: { ...board, nowMs: board.nowMs + deltaMs, requests } } } };
+  const read = { ...broker.read, board: { ...board, nowMs: board.nowMs + deltaMs, requests } };
+  // `?broker=notConfigured` or `?broker=failed` in the preview's URL shows that state, so a check can drive it.
+  switch (typeof location === "undefined" ? null : new URLSearchParams(location.search).get("broker")) {
+    case "notConfigured":
+      return { ...shifted, broker: { state: "notConfigured" } };
+    case "failed":
+      return { ...shifted, broker: { state: "failed", address: broker.address, error: "The Fleet service answered HTTP 503.", failedAt: new Date().toISOString(), last: read } };
+    default:
+      return { ...shifted, broker: { ...broker, read } };
+  }
 }
