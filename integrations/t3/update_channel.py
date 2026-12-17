@@ -118,8 +118,9 @@ def promote(channel: Path, spec: PlatformSpec, release: dict) -> str:
         active = verify_release(current, spec) if os.path.lexists(current) else None
         if active:
             if active["version"] == version:
-                if active["patches"] != digests or active["commit"] != commit:
+                if active["commit"] != commit:
                     raise UpdateError("publish", "A published version cannot change in place.")
+                # Updated Fleet patches apply to the next nightly; never mutate a published version.
                 return "up-to-date"
             if parse_nightly_version(version).sort_key < parse_nightly_version(active["version"]).sort_key:
                 raise UpdateError("publish", "Refusing to downgrade from a stale release index.")
