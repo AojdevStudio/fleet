@@ -45,7 +45,9 @@ const placeOnEast = (a: Laptop, launches: Queue.Queue<void>, east: BoxThread, ke
   yield* Ref.set(east.status, status);
   yield* Deferred.succeed(east.finished, undefined);
   expect(yield* taskResult(a, placed)).toMatchObject({ status });
-  expect((yield* taskOf(a, placed)).remoteChild?.environmentId).toEqual("environment-east");
+  const task = yield* taskOf(a, placed);
+  expect(task.remoteChild?.environmentId).toEqual("environment-east");
+  expect(task.childThreadId, "no child started here").toBeNull();
   expect((yield* settleTo(key, ["finished"])).body.state).toEqual("finished");
   return placed;
 });
@@ -195,6 +197,7 @@ it.live("Fleet fails a delegate and returns its slot when the peer loses the com
     const placed = yield* submit(a, key);
     expect((yield* taskOf(a, placed)).fleet?.key).toEqual(placementKey(key));
     expect(yield* taskResult(a, placed)).toMatchObject({ status: "failed", result: "The requested checkout changed before launch." });
+    expect((yield* taskOf(a, placed)).childThreadId, "no child started here").toBeNull();
     expect(holds(east, commit)).toBe(false);
     expect((yield* settleTo(key, ["withdrawn"])).body.state).toEqual("withdrawn");
     expect(yield* Ref.get(list[0]!.thread.launched)).toBeNull();
