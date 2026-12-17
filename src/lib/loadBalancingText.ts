@@ -8,17 +8,19 @@ import type { FleetVerdict } from "../bindings/FleetVerdict";
 
 export const LB_TEXT = {
   title: "Load balancing",
-  /** `FleetBroker.state`, and for `current`, `board.totals.held`. */
+  /** `FleetBroker.state`, and for `current`, `board.totals.held` and `board.totals.waiting`. */
   sidebar: {
     notConfigured: "Not set up",
     checking: "Checking",
-    held: (n: number) => `${n} held`,
+    held: (held: number, waiting: number) => (waiting > 0 ? `${held} held, ${waiting} waiting` : `${held} held`),
     failed: "Read failed",
   },
   /** One line under the title, from `FleetBroker`. */
   status: {
     notConfigured: "No Fleet service address is set.",
     toSettings: "Go to Settings",
+    /** `failed`: asks for a new read through the app's refresh, as Check now does. */
+    tryAgain: "Try again",
     /** `checking` holds a setting, so a new token file for the same address starts over. */
     checking: (address: string) => `No read under the saved setting for ${address} has finished yet.`,
     current: (address: string, readAt: string) => `Read ${address} at ${readAt}.`,
@@ -55,6 +57,28 @@ export const LB_TEXT = {
     /** `policy` names no environment and `holds` is empty. */
     empty: "The policy names no environment.",
   },
+  /**
+   * Each `policy.hosts` entry: the count of `holds` on its environments against its `limit`, the
+   * sum `host_free` takes from that limit in `decide` (threads.rs).
+   */
+  shared: {
+    heading: "Shared limits",
+    held: (held: number, limit: number, environments: number) =>
+      `${held} of ${limit} held by its ${environments === 1 ? "environment" : `${environments} environments`}`,
+  },
+  /**
+   * `notConfigured`: the app has no address, which is all it knows. Each step names a fact the app
+   * or the broker sets: the board route needs a `[threads]` section and the bearer token, and the
+   * app reads both from the General settings' Fleet service form.
+   */
+  setup: {
+    heading: "How to set it up",
+    steps: [
+      "Find the address of a Fleet service whose config has a [threads] section.",
+      "Save that service's bearer token in a file on this Mac.",
+      "In Settings, under General, enter the address and the path of the token file in Fleet service, then select Save.",
+    ],
+  },
   /** Marks a board from `failed.last` wherever it shows. */
   readAt: (readAt: string) => `read at ${readAt}`,
   settings: {
@@ -84,6 +108,33 @@ export function stateLabel(state: FleetRequestState): string {
       return "Left to caller";
   }
 }
+
+/**
+ * The word before a request's `environment`, or null for the machine icon alone. A word shows only
+ * where every path to the state proves it. `finished` comes only from a `finish` with a child ID on
+ * a held key (the rule lines in `FINISHED_RULES`), which the caller sends after T3 delivers the
+ * child's terminal result. `held` proves only a grant, which T3 may never have received.
+ * `withdrawn` and `ranLocally` record that no child started there, or that Fleet does not know.
+ */
+export function placeLabel(state: FleetRequestState): string | null {
+  switch (state) {
+    case "finished":
+      return "Went to";
+    case "waiting":
+    case "held":
+    case "withdrawn":
+    case "ranLocally":
+      return null;
+  }
+}
+
+/** The lines of threads.rs that make `finished` mean a reported child: a test checks each stands. */
+export const FINISHED_RULES = {
+  /** A stored record is finished only with both an environment and a child. */
+  state: "(Some(environment), Some(child)) => StoredState::Finished { environment, child },",
+  /** In the `finish` arm, a child is taken only for a held key, in its own environment. */
+  finish: "StoredState::Held { environment } => (environment, None),",
+} as const;
 
 /**
  * Each verdict kind and the rule in `admit` (`crates/fleet-sched/src/core/threads.rs`) that is its
