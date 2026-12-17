@@ -48,10 +48,18 @@ projects = ["github.com/acme/app"]
     fixture=d/"checkout"
     subprocess.run(["git","init","-q",fixture],check=True)
     subprocess.run(["git","commit","-qm","fixture","--allow-empty"],cwd=fixture,check=True)
+    # The shared remote the laptop pushes to. A commit only the laptop has is unpushed.
+    remote=d/"remote.git"
+    subprocess.run(["git","clone","-q","--bare",fixture,remote],check=True)
     peer=d/"peer"
-    subprocess.run(["git","clone","-q","--local",fixture,peer],check=True)
+    subprocess.run(["git","clone","-q","--local",remote,peer],check=True)
     west=d/"west"
-    subprocess.run(["git","clone","-q","--local",fixture,west],check=True)
+    subprocess.run(["git","clone","-q","--local",remote,west],check=True)
+    # Each fetch from east's remote, logged where the remote serves it.
+    fetches=d/"east-fetches.log"
+    (d/"upload-pack").write_text(f'#!/bin/sh\necho fetch >> "{fetches}"\nexec git-upload-pack "$@"\n')
+    (d/"upload-pack").chmod(0o755)
+    subprocess.run(["git","config","remote.origin.uploadpack",d/"upload-pack"],cwd=peer,check=True)
     # T3 reaches the broker through this proxy. It logs each request where it arrives, before any
     # reply, so a request whose reply is lost still counts. The test's own requests go direct.
     log=d/"requests.log"
@@ -78,14 +86,14 @@ projects = ["github.com/acme/app"]
             pass
     proxy=http.server.ThreadingHTTPServer(("127.0.0.1",0),Proxy)
     threading.Thread(target=proxy.serve_forever,daemon=True).start()
-    env=dict(os.environ,FLEET_PEER=str(peer),FLEET_WEST=str(west),T3_FLEET_PROJECTS="github.com/acme/app",FLEET_FIXTURE=str(fixture),
+    env=dict(os.environ,FLEET_PEER=str(peer),FLEET_WEST=str(west),T3_FLEET_PROJECTS="github.com/acme/app",FLEET_FIXTURE=str(fixture),FLEET_EAST_FETCHES=str(fetches),
              T3_FLEET_SERVER="http://127.0.0.1:"+str(proxy.server_address[1]),FLEET_BROKER_DIRECT="http://"+addr,
              FLEET_REQUEST_LOG=str(log),T3_FLEET_TOKEN_FILE=str(d/"token"))
     # FLEET_BROKER_BIN runs the proof against another broker build, such as one from origin/main.
     server=subprocess.Popen([os.environ.get("FLEET_BROKER_BIN", repo/"target/debug/fleet"),"serve","--config",d/"config.toml"],cwd=d)
     try:
         report=d/"results.json"
-        command=[t3/"node_modules/.bin/vp","test","run","apps/server/src/peer/FleetProof.test.ts",
+        command=[t3/"node_modules/.bin/vp","test","run","apps/server/src/peer/FleetProof.test.ts","apps/server/src/orchestration-v2/FleetLaunchProof.test.ts",
                  "-t",os.environ.get("FLEET_PROOF_FILTER","^Fleet |wakes the laptop's parent"),"--reporter=verbose","--reporter=json","--outputFile.json",report]
         run=subprocess.run(command,cwd=t3,env=env,timeout=900,stdout=subprocess.PIPE,text=True)
         for line in run.stdout.splitlines():
@@ -99,7 +107,7 @@ projects = ["github.com/acme/app"]
                 print(t["title"], t["status"], t["failureMessages"][:1])
             sys.exit(0)
         withdraw = bool(os.getenv("FLEET_WITHDRAW"))
-        assert len(tests)==33 + withdraw, [(r["title"],r["status"]) for r in tests]
+        assert len(tests)==43 + withdraw, [(r["title"],r["status"]) for r in tests]
         failed=[t for t in tests if t["status"]!="passed"]
         for t in tests:
             print(t["title"], t["status"],t["duration"],t["failureMessages"][:1])

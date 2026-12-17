@@ -14,7 +14,9 @@ def replace(before, after, count=1):
     s = s.replace(before, after, count)
 
 
-s = '''import { CALM_HOST_PRESSURE, OrchestratorMcpFailure } from "@t3tools/contracts";
+s = '''import { CALM_HOST_PRESSURE, EnvironmentId, OrchestratorMcpCapabilitiesInput, OrchestratorMcpCapabilitiesResult,
+  OrchestratorMcpFailure } from "@t3tools/contracts";
+import * as Tool from "effect/ai/Tool";
 import * as HostResources from "../resourceTelemetry/HostResources.ts";
 import * as McpSignIn from "../mcpApps/McpSignIn.ts";
 import * as FleetPlacement from "./FleetPlacement.ts";
@@ -32,6 +34,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 let failReply = false;
+/** The project and workspace strategy of the last launch a peer accepted. */
+let lastLaunch: { readonly projectId: unknown; readonly workspaceStrategy: unknown } | undefined;
+/** A peer that answers as one on the older patch, with `fleetRevision` and no `fleetCommit`. */
+let oldPeer: string | undefined;
+/** A peer whose project for this repository is a fork: its `upstream` names another repository. */
+let forkPeer: string | undefined;
+/** Adds a second project on the fork peer, which has this repository as its canonical key. */
+let forkAlsoCanonical = false;
 let machineReads = 0;
 // CPU in use on every peer and on the laptop, as a fraction. Each test sets both.
 let peerCpu = 0.1;
@@ -138,8 +148,14 @@ replace('"/home/me/app"', 'process.env.FLEET_FIXTURE!', -1)
 replace('"/srv/app"', 'process.env.FLEET_PEER!')
 replace('const boxToolkitLayer = (thread: BoxThread) => {', """
 const boxToolkitLayer = (thread: BoxThread, id?:string) => {
+  const fork = { canonicalKey: "github.com/upstream/app", locator: { source: "git-remote" as const, remoteName: "upstream",
+    remoteUrl: "git@github.com:upstream/app.git" }, origin: { canonicalKey: "github.com/acme/app", remoteUrl: "git@github.com:acme/app.git" } };
+  const forked = forkPeer !== undefined && id === forkPeer;
   const registered = boxProjects.map(p => p.id===boxProject && id==="environment-west"
-    ? {...p, workspaceRoot:process.env.FLEET_WEST!} : p);
+    ? {...p, workspaceRoot:process.env.FLEET_WEST!}
+    : p.id===boxProject && forked && !forkAlsoCanonical ? {...p, repositoryIdentity: fork} : p)
+    .concat(forked && forkAlsoCanonical
+      ? [{...boxProjects.at(-1)!, id: ProjectId.make("project:box-fork"), title: "fork", repositoryIdentity: fork}] : []);
 """)
 for op in ["find", "slice", "length"]:
     replace("boxProjects." + op, "registered." + op, -1)
@@ -184,7 +200,12 @@ replace('Layer.provideMerge(PeerForwarding.layer),', '''
       call: (scope,tool,id,args) => (peerCalls++, failPeerRead === id && tool.name === "t3_environment_read")
         ? Effect.fail(new OrchestratorMcpFailure({code:"orchestration_error",message:"Injected peer read failure."}))
         :
-      real.call(scope,tool,id,args).pipe(Effect.tap(() => {
+      real.call(scope,tool,id,args).pipe(Effect.map(reply => {
+        if (oldPeer !== id || tool.name !== "t3_fleet_inspect") return reply;
+        // Its answer names the commit as the older patch did. An older parent places on it.
+        const { fleetCommit, ...rest } = reply as { fleetCommit?: string };
+        return (fleetCommit === undefined ? reply : { ...rest, fleetRevision: fleetCommit }) as typeof reply;
+      }), Effect.tap(() => {
         if (!failReply || tool.name!=="t3_fleet_launch") return Effect.void;
         failReply=false;
         return Effect.fail(new OrchestratorMcpFailure({code:"orchestration_error",message:"Lost launch response."}));
@@ -192,7 +213,11 @@ replace('Layer.provideMerge(PeerForwarding.layer),', '''
     });
   })).pipe(Layer.provide(PeerForwarding.layer))),''')
 replace("const makeLaptop = (", "const makeLaptopBase = (")
-cases = (root / 'placement.inc').read_text() + (root / 'decide.inc').read_text()
+replace("      remote: Context.get(here, RemoteDelegation.RemoteDelegation),\n",
+        "      remote: Context.get(here, RemoteDelegation.RemoteDelegation),\n      forwarding: Context.get(here, PeerForwarding.PeerForwarding),\n")
+replace("Ref.get(thread.runless).pipe(",
+        "(lastLaunch = {projectId: input.projectId, workspaceStrategy: input.workspaceStrategy}, Ref.get(thread.runless)).pipe(")
+cases = (root / 'placement.inc').read_text() + (root / 'commit.inc').read_text() + (root / 'decide.inc').read_text()
 # Planted mutants of the decision, one per condition, which the property must catch.
 launched = 'input.reply?.state === "launch" ? input.reply.target : undefined'
 mutant = {
@@ -216,8 +241,16 @@ if os.getenv("FLEET_HOLDOUT"):
         cases = cases.replace(old, new)
 if os.getenv("FLEET_NO_RESTART"):
     cases = cases.replace('const {ids, free, remaining} = yield* Effect.scoped(Effect.gen(function* () {', 'const {ids, free, remaining, after} = yield* Effect.gen(function* () {').replace('return {ids,free,', 'return {ids,after:a,free,').replace('    }));\n    yield* Ref.set', '    });\n    yield* Ref.set').replace('    const after = yield* makeLaptop(db,offers,linking);', '')
-output = source.with_name('FleetProof.test.ts')
 marker = '// Generated by Fleet in a disposable T3 checkout.\n'
-if output.exists() and not output.read_text().startswith(marker):
-    sys.exit(f"Refusing to overwrite {output}")
-output.write_text(marker + s + cases)
+
+
+def generate(output, text):
+    if output.exists() and not output.read_text().startswith(marker):
+        sys.exit(f"Refusing to overwrite {output}")
+    output.write_text(marker + text)
+
+
+generate(source.with_name('FleetProof.test.ts'), s + cases)
+# The peer's own launch of a placed child, with T3's real worktree code on a real repository.
+launches = pathlib.Path(sys.argv[1]) / 'apps/server/src/orchestration-v2/ThreadLaunchService.test.ts'
+generate(launches.with_name('FleetLaunchProof.test.ts'), launches.read_text() + (root / 'launch.inc').read_text())

@@ -33,9 +33,9 @@ The upstream MIT notice is in [LICENSE](LICENSE).
    token and the reservation get what is left of the 5. T3 measures both on the
    monotonic clock, so a step of the wall clock neither lengthens nor shortens
    them. It reads up to four reachable full-access links at once and this
-   machine at the same time. For each it gets the repository key, exact clean
-   commit, provider instance, model, runtime mode, active thread count, disk,
-   CPU, available memory and pressure. This machine's readings go through the
+   machine at the same time. For each it gets the repository key, whether the
+   peer's repository holds the parent's commit, provider instance, model,
+   runtime mode, active thread count, disk, CPU, available memory and pressure. This machine's readings go through the
    same conversion as a peer's. Its eligibility comes from the checks an
    ordinary local delegate runs, including the project's provider switch. If this machine's
    own read fails or times out, the delegate stays here and no reservation is
@@ -48,7 +48,10 @@ The upstream MIT notice is in [LICENSE](LICENSE).
    resize guests or measure other guests through the hypervisor.
 4. If Fleet grants a peer, T3 records the task with that grant and returns its
    ID. Repeat the same request ID in the same caller namespace to recover it.
-   The selected peer checks Git again and invokes its own thread launch handler.
+   The selected peer checks again that its repository holds the commit and
+   invokes its own thread launch handler. The child runs in a new worktree at
+   that commit, on a branch named `fleet-<key>`, so the peer makes no
+   branch-name model call. See [What a peer needs](#what-a-peer-needs).
    T3 follows the run and delivers the result. Fleet frees the slot after
    terminal evidence. A visible thread can count both as active and as
    reserved, which can leave some capacity idle.
@@ -101,7 +104,11 @@ no child, and nothing returns it automatically:
 
 Each costs one slot of placement capacity, never a second child. A grant that
 a cancelled task never launched goes back on its own with `not_started`. See
-[Lost slots](#lost-slots).
+[Lost slots](#lost-slots). Two later failures hold nothing. A peer that no
+longer holds the commit at launch refuses it, and the follower returns the slot
+with `not_started` and fails the task with "The requested checkout changed
+before launch." A child whose worktree setup fails ends as a failed child, and
+Fleet finishes its slot.
 
 An explicit environment or project, a driver selection, worktree isolation,
 other roles, a linked parent, tool overrides, a dirty or unreadable checkout,
@@ -112,6 +119,42 @@ bypass this integration. The research and review roles indicate intent.
 They do not make a shared checkout immutable or restrict filesystem writes.
 The revision check is a point-in-time check. There is no checkout lock.
 
+## What a peer needs
+
+A peer qualifies when its repository holds the parent's commit. Its own
+checkout can be on any branch, clean or dirty. It needs:
+
+- A T3 project for the repository: one project whose canonical key is the
+  repository's, or, when none matches, one project whose `origin` is the
+  repository, as on a fork whose `upstream` names another repository. A
+  canonical match wins.
+- A primary remote that serves the commit by hash without asking for
+  credentials. The peer's fetch runs with Git's prompts turned off.
+- The patched T3. A peer on the older patch never qualifies for a parent on
+  this one. Patch the parent and every peer.
+
+When the inspect of a parent whose link is not read-only finds the commit
+missing, the peer starts one fetch of that commit from its primary remote.
+Nothing waits for it, and that decision leaves the peer out. So a delegate
+whose commit the peer does not hold yet stays here, and the peer fetches the
+commit. A later delegate from the same commit can be placed there. The fetch
+adds objects only and moves no ref. A read-only caller's inspect starts no
+fetch.
+
+The costs:
+
+- Each child placed on a peer gets a new worktree and a new branch there. The
+  launch does not remove them. The peer's own storage cleanup settings remove
+  a finished worktree folder, and that removal keeps the branch.
+- The peer runs the project's setup script in that worktree, as it does for
+  any worktree thread a full-access link starts.
+- A worktree whose setup fails fails the delegate. It never falls back to
+  this machine. The folder stays for the peer's cleanup.
+- A parent on an unpushed commit costs a peer one failed fetch each time the
+  parent samples it for that commit. The delegate stays here.
+- An inspect call from a parent whose link is not read-only can start a
+  network fetch on the peer.
+
 ## Isolated verification
 
 This checks placement alone. For both patches and the native update tests,
@@ -119,7 +162,8 @@ use [the nightly builder](#nightly-updates-for-participating-t3-servers).
 Start at the Fleet repository root. Use an empty scratch directory and the
 toolchain pinned by T3. The proof creates its own disposable configuration,
 loopback servers, Git copies and SQLite state. It writes one generated test
-inside the disposable checkout. It does not require a provider account.
+inside the disposable checkout for each of two T3 test files. It does not
+require a provider account.
 
 ```sh
 export T3_SOURCE="$(mktemp -d)/t3"
@@ -141,7 +185,9 @@ The proof uses T3's real v2 parent, in-memory SQLite projections, authenticated
 loopback MCP links, project and launch handlers and the Rust HTTP broker.
 The peers and this machine use T3's test doubles for machine readings, project
 and provider data, active thread lists and child execution. Each peer has a
-separate Git copy. A restart rebuilds the parent services over the same
+separate Git clone of one shared bare remote, so a commit the parent has not
+pushed is one no peer can fetch. Two more cases run T3's real launch on a real
+repository. A restart rebuilds the parent services over the same
 database and state directory. It does not simulate a power cut or run a model.
 
 On the patch before this design, 18 of the first 19 cases failed, because the
@@ -151,9 +197,36 @@ passed there, and only a planted interrupt failed them. The case for the
 board's facts about a lost grant, and the check at 4,999 and 5,000 ms, state
 what the code already did. With this patch:
 
-- A parent one commit ahead of both peers starts its child here at once. Its
-  record matches an ordinary delegate, and cancel, parent Stop and a restart
-  end it as they end the ordinary control.
+- A parent one unpushed commit ahead of both peers starts its child here at
+  once. Its record matches an ordinary delegate, and cancel, parent Stop and a
+  restart end it as they end the ordinary control.
+- A peer whose checkout is on another branch with an untracked file is placed
+  on, and it is asked for a new worktree at the parent's commit on the branch
+  `fleet-<key>`, with `startFromOrigin` false.
+- With a pushed commit the peer lacks, the first delegate stays here and the
+  peer fetches the commit once. Its `HEAD` stays where it was and no ref
+  contains the commit. The next delegate from that commit is placed there.
+- With an unpushed commit, two decisions stay here and cost the peer exactly
+  two fetches, and the peer still lacks the commit.
+- An inspect through a read-only link answers and starts no fetch. One through
+  a full-access link starts one, and the peer then holds the commit.
+- A peer that answers with `fleetRevision`, as the older patch does, is never
+  placed on.
+- A peer whose project has another repository as canonical key and this one as
+  `origin` is placed on. With a second project that matches by canonical key,
+  the launch goes to that one.
+- A peer that loses the commit between the decision and the launch refuses it.
+  The task fails with "The requested checkout changed before launch.", the
+  child never launches and the key ends `withdrawn`.
+- A placed child whose run fails ends the task failed. Its key ends
+  `finished` and holds nothing on the board.
+- T3's real launch of that worktree request, on a repository whose root is on
+  another branch with an untracked file, makes a new worktree whose `HEAD` is
+  the asked commit, on the branch `fleet-<key>`, with a clean status. It never
+  calls the branch-name model, and the root's commit, branch and status do not
+  change.
+- The same launch with a setup script that exits 1 ends the run `failed`, keeps
+  the worktree and its branch, and leaves the root as it was.
 - With this machine idle and both peers out of CPU, the child starts here and
   Fleet's record for the key is `ran_locally` with a verdict for all three.
 - With a peer that has more room, the child starts on that peer once.

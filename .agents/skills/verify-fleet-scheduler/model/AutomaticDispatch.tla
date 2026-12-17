@@ -16,6 +16,8 @@ Calls == {1, 2}
 \*              again, read held, found no prior launch and failed the task.
 \*   restart    the parent restarted while a grant was not yet launched.
 Causes == {"lost", "unusable", "record", "handshake", "restart"}
+\* A Fleet task can also fail with its slot returned, which holds nothing:
+\*   refused    the peer refused the launch: it no longer holds the parent's commit.
 \* granted: calls Fleet answered `launch`. placed: calls that recorded a Fleet task. uncertain: a
 \* restart between recording a Fleet task and launching it. taskFailed: the follower failed the
 \* Fleet task without a launch. cause: the named paths taken so far. scanned: the startup scan
@@ -131,6 +133,13 @@ HandshakeFails ==
     /\ grant /\ fleetTasks > 0 /\ launches = 0
     /\ grant' = FALSE /\ taskFailed' = TRUE /\ cause' = cause \union {"handshake"}
     /\ UNCHANGED <<pc, lock, transit, reply, ledger, localTasks, fleetTasks, launches, granted, placed, crashed, uncertain, scanned>>
+\* The peer refuses the launch because it no longer holds the commit. The follower returns the
+\* slot and fails the task. RefuseKeeps fails the task and keeps the slot held.
+Refused ==
+    /\ grant /\ fleetTasks > 0 /\ launches = 0
+    /\ grant' = FALSE /\ taskFailed' = TRUE /\ cause' = cause \union {"refused"}
+    /\ ledger' = IF Bug = "refuseKeeps" THEN ledger ELSE "withdrawn"
+    /\ UNCHANGED <<pc, lock, transit, reply, localTasks, fleetTasks, launches, granted, placed, crashed, uncertain, scanned>>
 \* The startup scan after the restart follows every recorded Fleet task. A task with no grant in
 \* memory and no launch reserves again, reads held, finds no launch and is failed.
 Scan ==
@@ -152,7 +161,7 @@ Crash ==
 Next == (\E c \in Calls : Start(c) \/ Acquire(c) \/ Lookup(c) \/ Send(c) \/ Deliver(c) \/ Arrive(c)
                           \/ GiveUp(c) \/ Here(c) \/ Publish(c) \/ Record(c) \/ RecordFails(c)
                           \/ DropGrant(c))
-    \/ Fallback \/ Launch \/ HandshakeFails \/ Scan \/ Crash
+    \/ Fallback \/ Launch \/ HandshakeFails \/ Refused \/ Scan \/ Crash
 Fair == \A c \in Calls : WF_vars(Acquire(c)) /\ WF_vars(Lookup(c)) /\ WF_vars(Send(c))
           /\ WF_vars(Arrive(c)) /\ WF_vars(GiveUp(c)) /\ WF_vars(Here(c))
           /\ WF_vars(Publish(c)) /\ WF_vars(Record(c))
@@ -168,11 +177,11 @@ OwnGrantOnly == placed \subseteq granted
 HeldNoChild == /\ ledger = "held" /\ launches = 0 /\ ~grant
                /\ (fleetTasks = 0 \/ uncertain \/ taskFailed)
                /\ \A c \in Calls : pc[c] \notin {"wait", "placed", "record", "publish"}
-\* A Fleet task fails only through a named path: a failed launch handshake, or a restart before
-\* its launch. Placement off would have run any other.
-FailsOnlyNamed == taskFailed => cause \cap {"handshake", "restart"} /= {}
-\* It is reached only through a named path.
-CostExplained == HeldNoChild => cause /= {}
+\* A Fleet task fails only through a named path: a failed launch handshake, a restart before its
+\* launch, or a refused launch. Placement off would have run any other.
+FailsOnlyNamed == taskFailed => cause \cap {"handshake", "restart", "refused"} /= {}
+\* It is reached only through a named path that holds a slot.
+CostExplained == HeldNoChild => cause \cap Causes /= {}
 \* Witnesses that each new path reaches it on its own: each of these must fail.
 NoCost == ~HeldNoChild
 NoCostByRecord == ~(HeldNoChild /\ cause = {"record"})

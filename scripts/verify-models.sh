@@ -115,4 +115,5 @@ fails AutomaticHeldAsGrant.cfg AutomaticDispatch.tla 12 OwnGrantOnly
 fails AutomaticFallback.cfg AutomaticDispatch.tla 12 FleetNeverLocal
 fails AutomaticWait.cfg AutomaticDispatch.tla 13 Starts
 fails AutomaticPublishLate.cfg AutomaticDispatch.tla 12 FailsOnlyNamed
+fails AutomaticRefuseKeeps.cfg AutomaticDispatch.tla 12 CostExplained
 echo "verify-models: ok"
