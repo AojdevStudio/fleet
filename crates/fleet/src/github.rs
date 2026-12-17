@@ -1890,7 +1890,9 @@ mod tests {
     #[tokio::test]
     async fn zero_workflow_repos_are_skipped_and_cached() {
         let run_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let hits = run_hits.clone();
+        let wf_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let runs = run_hits.clone();
+        let wfs = wf_hits.clone();
         let router = Router::new()
             .route(
                 "/orgs/{org}/repos",
@@ -1898,18 +1900,24 @@ mod tests {
             )
             .route(
                 "/repos/{org}/{repo}/actions/workflows",
-                get(|Path((_org, repo)): Path<(String, String)>| async move {
-                    let total = if repo == "notes-meta" { 0 } else { 3 };
-                    Json(json!({"total_count": total, "workflows": []}))
+                get(move |Path((_org, repo)): Path<(String, String)>| {
+                    let wfs = wfs.clone();
+                    async move {
+                        if repo == "notes-meta" {
+                            wfs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        let total = if repo == "notes-meta" { 0 } else { 3 };
+                        Json(json!({"total_count": total, "workflows": []}))
+                    }
                 }),
             )
             .route(
                 "/repos/{org}/{repo}/actions/runs",
                 get(move |Path((_org, repo)): Path<(String, String)>| {
-                    let hits = hits.clone();
+                    let runs = runs.clone();
                     async move {
                         if repo == "notes-meta" {
-                            hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         }
                         Json(json!({"total_count": 0, "workflow_runs": []}))
                     }
@@ -1917,24 +1925,21 @@ mod tests {
             );
         let base = serve(router).await;
         let client = GithubClient::new(&base, "t");
-        let first = client
-            .scan_jobs("acme", &RepoScope::Recent { max_repos: 10 })
-            .await
-            .unwrap();
-        assert_eq!(first.repos_scanned, vec!["app"]);
-        assert_eq!(first.repos_without_workflows, vec!["notes-meta"]);
-        assert!(!first.truncated);
-
-        let before_second = run_hits.load(std::sync::atomic::Ordering::SeqCst);
-        let second = client
-            .scan_jobs("acme", &RepoScope::Recent { max_repos: 10 })
-            .await
-            .unwrap();
-        assert_eq!(second.repos_without_workflows, vec!["notes-meta"]);
-        assert_eq!(
-            run_hits.load(std::sync::atomic::Ordering::SeqCst),
-            before_second,
-            "second scan must not hit actions/runs for cached zero-workflow repo"
+        for _ in 0..4 {
+            let scan = client
+                .scan_jobs("acme", &RepoScope::Recent { max_repos: 10 })
+                .await
+                .unwrap();
+            assert_eq!(scan.repos_scanned, vec!["app"]);
+            assert_eq!(scan.repos_without_workflows, vec!["notes-meta"]);
+            assert!(!scan.truncated);
+        }
+        // Only the very first scan probes workflows (1 hit) and at most 2 concurrent run reads
+        // before the cache populates; the next 3 scans make zero requests for notes-meta.
+        assert_eq!(wf_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(
+            run_hits.load(std::sync::atomic::Ordering::SeqCst) <= 2,
+            "cached zero-workflow repo should never be polled on later scans"
         );
     }
 
