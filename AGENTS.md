@@ -53,6 +53,8 @@ app places no work and changes nothing on the broker.
 
 2026-12-15, Ossie: "let's get that fixed". A thread broker has run on one fleet machine since then, for thread placement only. No T3 server points at it yet. Source: [Load balancer UI status](t3-thread://v2/b3c55fab-69ee-438a-bd4c-b9792548cab8/4da757f8-14d7-46eb-a037-a55421f14ceb).
 
+2026-12-16, Ossie: "M5 first, fleet repo (Recommended)". That was his pick for how to turn thread placement on: one T3 server first, for this repository only, once the nightly with the fixed patch runs there and on its peers. Source: [Load balancer UI status](t3-thread://v2/b3c55fab-69ee-438a-bd4c-b9792548cab8/4da757f8-14d7-46eb-a037-a55421f14ceb).
+
 - Change a scheduling rule in `core` first, then mirror it in the TLA+ model by hand and rerun
   `sh scripts/verify-models.sh`.
 - `fleet-sched.example.toml`, the test fixtures and every comment use fictional machines.
