@@ -19,6 +19,16 @@ Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 Object.assign(window, {
   __TAURI_INTERNALS__: {
     invoke: async (cmd: string, args: { address?: string; tokenFile?: string }) => {
+      if (cmd === "test_broker_setting") {
+        if (app.failNext) {
+          app.failNext = false;
+          throw FAILED;
+        }
+        const address = (args.address ?? "").trim().replace(/\/$/, "");
+        const tokenFile = (args.tokenFile ?? "").trim();
+        if (!address || !tokenFile) throw ONE_BLANK;
+        return { address, environments: 2, held: 1, waiting: 0 };
+      }
       if (cmd === "set_broker_setting") {
         if (app.failNext) {
           app.failNext = false;

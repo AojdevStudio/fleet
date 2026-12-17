@@ -13,6 +13,7 @@
 
 pub mod github;
 pub mod inventory;
+pub mod inventory_edit;
 pub mod model;
 pub mod operations;
 pub mod plan;

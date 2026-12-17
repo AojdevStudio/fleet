@@ -1,3 +1,4 @@
+import { useMutation } from "@tanstack/react-query";
 import { useState, type ReactNode } from "react";
 import type { FleetIssue } from "../../bindings/FleetIssue";
 import type { FleetView } from "../../bindings/FleetView";
@@ -6,9 +7,11 @@ import { useNow } from "../../hooks";
 import { operationRunning, requestTargetsMachine } from "../../lib/desired";
 import { timeAgo } from "../../lib/format";
 import { activityCounts, machineStatus, THIS_MAC } from "../../lib/status";
-import { isLive } from "../../lib/tauri";
-import { Button, Callout, Card, Pill, Section } from "../ui";
+import { hostChecksBrief } from "../../lib/t3";
+import { commands, isLive } from "../../lib/tauri";
+import { Button, Callout, Card, ErrorText, Pill, Section } from "../ui";
 import { Icon } from "../icons";
+import { FixWithAgent } from "./SendToT3";
 import { OperationCard, operationIssue, useChange } from "./changes";
 import { ChangePanel } from "./ReviewCard";
 import { HOST_KIND_META } from "../../lib/hosts";
@@ -72,9 +75,12 @@ export function MachineDetail({ machine: m, view }: { machine: MachineView; view
       <ChangePanel change={change} busy={busy} />
       <Attention view={view} machineId={m.id} issues={view.issues.filter((i) => i.machineId === m.id && i.category !== "connection")} />
       <ConnectionNotice view={view} m={m} issue={view.issues.find((i) => i.id === `${m.id}:connection` && !i.cleared)} />
-      <MachineMonitoring key={`${view.source}:${m.id}`} machine={m} view={view} />
-      <MachineRecording machine={m} />
-      <MachineDiagnostics machine={m} />
+      {m.connection.kind === "disabled" && d && <ChecksOffNotice view={view} m={m} hostId={d.host.id} live={live} />}
+      {m.connection.kind !== "disabled" && <>
+        <MachineMonitoring key={`${view.source}:${m.id}`} machine={m} view={view} />
+        <MachineRecording machine={m} />
+        <MachineDiagnostics machine={m} />
+      </>}
 
       <Section title="Runners" count={m.runners.length} action={<span className="font-mono text-[12px] text-ink-2">{runnerSummary(m)}</span>}>
         <RunnerTable m={m} />
@@ -110,6 +116,40 @@ export function MachineDetail({ machine: m, view }: { machine: MachineView; view
 function runnerSummary(m: MachineView): string {
   const c = activityCounts(m.runners);
   return `${c.busy} working · ${c.idle} idle · ${c.offline} offline${c.unknown ? ` · ${c.unknown} unknown` : ""}`;
+}
+
+function ChecksOffNotice({ view, m, hostId, live }: { view: FleetView; m: MachineView; hostId: string; live: boolean }) {
+  const enable = useMutation({ mutationFn: () => commands.setHostEnabled(hostId, true) });
+  const online = m.tailnet?.online === true;
+  return (
+    <Callout tone="warn" title="SSH checks are off in your inventory">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="min-w-0 flex-1 basis-[280px]">
+          {online ? "This machine is online on Tailnet, but " : "This machine has "}
+          <code className="mono">enabled = false</code> in <code className="mono">{view.plan.inventoryPath || "inventory/fleet.toml"}</code>,
+          so SSH health polling, monitoring, and diagnostics are paused.
+          {enable.isError && <ErrorText error={enable.error} className="mt-2" />}
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            small
+            variant="primary"
+            disabled={!live || enable.isPending}
+            title={live ? "Set enabled = true in inventory/fleet.toml and start SSH checks" : "Available with live data in the desktop app"}
+            onClick={() => enable.mutate()}
+          >
+            {enable.isPending ? "Enabling…" : "Enable checks"}
+          </Button>
+          <FixWithAgent
+            view={view}
+            sendKey={`host-checks:${hostId}`}
+            title={`Enable checks for ${m.displayName}`}
+            buildBrief={() => hostChecksBrief(view, m, Date.now())}
+          />
+        </div>
+      </div>
+    </Callout>
+  );
 }
 
 /** The connection state, with what to do from its attention item. */

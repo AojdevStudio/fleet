@@ -3265,7 +3265,11 @@
       "runnersAsOf": "2026-10-03T11:59:51Z",
       "jobsAsOf": "2026-10-03T11:59:39Z",
       "reposScanned": 5,
+      "reposSkippedNoWorkflows": [
+        "notes-meta"
+      ],
       "jobsTruncated": false,
+      "jobScanIssues": [],
       "error": null,
       "runnersError": null,
       "jobsError": null,

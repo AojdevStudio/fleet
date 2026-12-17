@@ -5,6 +5,7 @@
  * demo fixture so layouts can be iterated on; the view is marked `demo`.
  */
 import type { AppConfig } from "../bindings/AppConfig";
+import type { FleetBrokerTestSummary } from "../bindings/FleetBrokerTestSummary";
 import type { FleetView } from "../bindings/FleetView";
 import type { FleetMachineEvent } from "../bindings/FleetMachineEvent";
 import type { ChangeRequest } from "../bindings/ChangeRequest";
@@ -14,6 +15,7 @@ import type { GhStatus } from "../bindings/GhStatus";
 import type { OrgAuth } from "../bindings/OrgAuth";
 import type { RepoScope } from "../bindings/RepoScope";
 import type { T3Handoff } from "../bindings/T3Handoff";
+import type { T3Status } from "../bindings/T3Status";
 import { previewFleet } from "./preview";
 
 const previewConfigEvents = new EventTarget();
@@ -58,8 +60,18 @@ export const commands = {
   setDemoMode: (on: boolean) => updateConfig("set_demo_mode", { on }),
   setSeeThrough: (level: number) => updateConfig("set_see_through", { level }),
   setT3Project: (project: string | null) => updateConfig("set_t3_project", { project }),
+  getT3Status: (): Promise<T3Status> =>
+    isTauri
+      ? invoke("get_t3_status")
+      : Promise.resolve({ installed: false, t3Path: null, resolvedProject: null, usingOverride: false, problem: "Only in the desktop app" }),
   /** Both blank removes the setting. */
   setBrokerSetting: (address: string, tokenFile: string) => updateConfig("set_broker_setting", { address, tokenFile }),
+  testBrokerSetting: (address: string, tokenFile: string): Promise<FleetBrokerTestSummary> =>
+    invoke("test_broker_setting", { address, tokenFile }),
+  setHostEnabled: (hostId: string, enabled: boolean) => invoke<void>("set_host_enabled", { hostId, enabled }),
+  pickTokenFile: (): Promise<string | null> => invoke("pick_token_file"),
+  pickFolder: (): Promise<string | null> => invoke("pick_folder"),
+  revealInventoryFile: () => invoke<void>("reveal_inventory_file"),
   // Fleet's only GitHub write: adds or removes fleet-priority on a job's pull request.
   setPullRequestPriority: (org: string, repo: string, number: number, prioritized: boolean) =>
     invoke<void>("set_pull_request_priority", { org, repo, number, prioritized }),

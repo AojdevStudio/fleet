@@ -1,18 +1,63 @@
 //! The Fleet broker's board: the setting, one read, and the poll loop that a save wakes.
 
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
 
 use super::{Engine, EngineError, deadline};
 use crate::broker::{self, BrokerSetting};
 use crate::model::Timed;
 use crate::sync::RwLockExt;
 
+/// Result of a one-off live connection check to a Fleet broker address and token file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, rename = "FleetBrokerTestSummary")]
+#[serde(rename_all = "camelCase")]
+pub struct BrokerTestSummary {
+    pub address: String,
+    pub environments: u32,
+    pub held: u32,
+    pub waiting: u32,
+}
+
 impl Engine {
     /// The saved broker setting.
     pub fn broker_setting(&self) -> Option<BrokerSetting> {
         self.config().broker
+    }
+
+    /// Tests a Fleet broker address and token file without changing the saved setting.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::Invalid`] if the inputs fail validation or the live read fails.
+    pub async fn test_broker(&self, address: &str, token_file: &str) -> Result<BrokerTestSummary, EngineError> {
+        let Some(setting) = BrokerSetting::parse(address, token_file).map_err(EngineError::Invalid)? else {
+            return Err(EngineError::Invalid(
+                "Enter both the Fleet service address and its token file.".into(),
+            ));
+        };
+        let reading = Arc::new(AtomicBool::new(false));
+        let read = async {
+            broker::read_board(&self.broker_http, &self.broker_tokens, &setting, &reading, || true)
+                .await
+                .map_err(|e| e.to_string())
+        };
+        let board = deadline::within("The Fleet service check", deadline::BROKER, read)
+            .await
+            .map_err(EngineError::Invalid)?
+            .ok_or_else(|| EngineError::Invalid("The Fleet service check was cancelled.".into()))?;
+        let env_count = board.policy.hosts.values().map(|h| h.environments.len()).sum::<usize>();
+        Ok(BrokerTestSummary {
+            address: setting.address.to_string(),
+            environments: u32::try_from(env_count).unwrap_or(u32::MAX),
+            held: board.totals.held,
+            waiting: board.totals.waiting,
+        })
     }
 
     /// Saves the broker setting. Both blank removes it. The board read under the old setting is

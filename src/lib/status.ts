@@ -54,7 +54,7 @@ export function machineStatus(c: MachineConnection): StatusLabel {
     case "pending":
       return { tone: "muted", label: "Checking…", hollow: true };
     case "disabled":
-      return { tone: "muted", label: "Disabled", hollow: true };
+      return { tone: "muted", label: "Checks off", hollow: true };
   }
 }
 

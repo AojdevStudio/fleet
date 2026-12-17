@@ -30,7 +30,7 @@ export function MachineGlance({ m, tailnetAsOf = null }: { m: MachineView; tailn
           : c.kind === "offline"
             ? { tone: "muted", value: "Offline", sub: "machine is offline", hollow: true }
             : c.kind === "disabled"
-              ? { tone: "muted", value: "Disabled", sub: "disabled in the inventory", hollow: true }
+              ? { tone: "muted", value: "Checks off", sub: "enabled = false in inventory", hollow: true }
               : { tone: "muted", value: "Checking…", sub: "read automatically every minute", hollow: true };
 
   const d = m.desired;

@@ -216,6 +216,30 @@ impl Engine {
         Ok(())
     }
 
+    /// Flips `enabled` for `host_id` in `inventory/fleet.toml`, preserving comments and layout.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError::Invalid`] in demo mode, when `host_id` is missing, or when the
+    /// inventory cannot be edited and verified safely.
+    pub async fn set_host_enabled(&self, host_id: &str, enabled: bool) -> Result<(), EngineError> {
+        self.ensure_live_desired()?;
+        let path = self.inventory_path();
+        let id = host_id.trim().to_string();
+        if id.is_empty() {
+            return Err(EngineError::Invalid("Enter a host ID to update.".into()));
+        }
+        run_blocking("update the inventory", move || {
+            let environ: std::collections::HashMap<String, String> = std::env::vars().collect();
+            crate::desired::inventory_edit::set_host_enabled_in_file(&path, &id, enabled, &environ)
+        })
+        .await?
+        .map_err(|e| EngineError::Invalid(e.0))?;
+        self.desired.locked().forget_inventory();
+        self.view_changed();
+        Ok(())
+    }
+
     /// The inventory as it is on disk now, read off the async runtime: it's
     /// edited by hand, so it's re-read for every check and change.
     pub(super) async fn read_inventory(&self) -> Result<Inventory, EngineError> {

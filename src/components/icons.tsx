@@ -85,8 +85,22 @@ export function Icon({ name, size = 14 }: { name: IconName; size?: number }) {
     case "settings":
       return (
         <svg {...common}>
-          <circle cx="8" cy="8" r="2" />
-          <path d="M8 1.8v1.6M8 12.6v1.6M1.8 8h1.6M12.6 8h1.6M3.6 3.6l1.1 1.1M11.3 11.3l1.1 1.1M3.6 12.4l1.1-1.1M11.3 4.7l1.1-1.1" />
+          <circle cx="8" cy="8" r="2.1" />
+          <path d="M6.6 1.8h2.8l.4 1.5c.4.1.8.3 1.1.5l1.4-.6 1.4 2.4-1.1 1c.1.4.1.9 0 1.4l1.1 1-1.4 2.4-1.4-.6c-.3.2-.7.4-1.1.5l-.4 1.5H6.6l-.4-1.5c-.4-.1-.8-.3-1.1-.5l-1.4.6-1.4-2.4 1.1-1a4.7 4.7 0 0 1 0-1.4l-1.1-1 1.4-2.4 1.4.6c.3-.2.7-.4 1.1-.5l.4-1.5Z" />
+        </svg>
+      );
+    case "folder":
+      return (
+        <svg {...common}>
+          <path d="M2 4.2A1.2 1.2 0 0 1 3.2 3h3l1.3 1.5h5.3A1.2 1.2 0 0 1 14 5.7v6.1a1.2 1.2 0 0 1-1.2 1.2H3.2A1.2 1.2 0 0 1 2 11.8V4.2Z" />
+        </svg>
+      );
+    case "agent":
+      return (
+        <svg {...common}>
+          <path d="M8 2.2v2M4 6.5h8a1.5 1.5 0 0 1 1.5 1.5v3.5A1.5 1.5 0 0 1 12 13H4a1.5 1.5 0 0 1-1.5-1.5V8A1.5 1.5 0 0 1 4 6.5Z" />
+          <circle cx="6" cy="9.6" r=".8" fill="currentColor" stroke="none" />
+          <circle cx="10" cy="9.6" r=".8" fill="currentColor" stroke="none" />
         </svg>
       );
     case "check":
@@ -219,6 +233,8 @@ export type IconName =
   | "alert"
   | "external"
   | "settings"
+  | "folder"
+  | "agent"
   | "check"
   | "x"
   | "dash"

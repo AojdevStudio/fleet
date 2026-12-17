@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import type { FleetIssue } from "../bindings/FleetIssue";
+import type { FleetJobScanIssue } from "../bindings/FleetJobScanIssue";
 import type { FleetView } from "../bindings/FleetView";
 import type { MachineView } from "../bindings/MachineView";
 import type { QueuedJobView } from "../bindings/QueuedJobView";
@@ -41,7 +42,7 @@ function connectionText(m: MachineView): string {
     case "stale": return `last read at ${c.checkedAt}. ${c.reason}`;
     case "offline": return `offline on the tailnet${c.lastSeen ? `, last seen at ${c.lastSeen}` : ""}`;
     case "error": return `error: ${c.detail}`;
-    case "disabled": return "disabled in the inventory";
+    case "disabled": return "SSH checks off (enabled = false in inventory)";
     case "pending": return "not read yet";
   }
 }
@@ -164,6 +165,70 @@ export function stuckJobBrief(view: FleetView, q: QueuedJobView, now: number): s
     "## Where this comes from",
     `Fleet's last job scan was at ${view.queue.asOf ?? "an unknown time"}${view.queue.complete ? "" : ", and it was partial"}. Fleet sent this brief at ${new Date(now).toISOString()}.`,
     "Runner-group access rules can still keep a job off a matching runner, and GitHub's API doesn't show that per job.",
+  ].join("\n");
+}
+
+/** A self-contained brief for an agent helping configure or fix the Fleet thread broker connection. */
+export function brokerSetupBrief(
+  view: FleetView,
+  address: string,
+  tokenFile: string,
+  error: string | null,
+  now: number,
+): string {
+  return [
+    "Set up or fix Load balancing (the Fleet thread broker connection) in Runner Dashboard.",
+    "Inspect the running Fleet thread broker and local config, verify the URL and bearer token file on this Mac, and configure Runner Dashboard so GET /v1/threads succeeds.",
+    "",
+    "## Current state",
+    `- Saved or draft address: ${address.trim() || "not set"}`,
+    `- Saved or draft token file: ${tokenFile.trim() || "not set"}`,
+    `- Latest error: ${error ?? (view.broker.state === "failed" ? view.broker.error : "none")}`,
+    `- Inventory: ${view.plan.inventoryPath || "not set"}`,
+    `- Sent at: ${new Date(now).toISOString()}`,
+    "",
+    "## Safety",
+    "Read-only checks first. Keep bearer tokens out of logs, replies, and Git commits. Store only the token file path in Runner Dashboard settings.",
+  ].join("\n");
+}
+
+/** A self-contained brief for an agent helping resolve GitHub repository job-scan issues. */
+export function githubScanBrief(
+  view: FleetView,
+  orgLogin: string,
+  issues: readonly FleetJobScanIssue[],
+  now: number,
+): string {
+  return [
+    `Fix GitHub job-scan issues for ${orgLogin} in Runner Dashboard.`,
+    "Check why each repository below failed to scan (token scope, disabled Actions, or too many runs) and fix access or adjust the account's repository scope.",
+    "",
+    "## Repositories with scan issues",
+    ...issues.map((i) => `- ${i.repo}: ${i.reason}`),
+    "",
+    "## Context",
+    `- Account: ${orgLogin}`,
+    `- Inventory: ${view.plan.inventoryPath || "not set"}`,
+    `- Sent at: ${new Date(now).toISOString()}`,
+    "",
+    "## Safety",
+    "Diagnose with read-only gh commands first. Keep tokens out of logs and replies.",
+  ].join("\n");
+}
+
+/** A self-contained brief for an agent reviewing an unmonitored host (`enabled = false`). */
+export function hostChecksBrief(view: FleetView, machine: MachineView, now: number): string {
+  return [
+    `Review and enable SSH checks for ${machine.displayName} in Runner Dashboard.`,
+    "Verify SSH reachability and Tailnet identity first, then set enabled = true for this host in the inventory if it is ready to be checked.",
+    "",
+    ...machineLines(machine),
+    "## Where this comes from",
+    `- Inventory: ${view.plan.inventoryPath || "not set"}`,
+    `- Sent at: ${new Date(now).toISOString()}`,
+    "",
+    "## Safety",
+    "Diagnose with read-only commands first. Never commit private hostnames or inventory/fleet.toml.",
   ].join("\n");
 }
 
