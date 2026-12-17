@@ -8,7 +8,7 @@ one machine and holds one slot. The agent uses its normal tool.
 ```
 
 This is a source patch for an isolated experiment. It does nothing to installed
-T3 servers. It targets [T3 at 99123ef6](https://github.com/pingdotgg/t3code/tree/99123ef6b444fcf1524b7f926e326da4146e4540).
+T3 servers. It targets [T3 at a0076607](https://github.com/pingdotgg/t3code/tree/a00766079a851f2a9b28d388725d9541cdad1c82).
 The upstream MIT notice is in [LICENSE](LICENSE).
 
 ## What happens on a call
@@ -124,7 +124,7 @@ inside the disposable checkout. It does not require a provider account.
 ```sh
 export T3_SOURCE="$(mktemp -d)/t3"
 git init -q "$T3_SOURCE"
-git -C "$T3_SOURCE" fetch -q --depth 1 https://github.com/pingdotgg/t3code.git 99123ef6b444fcf1524b7f926e326da4146e4540
+git -C "$T3_SOURCE" fetch -q --depth 1 https://github.com/pingdotgg/t3code.git a00766079a851f2a9b28d388725d9541cdad1c82
 git -C "$T3_SOURCE" checkout -q FETCH_HEAD
 git -C "$T3_SOURCE" apply --check "$PWD/integrations/t3/automatic.patch"
 git -C "$T3_SOURCE" apply "$PWD/integrations/t3/automatic.patch"
