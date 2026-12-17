@@ -48,14 +48,15 @@ export const board: fc.Arbitrary<FleetBoard> = fc
     nowMs: fc.integer({ min: 1_000_000_000_000, max: 2_000_000_000_000 }),
     inPolicy: fc.subarray([...ENVIRONMENTS]),
     limits: fc.array(fc.nat({ max: 4 }), { minLength: 4, maxLength: 4 }),
+    hostLimits: fc.array(fc.nat({ max: 4 }), { minLength: 2, maxLength: 2 }),
     holds: fc.dictionary(fc.stringMatching(/^k[0-9a-z]{1,6}$/), environment, { maxKeys: 12 }),
     requests: fc.array(request, { maxLength: 50 }),
     futureDated: fc.nat({ max: 3 }),
   })
-  .map(({ nowMs, inPolicy, limits, holds, requests, futureDated }) => {
+  .map(({ nowMs, inPolicy, limits, hostLimits, holds, requests, futureDated }) => {
     const hosts: Record<string, FleetThreadHost> = {};
     inPolicy.forEach((id, i) => {
-      const host = (hosts[`h-${i % 2}`] ??= { limit: 3, environments: {} });
+      const host = (hosts[`h-${i % 2}`] ??= { limit: hostLimits[i % 2], environments: {} });
       host.environments[id] = { limit: limits[i], protectCores: 0, protectMb: 0, projects: [] };
     });
     const listed: FleetBoardRequest[] = requests.map((r, i) => ({

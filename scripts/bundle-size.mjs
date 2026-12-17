@@ -24,8 +24,11 @@ import { gzipSync } from "node:zlib";
  * 2026-12-16, Load balancing review fixes: verdict labels from the broker rules and a settings form
  * that reads back the stored setting grew the JS from 492,405 to 492,678. No CSS changed. The JS
  * budget sits at the next round step above that.
+ * 2026-12-17, Load balancing mock B parts: the set-up steps, Try again, the shared limits, the waiting
+ * count, the machine line's link and a preview switch for the broker state grew the JS from 492,791 to
+ * 495,309 and the CSS from 34,476 to 34,629. Both budgets sit at the next round step above that.
  */
-export const BUDGET = { js: 493_000, css: 34_500 };
+export const BUDGET = { js: 496_000, css: 35_000 };
 
 /** Raw and gzip bytes of the JS and CSS files in `<dist>/assets`. */
 export function measureBundle(dist) {

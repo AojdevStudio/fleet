@@ -1,3 +1,4 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import fc from "fast-check";
 import { readFileSync } from "node:fs";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -5,13 +6,14 @@ import { describe, expect, it } from "vitest";
 import type { FleetBroker } from "../../bindings/FleetBroker";
 import type { FleetView } from "../../bindings/FleetView";
 import { boards, PLAIN_KINDS, STATES } from "../../lib/loadBalancing.arbitrary";
-import { LB_TEXT, stateLabel, VERDICT_RULES, verdictLabel } from "../../lib/loadBalancingText";
+import { FINISHED_RULES, LB_TEXT, placeLabel, stateLabel, VERDICT_RULES, verdictLabel } from "../../lib/loadBalancingText";
 import { previewFleet } from "../../lib/preview";
 import { LoadBalancingDetail, MachineLoadLine } from "./LoadBalancing";
 
 const base = previewFleet();
 const viewWith = (broker: FleetBroker): FleetView => ({ ...base, broker });
-const page = (broker: FleetBroker) => renderToStaticMarkup(<LoadBalancingDetail view={viewWith(broker)} />);
+const page = (broker: FleetBroker) =>
+  renderToStaticMarkup(<QueryClientProvider client={new QueryClient()}><LoadBalancingDetail view={viewWith(broker)} /></QueryClientProvider>);
 const text = (html: string) =>
   html.replace(/<[^>]+>/g, " ").replace(/&#x27;/g, "'").replace(/&quot;/g, '"').replace(/&amp;/g, "&").replace(/\s+/g, " ").trim();
 
@@ -32,8 +34,9 @@ const LABELS = [...STATES.map(stateLabel), verdictLabel({ kind: "free", slots: 2
 const FREE = /\bfree\b/i;
 const DISABLED = /\bdisabled\b/i;
 const BALANCING = /\bbalancing\b/i;
+const WENT_TO = /\bwent to\b/i;
 const NEVER = [
-  /\bran\b/i, /\brun(s|ning)?\b/i, /\bstart(s|ed|ing)?\b/i, /\blaunch/i, /\bplaced?\b/i, /\bwent to\b/i,
+  /\bran\b/i, /\brun(s|ning)?\b/i, /\bstart(s|ed|ing)?\b/i, /\blaunch/i, /\bplaced?\b/i, WENT_TO,
   /\bopen\b/i, FREE, /\bavailable\b/i, /\broom\b/i, DISABLED, /\boff\b/i, /^on$/i,
   /\bworking\b/i, /\bhealthy\b/i, BALANCING, /\bidle\b/i, /\bhosts?\b/i, /\bago\b/i, /—/, /;/,
 ];
@@ -53,11 +56,31 @@ describe("the text table", () => {
     for (const label of LABELS.slice(STATES.length + 2)) for (const word of NEVER) expect(label, label).not.toMatch(word);
     for (const label of LABELS.slice(0, STATES.length)) for (const word of NEVER) expect(label, label).not.toMatch(word);
     const source = readFileSync("src/lib/loadBalancingText.ts", "utf8");
-    for (const fn of ["stateLabel", "verdictLabel"]) {
+    for (const fn of ["stateLabel", "verdictLabel", "placeLabel"]) {
       const body = source.slice(source.indexOf(`export function ${fn}`)).split("\n}\n")[0];
       expect(body, fn).toContain("switch (");
       expect(body, fn).not.toMatch(/\bdefault\s*:/);
     }
+  });
+});
+
+describe("the word before a request's machine", () => {
+  it("says Went to only for finished, which only a child the caller reported on a held key reaches", () => {
+    // A finished request carries the child the caller reported, so only its label may say so.
+    expect(STATES.filter((state) => placeLabel(state) !== null)).toEqual(["finished"]);
+    for (const state of STATES) if (state !== "finished") expect(placeLabel(state)).toBeNull();
+    expect(placeLabel("finished")).toMatch(WENT_TO);
+    const lines = readFileSync("crates/fleet-sched/src/core/threads.rs", "utf8").split("\n").map((l) => l.trim());
+    expect(lines.filter((l) => l.includes("StoredState::Finished {") && l.includes("=> StoredState::Finished"))).toEqual([FINISHED_RULES.state]);
+    const arm = lines.indexOf("if let Request::Finish { child, .. } = request {");
+    expect(arm).toBeGreaterThan(-1);
+    const end = lines.indexOf("};", arm);
+    expect(lines.slice(arm, end)).toContain(FINISHED_RULES.finish);
+    // Every other state in that arm refuses the child.
+    expect(lines.slice(arm, end).filter((l) => l.startsWith("StoredState::") && !l.includes("return Err("))).toEqual([
+      FINISHED_RULES.finish,
+      "StoredState::Finished { environment, child } => (environment, Some(child)),",
+    ]);
   });
 });
 
@@ -112,11 +135,26 @@ describe("the read status", () => {
   const demo = base.broker;
   if (demo.state !== "current") throw new Error(`the demo board is ${demo.state}`);
 
-  it("points to Settings when no address is set, and shows no board", () => {
+  it("shows the steps to set it up and points to Settings when no address is set, and shows no board", () => {
     const html = page({ state: "notConfigured" });
-    expect(text(html)).toContain(LB_TEXT.status.notConfigured);
+    const shown = text(html);
+    expect(shown).toContain(LB_TEXT.status.notConfigured);
+    expect(shown).toContain(LB_TEXT.setup.heading);
+    for (const step of LB_TEXT.setup.steps) expect(shown).toContain(step);
     expect(html).toContain(`>${LB_TEXT.status.toSettings}<`);
-    expect(html).not.toContain('data-section="Requests"');
+    for (const name of ["Requests", "Slots", "Shared limits"]) expect(html).not.toContain(`data-section="${name}"`);
+    expect(html).not.toContain(`>${LB_TEXT.status.tryAgain}<`);
+  });
+
+  it("offers Try again only after a failed read, disabled outside the desktop app", () => {
+    const failed = (last: Extract<FleetBroker, { state: "failed" }>["last"]): FleetBroker =>
+      ({ state: "failed", address: ADDRESS, error: "The Fleet service answered HTTP 500.", failedAt: "2026-10-03T12:30:00Z", last });
+    const all: FleetBroker[] = [{ state: "notConfigured" }, { state: "checking", address: ADDRESS }, demo, failed(demo.read), failed(null)];
+    for (const broker of all) {
+      const button = page(broker).match(new RegExp(`<button[^>]*>${LB_TEXT.status.tryAgain}</button>`));
+      expect(button !== null, broker.state).toBe(broker.state === "failed");
+      if (button) expect(button[0]).toContain("disabled");
+    }
   });
 
   it("shows no board while checking", () => {
@@ -154,6 +192,7 @@ describe("the read status", () => {
     if (!studio || !unmapped) throw new Error("the demo has no mapped or no unmapped machine");
     const line = (broker: FleetBroker, machine = studio) => text(renderToStaticMarkup(<MachineLoadLine machine={machine} broker={broker} />));
     expect(line(demo)).toBe(`${LB_TEXT.title} ${LB_TEXT.slots.held(1, 3)}`);
+    expect(renderToStaticMarkup(<MachineLoadLine machine={studio} broker={demo} />)).toMatch(/^<button[^>]*data-machine-load/);
     expect(line(demo, unmapped)).toBe("");
     expect(line({ state: "checking", address: ADDRESS })).toBe("");
     expect(line({ state: "failed", address: ADDRESS, error: "x", failedAt: demo.read.readAt, last: demo.read })).toContain(LB_TEXT.readAt(""));
@@ -173,8 +212,13 @@ describe("the page, over any board", () => {
       expect(html).not.toMatch(/class="[^"]*\btruncate\b/);
       const aged = b.requests.filter((r) => r.decidedMs <= b.nowMs).length;
       expect(text(html).split(" before the read").length - 1).toBe(aged);
+      // Went to shows once per finished request that names its machine, and nowhere else.
+      const finished = b.requests.filter((r) => r.state === "finished" && r.environment !== null).length;
+      expect(text(html).split(placeLabel("finished") ?? "").length - 1).toBe(finished);
+      // Each policy entry shows its shared limit once.
+      expect(html.split("data-shared=").length - 1).toBe(Object.keys(b.policy.hosts).length);
       // The title says Load balancing, and a free or disabled verdict is shown as recorded.
-      const shown = text(html).replace(/https?:\/\/\S+/g, "");
+      const shown = text(html).replace(/https?:\/\/\S+/g, "").replaceAll(placeLabel("finished") ?? "", "");
       for (const word of NEVER.filter((w) => w !== FREE && w !== DISABLED && w !== BALANCING)) expect(shown).not.toMatch(word);
     }), { numRuns: 300 });
   });

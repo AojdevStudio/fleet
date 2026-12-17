@@ -1,3 +1,4 @@
+import { useMutation } from "@tanstack/react-query";
 import type { FleetBroker } from "../../bindings/FleetBroker";
 import type { FleetRequestState } from "../../bindings/FleetRequestState";
 import type { FleetVerdict } from "../../bindings/FleetVerdict";
@@ -5,10 +6,11 @@ import type { FleetView } from "../../bindings/FleetView";
 import type { MachineView } from "../../bindings/MachineView";
 import { shortDuration } from "../../lib/format";
 import { boardModel, environmentMachines, machineLine, shownBoard, type BoardModel, type Place, type RequestRow } from "../../lib/loadBalancing";
-import { LB_TEXT, stateLabel, verdictLabel } from "../../lib/loadBalancingText";
-import { emitEvent, isTauri } from "../../lib/tauri";
+import { LB_TEXT, placeLabel, stateLabel, verdictLabel } from "../../lib/loadBalancingText";
+import { commands, emitEvent, isLive, isTauri } from "../../lib/tauri";
+import { useUi } from "../../store";
 import { Icon } from "../icons";
-import { Button, Callout, EmptyLine, Section } from "../ui";
+import { Button, Callout, EmptyLine, ErrorText, Section } from "../ui";
 import { List, PageHeader } from "./shared";
 
 const T = LB_TEXT;
@@ -27,16 +29,41 @@ export function LoadBalancingDetail({ view }: { view: FleetView }) {
         title={T.title}
         icon={<Icon name="balance" size={18} />}
         subtitle={<span className="selectable">{statusLine(broker)}</span>}
-        actions={broker.state === "notConfigured" && (
-          <Button small variant="primary" disabled={!isTauri} onClick={() => emitEvent("open-settings")}>{T.status.toSettings}</Button>
-        )}
       />
+      {broker.state === "notConfigured" && <SetUp />}
       {broker.state === "failed" && (
         <Callout tone="bad" title={broker.error}>
           {broker.last ? T.status.lastBoard(moment(broker.last.readAt)) : T.status.noLastBoard}
+          <TryAgain view={view} />
         </Callout>
       )}
       {shown && <Board model={boardModel(shown, environmentMachines(view.machines))} />}
+    </div>
+  );
+}
+
+/** The steps to give the app an address. The app knows it has none, and nothing about any T3 server. */
+function SetUp() {
+  return (
+    <div data-lb-setup className="mt-6 max-w-[620px] text-[13px]">
+      <h2 className="font-semibold">{T.setup.heading}</h2>
+      <ol className="mt-2 list-decimal space-y-1 pl-5 text-ink-2">
+        {T.setup.steps.map((step) => <li key={step}>{step}</li>)}
+      </ol>
+      <div className="mt-4">
+        <Button small variant="primary" disabled={!isTauri} onClick={() => emitEvent("open-settings")}>{T.status.toSettings}</Button>
+      </div>
+    </div>
+  );
+}
+
+/** Asks for a new read through the app's refresh, the path Check now takes. */
+function TryAgain({ view }: { view: FleetView }) {
+  const retry = useMutation({ mutationFn: commands.refreshNow });
+  return (
+    <div className="mt-2 flex flex-wrap items-center gap-3">
+      <Button small disabled={!isLive(view) || retry.isPending} onClick={() => retry.mutate()}>{T.status.tryAgain}</Button>
+      {retry.isError && <ErrorText error={retry.error} />}
     </div>
   );
 }
@@ -73,16 +100,30 @@ function Board({ model }: { model: BoardModel }) {
           {model.requests.length ? model.requests.map((r) => <Request key={r.key} r={r} />) : <EmptyLine>{T.requests.empty}</EmptyLine>}
         </List>
       </Section>
-      <Section title={T.slots.heading} action={stale && <span className="text-[12px] text-ink-2">{stale}</span>}>
-        <List>
-          {model.slots.length ? model.slots.map((s) => (
-            <div key={s.place.environment} data-slot={s.place.environment} className="border-b border-line px-3 py-2 last:border-b-0">
-              <PlaceName place={s.place} />
-              <div className="text-[12px] text-ink-2 tabular">{s.limit === null ? T.slots.heldNoLimit(s.held) : T.slots.held(s.held, s.limit)}</div>
-            </div>
-          )) : <EmptyLine>{T.slots.empty}</EmptyLine>}
-        </List>
-      </Section>
+      <div>
+        <Section title={T.slots.heading} action={stale && <span className="text-[12px] text-ink-2">{stale}</span>}>
+          <List>
+            {model.slots.length ? model.slots.map((s) => (
+              <div key={s.place.environment} data-slot={s.place.environment} className="border-b border-line px-3 py-2 last:border-b-0">
+                <PlaceName place={s.place} />
+                <div className="text-[12px] text-ink-2 tabular">{s.limit === null ? T.slots.heldNoLimit(s.held) : T.slots.held(s.held, s.limit)}</div>
+              </div>
+            )) : <EmptyLine>{T.slots.empty}</EmptyLine>}
+          </List>
+        </Section>
+        {model.shared.length > 0 && (
+          <Section title={T.shared.heading} action={stale && <span className="text-[12px] text-ink-2">{stale}</span>}>
+            <List>
+              {model.shared.map((h) => (
+                <div key={h.host} data-shared={h.host} className="border-b border-line px-3 py-2 last:border-b-0">
+                  <span className="break-all font-mono text-[12px]">{h.host}</span>
+                  <div className="text-[12px] text-ink-2 tabular">{T.shared.held(h.held, h.limit, h.environments)}</div>
+                </div>
+              ))}
+            </List>
+          </Section>
+        )}
+      </div>
     </div>
   );
 }
@@ -94,7 +135,7 @@ function Request({ r }: { r: RequestRow }) {
         <span className={`w-[100px] shrink-0 font-medium ${STATE_CLASS[r.state]}`}>{stateLabel(r.state)}</span>
         <span className="break-all font-medium selectable">{r.project}</span>
         <span className="break-all font-mono text-[12px] text-ink-2 selectable">{r.model}</span>
-        {r.place && <span className="flex items-center gap-1 text-ink-2"><Icon name="machine" size={12} /><PlaceName place={r.place} /></span>}
+        {r.place && <span className="flex items-center gap-1 text-ink-2">{placeLabel(r.state)}<Icon name="machine" size={12} /><PlaceName place={r.place} /></span>}
         <span className="ml-auto text-[12px] text-ink-2 tabular">
           {T.requests.decided(moment(r.decidedMs))}
           {r.ageMs !== null && `, ${T.requests.age(shortDuration(Math.floor(r.ageMs / 1000)))}`}
@@ -135,13 +176,17 @@ function PlaceName({ place }: { place: Place }) {
 
 /** One line on a machine's pane: its environment's holds, when the board is current or last good. */
 export function MachineLoadLine({ machine, broker }: { machine: MachineView; broker: FleetBroker }) {
+  const select = useUi((s) => s.select);
   const line = machineLine(broker, machine.desired?.host.t3Environment ?? null);
   if (!line) return null;
   return (
-    <p data-machine-load className="text-[12.5px] text-ink-2 tabular">
-      <span className="font-medium text-ink">{T.title}</span>{" "}
-      {line.limit === null ? T.slots.heldNoLimit(line.held) : T.slots.held(line.held, line.limit)}
-      {line.stale && `, ${T.readAt(moment(line.readAt))}`}
-    </p>
+    <button data-machine-load className="group flex items-center gap-1 text-left text-[12.5px] text-ink-2 tabular" onClick={() => select({ kind: "load-balancing" })}>
+      <span className="font-medium text-ink group-hover:underline">{T.title}</span>
+      <span className="text-ink-3"><Icon name="chevron" size={12} /></span>
+      <span>
+        {line.limit === null ? T.slots.heldNoLimit(line.held) : T.slots.held(line.held, line.limit)}
+        {line.stale && `, ${T.readAt(moment(line.readAt))}`}
+      </span>
+    </button>
   );
 }

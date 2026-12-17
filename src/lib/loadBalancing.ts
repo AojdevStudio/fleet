@@ -26,7 +26,7 @@ export function shownBoard(broker: FleetBroker): ShownBoard | null {
   }
 }
 
-/** The sidebar row's trailing text: the read state, or the held count the broker gave. */
+/** The sidebar row's trailing text: the read state, or the held and waiting counts the broker gave. */
 export function sidebarText(broker: FleetBroker): string {
   switch (broker.state) {
     case "notConfigured":
@@ -34,7 +34,7 @@ export function sidebarText(broker: FleetBroker): string {
     case "checking":
       return LB_TEXT.sidebar.checking;
     case "current":
-      return LB_TEXT.sidebar.held(broker.read.board.totals.held);
+      return LB_TEXT.sidebar.held(broker.read.board.totals.held, broker.read.board.totals.waiting);
     case "failed":
       return LB_TEXT.sidebar.failed;
   }
@@ -74,12 +74,16 @@ export type RequestRow = {
 /** One environment's holds. `limit` is the policy's, null when no policy entry names it. */
 export type SlotRow = { place: Place; held: number; limit: number | null };
 
+/** One policy host: the holds on all its environments, against the limit they share. */
+export type SharedRow = { host: string; held: number; limit: number; environments: number };
+
 export type BoardModel = {
   readAt: string;
   stale: boolean;
   totals: FleetBoardTotals;
   requests: RequestRow[];
   slots: SlotRow[];
+  shared: SharedRow[];
 };
 
 /** How many `holds` entries name `environment`. */
@@ -121,6 +125,10 @@ export function boardModel({ read, stale }: ShownBoard, machines: Machines): Boa
     totals: board.totals,
     requests: board.requests.map((r) => requestRow(r, board.nowMs, machines)),
     slots: environments.map((id) => ({ place: place(id, machines), held: heldIn(board.holds, id), limit: limit.get(id) ?? null })),
+    shared: Object.entries(board.policy.hosts).map(([host, h]) => {
+      const ids = Object.keys(h.environments);
+      return { host, held: ids.reduce((n, id) => n + heldIn(board.holds, id), 0), limit: h.limit, environments: ids.length };
+    }),
   };
 }
 

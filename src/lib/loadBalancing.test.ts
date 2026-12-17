@@ -2,7 +2,7 @@ import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import type { FleetBroker } from "../bindings/FleetBroker";
 import { boards, ENVIRONMENTS } from "./loadBalancing.arbitrary";
-import { boardModel, machineLine, shownBoard } from "./loadBalancing";
+import { boardModel, machineLine, shownBoard, sidebarText } from "./loadBalancing";
 
 const RUNS = { numRuns: 300 };
 const ADDRESS = "https://fleet.example.com";
@@ -45,6 +45,34 @@ describe("the load balancing model, over any board", () => {
         expect(r.cells).toHaveLength(Object.keys(b.requests[i].verdicts).length);
         expect(r.cells.filter((c) => c.granted).length).toBeLessThanOrEqual(1);
       });
+    }), RUNS);
+  });
+
+  it("counts each policy entry's shared holds as the holds on its environments, against its own limit", () => {
+    fc.assert(fc.property(boards, (b) => {
+      const model = boardModel({ read: { readAt: READ_AT, board: b }, stale: false }, MACHINES);
+      expect(model.shared.map((s) => s.host)).toEqual(Object.keys(b.policy.hosts));
+      for (const shared of model.shared) {
+        const host = b.policy.hosts[shared.host];
+        const mine = Object.values(b.holds).filter((e) => e in host.environments).length;
+        expect(shared.held).toBe(mine);
+        expect(shared.held).toBeGreaterThanOrEqual(0);
+        expect(shared.limit).toBe(host.limit);
+        expect(shared.environments).toBe(Object.keys(host.environments).length);
+        // The same holds the environment rows count, summed over its environments.
+        const rows = model.slots.filter((s) => s.place.environment in host.environments);
+        expect(shared.held).toBe(rows.reduce((n, s) => n + s.held, 0));
+      }
+    }), RUNS);
+  });
+
+  it("shows the broker's held count in the sidebar, and its waiting count exactly when some request waits", () => {
+    fc.assert(fc.property(boards, (b) => {
+      const shown = sidebarText({ state: "current", address: ADDRESS, read: { readAt: READ_AT, board: b } });
+      const [, held, waiting] = /^(\d+) held(?:, (\d+) waiting)?$/.exec(shown) ?? [];
+      expect(Number(held), shown).toBe(b.totals.held);
+      expect(waiting === undefined ? 0 : Number(waiting), shown).toBe(b.totals.waiting);
+      expect(waiting === undefined || Number(waiting) > 0, shown).toBe(true);
     }), RUNS);
   });
 
