@@ -262,7 +262,7 @@ desktop is ready.
 | Platform | Service | Operating condition |
 |---|---|---|
 | macOS | per-user LaunchAgent | Jobs use the service owner's logged-in session (Xcode, keychain, GUI). Runners start after that user logs in following a reboot. |
-| Linux | systemd | Starts before login and survives reboot. Install needs non-interactive sudo (or the sudo password in the review) for dependencies and the service. |
+| Linux | systemd | Starts before login and survives reboot. Install needs non-interactive sudo (or the sudo password in the review) for dependencies and the service, unless SSH logs in as root, which needs no sudo. |
 | Windows | service (`windows-service`) | Starts without login. Harden AC sleep and reboot policy, and make sure the service identity can reach every tool and certificate it needs. |
 | Windows | logon task (`windows-logon`) | Runs `run.cmd` in `service_account`'s interactive desktop session, so GUI/WebView tests see a real desktop instead of Session 0. Needs auto-logon for that account; runner checks verify it. |
 

@@ -1,11 +1,19 @@
-# Prepended to POSIX worker scripts. Uses non-interactive sudo when the host
-# allows it, otherwise the sudo password supplied for this one operation.
-# Runs sudo through _rf_run_elevated (when available) so fd 9 (worker mutation.lock)
+# Prepended to POSIX worker scripts. As root (uid 0) it runs the command itself,
+# since sudo is not needed and may not be installed (stock Proxmox VE). Otherwise
+# it uses non-interactive sudo when the host allows it, else the sudo password
+# supplied for this one operation.
+# Runs the command through _rf_run_elevated (when available) so fd 9 (worker mutation.lock)
 # is closed in detached service helpers while the worker stays alive across SIGHUP
 # and waits for sudo to reap the elevated command (never SIGKILLing the sudo frontend)
 # before releasing mutation.lock on TERM/INT.
 run_as_root() {
-  if ( exec 9<&-; exec sudo -n true ) 2>/dev/null; then
+  if [ "$(id -u)" = 0 ]; then
+    if declare -F _rf_run_elevated >/dev/null 2>&1; then
+      _rf_run_elevated "$@"
+    else
+      ( exec 9<&-; exec "$@" )
+    fi
+  elif ( exec 9<&-; exec sudo -n true ) 2>/dev/null; then
     if declare -F _rf_run_elevated >/dev/null 2>&1; then
       _rf_run_elevated sudo -n "$@"
     else

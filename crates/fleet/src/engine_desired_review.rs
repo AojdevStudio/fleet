@@ -105,6 +105,7 @@ pub(super) fn build_review(
     host: &Host,
     request: &ChangeRequest,
     snapshot: &FleetSnapshot,
+    logs_in_as_root: bool,
 ) -> Result<ReviewView, EngineError> {
     let mut blockers = Vec::new();
     if let Some(e) = &snapshot.github_error {
@@ -134,6 +135,7 @@ pub(super) fn build_review(
         _ => None,
     };
     let accepts_sudo_password = host.uses_sudo()
+        && !logs_in_as_root
         && (matches!(
             request,
             ChangeRequest::Retire { .. } | ChangeRequest::Decommission { .. } | ChangeRequest::Restart { .. }
