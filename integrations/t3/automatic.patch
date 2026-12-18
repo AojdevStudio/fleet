@@ -442,7 +442,7 @@ index 6eceaf6a..32c506a9 100644
      Effect.gen(function* () {
        const scope = yield* McpInvocationContext.McpInvocationContext;
 diff --git a/apps/server/src/mcp/toolkits/orchestrator/tools.ts b/apps/server/src/mcp/toolkits/orchestrator/tools.ts
-index 82d863ae..89a83adf 100644
+index f1e25764..820b7804 100644
 --- a/apps/server/src/mcp/toolkits/orchestrator/tools.ts
 +++ b/apps/server/src/mcp/toolkits/orchestrator/tools.ts
 @@ -77,10 +77,25 @@ const threadMetadataDependencies = [
@@ -540,7 +540,7 @@ index 823560b9..538b11cf 100644
      launchesThread,
      (input, environmentId, launched) =>
 diff --git a/apps/server/src/mcp/toolkits/project/tools.ts b/apps/server/src/mcp/toolkits/project/tools.ts
-index ec3b4cce..88f31d2c 100644
+index 45ef36b2..7580f87b 100644
 --- a/apps/server/src/mcp/toolkits/project/tools.ts
 +++ b/apps/server/src/mcp/toolkits/project/tools.ts
 @@ -160,7 +160,7 @@ const ThreadLaunchWorkspaceStrategy = Schema.Union([
@@ -551,7 +551,7 @@ index ec3b4cce..88f31d2c 100644
 +const launchOptions = {
    ...shared,
    description:
-     "Top-level thread. Task in `message`. Inherits project, model and modes. Outside a thread, pass `projectId` or `scratch`. Reuse `clientRequestId` to retry or check via `t3_thread_list`. Follow with `t3_thread_read` or `t3_thread_wait`. Cite its `link`.",
+     "Top-level thread. Task in `message`. Inherits project, model, modes (cannot exceed yours). Outside a thread: `projectId` or `scratch`. Reuse `clientRequestId` to retry or check via `t3_thread_list`. Follow: `t3_thread_read`/`t3_thread_wait`. Cite `link`.",
 @@ -227,7 +227,20 @@ const ThreadLaunchTool = Tool.make("t3_thread_launch", {
      DocumentText.DocumentText,
      Digest.Digest,
