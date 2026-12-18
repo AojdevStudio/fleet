@@ -98,15 +98,17 @@ impl SshResolution {
             .collect()
     }
 
-    /// Whether SSH logs in to `host` as root, which needs no sudo. `ssh -G` decides, so a
-    /// `User root` in the SSH configuration counts; without it, the target's written user does.
+    /// Whether SSH logs in to `host` as root, which needs no sudo. For OpenSSH, `ssh -G` decides,
+    /// so a `User root` in the SSH configuration counts; without it, the target's written user
+    /// does. `tailscale ssh` never reads the SSH configuration, so only the written user counts.
     fn logs_in_as_root(&self, host: &Host) -> bool {
         let Some(target) = host.ssh_target.as_deref() else {
             return false;
         };
-        let user = match self.transports.get(target) {
-            Some(identity) => identity.user(),
-            None => target.split_once('@').map(|(user, _)| user),
+        let written = target.split_once('@').map(|(user, _)| user);
+        let user = match (host.ssh_transport, self.transports.get(target)) {
+            (SshTransport::Openssh, Some(identity)) => identity.user(),
+            _ => written,
         };
         user == Some("root")
     }
