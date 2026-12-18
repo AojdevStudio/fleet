@@ -375,7 +375,7 @@ fn with_test_lock_dir(script: &str, lock_dir: &std::path::Path) -> String {
 }
 
 #[cfg(unix)]
-fn test_mutation_lock(lock_dir: &std::path::Path) -> String {
+pub(super) fn test_mutation_lock(lock_dir: &std::path::Path) -> String {
     with_test_lock_dir(super::super::remote::POSIX_MUTATION_LOCK_SH, lock_dir)
 }
 

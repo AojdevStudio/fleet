@@ -7,6 +7,7 @@ mod operations;
 mod personal;
 mod plan;
 mod remote;
+mod root_login;
 mod windows_logon;
 
 use std::collections::HashMap;

@@ -385,6 +385,59 @@ async fn decommission_passes_the_sudo_password_once_and_keeps_it_out_of_views() 
 }
 
 #[tokio::test]
+async fn a_root_login_is_not_offered_a_sudo_password() {
+    let target = "pve-admin";
+    let f = fixture(&INVENTORY.replace("builder@linux.example.ts.net", target));
+    healthy(&f.fleet, "linux-01", &[]);
+    let review_as = |user: &str| {
+        f.ssh.locked().configs.insert(
+            target.into(),
+            format!("hostname pve.example.ts.net\nport 22\nuser {user}\nproxycommand none\nproxyjump none\n"),
+        );
+        f.engine.desired_review(ChangeRequest::Decommission {
+            host: "linux".into(),
+            runner: "linux-01".into(),
+        })
+    };
+    let review = review_as("builder").await.unwrap();
+    assert!(review.accepts_sudo_password, "other logins still may need one");
+    // `ssh -G` decides the login, so an alias whose ~/.ssh/config sets `User root` counts.
+    let review = review_as("root").await.unwrap();
+    assert!(review.ready, "{:?}", review.blockers);
+    assert!(!review.accepts_sudo_password, "root needs no sudo password");
+    f.engine
+        .desired_execute(&review.id, no_secrets(), Some("decommission linux-01".into()))
+        .await
+        .unwrap();
+    let op = wait_done(&f.engine).await;
+    assert_eq!(op.status, OperationStatus::Succeeded, "{:?}", op.error);
+}
+
+#[tokio::test]
+async fn a_tailscale_host_takes_its_login_from_the_target_not_ssh_config() {
+    // `tailscale ssh` never reads ~/.ssh/config, so a `User root` there must not hide the field.
+    let inventory = INVENTORY.replace(
+        "ssh = \"builder@linux.example.ts.net\"\n",
+        "ssh = \"builder@linux.example.ts.net\"\nssh_transport = \"tailscale\"\n",
+    );
+    let f = fixture(&inventory);
+    healthy(&f.fleet, "linux-01", &[]);
+    f.ssh.locked().configs.insert(
+        "builder@linux.example.ts.net".into(),
+        "hostname linux.example.ts.net\nport 22\nuser root\nproxycommand none\nproxyjump none\n".into(),
+    );
+    let review = f
+        .engine
+        .desired_review(ChangeRequest::Decommission {
+            host: "linux".into(),
+            runner: "linux-01".into(),
+        })
+        .await
+        .unwrap();
+    assert!(review.accepts_sudo_password, "tailscale ssh logs in as builder");
+}
+
+#[tokio::test]
 async fn restart_refuses_a_busy_runner() {
     let f = fixture(INVENTORY);
     healthy(&f.fleet, "mini-01", &["fleet", "macos-build"]);

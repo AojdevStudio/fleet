@@ -98,6 +98,21 @@ impl SshResolution {
             .collect()
     }
 
+    /// Whether SSH logs in to `host` as root, which needs no sudo. For OpenSSH, `ssh -G` decides,
+    /// so a `User root` in the SSH configuration counts; without it, the target's written user
+    /// does. `tailscale ssh` never reads the SSH configuration, so only the written user counts.
+    fn logs_in_as_root(&self, host: &Host) -> bool {
+        let Some(target) = host.ssh_target.as_deref() else {
+            return false;
+        };
+        let written = target.split_once('@').map(|(user, _)| user);
+        let user = match (host.ssh_transport, self.transports.get(target)) {
+            (SshTransport::Openssh, Some(identity)) => identity.user(),
+            _ => written,
+        };
+        user == Some("root")
+    }
+
     /// SSH target → the first jump host SSH goes through, as the SSH configuration names it.
     fn jumps(&self) -> BTreeMap<String, String> {
         self.transports
@@ -465,7 +480,7 @@ impl Engine {
             .merge_snapshot(&inventory, snapshot.clone(), Some(&host_id));
         self.view_changed();
 
-        let mut review = build_review(&inventory, host, &request, &snapshot)?;
+        let mut review = build_review(&inventory, host, &request, &snapshot, ssh.logs_in_as_root(host))?;
         let ssh_transport = host
             .ssh_target
             .as_ref()
@@ -610,7 +625,13 @@ impl Engine {
         self.desired
             .locked()
             .merge_snapshot(&inventory, snapshot.clone(), Some(&host_id));
-        let mut now = build_review(&inventory, host, &reviewed.request, &snapshot)?;
+        let mut now = build_review(
+            &inventory,
+            host,
+            &reviewed.request,
+            &snapshot,
+            ssh.logs_in_as_root(host),
+        )?;
         if let Some(conflict) = self.host_identity_conflict(&inventory, &host_id, &ssh) {
             now.blockers.push(conflict);
             now.ready = false;

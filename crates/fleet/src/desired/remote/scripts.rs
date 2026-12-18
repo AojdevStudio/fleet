@@ -420,12 +420,13 @@ $rows += [pscustomobject]@{{ name = {name}; path = $path; configured = $configur
 }
 
 /// Read-only host checks: SSH identity, prerequisites, disk and power policy.
+/// On systemd hosts `run_as_root` needs sudo, except when SSH logs in as root.
 pub(crate) fn posix_doctor(host: &Host) -> String {
     let darwin = host.platform == Platform::DarwinArm64;
     let required = if darwin {
         "curl tar git shasum"
     } else {
-        "curl tar git sha256sum systemctl sudo"
+        "curl tar git sha256sum systemctl $(if [ \"$(id -u)\" != 0 ]; then echo sudo; fi)"
     };
     let power = if darwin {
         "pmset -g custom 2>/dev/null | tr '\\n' ';' | cut -c 1-1000"
@@ -453,7 +454,9 @@ printf 'RFD\\tservice-mode\\twarn\\tLaunchAgents require user login after reboot
         )
     } else {
         format!(
-            "{head}if sudo -n true >/dev/null 2>&1; then\n\
+            "{head}if [ \"$(id -u)\" = 0 ]; then\n\
+  printf 'RFD\\tsudo\\tpass\\tconnected as root; sudo not needed\\n'\n\
+elif sudo -n true >/dev/null 2>&1; then\n\
   printf 'RFD\\tsudo\\tpass\\tnon-interactive sudo works\\n'\n\
 else\n\
   printf 'RFD\\tsudo\\twarn\\tinstall/apply needs non-interactive sudo for dependencies and systemd\\n'\n\
