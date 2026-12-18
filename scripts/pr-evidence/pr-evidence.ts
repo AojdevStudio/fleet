@@ -221,7 +221,7 @@ export const verdictOf = (pr: PullRequest, commitFilesOf: (sha: string) => Commi
 };
 
 export interface Status {
-  readonly state: "success" | "failure";
+  readonly state: "success" | "failure" | "pending";
   // GitHub refuses a description over 140 characters.
   readonly description: string;
 }
@@ -291,9 +291,14 @@ export const targetOf = (eventName: string, payload: unknown): Target | undefine
 
 type Request = (method: "GET" | "POST", path: string, body?: Fields) => Promise<unknown>;
 
+// A request that has not answered after this is aborted.
+export const abortMs = 30_000;
+
 const github = (token: string, api: string): Request => async (method, path, body) => {
   const response = await fetch(`${api}${path}`, {
     method,
+    // A hung request must not run into the job's timeout, which would leave a failed check.
+    signal: AbortSignal.timeout(abortMs),
     headers: {
       authorization: `Bearer ${token}`,
       accept: "application/vnd.github+json",
@@ -302,7 +307,7 @@ const github = (token: string, api: string): Request => async (method, path, bod
     },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
-  if (!response.ok) throw new Error(`GitHub ${method} ${path}: HTTP ${response.status}`);
+  if (!response.ok) throw new Error(`HTTP ${response.status} on ${method} ${path.split("?")[0]}`);
   return response.json();
 };
 
@@ -329,8 +334,9 @@ const commitFilesOf = async (request: Request, repo: string, sha: string): Promi
   }
 };
 
-// Reads the PR's live head first, never the event's sha, which may be stale by the time this runs.
-export const gather = async (request: Request, { repo, number }: Target) => {
+// Reads the PR's live head first, never the event's sha, which may be stale by the time this runs. A commit's files
+// never change, so `read` keeps them from one read of the PR to the next.
+export const gather = async (request: Request, { repo, number }: Target, read = new Map<string, CommitFiles>()) => {
   const pull = objectOf(await request("GET", `/repos/${repo}/pulls/${number}`), `PR ${number}`);
   const head = shaOf(objectOf(pull.head, "pull.head").sha, "pull.head.sha");
   const [files, commits, comments] = await Promise.all([
@@ -346,15 +352,170 @@ export const gather = async (request: Request, { repo, number }: Target) => {
     texts: [textOf(pull.body, "pull.body"), ...comments.map((comment) => textOf(objectOf(comment, "comment").body, "comment.body"))],
   };
   // One commit at a time. A PR can name up to 250, and a burst of parallel reads trips GitHub's secondary rate limit.
-  const read = new Map<string, CommitFiles>();
   for (const sha of commitsToRead(pr)) {
     // oxlint-disable-next-line eslint/no-await-in-loop
-    read.set(sha, await commitFilesOf(request, repo, sha));
+    if (!read.has(sha)) read.set(sha, await commitFilesOf(request, repo, sha));
   }
   return { pr, verdict: verdictOf(pr, (sha) => read.get(sha) ?? fail(`no files read for commit ${sha}`)) };
 };
 
+export const settleRounds = 5;
+export const postRounds = 4;
+
+// What a run posts: one status on one head.
+export interface Posting {
+  readonly head: string;
+  readonly status: Status;
+}
+
+const postingOf = ({ pr, verdict }: { readonly pr: PullRequest; readonly verdict: Verdict }): Posting => ({ head: pr.head, status: statusOf(verdict) });
+const same = (a: Posting, b: Posting) => a.head === b.head && a.status.state === b.status.state && a.status.description === b.status.description;
+const shortened = (text: string) => text.length <= 140 ? text : `${text.slice(0, 139)}…`;
+
+// The events that run the gate again, as the callers list them. A review comment or a bot's comment does not.
+const rerun = "A push, reopen, PR edit, or person's comment";
+const reason = (error: unknown) => error instanceof Error ? error.message : String(error);
+
+// Pending blocks a merge like a failure, and claims no verdict. The next event's run replaces it.
+export const changing: Status = { state: "pending", description: `The PR changed during every read. ${rerun} runs the gate again.` };
+export const errored = (error: unknown): Status => ({ state: "pending", description: shortened(`Gate error. ${rerun} retries. ${reason(error)}`) });
+// After a post, an error means the run cannot tell whether its verdict still holds, so it takes the verdict back.
+export const unconfirmed = (error: unknown): Status => ({
+  state: "pending",
+  description: shortened(`Could not confirm the verdict. ${rerun} decides. ${reason(error)}`),
+});
+
+// Every event runs the gate, and no run cancels another (pr-evidence-call.yml), so two runs on one PR can overlap. The
+// first read can take a minute when it reads many commits. The reads after it reuse those commits. A read counts once
+// it agrees with the one before it on the head and the status and fetched no commit, so it was only the pull and its
+// three lists, about half a second. When settleRounds reads never agree, the posting is pending: `changing`.
+export const settle = async (request: Request, target: Target, read = new Map<string, CommitFiles>()) => {
+  let last = await gather(request, target, read);
+  for (let round = 1; round < settleRounds; round++) {
+    const known = read.size;
+    // Sequential on purpose: each read must start after the one before it ended.
+    // oxlint-disable-next-line eslint/no-await-in-loop
+    const next = await gather(request, target, read);
+    if (read.size === known && same(postingOf(next), postingOf(last))) return { ...next, reads: round + 1, posting: postingOf(next) };
+    last = next;
+  }
+  return { ...last, reads: settleRounds, posting: { head: last.pr.head, status: changing } };
+};
+
+// Tries per request. A 5xx, a 429, or a 30-second abort is most often gone a second later.
+export const tries = 3;
+
+export interface GateOptions {
+  // The head the event names, used only when the gate fails before it read the PR. A comment event names none.
+  readonly fallbackHead?: string | undefined;
+  // The time after which no request starts. The job's own timeout would leave a failed check.
+  readonly deadline?: number;
+  readonly now?: () => number;
+  readonly sleep?: (ms: number) => Promise<unknown>;
+  readonly targetUrl?: string | undefined;
+  readonly log?: (line: string) => void;
+}
+
+// How a run ended. The job ends green in each. A run that throws instead leaves a failed job.
+export type Ended = "confirmed" | "changing" | "error before post" | "unconfirmed";
+
+interface Retry {
+  readonly deadline: number;
+  readonly now: () => number;
+  readonly sleep: (ms: number) => Promise<unknown>;
+  readonly log: (line: string) => void;
+}
+
+// Tries a request up to `tries` times, 1 and 2 seconds apart. A timed request starts no try after the deadline.
+const retrying = (request: Request, timed: boolean, { deadline, now, sleep, log }: Retry): Request => async (method, path, body) => {
+  for (let attempt = 1; ; attempt++) {
+    if (timed && now() > deadline) fail("the run ran out of time");
+    try {
+      // Sequential on purpose: a retry follows the failed try.
+      // oxlint-disable-next-line eslint/no-await-in-loop
+      return await request(method, path, body);
+    } catch (error) {
+      if (attempt === tries) throw error;
+      log(`pr-evidence retry ${attempt} of ${method} ${path}: ${reason(error)}`);
+      // oxlint-disable-next-line eslint/no-await-in-loop
+      await sleep(1000 * attempt);
+    }
+  }
+};
+
+// Posts, reads the PR again, and posts again while the head deserves something other than what this run just posted, up
+// to postRounds posts, then `changing`. Of two overlapping runs, the one that posts last has read the PR after that post.
+// The gate fails closed. An error it can catch ends in a pending status, and the job ends green:
+// - Before this run posted: pending with the cause (`errored`) on the newest head read. The status on the head may be
+//   stale, and a newer state must not ride on an old success.
+// - After this run posted: pending (`unconfirmed`) on the head of its last post. The run cannot tell whether its verdict
+//   still holds, and a verdict it cannot confirm may be one an older run read before a newer run's post.
+// - When that pending is refused as well, or no head is known, the run throws, so its job is red.
+export const runGate = async (request: Request, target: Target, options: GateOptions = {}) => {
+  const { fallbackHead, deadline = Infinity, now = Date.now, sleep = Bun.sleep, targetUrl, log = () => null } = options;
+  const retry = { deadline, now, sleep, log };
+  // The newest head read, so an error later in a read still has a head to post on. A bad answer is not retried.
+  let head = fallbackHead;
+  const get: Request = async (method, path, body) => {
+    const response = await retrying(request, true, retry)(method, path, body);
+    if (path === `/repos/${target.repo}/pulls/${target.number}`) head = shaOf(objectOf(objectOf(response, "pull").head, "pull.head").sha, "pull.head.sha");
+    return response;
+  };
+  const post = async ({ head: on, status }: Posting) => {
+    await retrying(request, false, retry)("POST", `/repos/${target.repo}/statuses/${on}`, { state: status.state, context: "pr-evidence", description: status.description, ...(targetUrl === undefined ? {} : { target_url: targetUrl }) });
+    log(`pr-evidence ${status.state} on ${on}: ${status.description}`);
+  };
+  const read = new Map<string, CommitFiles>();
+  let posted: Posting | null = null;
+  let posts = 0;
+  try {
+    let current: Posting | null = null;
+    for (let round = 1; round <= postRounds; round++) {
+      // Sequential on purpose: each post follows the reads before it, and each check follows its post.
+      // oxlint-disable-next-line eslint/no-await-in-loop
+      const settled = await settle(get, target, read);
+      log(JSON.stringify({ pr: `${target.repo}#${target.number}`, head: settled.pr.head, reads: settled.reads, verdict: settled.verdict }));
+      // oxlint-disable-next-line eslint/no-await-in-loop
+      await post(settled.posting);
+      posted = settled.posting;
+      posts = round;
+      // oxlint-disable-next-line eslint/no-await-in-loop
+      current = postingOf(await gather(get, target, read));
+      if (same(current, settled.posting)) return { posted, posts, ended: "confirmed" as Ended };
+    }
+    const last = { head: current?.head ?? fail("no head was read"), status: changing };
+    await post(last);
+    return { posted: last, posts: postRounds + 1, ended: "changing" as Ended };
+  } catch (error) {
+    if (posted !== null) {
+      log(`pr-evidence: could not confirm the post, so it takes it back: ${reason(error)}`);
+      const pending = { head: posted.head, status: unconfirmed(error) };
+      await post(pending);
+      return { posted: pending, posts: posts + 1, ended: "unconfirmed" as Ended };
+    }
+    // With no head there is nowhere to post. Only a comment's run gets here, and its check sits on the default branch.
+    if (head === undefined) throw error;
+    log(`pr-evidence error: ${reason(error)}`);
+    const pending = { head, status: errored(error) };
+    await post(pending);
+    return { posted: pending, posts: 0, ended: "error before post" as Ended };
+  }
+};
+
+// The head a pull_request_target event names. It may be stale, so the gate uses it only when it read nothing.
+export const eventHeadOf = (eventName: string, payload: unknown): string | undefined => {
+  if (eventName !== "pull_request_target" && eventName !== "pull_request") return undefined;
+  const { sha } = objectOf(objectOf(objectOf(payload, "event").pull_request, "event.pull_request").head, "event.pull_request.head");
+  return typeof sha === "string" && /^[0-9a-f]{40}$/u.test(sha) ? sha : undefined;
+};
+
+// No read starts after this. The script cannot read when its job started, so the job's 10-minute timeout covers setup
+// and the worst case after the budget: one read already running (abortMs), then one post with all its tries and waits.
+// That is 3 minutes + 30 seconds + 93 seconds, about 5 minutes (pr-evidence-trigger.test.ts checks the sum).
+export const runBudgetMs = 180_000;
+
 const main = async () => {
+  const startedAt = Date.now();
   const { values } = parseArgs({
     options: { "dry-run": { type: "boolean", default: false }, repo: { type: "string" }, pr: { type: "string" } },
     strict: true,
@@ -362,32 +523,31 @@ const main = async () => {
   });
   const vars = process.env;
   const token = vars.GITHUB_TOKEN ?? fail("GITHUB_TOKEN is required");
-  const request = github(token, vars.GITHUB_API_URL ?? "https://api.github.com");
+  const live = github(token, vars.GITHUB_API_URL ?? "https://api.github.com");
+  const request: Request = values["dry-run"]
+    ? (method, path, body) => method === "POST" ? Promise.resolve(console.log(`DRY RUN, would POST ${path} ${JSON.stringify(body)}`)) : live(method, path, body)
+    : live;
   // --repo and --pr name a PR by hand for a dry run. In Actions the event names it.
   const byHand = values.repo !== undefined && values.pr !== undefined;
   const eventName = byHand ? "" : vars.GITHUB_EVENT_NAME ?? fail("GITHUB_EVENT_NAME is required");
-  const eventText = byHand ? "" : await readFile(vars.GITHUB_EVENT_PATH ?? fail("GITHUB_EVENT_PATH is required"), "utf8");
+  const payload: unknown = byHand ? undefined : JSON.parse(await readFile(vars.GITHUB_EVENT_PATH ?? fail("GITHUB_EVENT_PATH is required"), "utf8"));
   const target = byHand
     ? { repo: repoOf(values.repo, "--repo"), number: numberOf(Number(values.pr), "--pr") }
-    : targetOf(eventName, JSON.parse(eventText));
+    : targetOf(eventName, payload);
   if (target === undefined) {
     console.log("pr-evidence: a comment on a plain issue, nothing to check");
     return;
   }
-  const { pr, verdict } = await gather(request, target);
-  const status = statusOf(verdict);
-  const runUrl = vars.GITHUB_SERVER_URL !== undefined && vars.GITHUB_REPOSITORY !== undefined && vars.GITHUB_RUN_ID !== undefined
+  const targetUrl = vars.GITHUB_SERVER_URL !== undefined && vars.GITHUB_REPOSITORY !== undefined && vars.GITHUB_RUN_ID !== undefined
     ? `${vars.GITHUB_SERVER_URL}/${vars.GITHUB_REPOSITORY}/actions/runs/${vars.GITHUB_RUN_ID}`
     : undefined;
-  const body = { state: status.state, context: "pr-evidence", description: status.description, ...(runUrl === undefined ? {} : { target_url: runUrl }) };
-  const path = `/repos/${pr.repo}/statuses/${pr.head}`;
-  console.log(JSON.stringify({ pr: `${pr.repo}#${target.number}`, head: pr.head, commits: pr.commits.length, files: pr.files.length, texts: pr.texts.length, verdict }));
-  if (values["dry-run"]) {
-    console.log(`DRY RUN, would POST ${path}\n${JSON.stringify(body)}`);
-    return;
-  }
-  await request("POST", path, body);
-  console.log(`posted pr-evidence ${status.state} on ${pr.head}: ${status.description}`);
+  const result = await runGate(request, target, {
+    fallbackHead: byHand ? undefined : eventHeadOf(eventName, payload),
+    deadline: startedAt + runBudgetMs,
+    targetUrl,
+    log: (line) => console.log(line),
+  });
+  console.log(JSON.stringify(result));
 };
 
 if (import.meta.main) await main();
