@@ -55,6 +55,8 @@ app places no work and changes nothing on the broker.
 
 2026-12-16, Ossie: "M5 first, fleet repo (Recommended)". That was his pick for how to turn thread placement on: one T3 server first, for this repository only, once the nightly with the fixed patch runs there and on its peers. Source: [Load balancer UI status](t3-thread://v2/b3c55fab-69ee-438a-bd4c-b9792548cab8/4da757f8-14d7-46eb-a037-a55421f14ceb).
 
+2026-12-17: carried out. Thread placement has been on for one T3 server since then, for this repository only, and that server points at the thread broker. On 2026-12-17 Ossie also picked "Peers fetch the commit (Recommended)" and "Merge when CI is green (Recommended)" for the patch that lets a peer run a delegate at the parent's commit. Every placement server ran a build with that patch on 2026-12-18. Source: [Load balancer UI status](t3-thread://v2/b3c55fab-69ee-438a-bd4c-b9792548cab8/4da757f8-14d7-46eb-a037-a55421f14ceb).
+
 - Change a scheduling rule in `core` first, then mirror it in the TLA+ model by hand and rerun
   `sh scripts/verify-models.sh`.
 - `fleet-sched.example.toml`, the test fixtures and every comment use fictional machines.
