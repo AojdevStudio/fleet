@@ -16,26 +16,32 @@ on:
 
 permissions: {}
 
+# A group per run, so no run cancels, queues behind, or replaces another. A per-PR group cancelled the PR's own run when
+# a comment came in seconds later, and the cancelled check stayed on the head and left the PR unmergeable (keepfolio
+# #1997, #1998). Runs on one PR may overlap. Each one posts, reads the PR again, and posts again until the head holds
+# what the PR deserves (runGate in scripts/pr-evidence/pr-evidence.ts). Nothing nests in this workflow, so this group
+# cannot meet another one in the same run.
+concurrency:
+  group: pr-evidence-${{ github.run_id }}
+  cancel-in-progress: false
+
 jobs:
   pr-evidence:
     name: Post the pr-evidence status
     # A comment on a plain issue has no PR to check. The script skips one too.
-    # A bot's comment starts no run. CodeRabbit edits its notice on every push, and each run it started joined the
-    # concurrency group below and cancelled the PR's own pull_request_target run. A skipped job never joins the group.
+    # A bot's comment starts no run. CodeRabbit edits its notice on every push, and a run for each edit would only
+    # spend a runner. The next human event's run still reads every comment, a bot's too.
     if: github.event_name == 'pull_request_target' || (github.event_name == 'issue_comment' && github.event.issue.pull_request && github.event.comment.user.type != 'Bot')
     # fleet is public, so anyone can start these events. A self-hosted runner must never take them, and hosted
     # minutes are free on a public repo.
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    # The script starts no read after 3 minutes, then may still finish one read and post with retries. Setup gets the rest.
+    timeout-minutes: 10
     permissions:
       contents: read
       pull-requests: read
       statuses: write
       issues: read
-    # One run per PR. The newest event wins, and every run reads the PR's live state anyway.
-    concurrency:
-      group: pr-evidence-${{ github.repository }}-${{ github.event.pull_request.number || github.event.issue.number }}
-      cancel-in-progress: true
     steps:
       # The default branch's script folder only. Never PR code.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
