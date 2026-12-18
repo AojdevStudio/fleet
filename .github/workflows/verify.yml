@@ -31,6 +31,6 @@ jobs:
         with:
           node-version: 22
           cache: pnpm
-      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt && rustup default stable
+      - run: rustup toolchain install 1.100.1 --profile minimal --component clippy,rustfmt && rustup default 1.100.1
       - run: pnpm install --frozen-lockfile
       - run: sh scripts/verify.sh
