@@ -216,3 +216,18 @@ it.live("Fleet fails a delegate whose run on the peer fails during worktree setu
     expect((yield* board).holds).not.toHaveProperty(placementKey(key));
   }).pipe(Effect.provide(NodeHttpServer.layerTest))), 20000,
 );
+
+it.live("Fleet reads clean and dirty revisions reliably under concurrent yielding", () =>
+  Effect.scoped(Effect.gen(function* () {
+    const fixture = process.env.FLEET_FIXTURE!;
+    const commit = gitIn(fixture, "rev-parse", "HEAD");
+    const reads = Effect.forEach(Array.from({ length: 64 }), () => Effect.exit(FleetPlacement.cleanRevision(fixture)),
+      { concurrency: 32 }).pipe(Effect.provideService(Scheduler.MaxOpsBeforeYield, 1));
+    const clean = yield* reads;
+    expect(clean.map(e => Exit.isSuccess(e) ? e.value : "failed")).toEqual(clean.map(() => commit));
+    yield* Effect.acquireRelease(Effect.sync(() => writeFileSync(join(fixture, "dirty.txt"), "x")),
+      () => Effect.sync(() => rmSync(join(fixture, "dirty.txt"))));
+    const dirty = yield* reads;
+    expect(dirty.filter(e => !Exit.isFailure(e)), "a dirty checkout read as clean").toEqual([]);
+  })), 20000,
+);

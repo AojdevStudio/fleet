@@ -644,7 +644,7 @@ it.live("Fleet lets a queued retry through when the first call is interrupted as
     // caller then gets no reply, so the wait for it is cut short.
     yield* a.call("delegate_task", { task: "Read the repository and summarize it.", role: "research", clientRequestId: key })
       .pipe(Effect.provideService(Scheduler.MaxOpsBeforeYield, 1), Effect.timeout("3 seconds"), Effect.exit);
-    const ended = yield* Fiber.await(yield* Deferred.await(handler)).pipe(Effect.timeout("2 seconds"));
+    const ended = yield* Deferred.await(handler).pipe(Effect.flatMap(Fiber.await), Effect.timeout("2 seconds"));
     expect(Exit.hasInterrupts(ended), "the first call was never interrupted").toBe(true);
     const retried = yield* Fiber.join(yield* Deferred.await(retry)).pipe(Effect.timeout("5 seconds"));
     expect(yield* Queue.take(launches)).toEqual("east");
