@@ -13,7 +13,7 @@ if [ -z "${T3_SOURCE:-}" ]; then
   echo "Set T3_SOURCE to run the linked T3 proof. Patch, script syntax, and offline update tests passed."
   exit 0
 fi
-expected_commit="${T3_EXPECTED_COMMIT:-81a3727c69809acc35061822593d00a838f6d33e}"
+expected_commit="${T3_EXPECTED_COMMIT:-6458935f875198c70c3dc7804228f0fb8ed1e989}"
 test "$(git -C "$T3_SOURCE" rev-parse HEAD)" = "$expected_commit"
 git -C "$T3_SOURCE" apply --reverse --check "$PWD/integrations/t3/automatic.patch"
 unset FLEET_HOLDOUT FLEET_NO_RESTART FLEET_LOST_REPLY FLEET_CANCEL FLEET_WITHDRAW PYTHONOPTIMIZE
