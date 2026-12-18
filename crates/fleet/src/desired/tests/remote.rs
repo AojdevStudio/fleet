@@ -1532,13 +1532,21 @@ fn probe_fake_runner(deps_json: Option<&str>) -> (Option<String>, bool) {
     std::fs::write(bin.join("../.runner"), "{}").unwrap();
     let marker = root.path().join("listener-ran");
     let listener = bin.join("Runner.Listener");
-    std::fs::write(&listener, format!("#!/bin/sh\ntouch '{}'\necho 9.9.9\n", marker.display())).unwrap();
+    std::fs::write(
+        &listener,
+        format!("#!/bin/sh\ntouch '{}'\necho 9.9.9\n", marker.display()),
+    )
+    .unwrap();
     std::fs::set_permissions(&listener, std::fs::Permissions::from_mode(0o755)).unwrap();
     if let Some(deps) = deps_json {
         std::fs::write(bin.join("Runner.Listener.deps.json"), deps).unwrap();
     }
 
-    let mut child = Command::new("bash").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut child = Command::new("bash")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
     std::io::Write::write_all(child.stdin.as_mut().unwrap(), probe_script(&host).as_bytes()).unwrap();
     let output = child.wait_with_output().unwrap();
     let rows = parse_posix_probe(&String::from_utf8(output.stdout).unwrap()).unwrap();
