@@ -783,11 +783,12 @@ index 01c0bcd7..6e944742 100644
            task.result === null
 diff --git a/apps/server/src/peer/FleetPlacement.ts b/apps/server/src/peer/FleetPlacement.ts
 new file mode 100644
-index 00000000..a8f75f0b
+index 00000000..cbc0d920
 --- /dev/null
 +++ b/apps/server/src/peer/FleetPlacement.ts
-@@ -0,0 +1,301 @@
+@@ -0,0 +1,309 @@
 +import * as NodeServices from "@effect/platform-node/NodeServices";
++import * as NodeChildProcess from "node:child_process";
 +import {
 +  EnvironmentId,
 +  ProjectId,
@@ -800,9 +801,7 @@ index 00000000..a8f75f0b
 +import * as Effect from "effect/Effect";
 +import * as FileSystem from "effect/FileSystem";
 +import * as Schema from "effect/Schema";
-+import * as Stream from "effect/Stream";
 +import { FetchHttpClient, HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
-+import { ChildProcess, ChildProcessSpawner } from "effect/process";
 +
 +export const fleetProjects = Config.String("T3_FLEET_PROJECTS").pipe(
 +  Config.withDefault(""),
@@ -826,28 +825,40 @@ index 00000000..a8f75f0b
 +  SSH_ASKPASS: "",
 +};
 +
-+const git = Effect.fn("FleetPlacement.git")(function* (cwd: string, args: string[]) {
-+  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-+  const handle = yield* spawner.spawn(
-+    ChildProcess.make("git", args, {
++// node:child_process, not the Effect spawner, which can drop stdout when fibers yield often.
++const git = (cwd: string, args: string[]) =>
++  Effect.callback<string, Cause.UnknownError>((resume) => {
++    let settled = false;
++    const settle = (effect: Effect.Effect<string, Cause.UnknownError>) => {
++      if (settled) return;
++      settled = true;
++      resume(effect);
++    };
++    const chunks: Buffer[] = [];
++    const child = NodeChildProcess.spawn("git", args, {
 +      cwd,
-+      stdin: "ignore",
-+      stderr: "ignore",
-+      env: noPrompt,
-+      extendEnv: true,
-+    }),
-+  );
-+  const [stdout, status] = yield* Effect.all(
-+    [handle.stdout.pipe(Stream.decodeText(), Stream.mkString), handle.exitCode],
-+    { concurrency: "unbounded" },
-+  );
-+  if (status !== 0) return yield* new Cause.UnknownError(status, "Git failed.");
-+  return stdout.trim();
-+}, Effect.scoped);
++      stdio: ["ignore", "pipe", "ignore"],
++      env: { ...process.env, ...noPrompt },
++      windowsHide: true,
++    });
++    child.stdout.on("data", (chunk: Buffer) => chunks.push(chunk));
++    child.on("error", (error) => settle(Effect.fail(new Cause.UnknownError(error, "Git failed."))));
++    child.on("close", (code, signal) =>
++      settle(
++        code === 0 && signal === null
++          ? Effect.succeed(Buffer.concat(chunks).toString("utf8").trim())
++          : Effect.fail(new Cause.UnknownError(code ?? signal, "Git failed.")),
++      ),
++    );
++    return Effect.sync(() => {
++      if (!settled) child.kill("SIGTERM");
++    });
++  }).pipe(Effect.withSpan("FleetPlacement.git"));
 +
 +export const cleanRevision = Effect.fn("FleetPlacement.cleanRevision")(
 +  function* (cwd: string) {
 +    const head = yield* git(cwd, ["rev-parse", "--verify", "HEAD"]);
++    if (!/^[0-9a-f]{40}$/.test(head)) return yield* new Cause.UnknownError(head, "Invalid HEAD commit.");
 +    if (
 +      yield* git(cwd, [
 +        "--no-optional-locks",
@@ -860,7 +871,6 @@ index 00000000..a8f75f0b
 +      return yield* new Cause.UnknownError(null, "Dirty checkout.");
 +    return head;
 +  },
-+  Effect.provide(NodeServices.layer),
 +  Effect.timeout("3 seconds"),
 +
 +  Effect.mapError(
@@ -879,7 +889,6 @@ index 00000000..a8f75f0b
 +export const hasCommit = (cwd: string, commit: string) =>
 +  git(cwd, ["cat-file", "-e", `${commit}^{commit}`]).pipe(
 +    Effect.as(true),
-+    Effect.provide(NodeServices.layer),
 +    Effect.timeout("1 second"),
 +    Effect.orElseSucceed(() => false),
 +  );
@@ -887,7 +896,6 @@ index 00000000..a8f75f0b
 +/** Starts a fetch of the commit from the repository's primary remote. Nothing waits for it. */
 +export const fetchCommitInBackground = (cwd: string, remote: string, commit: string) =>
 +  git(cwd, ["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--", remote, commit]).pipe(
-+    Effect.provide(NodeServices.layer),
 +    Effect.timeout("2 minutes"),
 +    Effect.ignore,
 +    Effect.forkDetach,
