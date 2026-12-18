@@ -1515,3 +1515,56 @@ exit 1
     assert!(win_script.contains("CommonApplicationData"), "{win_script}");
     assert!(!win_script.contains("$env:LOCALAPPDATA"), "{win_script}");
 }
+
+/// Runs the POSIX probe against a fake runner folder. The fake listener records that it ran.
+#[cfg(unix)]
+fn probe_fake_runner(deps_json: Option<&str>) -> (Option<String>, bool) {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Command, Stdio};
+
+    let root = tempfile::tempdir().unwrap();
+    let mut host = example_inventory().find_host("linux-canary").unwrap().clone();
+    host.root = root.path().to_string_lossy().into_owned();
+    host.runners.truncate(1);
+    let runner = host.runners[0].clone();
+    let bin = std::path::Path::new(&host.runner_path(&runner)).join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(bin.join("../.runner"), "{}").unwrap();
+    let marker = root.path().join("listener-ran");
+    let listener = bin.join("Runner.Listener");
+    std::fs::write(
+        &listener,
+        format!("#!/bin/sh\ntouch '{}'\necho 9.9.9\n", marker.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&listener, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if let Some(deps) = deps_json {
+        std::fs::write(bin.join("Runner.Listener.deps.json"), deps).unwrap();
+    }
+
+    let mut child = Command::new("bash")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::io::Write::write_all(child.stdin.as_mut().unwrap(), probe_script(&host).as_bytes()).unwrap();
+    let output = child.wait_with_output().unwrap();
+    let rows = parse_posix_probe(&String::from_utf8(output.stdout).unwrap()).unwrap();
+    (rows[&runner.name].version.clone(), marker.exists())
+}
+
+#[cfg(unix)]
+#[test]
+fn posix_probe_reads_the_version_without_starting_the_listener() {
+    let deps = r#"{"targets":{".NETCoreApp,Version=v8.0":{"Runner.Listener/2.338.2":{"dependencies":{}}}},
+"libraries":{"Runner.Listener/2.338.2":{"type":"project"}}}"#;
+    assert_eq!(probe_fake_runner(Some(deps)), (Some("2.338.2".into()), false));
+}
+
+#[cfg(unix)]
+#[test]
+fn posix_probe_falls_back_to_the_listener_without_a_deps_file() {
+    let (version, ran) = probe_fake_runner(None);
+    assert_eq!(version.as_deref().map(str::trim), Some("9.9.9"));
+    assert!(ran);
+}
