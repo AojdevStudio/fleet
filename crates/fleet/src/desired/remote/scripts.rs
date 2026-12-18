@@ -352,7 +352,9 @@ fn probe_targets(host: &Host) -> Vec<(String, String)> {
 }
 
 /// Read-only: reports whether each exact directory is configured, its service
-/// state and runner version.
+/// state and runner version. The version comes from `Runner.Listener.deps.json`
+/// when it names one, because starting `Runner.Listener --version` takes seconds
+/// per runner on a busy Mac and a host with many runners passed the 30 s read limit.
 pub fn probe_script(host: &Host) -> String {
     if host.is_windows() {
         return windows_probe(host);
@@ -376,7 +378,8 @@ configured=false; service=missing; version=''\n\
 if [ -f \"$path/.runner\" ]; then\n\
   configured=true\n\
   {service_check}\n\
-  if [ -x \"$path/bin/Runner.Listener\" ]; then\n\
+  version=\"$(sed -n 's/.*\"Runner\\.Listener\\/\\([0-9][0-9.]*\\)\".*/\\1/p' \"$path/bin/Runner.Listener.deps.json\" 2>/dev/null | head -n 1)\"\n\
+  if [ -z \"$version\" ] && [ -x \"$path/bin/Runner.Listener\" ]; then\n\
     version=\"$(\"$path/bin/Runner.Listener\" --version 2>/dev/null | tail -n 1 | tr '\\t\\r\\n' '   ')\"\n\
   fi\n\
 fi\n\
