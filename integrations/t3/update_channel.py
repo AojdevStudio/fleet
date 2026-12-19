@@ -13,6 +13,7 @@ import shutil
 import socket
 import subprocess
 import tempfile
+import time
 from urllib.parse import unquote, urlsplit
 
 from desktop_feed import desktop_response
@@ -23,6 +24,41 @@ from update_core import (
 
 
 PATCHES = (DEFAULT_PATCH_PATH, DEFAULT_PATCH_PATH.with_name("nightly.patch"))
+CLONE_ATTEMPTS = 3
+CLONE_RETRY_DELAYS = (2, 5)
+CLONE_TIMEOUT_SECONDS = 300
+CLONE_GIT_ARGS = (
+    "-c", "advice.detachedHead=false",
+    "-c", "http.lowSpeedLimit=1000",
+    "-c", "http.lowSpeedTime=60",
+)
+
+
+def clone_upstream(
+    url: str,
+    destination: Path,
+    *,
+    branch: str | None = None,
+    attempts: int = CLONE_ATTEMPTS,
+    timeout: int = CLONE_TIMEOUT_SECONDS,
+) -> None:
+    cmd: list[str | Path] = ["git", *CLONE_GIT_ARGS, "clone", "--quiet", "--depth", "1"]
+    if branch is not None:
+        cmd.extend(["--branch", branch])
+    cmd.extend([url, destination])
+    last_error: subprocess.SubprocessError | None = None
+    for attempt in range(attempts):
+        shutil.rmtree(destination, ignore_errors=True)
+        try:
+            subprocess.run(cmd, check=True, timeout=timeout)
+            return
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+            last_error = exc
+            shutil.rmtree(destination, ignore_errors=True)
+            if attempt + 1 < attempts:
+                delay = CLONE_RETRY_DELAYS[min(attempt, len(CLONE_RETRY_DELAYS) - 1)]
+                time.sleep(delay)
+    raise UpdateError("clone", f"Could not clone upstream {url} after {attempts} attempts: {last_error}") from last_error
 
 
 def prove_and_build(source: Path, commit: str, version: str, spec: PlatformSpec, archive: Path) -> None:
@@ -129,8 +165,7 @@ def promote(channel: Path, spec: PlatformSpec, release: dict) -> str:
             raise UpdateError("publish", "This version was withdrawn or interrupted. Keep the last good build.")
         with tempfile.TemporaryDirectory(dir=channel) as tmp:
             source = Path(tmp) / "source"
-            subprocess.run(["git", "-c", "advice.detachedHead=false", "clone", "--quiet", "--depth", "1", "--branch", tag,
-                            DEFAULT_REPO_URL, source], check=True)
+            clone_upstream(DEFAULT_REPO_URL, source, branch=tag)
             actual = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=source, text=True).strip()
             if actual != commit:
                 raise UpdateError("commit", f"Tag {tag} resolved to {actual}, expected {commit}.")

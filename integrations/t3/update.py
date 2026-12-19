@@ -32,10 +32,9 @@ def drift(channel: Path) -> int:
     with tempfile.TemporaryDirectory() as tmp:
         source = Path(tmp) / "source"
         try:
-            subprocess.run(["git", "clone", "--quiet", "--depth", "1", update_channel.DEFAULT_REPO_URL, source],
-                           check=True, timeout=600)
+            update_channel.clone_upstream(update_channel.DEFAULT_REPO_URL, source, attempts=1, timeout=600)
             head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=source, text=True).strip()
-        except (OSError, subprocess.SubprocessError) as exc:
+        except (UpdateError, OSError, subprocess.SubprocessError) as exc:
             # A failed clone says nothing about drift, so it only logs.
             print(f"Drift check could not read upstream: {exc}", file=sys.stderr)
             return 1

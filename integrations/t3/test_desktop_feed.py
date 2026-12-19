@@ -274,3 +274,114 @@ class DesktopFeed(unittest.TestCase):
             next((self.mac / "current" / ("v" + self.second)).glob("*.tar.gz")).write_bytes(b"damaged")
             self.assertEqual((update.main(), len(sent())), (1, 2))
             self.assertIn("Failed step: verify", sent()[-1])
+
+    def test_clone_retries_transient_disconnect_and_timeout_for_both_platforms(self):
+        real_run = subprocess.run
+        for platform_key in ("darwin-arm64", "linux-x64"):
+            with self.subTest(platform=platform_key):
+                case_root = self.root / f"retry-{platform_key}"
+                channel = case_root / platform_key
+                self.publish(channel, self.first)
+                releases = case_root / "index.json"
+
+                def upstream(version):
+                    releases.write_text(json.dumps([dict(tag_name="v" + version, draft=False,
+                                                         target_commitish=self.commits[version])]))
+
+                sender = case_root / ".local/bin/t3route"
+                sender.parent.mkdir(parents=True)
+                sender.write_text('#!/bin/sh\necho "$@" >> "$0.log"\n')
+                sender.chmod(0o700)
+                log = Path(str(sender) + ".log")
+
+                def run_with_first_clone_failure(version, failure_kind):
+                    clone_calls = []
+
+                    def wrapped_run(cmd, *args, **kwargs):
+                        if isinstance(cmd, (list, tuple)) and cmd and cmd[0] == "git" and "clone" in cmd:
+                            clone_calls.append((list(cmd), kwargs.get("timeout")))
+                            if len(clone_calls) == 1:
+                                dest = Path(cmd[-1])
+                                dest.mkdir(parents=True, exist_ok=True)
+                                (dest / "partial").write_text("truncated")
+                                if failure_kind == "disconnect":
+                                    raise subprocess.CalledProcessError(
+                                        128, cmd,
+                                        stderr="error: RPC failed; curl 56 Recv failure: Operation timed out\n",
+                                    )
+                                raise subprocess.TimeoutExpired(cmd, kwargs.get("timeout") or 1)
+                        return real_run(cmd, *args, **kwargs)
+
+                    upstream(version)
+                    with patch.object(Path, "home", return_value=case_root), \
+                            patch.object(update, "DEFAULT_RELEASES_URL", releases.as_uri()), \
+                            patch.object(update, "get_platform_spec", return_value=PLATFORMS[platform_key]), \
+                            patch.object(update_channel.subprocess, "run", side_effect=wrapped_run), \
+                            patch("time.sleep"), \
+                            patch("sys.argv", ["update.py", "promote", "--channel-dir", str(case_root)]):
+                        rc = update.main()
+                    return rc, clone_calls
+
+                for version, failure_kind in ((self.second, "disconnect"), (self.third, "timeout")):
+                    rc, calls = run_with_first_clone_failure(version, failure_kind)
+                    self.assertEqual(rc, 0, f"{platform_key} {failure_kind} should recover on retry")
+                    self.assertEqual(len(calls), 2)
+                    cmd, timeout = calls[0]
+                    self.assertTrue(isinstance(timeout, (int, float)) and timeout > 0, cmd)
+                    self.assertTrue(any(str(arg).startswith("http.lowSpeedLimit=") for arg in cmd), cmd)
+                    self.assertTrue(any(str(arg).startswith("http.lowSpeedTime=") for arg in cmd), cmd)
+                    self.assertEqual(
+                        json.loads((channel / "current/manifest.json").read_text())["version"],
+                        version,
+                    )
+                    self.assertFalse(log.exists())
+                    self.assertFalse((channel / ".alerted").exists())
+
+    def test_exhausted_clone_failure_keeps_feed_and_alerts_clone_step_for_both_platforms(self):
+        real_run = subprocess.run
+        for platform_key in ("darwin-arm64", "linux-x64"):
+            with self.subTest(platform=platform_key):
+                case_root = self.root / f"exhausted-{platform_key}"
+                channel = case_root / platform_key
+                self.publish(channel, self.first)
+                before_bytes = (channel / "current/manifest.json").read_bytes()
+                releases = case_root / "index.json"
+                releases.write_text(json.dumps([dict(tag_name="v" + self.second, draft=False,
+                                                     target_commitish=self.commits[self.second])]))
+
+                sender = case_root / ".local/bin/t3route"
+                sender.parent.mkdir(parents=True)
+                sender.write_text('#!/bin/sh\necho "$@" >> "$0.log"\n')
+                sender.chmod(0o700)
+                log = Path(str(sender) + ".log")
+
+                clone_calls = 0
+
+                def always_fail_clone(cmd, *args, **kwargs):
+                    nonlocal clone_calls
+                    if isinstance(cmd, (list, tuple)) and cmd and cmd[0] == "git" and "clone" in cmd:
+                        clone_calls += 1
+                        raise subprocess.CalledProcessError(
+                            128, cmd,
+                            stderr="error: RPC failed; curl 56 Recv failure: Operation timed out\n",
+                        )
+                    return real_run(cmd, *args, **kwargs)
+
+                with patch.object(Path, "home", return_value=case_root), \
+                        patch.object(update, "DEFAULT_RELEASES_URL", releases.as_uri()), \
+                        patch.object(update, "get_platform_spec", return_value=PLATFORMS[platform_key]), \
+                        patch.object(update_channel.subprocess, "run", side_effect=always_fail_clone), \
+                        patch("time.sleep"), \
+                        patch("sys.argv", ["update.py", "promote", "--channel-dir", str(case_root)]):
+                    rc = update.main()
+
+                self.assertEqual(rc, 1)
+                self.assertEqual(clone_calls, 3)
+                self.assertEqual((channel / "current/manifest.json").read_bytes(), before_bytes)
+                messages = log.read_text().splitlines()
+                self.assertEqual(len(messages), 1)
+                self.assertIn(self.second, messages[0])
+                self.assertIn(platform_key, messages[0])
+                self.assertIn("Failed step: clone", messages[0])
+                self.assertNotIn("Failed step: build", messages[0])
+                self.assertEqual((channel / ".alerted").read_text(), f"{self.second} clone")
