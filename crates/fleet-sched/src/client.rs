@@ -493,15 +493,9 @@ impl Client {
     ///
     /// Fails when the job does not need confirmation.
     pub async fn resolve(&self, job: JobId, ran: bool) -> anyhow::Result<i32> {
-        let who = std::env::var("FLEET_WHO")
-            .or_else(|_| std::env::var("USER"))
-            .unwrap_or_else(|_| "unknown".to_owned());
         let view: JobView = self
             .api
-            .post(
-                &format!("/jobs/{job}/resolve"),
-                &serde_json::json!({ "ran": ran, "who": who }),
-            )
+            .post(&format!("/jobs/{job}/resolve"), &serde_json::json!({ "ran": ran }))
             .await?;
         self.show_job(&view)?;
         Ok(0)

@@ -24,8 +24,9 @@ use axum::response::{IntoResponse, Response};
 use tokio::sync::watch;
 
 use crate::api::ErrorBody;
-use crate::config::{Cadence, ClassListing, ServiceConfig};
+use crate::config::{Cadence, ClassListing, CredentialSpec, ServiceConfig};
 use crate::core::Scheduler;
+use crate::core::auth::{AccessDenied, AuthFailure, Credential, CredentialSet, Token};
 
 pub use log::EventLog;
 use owner::Owner;
@@ -36,7 +37,7 @@ struct App {
     owner: Owner,
     threads: Option<threads::Broker>,
     data: PathBuf,
-    token: String,
+    credentials: CredentialSet,
     cadence: Cadence,
     classes: Vec<ClassListing>,
     /// Changes whenever a log line or an artifact manifest is written.
@@ -65,6 +66,16 @@ impl ApiError {
     fn bad_request(message: impl Into<String>) -> ApiError {
         ApiError::new(StatusCode::BAD_REQUEST, message)
     }
+
+    fn forbidden(message: impl Into<String>) -> ApiError {
+        ApiError::new(StatusCode::FORBIDDEN, message)
+    }
+}
+
+impl From<AccessDenied> for ApiError {
+    fn from(error: AccessDenied) -> ApiError {
+        ApiError::forbidden(error.to_string())
+    }
 }
 
 impl From<anyhow::Error> for ApiError {
@@ -90,9 +101,21 @@ impl IntoResponse for ApiError {
 ///
 /// # Errors
 ///
-/// Fails when the data folder, the token or the event log cannot be used, or the address cannot
-/// be bound.
+/// Fails when the data folder, the credentials or the event log cannot be used, or the address
+/// cannot be bound.
 pub async fn serve(config: ServiceConfig) -> anyhow::Result<()> {
+    let listener = tokio::net::TcpListener::bind(config.listen)
+        .await
+        .with_context(|| format!("Fleet could not listen on {}.", config.listen))?;
+    serve_on(listener, config).await
+}
+
+/// Runs the service on an already-bound listener until the process is stopped.
+///
+/// # Errors
+///
+/// Fails when the data folder, the credentials or the event log cannot be used.
+pub async fn serve_on(listener: tokio::net::TcpListener, config: ServiceConfig) -> anyhow::Result<()> {
     for folder in ["bundles", "logs", "artifacts"] {
         std::fs::create_dir_all(config.data.join(folder))
             .with_context(|| format!("Fleet could not create {}.", config.data.join(folder).display()))?;
@@ -110,7 +133,7 @@ pub async fn serve(config: ServiceConfig) -> anyhow::Result<()> {
             config.data.display()
         );
     }
-    let token = read_token(&config.token_file)?;
+    let credentials = load_credentials(&config.credentials)?;
     let log = EventLog::open(&config.data.join("events.sqlite3"))?;
     let owner = Owner::start(Scheduler::new(config.core.clone()), log)?;
 
@@ -132,7 +155,7 @@ pub async fn serve(config: ServiceConfig) -> anyhow::Result<()> {
             stale_ms: config.core.policy.stale_after.0,
         }),
         data: config.data.clone(),
-        token,
+        credentials,
         cadence: config.cadence,
         classes: config.classes.clone(),
         files: watch::Sender::new(0),
@@ -140,18 +163,33 @@ pub async fn serve(config: ServiceConfig) -> anyhow::Result<()> {
     let router = Router::new()
         .nest(
             "/v1",
-            routes::router().layer(middleware::from_fn_with_state(Arc::clone(&app), authorize)),
+            routes::router().layer(middleware::from_fn_with_state(Arc::clone(&app), authenticate)),
         )
         .route("/health", axum::routing::get(|| async { "ok" }))
         .with_state(app);
-    let listener = tokio::net::TcpListener::bind(config.listen)
-        .await
-        .with_context(|| format!("Fleet could not listen on {}.", config.listen))?;
     tracing::info!(address = %listener.local_addr()?, "fleet serve is listening");
     axum::serve(listener, router).await?;
     // The lock is held for the life of the service.
     drop(lock);
     Ok(())
+}
+
+/// Reads every configured credential's token file and builds a validated [`CredentialSet`].
+///
+/// # Errors
+///
+/// Fails when a token file cannot be read, is empty, or two credentials share a name or token.
+pub fn load_credentials(specs: &[CredentialSpec]) -> anyhow::Result<CredentialSet> {
+    let mut loaded = Vec::with_capacity(specs.len());
+    for spec in specs {
+        let raw = read_token(&spec.token_file)?;
+        let token = Token::parse(&raw)?;
+        loaded.push(Credential {
+            caller: spec.caller.clone(),
+            token,
+        });
+    }
+    Ok(CredentialSet::new(loaded)?)
 }
 
 /// Reads a bearer token from a file. Surrounding white space is ignored.
@@ -169,27 +207,15 @@ pub fn read_token(path: &std::path::Path) -> anyhow::Result<String> {
     Ok(token.to_owned())
 }
 
-async fn authorize(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
+async fn authenticate(State(app): State<Arc<App>>, mut request: Request, next: Next) -> Response {
     let given = request
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "));
-    let matches = given.is_some_and(|given| {
-        given.len() == app.token.len()
-            && given
-                .bytes()
-                .zip(app.token.bytes())
-                .fold(0_u8, |difference, (a, b)| difference | (a ^ b))
-                == 0
-    });
-    if matches {
-        next.run(request).await
-    } else {
-        ApiError::new(
-            StatusCode::UNAUTHORIZED,
-            "The request has no valid bearer token. Check the token file.",
-        )
-        .into_response()
-    }
+    let Some(caller) = given.and_then(|token| app.credentials.authenticate(token)).cloned() else {
+        return ApiError::new(StatusCode::UNAUTHORIZED, AuthFailure::Unauthenticated.to_string()).into_response();
+    };
+    request.extensions_mut().insert(caller);
+    next.run(request).await
 }

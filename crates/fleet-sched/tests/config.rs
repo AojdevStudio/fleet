@@ -2,7 +2,9 @@
 
 use std::path::Path;
 
-use fleet_sched::config::ServiceConfig;
+use fleet_sched::config::{LEGACY_CLIENT_NAME, ServiceConfig};
+use fleet_sched::core::MachineId;
+use fleet_sched::core::auth::{Grant, Role};
 
 #[test]
 fn the_example_configuration_and_classes_parse() {
@@ -11,6 +13,160 @@ fn the_example_configuration_and_classes_parse() {
     assert_eq!(config.core.machines.len(), 3);
     assert_eq!(config.classes.len(), 13);
     assert_eq!(config.core.hosts.len(), 1);
+    assert!(config.credentials.iter().any(|c| c.caller.role() == Role::Client));
+    assert!(config.credentials.iter().any(|c| c.caller.role() == Role::Worker));
+    assert!(config.credentials.iter().any(|c| c.caller.role() == Role::Operator));
+}
+
+#[test]
+fn credentials_reject_illegal_role_and_machine_combinations() {
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("classes.toml"),
+        folder.path().join("classes.toml"),
+    )
+    .unwrap();
+    let base = r#"
+listen = "127.0.0.1:7480"
+data = "data"
+classes = "classes.toml"
+
+[policy]
+stale_after_ms = 15000
+lease_ms = 30000
+requeue_margin_ms = 10000
+start_within_ms = 120000
+aging_interval_ms = 60000
+hold_after_ms = 600000
+near_best_percent = 20
+tick_ms = 1000
+observe_every_ms = 3000
+heartbeat_every_ms = 5000
+
+[[machines]]
+id = "mac-build-01"
+os = "macos"
+arch = "arm64"
+cores = 8
+load_knee = 1.5
+swap_limit_mib = 1024
+work_volume = "/"
+speed = 1.0
+link_mib_per_s = 100
+"#;
+
+    let load = |name: &str, top_extra: &str, bottom_extra: &str| {
+        let file = folder.path().join(name);
+        std::fs::write(&file, format!("{top_extra}\n{base}\n{bottom_extra}")).unwrap();
+        ServiceConfig::load(&file)
+    };
+
+    // Legacy single token_file parses as one client-only credential.
+    let legacy = load("legacy.toml", r#"token_file = "shared.token""#, "").unwrap();
+    assert_eq!(legacy.credentials.len(), 1);
+    assert_eq!(legacy.credentials[0].caller.name.0, LEGACY_CLIENT_NAME);
+    assert_eq!(legacy.credentials[0].caller.grant, Grant::Client);
+
+    // Valid role-scoped credentials without legacy token_file parse cleanly.
+    let scoped = load(
+        "scoped.toml",
+        "",
+        r#"
+[[credentials]]
+name = "agent"
+role = "client"
+token_file = "client.token"
+
+[[credentials]]
+name = "worker-mac"
+role = "worker"
+machine = "mac-build-01"
+token_file = "worker.token"
+
+[[credentials]]
+name = "ops-alice"
+role = "operator"
+token_file = "operator.token"
+"#,
+    )
+    .unwrap();
+    assert_eq!(scoped.credentials.len(), 3);
+    assert_eq!(
+        scoped.credentials[1].caller.grant,
+        Grant::Worker {
+            machine: MachineId::from("mac-build-01"),
+        }
+    );
+
+    // Illegal states must not parse.
+    for (case, snippet) in [
+        ("no credentials at all", ""),
+        (
+            "worker without machine",
+            r#"
+[[credentials]]
+name = "worker-missing-machine"
+role = "worker"
+token_file = "w.token"
+"#,
+        ),
+        (
+            "client with machine",
+            r#"
+[[credentials]]
+name = "client-with-machine"
+role = "client"
+machine = "mac-build-01"
+token_file = "c.token"
+"#,
+        ),
+        (
+            "operator with machine",
+            r#"
+[[credentials]]
+name = "operator-with-machine"
+role = "operator"
+machine = "mac-build-01"
+token_file = "o.token"
+"#,
+        ),
+        (
+            "unknown role",
+            r#"
+[[credentials]]
+name = "root"
+role = "admin"
+token_file = "r.token"
+"#,
+        ),
+        (
+            "worker for unknown machine",
+            r#"
+[[credentials]]
+name = "worker-ghost"
+role = "worker"
+machine = "ghost-01"
+token_file = "g.token"
+"#,
+        ),
+        (
+            "duplicate credential names",
+            r#"
+[[credentials]]
+name = "same"
+role = "client"
+token_file = "a.token"
+
+[[credentials]]
+name = "same"
+role = "operator"
+token_file = "b.token"
+"#,
+        ),
+    ] {
+        let err = load(&format!("{}.toml", case.replace(' ', "_")), "", snippet).unwrap_err();
+        assert!(!err.to_string().is_empty(), "{case} unexpectedly parsed");
+    }
 }
 
 #[test]

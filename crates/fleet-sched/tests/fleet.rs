@@ -100,17 +100,19 @@ impl Fleet {
             .append(true)
             .open(self.path(&format!("worker-{machine}.log")))
             .unwrap();
+        let token_file = self.path(&format!("worker-{machine}.token"));
+        let token_value = format!("worker-{machine}-token");
         // A relative data folder, as a person would type it. Git runs in other folders, so the
         // worker must make it absolute.
         let child = Command::new(FLEET)
             .current_dir(self.root.path())
             .args(["worker", "--machine", machine, "--data", &format!("worker-{machine}")])
             .args(["--server", server, "--token-file"])
-            .arg(self.path("token"))
+            .arg(&token_file)
             .env("FLEET_LOG", "info")
             // The variables a person may start a worker with instead of the flags.
-            .env("FLEET_TOKEN", "test-token")
-            .env("FLEET_TOKEN_FILE", self.path("token"))
+            .env("FLEET_TOKEN", &token_value)
+            .env("FLEET_TOKEN_FILE", &token_file)
             .env("FLEET_SERVER", server)
             .env("FLEET_WORKER_DATA", self.path(&format!("worker-{machine}")))
             .stdout(Stdio::null())
@@ -146,12 +148,17 @@ impl Fleet {
         child.wait().unwrap();
     }
 
-    /// Runs `fleet <args>` in `folder`.
+    /// Runs `fleet <args>` in `folder` with the default client token.
     fn fleet(&self, folder: &Path, args: &[&str]) -> Output {
+        self.fleet_with_token("token", folder, args)
+    }
+
+    /// Runs `fleet <args>` in `folder` using the named token file in the test root.
+    fn fleet_with_token(&self, token_name: &str, folder: &Path, args: &[&str]) -> Output {
         Command::new(FLEET)
             .current_dir(folder)
             .args(["--server", &self.server(), "--token-file"])
-            .arg(self.path("token"))
+            .arg(self.path(token_name))
             .args(args)
             .env("XDG_CONFIG_HOME", self.path("config"))
             .env("NO_PROXY", "*")
@@ -159,18 +166,22 @@ impl Fleet {
             .unwrap()
     }
 
-    /// Runs a `fleet` command that must succeed and returns its standard output as JSON.
-    fn json(&self, args: &[&str]) -> Value {
-        // The flag goes right after the subcommand, ahead of any `--` and the job's command.
+    /// Runs a `fleet` command with the given token file that must succeed and returns its JSON.
+    fn json_with_token(&self, token_name: &str, args: &[&str]) -> Value {
         let mut args = args.to_vec();
         args.insert(1, "--json");
-        let output = self.fleet(self.root.path(), &args);
+        let output = self.fleet_with_token(token_name, self.root.path(), &args);
         assert!(
             output.status.success(),
             "fleet {args:?} failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
         serde_json::from_slice(&output.stdout).unwrap()
+    }
+
+    /// Runs a `fleet` command that must succeed and returns its standard output as JSON.
+    fn json(&self, args: &[&str]) -> Value {
+        self.json_with_token("token", args)
     }
 
     fn submit(&self, args: &[&str]) -> u64 {
@@ -203,12 +214,12 @@ impl Fleet {
         (view["exit_code"].as_i64().unwrap(), view)
     }
 
-    /// `GET /v1{path}` straight to the service. Returns the status and the JSON body.
-    fn get(&self, path: &str) -> (u16, Value) {
+    /// `GET /v1{path}` straight to the service with `bearer`. Returns the status and JSON body.
+    fn get_with_token(&self, path: &str, bearer: &str) -> (u16, Value) {
         let mut stream = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
         write!(
             stream,
-            "GET /v1{path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer test-token\r\nConnection: close\r\n\r\n"
+            "GET /v1{path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {bearer}\r\nConnection: close\r\n\r\n"
         )
         .unwrap();
         let mut answer = String::new();
@@ -218,9 +229,17 @@ impl Fleet {
         (status, serde_json::from_str(body).unwrap_or(Value::Null))
     }
 
+    /// `GET /v1{path}` straight to the service using the client token.
+    fn get(&self, path: &str) -> (u16, Value) {
+        self.get_with_token(path, "test-token")
+    }
+
     /// The stop orders a worker on `machine` would get now.
     fn stop_orders(&self, machine: &str) -> Vec<String> {
-        let (status, orders) = self.get(&format!("/workers/{machine}/orders?wait_ms=0"));
+        let (status, orders) = self.get_with_token(
+            &format!("/workers/{machine}/orders?wait_ms=0"),
+            &format!("worker-{machine}-token"),
+        );
         assert_eq!(status, 200, "{orders}");
         orders["stop"]
             .as_array()
@@ -401,6 +420,9 @@ fn configure(policy: &str) -> Fleet {
         "x86-64"
     };
     std::fs::write(root.path().join("token"), "test-token\n").unwrap();
+    std::fs::write(root.path().join("worker-a.token"), "worker-a-token\n").unwrap();
+    std::fs::write(root.path().join("worker-b.token"), "worker-b-token\n").unwrap();
+    std::fs::write(root.path().join("operator.token"), "operator-token\n").unwrap();
     let probe_env = root.path().join("probe-env");
     std::fs::write(
         root.path().join("classes.toml"),
@@ -456,6 +478,23 @@ listen = "127.0.0.1:{port}"
 data = "service-data"
 token_file = "token"
 classes = "classes.toml"
+
+[[credentials]]
+name = "worker-a"
+role = "worker"
+machine = "a"
+token_file = "worker-a.token"
+
+[[credentials]]
+name = "worker-b"
+role = "worker"
+machine = "b"
+token_file = "worker-b.token"
+
+[[credentials]]
+name = "ops-test"
+role = "operator"
+token_file = "operator.token"
 
 [policy]{policy}{}{}"#,
             machine("a", 2.0, "\"slot-a\""),
@@ -687,8 +726,14 @@ fn the_fleet_schedules_runs_and_recovers() {
     let (code, view) = fleet.wait(once);
     assert_eq!(code, 76, "{view}");
     assert_eq!(state(&view), "needs-confirmation");
-    let resolved = fleet.json(&["resolve", &once.to_string(), "--ran"]);
+    let resolved = fleet.json_with_token("operator.token", &["resolve", &once.to_string(), "--ran"]);
     assert_eq!(state(&resolved), "ran-no-result");
+    let audit = std::fs::read_to_string(fleet.path("service-data").join("resolutions.jsonl")).unwrap();
+    let entry: Value = serde_json::from_str(audit.lines().last().unwrap()).unwrap();
+    assert_eq!(
+        entry["who"], "ops-test",
+        "resolution must record operator credential name"
+    );
 }
 
 /// The service is down longer than the lease while an `Idempotent` job runs. The worker stops
@@ -850,7 +895,7 @@ fn jobs_and_probes_never_see_the_worker_token() {
             let leaked = seen.lines().find(|line| line.starts_with(&format!("{name}=")));
             assert!(leaked.is_none(), "{who} saw {leaked:?}");
         }
-        assert!(!seen.contains("test-token"), "{who} saw the token");
+        assert!(!seen.contains("worker-a-token"), "{who} saw the token");
     }
 }
 
@@ -941,7 +986,11 @@ fn a_refused_resolve_leaves_no_audit_line() {
     fleet.wait_ready(&["a"]);
     let job = fleet.submit(&["--no-source", "--class", "work", "--", "true"]);
     assert_eq!(fleet.wait(job).0, 0);
-    let refused = fleet.fleet(fleet.root.path(), &["resolve", &job.to_string(), "--ran"]);
+    let refused = fleet.fleet_with_token(
+        "operator.token",
+        fleet.root.path(),
+        &["resolve", &job.to_string(), "--ran"],
+    );
     assert!(!refused.status.success(), "a finished job took a resolve");
     let audit = std::fs::read_to_string(fleet.path("service-data").join("resolutions.jsonl")).unwrap_or_default();
     assert_eq!(audit, "", "the audit file recorded a statement the scheduler refused");

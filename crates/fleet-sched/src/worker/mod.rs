@@ -111,7 +111,7 @@ pub async fn run(options: WorkerOptions) -> anyhow::Result<()> {
     let settings: WorkerSettings = loop {
         match options.api.get(&format!("/workers/{}/settings", options.machine)).await {
             Ok(settings) => break settings,
-            Err(error) if error.is_not_found() => anyhow::bail!("{error}"),
+            Err(error) if error.is_not_found() || error.is_auth_refused() => anyhow::bail!("{error}"),
             Err(error) => {
                 tracing::warn!(%error, "waiting for the service");
                 tokio::time::sleep(Duration::from_secs(2)).await;

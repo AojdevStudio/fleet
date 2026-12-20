@@ -4,8 +4,43 @@
 
 listen = "0.0.0.0:7480"
 data = "fleet-sched-data"
-token_file = "fleet-sched.token"
 classes = "classes.toml"
+
+# Optional legacy top-level token_file: grants the `client` role only (refused on every worker
+# and operator route). Keep it during migration from single-token configs, or use [[credentials]]
+# exclusively.
+# token_file = "fleet-sched.token"
+
+# Role-scoped credentials. Every entry names a principal, one role (`client`, `worker`, or
+# `operator`), and a mode-600 token file. Each `worker` credential must name one `machine` from
+# [[machines]] below; `client` and `operator` credentials may not set `machine`.
+[[credentials]]
+name = "agent-client"
+role = "client"
+token_file = "tokens/client.token"
+
+[[credentials]]
+name = "worker-mac-build-01"
+role = "worker"
+machine = "mac-build-01"
+token_file = "tokens/worker-mac-build-01.token"
+
+[[credentials]]
+name = "worker-linux-build-01"
+role = "worker"
+machine = "linux-build-01"
+token_file = "tokens/worker-linux-build-01.token"
+
+[[credentials]]
+name = "worker-linux-vm-01"
+role = "worker"
+machine = "linux-vm-01"
+token_file = "tokens/worker-linux-vm-01.token"
+
+[[credentials]]
+name = "operator-alice"
+role = "operator"
+token_file = "tokens/operator-alice.token"
 
 [policy]
 # A machine with no observation younger than this gets no new work. It must be shorter than
