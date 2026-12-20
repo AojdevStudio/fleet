@@ -118,6 +118,7 @@ fn record(ran_locally: impl Strategy<Value = Option<String>>) -> impl Strategy<V
             ran_locally,
             granted_ms: None,
             expires_at_ms: None,
+            intermediate_expires_at_ms: None,
             fence: None,
             expired_ms: None,
         })
@@ -334,7 +335,7 @@ proptest! {
         let without = run(&reserve(record.as_ref(), samples, None), record.clone(), None, &held);
         let fresh = record
             .as_ref()
-            .is_none_or(|r| r.state_at(NOW, policy().hold_ttl_ms) == StoredState::Waiting);
+            .is_none_or(|r| r.state_at(NOW) == StoredState::Waiting);
         let elsewhere = without["save"]["decision"]["target"]["environmentId"]
             .as_str()
             .is_some_and(|granted| granted != local);
@@ -497,7 +498,7 @@ proptest! {
         for op in ops {
             let mut holds = Holds::default();
             for rec in records.values() {
-                holds.record_at(rec, NOW, policy.hold_ttl_ms);
+                holds.record_at(rec, NOW);
             }
 
             match op {
@@ -511,7 +512,7 @@ proptest! {
                     let provider_name = provider_of(&model).to_owned();
                     let was_fresh = existing
                         .as_ref()
-                        .is_none_or(|r| r.state_at(NOW, policy.hold_ttl_ms) == StoredState::Waiting);
+                        .is_none_or(|r| r.state_at(NOW) == StoredState::Waiting);
                     let at_cap = policy.providers.get(&provider_name).is_some_and(|&lim| {
                         holds.providers.get(&provider_name).copied().unwrap_or_default() >= lim
                     });
@@ -556,6 +557,7 @@ proptest! {
                                     ran_locally: None,
                                     granted_ms: grant.map(|g| g.granted_ms),
                                     expires_at_ms: grant.map(|g| g.expires_at_ms),
+                                    intermediate_expires_at_ms: None,
                                     fence: grant.map(|g| g.fence),
                                     expired_ms: None,
                                 },
@@ -580,6 +582,7 @@ proptest! {
                                     ran_locally: Some(environment.to_owned()),
                                     granted_ms: None,
                                     expires_at_ms: None,
+                                    intermediate_expires_at_ms: None,
                                     fence: None,
                                     expired_ms: None,
                                 },
@@ -594,7 +597,7 @@ proptest! {
                     let Some(existing) = records.get(&key_name).cloned() else {
                         continue;
                     };
-                    if !matches!(existing.state_at(NOW, policy.hold_ttl_ms), StoredState::Held { .. }) {
+                    if !matches!(existing.state_at(NOW), StoredState::Held { .. }) {
                         continue;
                     }
                     child_seq += 1;
@@ -619,7 +622,7 @@ proptest! {
                     let Some(existing) = records.get(&key_name).cloned() else {
                         continue;
                     };
-                    let StoredState::Held { environment, fence } = existing.state_at(NOW, policy.hold_ttl_ms) else {
+                    let StoredState::Held { environment, fence } = existing.state_at(NOW) else {
                         continue;
                     };
                     let request = Request::NotStarted {
@@ -642,7 +645,7 @@ proptest! {
             // Invariant: active holds per provider never exceed the configured cap.
             let mut active_by_provider: BTreeMap<String, u32> = BTreeMap::new();
             for rec in records.values() {
-                if matches!(rec.state_at(NOW, policy.hold_ttl_ms), StoredState::Held { .. }) {
+                if matches!(rec.state_at(NOW), StoredState::Held { .. }) {
                     *active_by_provider
                         .entry(provider_of(&rec.model).to_owned())
                         .or_default() += 1;
@@ -822,11 +825,10 @@ proptest! {
                             high_water: &mut u64,
                             records: &mut BTreeMap<String, Record>,
                             oracle: &mut BTreeMap<String, OracleKey>,
-                            ever_durably_expired: &mut BTreeSet<String>,
-                            ttl: NonZeroU64| {
+                            ever_durably_expired: &mut BTreeSet<String>| {
             *high_water = (*high_water).max(eff_now);
             for rec in records.values_mut() {
-                if rec.needs_durable_expiry(eff_now, ttl) {
+                if rec.needs_durable_expiry(eff_now) {
                     rec.expired_ms = Some(eff_now);
                 }
             }
@@ -899,7 +901,7 @@ proptest! {
             // with `Holds::record_at`. A "disable expiry" mutation fails right here.
             let mut holds = Holds::default();
             for rec in records.values() {
-                holds.record_at(rec, eff_now, policy.hold_ttl_ms);
+                holds.record_at(rec, eff_now);
             }
             let mut expected_env: BTreeMap<String, u32> = BTreeMap::new();
             let mut expected_provider: BTreeMap<String, u32> = BTreeMap::new();
@@ -989,7 +991,6 @@ proptest! {
                             &mut records,
                             &mut oracle,
                             &mut ever_durably_expired,
-                            policy.hold_ttl_ms,
                         );
                         continue;
                     }
@@ -1002,7 +1003,6 @@ proptest! {
                                 &mut records,
                                 &mut oracle,
                                 &mut ever_durably_expired,
-                                policy.hold_ttl_ms,
                             );
                             if let Some(g) = grant {
                                 prop_assert!(g.fence > last_fence, "fence {} did not grow past {}", g.fence, last_fence);
@@ -1023,6 +1023,7 @@ proptest! {
                                     ran_locally: None,
                                     granted_ms: grant.map(|g| g.granted_ms),
                                     expires_at_ms: grant.map(|g| g.expires_at_ms),
+                                    intermediate_expires_at_ms: None,
                                     fence: grant.map(|g| g.fence),
                                     expired_ms: None,
                                 },
@@ -1050,7 +1051,6 @@ proptest! {
                                 &mut records,
                                 &mut oracle,
                                 &mut ever_durably_expired,
-                                policy.hold_ttl_ms,
                             );
                             records.insert(
                                 key_name.clone(),
@@ -1063,6 +1063,7 @@ proptest! {
                                     ran_locally: Some(environment.to_owned()),
                                     granted_ms: None,
                                     expires_at_ms: None,
+                                    intermediate_expires_at_ms: None,
                                     fence: None,
                                     expired_ms: None,
                                 },
@@ -1116,7 +1117,6 @@ proptest! {
                                     &mut records,
                                     &mut oracle,
                                     &mut ever_durably_expired,
-                                    policy.hold_ttl_ms,
                                 );
                                 if let Some(rec) = records.get_mut(&key_name) {
                                     rec.child = Some(child.clone());
@@ -1169,7 +1169,6 @@ proptest! {
                                     &mut records,
                                     &mut oracle,
                                     &mut ever_durably_expired,
-                                    policy.hold_ttl_ms,
                                 );
                                 if let Some(rec) = records.get_mut(&key_name) {
                                     rec.withdrawn = true;

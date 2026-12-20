@@ -306,3 +306,104 @@ projects = ["example/repo"]
     let done = call(serde_json::json!({"op":"finish","key":"hold-2","child":"c2","fence":2}));
     assert_eq!(done["state"], "finished", "{done}");
 }
+
+#[test]
+fn cli_thread_store_reconcile_refuses_while_running_and_reconciles_offline() {
+    let mut fleet = configure(STEADY);
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(fleet.path("service.toml"))
+        .unwrap()
+        .write_all(
+            br#"
+[threads]
+cores_per_thread = 1
+mb_per_thread = 1000
+hold_ttl_ms = 60000
+[threads.hosts.rack]
+limit = 1
+[threads.hosts.rack.environments.east]
+limit = 1
+protect_cores = 0
+protect_mb = 0
+projects = ["example/repo"]
+"#,
+        )
+        .unwrap();
+    std::fs::create_dir_all(fleet.path("service-data")).unwrap();
+    let store = fleet.path("service-data/threads.sqlite3");
+    {
+        let db = rusqlite::Connection::open(&store).unwrap();
+        // Intermediate `ebd5116` schema with missing `policy.hold_ttl_ms` evidence.
+        db.execute_batch(
+            r#"
+            CREATE TABLE requests (
+                key TEXT PRIMARY KEY, project TEXT NOT NULL, model TEXT NOT NULL,
+                environment TEXT, child TEXT UNIQUE, evidence TEXT NOT NULL,
+                granted_ms INTEGER, fence INTEGER
+            );
+            CREATE TABLE withdrawn (key TEXT PRIMARY KEY REFERENCES requests(key));
+            INSERT INTO requests VALUES
+                ('ambig', 'example/repo', 'codex/example', 'east', NULL,
+                 '{"now": 10000, "decision": {"target": null, "verdicts": {"east": {"free": 1}}}}',
+                 10000, 1);
+            "#,
+        )
+        .unwrap();
+    }
+    let before = std::fs::read(&store).unwrap();
+
+    // While `fleet serve` is running, the offline CLI refuses because `serve.lock` is held.
+    fleet.start_service();
+    let locked = Command::new(FLEET)
+        .args(["thread-store", "--config"])
+        .arg(fleet.path("service.toml"))
+        .args(["reconcile", "--json"])
+        .output()
+        .unwrap();
+    assert!(!locked.status.success(), "reconcile ran while service held serve.lock");
+    assert!(
+        String::from_utf8_lossy(&locked.stderr).contains("Stop fleet serve"),
+        "{}",
+        String::from_utf8_lossy(&locked.stderr)
+    );
+    fleet.stop_service();
+
+    // Dry run lists the ambiguous key and does not modify the database bytes.
+    let dry = Command::new(FLEET)
+        .args(["thread-store", "--config"])
+        .arg(fleet.path("service.toml"))
+        .args(["reconcile", "--json"])
+        .output()
+        .unwrap();
+    assert!(dry.status.success(), "{}", String::from_utf8_lossy(&dry.stderr));
+    let dry_json: Value = serde_json::from_slice(&dry.stdout).unwrap();
+    assert_eq!(dry_json["applied"], false);
+    assert_eq!(dry_json["affected_keys"], serde_json::json!(["ambig"]));
+    assert_eq!(std::fs::read(&store).unwrap(), before, "dry run modified store");
+
+    // Apply with explicit `--expire ambig` resolves the hold.
+    let applied = Command::new(FLEET)
+        .args(["thread-store", "--config"])
+        .arg(fleet.path("service.toml"))
+        .args(["reconcile", "--apply", "--expire", "ambig", "--json"])
+        .output()
+        .unwrap();
+    assert!(applied.status.success(), "{}", String::from_utf8_lossy(&applied.stderr));
+    let applied_json: Value = serde_json::from_slice(&applied.stdout).unwrap();
+    assert_eq!(applied_json["applied"], true);
+    assert_eq!(applied_json["expired_keys"], serde_json::json!(["ambig"]));
+
+    // Second run is idempotent and writes nothing.
+    let after = std::fs::read(&store).unwrap();
+    let again = Command::new(FLEET)
+        .args(["thread-store", "--config"])
+        .arg(fleet.path("service.toml"))
+        .args(["reconcile", "--apply", "--json"])
+        .output()
+        .unwrap();
+    assert!(again.status.success(), "{}", String::from_utf8_lossy(&again.stderr));
+    let again_json: Value = serde_json::from_slice(&again.stdout).unwrap();
+    assert_eq!(again_json["applied"], false);
+    assert_eq!(std::fs::read(&store).unwrap(), after);
+}

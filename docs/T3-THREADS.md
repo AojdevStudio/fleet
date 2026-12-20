@@ -336,13 +336,29 @@ Read the board with care:
 - A store from before withdrawals, with no `withdrawn` table, reads with no
   withdrawn keys. A store with no `ran_locally` table reads with no keys in
   that state, and the broker creates that table with its first `ran_locally`
-  record. A store from before hold leases, whose `requests` table lacks
-  `granted_ms`, `expires_at_ms`, `fence`, or `expired_ms`, reads active legacy
-  holds as live without expiring them immediately; on the first write the broker
-  adds any missing columns, creates `broker_clock`, and backfills every live
-  hold with missing metadata using `granted_ms = now`, `expires_at_ms = now + hold_ttl_ms`,
-  and monotonic fences (or `expires_at_ms = granted_ms + hold_ttl_ms` for an
-  intermediate row that already has `granted_ms`).
+  record. A store from before hold leases (shape 1, production/main: no
+  `granted_ms`, `expires_at_ms`, `fence`, or `expired_ms` columns, or rows
+  inserted with `granted_ms IS NULL` and `expires_at_ms IS NULL`) reads active
+  legacy holds as live without expiring them immediately; on the first write the
+  broker adds any missing columns, creates `broker_clock`, and backfills each
+  such hold with `granted_ms = now`, `expires_at_ms = now + hold_ttl_ms`, and
+  monotonic fences.
+- An intermediate pre-deadline store (shape 2, written by the earlier branch
+  revision `ebd5116`, where holds have `granted_ms` and `fence` but lack
+  `expires_at_ms` and `expired_ms`) never uses the current `hold_ttl_ms` to
+  compute an existing hold's deadline. Both read paths (`GET /v1/threads`,
+  `status`) and write paths read the original lifetime from each hold's own
+  recorded `evidence.policy.hold_ttl_ms` and evaluate `granted_ms +
+  evidence.policy.hold_ttl_ms`, so overdue holds never appear revived and valid
+  long-lived holds are never evicted early. If any intermediate hold lacks
+  usable `evidence.policy.hold_ttl_ms`, or if live-looking holds exceed any
+  environment/host/provider limit or contradict grant-time `evidence.held` or a
+  later `granted_ms` (possible prior reclamation or clock rollback), the broker
+  **fails closed** (HTTP 409) on all thread routing reads and writes without
+  modifying the database, names every affected key, and requires offline
+  reconciliation: stop `fleet serve` and run
+  `fleet thread-store --config <service.toml> reconcile` (dry run by default;
+  pass `--apply --expire <key> --keep-live <key>` once reviewed).
 - Downgrade and re-upgrade: downgrading the broker to an older binary requires
   draining the broker and reconciling live holds first, because an older binary
   ignores expiry and inserts new holds with `NULL` lease metadata. If that
@@ -359,9 +375,12 @@ broker's lease, fencing, clock, and capacity rules with `everystate` (`sh script
   `0..2` (stepping forward or backward), `hold_ttl_ms` in `{1, 2}` (changeable
   between steps), at most 1 restart, 1 pending lock-contended `Finish` request,
   and at most 3 grants per trace.
-- **Not covered by these bounds:** more than two concurrent keys, multi-slot
-  hosts, multiple providers, SQLite file corruption or disk-full failures, and
-  whether a remote T3 child process is still running after its hold expires.
+- **Not covered by these bounds:** schema migration (pre-lease and intermediate
+  databases, covered by regression tests in
+  `crates/fleet-sched/src/service/threads_tests.rs` rather than the model),
+  more than two concurrent keys, multi-slot hosts, multiple providers, SQLite
+  file corruption or disk-full failures, and whether a remote T3 child process
+  is still running after its hold expires.
 
 Each planted-bug configuration fails for its named trace-derived invariant, and
 a named Rust regression test in `crates/fleet-sched/src/service/threads_tests.rs`

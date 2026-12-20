@@ -8,6 +8,7 @@ mod log;
 mod owner;
 mod routes;
 mod threads;
+pub mod threads_admin;
 mod views;
 
 use std::fs::OpenOptions;
@@ -64,6 +65,10 @@ impl ApiError {
 
     fn bad_request(message: impl Into<String>) -> ApiError {
         ApiError::new(StatusCode::BAD_REQUEST, message)
+    }
+
+    fn conflict(message: impl Into<String>) -> ApiError {
+        ApiError::new(StatusCode::CONFLICT, message)
     }
 }
 

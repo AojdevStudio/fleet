@@ -128,6 +128,14 @@ impl SubmitArgs {
 enum Command {
     /// Reserve, inspect or finish a T3 delegate. Reads a JSON request from stdin.
     Thread,
+    /// Offline maintenance for the thread broker store (requires `fleet serve` to be stopped).
+    ThreadStore {
+        /// The service's configuration file.
+        #[arg(long, short)]
+        config: PathBuf,
+        #[command(subcommand)]
+        action: ThreadStoreAction,
+    },
     /// Run the scheduler service.
     Serve {
         /// The service's configuration file.
@@ -216,6 +224,24 @@ enum Command {
     },
 }
 
+#[derive(Debug, Subcommand)]
+enum ThreadStoreAction {
+    /// Inspect or reconcile unmigrated intermediate holds. Dry run unless --apply is passed.
+    Reconcile {
+        /// Apply the reconciliation changes to threads.sqlite3 (dry run when omitted).
+        #[arg(long)]
+        apply: bool,
+        /// Mark the named hold key expired (repeatable).
+        #[arg(long = "expire")]
+        expire: Vec<String>,
+        /// Leave the named hold key live (repeatable).
+        #[arg(long = "keep-live")]
+        keep_live: Vec<String>,
+        #[command(flatten)]
+        output: Output,
+    },
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     // The service and the worker report what they do. The client commands stay quiet.
@@ -252,6 +278,42 @@ async fn dispatch(cli: Cli) -> anyhow::Result<i32> {
             let reply: serde_json::Value = connection.api()?.post("/threads", &request).await?;
             println!("{reply}");
             Ok(0)
+        }
+        Command::ThreadStore { config, action } => {
+            let cfg = ServiceConfig::load(&config)?;
+            let policy = cfg
+                .threads
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("Thread routing is not configured in {}.", config.display()))?;
+            let wall_now = fleet_sched::service::threads_admin::current_wall_ms()?;
+            match action {
+                ThreadStoreAction::Reconcile {
+                    apply,
+                    expire,
+                    keep_live,
+                    output,
+                } => {
+                    let report = fleet_sched::service::threads_admin::reconcile_store(
+                        &cfg.data,
+                        policy,
+                        &fleet_sched::service::threads_admin::ReconcileOptions {
+                            apply,
+                            expire: expire.into_iter().collect(),
+                            keep_live: keep_live.into_iter().collect(),
+                        },
+                        wall_now,
+                    )?;
+                    if output.json {
+                        println!("{}", serde_json::to_string_pretty(&report)?);
+                    } else {
+                        print!(
+                            "{}",
+                            fleet_sched::service::threads_admin::format_reconcile_report(&report)
+                        );
+                    }
+                    Ok(0)
+                }
+            }
         }
         Command::Serve { config } => {
             let config = ServiceConfig::load(&config)?;
