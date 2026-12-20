@@ -413,6 +413,11 @@ A legacy configuration that sets only the top-level `token_file` continues servi
 routes (including `/v1/threads`) and is refused (`403`) on every `worker` and `operator` route,
 so no worker can start on a shared client token.
 
+Two trust assumptions remain in this role design. All `client` credentials share one trust
+domain for reading and cancelling jobs, so one client can read and cancel a job another client
+submitted, and any `worker` credential can fetch any source bundle regardless of machine. Both
+assumptions must be revisited before workload execution is deployed.
+
 On a Mac, a worker started from an SSH session and left running lost its connection to a LAN
 address in the first real trial, so a Mac worker must run as a signed background job.
 
