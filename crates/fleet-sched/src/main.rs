@@ -240,6 +240,14 @@ enum ThreadStoreAction {
         #[command(flatten)]
         output: Output,
     },
+    /// Record stamped expired holds as withdrawn before downgrading to a pre-lease broker. Dry run unless --apply is passed.
+    PrepareDowngrade {
+        /// Record stamped expired holds in the `withdrawn` table (dry run when omitted).
+        #[arg(long)]
+        apply: bool,
+        #[command(flatten)]
+        output: Output,
+    },
 }
 
 fn main() -> ExitCode {
@@ -309,6 +317,18 @@ async fn dispatch(cli: Cli) -> anyhow::Result<i32> {
                         print!(
                             "{}",
                             fleet_sched::service::threads_admin::format_reconcile_report(&report)
+                        );
+                    }
+                    Ok(0)
+                }
+                ThreadStoreAction::PrepareDowngrade { apply, output } => {
+                    let report = fleet_sched::service::threads_admin::prepare_downgrade(&cfg.data, apply)?;
+                    if output.json {
+                        println!("{}", serde_json::to_string_pretty(&report)?);
+                    } else {
+                        print!(
+                            "{}",
+                            fleet_sched::service::threads_admin::format_prepare_downgrade_report(&report)
                         );
                     }
                     Ok(0)

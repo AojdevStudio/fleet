@@ -407,3 +407,87 @@ projects = ["example/repo"]
     assert_eq!(again_json["applied"], false);
     assert_eq!(std::fs::read(&store).unwrap(), after);
 }
+
+#[test]
+fn cli_thread_store_prepare_downgrade_dry_run_and_apply() {
+    let mut fleet = configure(STEADY);
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(fleet.path("service.toml"))
+        .unwrap()
+        .write_all(
+            br#"
+[threads]
+cores_per_thread = 1
+mb_per_thread = 1000
+hold_ttl_ms = 200
+[threads.hosts.rack]
+limit = 1
+[threads.hosts.rack.environments.east]
+limit = 1
+protect_cores = 0
+protect_mb = 0
+projects = ["example/repo"]
+"#,
+        )
+        .unwrap();
+    std::fs::create_dir_all(fleet.path("service-data")).unwrap();
+    let store = fleet.path("service-data/threads.sqlite3");
+    {
+        let db = rusqlite::Connection::open(&store).unwrap();
+        db.execute_batch(
+            r#"
+            CREATE TABLE requests (
+                key TEXT PRIMARY KEY, project TEXT NOT NULL, model TEXT NOT NULL,
+                environment TEXT, child TEXT UNIQUE, evidence TEXT NOT NULL,
+                granted_ms INTEGER, expires_at_ms INTEGER, fence INTEGER, expired_ms INTEGER
+            );
+            CREATE TABLE withdrawn (key TEXT PRIMARY KEY REFERENCES requests(key));
+            CREATE TABLE broker_clock (id INTEGER PRIMARY KEY CHECK (id = 1), high_water_ms INTEGER NOT NULL);
+            INSERT INTO broker_clock VALUES (1, 10500);
+            INSERT INTO requests VALUES
+                ('first', 'example/repo', 'codex/example', 'east', NULL,
+                 '{"now": 10000, "decision": {"target": null, "verdicts": {"east": {"free": 1}}}}',
+                 10000, 10200, 1, 10500);
+            "#,
+        )
+        .unwrap();
+    }
+    let before = std::fs::read(&store).unwrap();
+
+    // Refuses while broker is running.
+    fleet.start_service();
+    let locked = Command::new(FLEET)
+        .args(["thread-store", "--config"])
+        .arg(fleet.path("service.toml"))
+        .args(["prepare-downgrade", "--json"])
+        .output()
+        .unwrap();
+    assert!(!locked.status.success());
+    fleet.stop_service();
+
+    // Dry run lists `first` and leaves bytes untouched.
+    let dry = Command::new(FLEET)
+        .args(["thread-store", "--config"])
+        .arg(fleet.path("service.toml"))
+        .args(["prepare-downgrade", "--json"])
+        .output()
+        .unwrap();
+    assert!(dry.status.success(), "{}", String::from_utf8_lossy(&dry.stderr));
+    let dry_json: Value = serde_json::from_slice(&dry.stdout).unwrap();
+    assert_eq!(dry_json["applied"], false);
+    assert_eq!(dry_json["stamped_expired_keys"], serde_json::json!(["first"]));
+    assert_eq!(std::fs::read(&store).unwrap(), before);
+
+    // Apply moves `first` into `withdrawn`.
+    let applied = Command::new(FLEET)
+        .args(["thread-store", "--config"])
+        .arg(fleet.path("service.toml"))
+        .args(["prepare-downgrade", "--apply", "--json"])
+        .output()
+        .unwrap();
+    assert!(applied.status.success(), "{}", String::from_utf8_lossy(&applied.stderr));
+    let applied_json: Value = serde_json::from_slice(&applied.stdout).unwrap();
+    assert_eq!(applied_json["applied"], true);
+    assert_eq!(applied_json["withdrawn_keys"], serde_json::json!(["first"]));
+}

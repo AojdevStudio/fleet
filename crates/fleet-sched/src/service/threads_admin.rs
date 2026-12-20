@@ -522,3 +522,165 @@ pub fn format_reconcile_report(report: &ReconcileReport) -> String {
     }
     out
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PrepareDowngradeReport {
+    pub applied: bool,
+    pub live_holds: Vec<String>,
+    pub stamped_expired_keys: Vec<String>,
+    pub withdrawn_keys: Vec<String>,
+    pub ran_locally_count: u64,
+}
+
+struct DowngradeScan {
+    live_holds: Vec<String>,
+    stamped_expired_keys: Vec<String>,
+    ran_locally_count: u64,
+}
+
+fn scan_downgrade_tx(tx: &rusqlite::Transaction<'_>) -> anyhow::Result<DowngradeScan> {
+    let tables: BTreeSet<String> = tx
+        .prepare("SELECT name FROM sqlite_master WHERE type='table'")?
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    if !tables.contains("requests") {
+        if tables.is_empty() {
+            return Ok(DowngradeScan {
+                live_holds: Vec::new(),
+                stamped_expired_keys: Vec::new(),
+                ran_locally_count: 0,
+            });
+        }
+        anyhow::bail!("The thread store has no requests table. Fleet did not write it.");
+    }
+    let has_withdrawn = tables.contains("withdrawn");
+    let withdrawn_join = if has_withdrawn {
+        "AND NOT EXISTS (SELECT 1 FROM withdrawn WHERE withdrawn.key=requests.key)"
+    } else {
+        ""
+    };
+    let columns = table_columns(tx, "requests")?;
+    let has_expired = columns.contains("expired_ms");
+    let live_filter = if has_expired { "AND expired_ms IS NULL" } else { "" };
+    let live_holds: Vec<String> = tx
+        .prepare(&format!(
+            "SELECT key FROM requests
+             WHERE environment IS NOT NULL AND child IS NULL
+               {withdrawn_join}
+               {live_filter}
+             ORDER BY key"
+        ))?
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let stamped_expired_keys: Vec<String> = if has_expired {
+        tx.prepare(&format!(
+            "SELECT key FROM requests
+             WHERE environment IS NOT NULL AND child IS NULL
+               AND expired_ms IS NOT NULL
+               {withdrawn_join}
+             ORDER BY key"
+        ))?
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<_>>()?
+    } else {
+        Vec::new()
+    };
+    let ran_locally_count = if tables.contains("ran_locally") {
+        u64::try_from(tx.query_row("SELECT COUNT(*) FROM ran_locally", [], |r| r.get::<_, i64>(0))?).unwrap_or(0)
+    } else {
+        0
+    };
+    Ok(DowngradeScan {
+        live_holds,
+        stamped_expired_keys,
+        ran_locally_count,
+    })
+}
+
+/// Inspects or prepares the thread store for downgrade to a pre-lease (`main`) broker by
+/// recording durably expired holds in the `withdrawn` table so the older broker does not count
+/// them as live holds. Dry run by default (`apply == false`).
+pub fn prepare_downgrade(data_dir: &Path, apply: bool) -> anyhow::Result<PrepareDowngradeReport> {
+    let _lock = acquire_offline_lock(data_dir)?;
+    let path = store_path(data_dir)?;
+
+    if !apply {
+        let mut db = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        db.busy_timeout(std::time::Duration::from_secs(2))?;
+        let tx = db.transaction()?;
+        let scan = scan_downgrade_tx(&tx)?;
+        return Ok(PrepareDowngradeReport {
+            applied: false,
+            live_holds: scan.live_holds,
+            stamped_expired_keys: scan.stamped_expired_keys,
+            withdrawn_keys: Vec::new(),
+            ran_locally_count: scan.ran_locally_count,
+        });
+    }
+
+    let mut db = Connection::open(&path)?;
+    db.busy_timeout(std::time::Duration::from_secs(5))?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let scan = scan_downgrade_tx(&tx)?;
+    if !scan.live_holds.is_empty() {
+        anyhow::bail!(
+            "Cannot prepare downgrade while live holds remain: [{}]. Drain, finish, or withdraw every live hold first.",
+            scan.live_holds.join(", ")
+        );
+    }
+    if scan.stamped_expired_keys.is_empty() {
+        return Ok(PrepareDowngradeReport {
+            applied: false,
+            live_holds: Vec::new(),
+            stamped_expired_keys: Vec::new(),
+            withdrawn_keys: Vec::new(),
+            ran_locally_count: scan.ran_locally_count,
+        });
+    }
+    tx.execute_batch("CREATE TABLE IF NOT EXISTS withdrawn (key TEXT PRIMARY KEY REFERENCES requests(key));")?;
+    for key in &scan.stamped_expired_keys {
+        tx.execute("INSERT OR IGNORE INTO withdrawn (key) VALUES (?1)", [key])?;
+    }
+    tx.commit()?;
+    Ok(PrepareDowngradeReport {
+        applied: true,
+        live_holds: Vec::new(),
+        stamped_expired_keys: scan.stamped_expired_keys.clone(),
+        withdrawn_keys: scan.stamped_expired_keys,
+        ran_locally_count: scan.ran_locally_count,
+    })
+}
+
+/// Formats a human-readable summary of a [`PrepareDowngradeReport`].
+pub fn format_prepare_downgrade_report(report: &PrepareDowngradeReport) -> String {
+    let mut out = String::new();
+    let mode = if report.applied { "applied" } else { "dry-run" };
+    out.push_str(&format!("thread-store prepare-downgrade ({mode})\n"));
+    out.push_str(&format!("  live_holds: {}\n", report.live_holds.len()));
+    for k in &report.live_holds {
+        out.push_str(&format!("    live: {k}\n"));
+    }
+    out.push_str(&format!(
+        "  stamped_expired_not_withdrawn: {}\n",
+        report.stamped_expired_keys.len()
+    ));
+    for k in &report.stamped_expired_keys {
+        out.push_str(&format!("    expired: {k}\n"));
+    }
+    if report.ran_locally_count > 0 {
+        out.push_str(&format!(
+            "  note: {} ran_locally record(s) present (downgrade target must understand ran_locally)\n",
+            report.ran_locally_count
+        ));
+    }
+    if report.applied {
+        out.push_str(&format!(
+            "recorded {} expired hold(s) as withdrawn: [{}]\n",
+            report.withdrawn_keys.len(),
+            report.withdrawn_keys.join(", ")
+        ));
+    } else if !report.stamped_expired_keys.is_empty() {
+        out.push_str("Re-run with --apply once live_holds is 0 to record stamped expired rows in withdrawn.\n");
+    }
+    out
+}

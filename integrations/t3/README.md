@@ -410,16 +410,28 @@ curl -s -H "Authorization: Bearer $(cat /path/to/private/token)" "$T3_FLEET_SERV
 echo '{"op":"status","key":"<key>","allow_expired":true}' | fleet thread
 ```
 
-To roll back or downgrade the broker, stop new submissions, drain or cancel
-pending T3 tasks and reconcile live holds first. An older broker ignores hold
-expiry and writes new holds with `NULL` lease metadata; if re-upgraded later,
-the new broker backfills those rows on the next write by the same safe rule.
-Clear the allowlist and restart the isolated parent. Keep the broker data and a
-version that understands withdrawn keys. The old broker would count withdrawn
-permits as held. It reads a `ran_locally` key as a waiting one, which holds
-nothing. In the other direction, a key that main's broker left `waiting` can
-end as `ran_locally` when this patch ends it. Discard the disposable checkout
-only after the experiment ends. Production services remain unchanged.
+To roll back or downgrade the broker to a pre-lease binary:
+
+1. Stop new submissions, drain or cancel pending T3 tasks, and finish or
+   withdraw every live hold.
+2. Stop `fleet serve` and reconcile durably expired holds before starting the
+   older binary. A pre-lease broker ignores `expired_ms` and counts every
+   stamped expired row as a live hold (answering `waiting` even with zero live
+   holds, and accepting late `finish` reports). Inspect first (dry run):
+   `fleet thread-store --config <service.toml> prepare-downgrade`
+   Then record all stamped expired rows in the `withdrawn` table (refuses if
+   any live holds remain):
+   `fleet thread-store --config <service.toml> prepare-downgrade --apply`
+3. Start the pre-lease broker (it must be a version that understands both
+   `withdrawn` and `ran_locally`, because an older broker counts withdrawn
+   permits as held and reads a `ran_locally` key as waiting). An older broker
+   writes new holds with `NULL` lease metadata; if re-upgraded later, the new
+   broker backfills those rows on the next write by the same safe rule.
+
+Clear the allowlist and restart the isolated parent when ending the experiment.
+In the other direction, a key that main's broker left `waiting` can end as
+`ran_locally` when this patch ends it. Discard the disposable checkout only
+after the experiment ends. Production services remain unchanged.
 
 ## Nightly updates for participating T3 servers
 

@@ -2008,6 +2008,90 @@ fn item1_intermediate_ambiguous_holds_fail_closed_and_reconcile_offline() {
     assert_eq!(ok_b["state"], "finished");
 }
 
+/// Item 2 regression: `prepare_downgrade` lists stamped expired holds in dry run without writing,
+/// refuses while live holds remain, and with `--apply` records stamped expired rows in `withdrawn`
+/// so a pre-lease broker counts zero holds and refuses late finishes.
+#[test]
+fn item2_prepare_downgrade_clears_stamped_expired_rows_for_pre_lease_broker() {
+    use super::super::threads_admin::prepare_downgrade;
+
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("threads.sqlite3");
+    let broker = short_ttl_broker(500, false);
+
+    // 1. Grant `first`, let it expire and stamp it when `second` reclaims east.
+    broker
+        .apply_at(&path, &reserve_req("first", 10_000, false), 10_000)
+        .unwrap();
+    let g2 = serde_json::to_value(
+        broker
+            .apply_at(&path, &reserve_req("second", 10_600, false), 10_600)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(g2["state"], "launch");
+
+    // Pre-lease query (ignores `expired_ms`): sees BOTH `first` and `second` as held.
+    let pre_lease_held = |p: &Path| -> Vec<String> {
+        let db = Connection::open(p).unwrap();
+        db.prepare(
+            "SELECT key FROM requests
+             WHERE environment IS NOT NULL AND child IS NULL
+               AND NOT EXISTS (SELECT 1 FROM withdrawn WHERE withdrawn.key = requests.key)
+             ORDER BY key",
+        )
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+    };
+    assert_eq!(pre_lease_held(&path), vec!["first".to_owned(), "second".to_owned()]);
+
+    // Dry run reports both live hold (`second`) and stamped expired (`first`), writes nothing.
+    let before = std::fs::read(&path).unwrap();
+    let dry = prepare_downgrade(folder.path(), false).unwrap();
+    assert!(!dry.applied);
+    assert_eq!(dry.live_holds, vec!["second".to_owned()]);
+    assert_eq!(dry.stamped_expired_keys, vec!["first".to_owned()]);
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+
+    // `--apply` refuses while live hold `second` remains, writes nothing.
+    let live_err = prepare_downgrade(folder.path(), true).unwrap_err();
+    assert!(live_err.to_string().contains("second"), "{live_err}");
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+
+    // Finish `second` so zero live holds remain. Still, pre-lease query counts `first`!
+    broker
+        .apply_at(
+            &path,
+            &Request::Finish {
+                key: "second".into(),
+                child: "child-second".into(),
+                fence: Some(Fence(2)),
+            },
+            10_700,
+        )
+        .unwrap();
+    assert_eq!(pre_lease_held(&path), vec!["first".to_owned()]);
+
+    // Now `--apply` records `first` in `withdrawn`.
+    let applied = prepare_downgrade(folder.path(), true).unwrap();
+    assert!(applied.applied);
+    assert_eq!(applied.withdrawn_keys, vec!["first".to_owned()]);
+    assert!(
+        pre_lease_held(&path).is_empty(),
+        "pre-lease broker still sees held rows after prepare-downgrade"
+    );
+
+    // Re-running `--apply` is idempotent and leaves DB bytes unchanged.
+    let after = std::fs::read(&path).unwrap();
+    let second_run = prepare_downgrade(folder.path(), true).unwrap();
+    assert!(!second_run.applied);
+    assert!(second_run.withdrawn_keys.is_empty());
+    assert_eq!(std::fs::read(&path).unwrap(), after);
+}
+
 // --- F3.6: Counterexample trace replays for every failing ThreadPlacement.tla config ---
 
 fn local_reserve_req(key: &str, now: u64, local_env: &str) -> Request {

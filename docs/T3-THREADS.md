@@ -359,12 +359,18 @@ Read the board with care:
   reconciliation: stop `fleet serve` and run
   `fleet thread-store --config <service.toml> reconcile` (dry run by default;
   pass `--apply --expire <key> --keep-live <key>` once reviewed).
-- Downgrade and re-upgrade: downgrading the broker to an older binary requires
-  draining the broker and reconciling live holds first, because an older binary
-  ignores expiry and inserts new holds with `NULL` lease metadata. If that
-  happens anyway, re-upgrading finds and backfills every live hold with `NULL`
-  metadata on the next write by the same safe rule even when all columns already
-  exist. A store with tables but no `requests` table is an error.
+- Downgrade and re-upgrade: a pre-lease (`main`) broker does not read
+  `expired_ms` and counts stamped expired holds as live holds (answering
+  `waiting` and allowing late `finish`). Before downgrading, stop new
+  submissions, drain and finish or withdraw every live hold, stop `fleet serve`,
+  and run `fleet thread-store --config <service.toml> prepare-downgrade` (dry
+  run) followed by `--apply`, which records every stamped expired row in
+  `withdrawn` (refusing while live holds remain) so the pre-lease broker treats
+  them as closed and holds zero capacity for them. After downgrade, an older
+  broker writes new holds with `NULL` lease metadata; if re-upgraded later, the
+  new broker backfills every live hold with `NULL` metadata on the next write
+  by the same safe rule even when all columns already exist. A store with tables
+  but no `requests` table is an error.
 
 ## Bounded model and trace replays
 
