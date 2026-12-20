@@ -1,5 +1,5 @@
 diff --git a/apps/server/src/cloud/bootService.test.ts b/apps/server/src/cloud/bootService.test.ts
-index 35dfb8e2..89023571 100644
+index bb7d25c60b..7940d99e08 100644
 --- a/apps/server/src/cloud/bootService.test.ts
 +++ b/apps/server/src/cloud/bootService.test.ts
 @@ -12,9 +12,12 @@ import * as Fiber from "effect/Fiber";
@@ -16,7 +16,7 @@ index 35dfb8e2..89023571 100644
  import * as ProcessRunner from "../processRunner.ts";
  import { restoreMarkerPath, serviceLauncherLockPath } from "../serviceLauncher.ts";
  import * as BootService from "./bootService.ts";
-@@ -313,6 +316,7 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
+@@ -321,6 +324,7 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
    return {
      service,
      makeService,
@@ -24,7 +24,7 @@ index 35dfb8e2..89023571 100644
      fs,
      home,
      baseDir,
-@@ -844,6 +848,103 @@ it.layer(NodeServices.layer)("boot service install", (it) => {
+@@ -852,6 +856,103 @@ it.layer(NodeServices.layer)("boot service install", (it) => {
      }),
    );
  
@@ -129,7 +129,7 @@ index 35dfb8e2..89023571 100644
      Effect.gen(function* () {
        const { fs, commands, invocations, control, makeService } = yield* makeHarness();
 diff --git a/apps/server/src/cloud/bootService.ts b/apps/server/src/cloud/bootService.ts
-index aa85b9fd..0757ef71 100644
+index d4091aca06..3df876eb70 100644
 --- a/apps/server/src/cloud/bootService.ts
 +++ b/apps/server/src/cloud/bootService.ts
 @@ -10,13 +10,17 @@ import * as FileSystem from "effect/FileSystem";
@@ -159,7 +159,7 @@ index aa85b9fd..0757ef71 100644
    restoreMarkerPath,
    serviceLauncherDir,
    serviceLauncherIsRunning,
-@@ -858,6 +863,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
+@@ -895,6 +900,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
    );
    const fs = yield* FileSystem.FileSystem;
    const path = yield* Path.Path;
@@ -167,7 +167,7 @@ index aa85b9fd..0757ef71 100644
    const processRunner = yield* ProcessRunner.ProcessRunner;
    // Without a login session nothing sets this, so `--user` commands cannot find the user bus.
    // The directory only appears once lingering starts the manager, so it need not exist yet.
-@@ -1394,6 +1400,39 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
+@@ -1469,6 +1475,39 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
        }
      }
  
@@ -207,7 +207,7 @@ index aa85b9fd..0757ef71 100644
      yield* ensurePinnedRuntimeInstalled({
        ...(options?.onProgress === undefined ? {} : { onProgress: options.onProgress }),
        baseDir: input.baseDir,
-@@ -1404,7 +1443,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
+@@ -1479,7 +1518,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
        httpClient,
        platform,
        arch,
@@ -217,7 +217,7 @@ index aa85b9fd..0757ef71 100644
          runStagedServicePreflight({
            runner,
 diff --git a/apps/server/src/cloud/pinnedRuntime.ts b/apps/server/src/cloud/pinnedRuntime.ts
-index 264bc738..963ed218 100644
+index 264bc73863..963ed21825 100644
 --- a/apps/server/src/cloud/pinnedRuntime.ts
 +++ b/apps/server/src/cloud/pinnedRuntime.ts
 @@ -19,6 +19,7 @@ import {
@@ -320,7 +320,7 @@ index 264bc738..963ed218 100644
  const PINNED_RUNTIME_STAGING_PREFIX = ".staging-";
  const PINNED_RUNTIME_PRUNED_PREFIX = ".pruned-";
 diff --git a/apps/server/src/cloud/selfUpdate.test.ts b/apps/server/src/cloud/selfUpdate.test.ts
-index 9ed32c4f..adb64340 100644
+index 9ed32c4f04..adb64340e8 100644
 --- a/apps/server/src/cloud/selfUpdate.test.ts
 +++ b/apps/server/src/cloud/selfUpdate.test.ts
 @@ -2,6 +2,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -462,18 +462,18 @@ index 9ed32c4f..adb64340 100644
      Effect.gen(function* () {
        const { selfUpdate, order } = yield* makeHarness();
 diff --git a/apps/server/src/cloud/selfUpdate.ts b/apps/server/src/cloud/selfUpdate.ts
-index 701fb768..2b87d384 100644
+index 7e45985f84..916592c693 100644
 --- a/apps/server/src/cloud/selfUpdate.ts
 +++ b/apps/server/src/cloud/selfUpdate.ts
-@@ -39,6 +39,7 @@ import * as ProcessRunner from "../processRunner.ts";
+@@ -40,6 +40,7 @@ import * as ProcessRunner from "../processRunner.ts";
  import { forkParked } from "../serverActivation.ts";
  import {
    ensurePinnedRuntimeInstalled,
 +  readFleetRelease,
    isUnpublishedRelease,
    pinnedRuntimePaths,
-   prunePinnedRuntimes,
-@@ -342,6 +343,34 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
+   PinnedRuntimePreflightBlockedError,
+@@ -355,6 +356,34 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
      );
    }
  
