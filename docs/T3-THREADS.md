@@ -211,9 +211,10 @@ thread or an empty result. A withdrawn key has no child to finish.
 
 ## Read the board
 
-`GET /v1/threads?limit=50` shows what the broker recorded. It needs the same
-bearer token as every other route. It reads the store and never writes it.
-With no `[threads]` section it fails with `Thread routing is disabled.`
+`GET /v1/threads?limit=50` shows what the broker recorded. It requires a
+`client` bearer token (a legacy top-level `token_file` grants `client` only). It
+reads the store and never writes it. With no `[threads]` section it fails with
+`Thread routing is disabled.`
 
 - `now_ms` is the broker's clock, read inside the same database snapshot as the
   records. A record's age is `now_ms` minus its `decided_ms`. A record dated

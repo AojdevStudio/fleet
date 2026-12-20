@@ -383,17 +383,38 @@ fleet resolve 12 --ran                        # or --did-not-run, for a job that
 To start one by hand:
 
 1. On the service machine, copy `fleet-sched.example.toml` and `classes.toml` from
-   `crates/fleet-sched/`, name the real machines, and write a token file with mode 600. Start
+   `crates/fleet-sched/`, name the real machines, and write separate mode-600 token files for
+   each `[[credentials]]` entry: a `client` token, one `worker` token bound to each machine
+   (`machine = "<id>"`), and an `operator` token for `fleet resolve`. Start
    `fleet serve --config <file>`.
 2. On each machine, start
-   `fleet worker --machine <id> --server http://<service>:7480 --token-file <path> --data <folder>`.
-3. Point clients at the service with `FLEET_SERVER` and `FLEET_TOKEN_FILE`, or a `client.toml`
-   in the user's config folder.
+   `fleet worker --machine <id> --server http://<service>:7480 --token-file <worker-token-path> --data <folder>`.
+3. Point clients at the service with `FLEET_SERVER` and `FLEET_TOKEN_FILE` (a `client` token),
+   or a `client.toml` in the user's config folder. Pass an `operator` token file when running
+   `fleet resolve`.
 4. `fleet capacity` shows every machine fresh, or the reason it is not.
 
-Clients and workers share one token in the prototype. On a Mac, a worker started from an SSH
-session and left running lost its connection to a LAN address in the first real trial, so a
-Mac worker must run as a signed background job.
+### Credentials and roles
+
+Every `/v1` route requires one of three roles, defined in `crates/fleet-sched/src/core/auth.rs`:
+
+- `client`: job submission, reads, cancellation, capacity, classes, uploading source bundles
+  (`PUT /v1/bundles/{commit}`), and `/v1/threads`.
+- `worker`: machine-bound worker routes (`/v1/workers/{machine}/*`), attempt lifecycle and
+  upload routes (`/v1/attempts/{attempt}/*`), and downloading source bundles
+  (`GET /v1/bundles/{commit}`). Each worker credential binds to exactly one machine and is
+  refused (`403`) on another machine's worker routes or on an attempt assigned to another
+  machine.
+- `operator`: resolving `NeedsConfirmation` jobs (`POST /v1/jobs/{id}/resolve`). The service
+  records the authenticated operator credential's `name` in `resolutions.jsonl` and ignores any
+  `who` field in the request body.
+
+A legacy configuration that sets only the top-level `token_file` continues serving `client`
+routes (including `/v1/threads`) and is refused (`403`) on every `worker` and `operator` route,
+so no worker can start on a shared client token.
+
+On a Mac, a worker started from an SSH session and left running lost its connection to a LAN
+address in the first real trial, so a Mac worker must run as a signed background job.
 
 ## Invariants and how each is proved
 
