@@ -40,6 +40,10 @@ pub struct Board {
     /// The broker's clock, read inside the snapshot the records come from, in Unix milliseconds.
     /// A record's age is `now_ms - decided_ms`. A record dated after `now_ms` has no age.
     pub now_ms: u64,
+    /// Positive skew of the stored clock high-water mark ahead of the host wall clock, in
+    /// milliseconds (`high_water_ms.saturating_sub(wall_now_ms)`). Zero when in sync.
+    #[serde(default)]
+    pub clock_skew_ms: u64,
     pub policy: ThreadPolicy,
     /// Every key that holds a slot, with the environment it holds.
     pub holds: BTreeMap<String, String>,
@@ -117,7 +121,13 @@ pub(crate) struct Stored {
 }
 
 impl Board {
-    pub(crate) fn build(policy: ThreadPolicy, now_ms: u64, stored: Vec<Stored>, limit: Limit) -> Self {
+    pub(crate) fn build(
+        policy: ThreadPolicy,
+        now_ms: u64,
+        clock_skew_ms: u64,
+        stored: Vec<Stored>,
+        limit: Limit,
+    ) -> Self {
         let mut totals = Totals::default();
         let mut holds = BTreeMap::new();
         let mut provider_holds: BTreeMap<String, u32> = BTreeMap::new();
@@ -193,6 +203,7 @@ impl Board {
         requests.truncate(usize::from(limit.0));
         Self {
             now_ms,
+            clock_skew_ms,
             policy,
             holds,
             providers,

@@ -10,14 +10,28 @@ use super::ids::Fence;
 pub const DEFAULT_HOLD_TTL_MS: u64 = 30 * 60 * 1000;
 /// Maximum allowed configured hold lifetime (7 days).
 pub const MAX_HOLD_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+/// Default maximum allowed positive clock skew (stored high-water mark minus wall clock)
+/// before warning and refusing new grants (60 seconds).
+pub const DEFAULT_MAX_CLOCK_SKEW_MS: u64 = 60 * 1000;
+/// Maximum allowed configured clock-skew threshold (7 days).
+pub const MAX_MAX_CLOCK_SKEW_MS: u64 = MAX_HOLD_TTL_MS;
 
 const DEFAULT_HOLD_TTL: NonZeroU64 = match NonZeroU64::new(DEFAULT_HOLD_TTL_MS) {
     Some(value) => value,
     None => unreachable!(),
 };
 
+const DEFAULT_MAX_CLOCK_SKEW: NonZeroU64 = match NonZeroU64::new(DEFAULT_MAX_CLOCK_SKEW_MS) {
+    Some(value) => value,
+    None => unreachable!(),
+};
+
 fn default_hold_ttl_ms() -> NonZeroU64 {
     DEFAULT_HOLD_TTL
+}
+
+fn default_max_clock_skew_ms() -> NonZeroU64 {
+    DEFAULT_MAX_CLOCK_SKEW
 }
 
 /// Returns the provider prefix of a `provider/model` string, or the whole string when it has no `/`.
@@ -32,6 +46,8 @@ pub struct ThreadPolicy {
     pub mb_per_thread: NonZeroU32,
     #[serde(default = "default_hold_ttl_ms")]
     pub hold_ttl_ms: NonZeroU64,
+    #[serde(default = "default_max_clock_skew_ms")]
+    pub max_clock_skew_ms: NonZeroU64,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub providers: BTreeMap<String, u32>,
     pub hosts: BTreeMap<String, Host>,
@@ -210,6 +226,15 @@ impl ThreadPolicy {
 
     pub fn valid_hold_ttl(&self) -> bool {
         self.hold_ttl_ms.get() <= MAX_HOLD_TTL_MS
+    }
+
+    pub fn valid_max_clock_skew(&self) -> bool {
+        self.max_clock_skew_ms.get() <= MAX_MAX_CLOCK_SKEW_MS
+    }
+
+    /// Whether positive clock skew (`high_water_ms - wall_now_ms`) exceeds the configured bound.
+    pub fn clock_skew_exceeded(&self, clock_skew_ms: u64) -> bool {
+        clock_skew_ms > self.max_clock_skew_ms.get()
     }
 
     /// Count live T3 activity conservatively. A launch visible in both sources can cost two slots
@@ -829,6 +854,7 @@ impl ThreadPolicy {
         last_fence: Fence,
         now: u64,
         stale_ms: u64,
+        clock_skew_ms: u64,
     ) -> Result<Transition<'a>, &'static str> {
         let key = request.key();
         if key.is_empty() || key.trim() != key || key.len() > 200 {
@@ -969,7 +995,7 @@ impl ThreadPolicy {
             .split_once('/')
             .filter(|(p, s)| !p.is_empty() && !s.is_empty())
             .ok_or("Name the provider and model as provider/model.")?;
-        let decision = self.decide(&Inputs {
+        let mut decision = self.decide(&Inputs {
             project,
             provider,
             model: slug,
@@ -979,6 +1005,14 @@ impl ThreadPolicy {
             now,
             stale_ms,
         });
+        if self.clock_skew_exceeded(clock_skew_ms) {
+            decision.target = None;
+            for verdict in decision.verdicts.values_mut() {
+                if !matches!(*verdict, Verdict::Disabled | Verdict::Restricted | Verdict::Missing) {
+                    *verdict = Verdict::Stale;
+                }
+            }
+        }
         Ok(match local {
             Some(environment)
                 if decision
@@ -1113,7 +1147,7 @@ mod tests {
             allow_expired: None,
         };
         let blocked = policy
-            .transition(&blocked_req, None, None, &Holds::default(), Fence(0), 100, 50)
+            .transition(&blocked_req, None, None, &Holds::default(), Fence(0), 100, 50, 0)
             .expect("valid reserve");
         let Transition::Save { decision, grant, .. } = blocked else {
             panic!("expected waiting save, got {blocked:?}");
@@ -1143,7 +1177,7 @@ mod tests {
             allow_expired: None,
         };
         let capped = policy
-            .transition(&capped_req, None, None, &holds, Fence(2), 100, 50)
+            .transition(&capped_req, None, None, &holds, Fence(2), 100, 50, 0)
             .expect("valid reserve");
         let Transition::Save { decision, grant, .. } = capped else {
             panic!("expected waiting save, got {capped:?}");
@@ -1168,7 +1202,7 @@ mod tests {
             allow_expired: None,
         };
         let local_capped = policy
-            .transition(&local_capped_req, None, None, &holds, Fence(2), 100, 50)
+            .transition(&local_capped_req, None, None, &holds, Fence(2), 100, 50, 0)
             .expect("valid local reserve");
         let Transition::Local {
             environment, decision, ..
@@ -1196,7 +1230,7 @@ mod tests {
             allow_expired: None,
         };
         let unconfigured = policy
-            .transition(&unconfigured_req, None, None, &holds, Fence(2), 100, 50)
+            .transition(&unconfigured_req, None, None, &holds, Fence(2), 100, 50, 0)
             .expect("valid reserve");
         let Transition::Save { decision, grant, .. } = unconfigured else {
             panic!("expected launch save, got {unconfigured:?}");

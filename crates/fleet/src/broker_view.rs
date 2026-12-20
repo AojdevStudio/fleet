@@ -88,6 +88,8 @@ pub struct BoardRead {
 pub struct FleetBoard {
     #[ts(type = "number")]
     pub now_ms: u64,
+    #[ts(type = "number")]
+    pub clock_skew_ms: u64,
     pub policy: FleetThreadPolicy,
     pub holds: BTreeMap<String, String>,
     pub providers: Vec<FleetBoardProvider>,
@@ -112,6 +114,8 @@ pub struct FleetThreadPolicy {
     pub mb_per_thread: u32,
     #[ts(type = "number")]
     pub hold_ttl_ms: u64,
+    #[ts(type = "number")]
+    pub max_clock_skew_ms: u64,
     pub providers: BTreeMap<String, u32>,
     pub hosts: BTreeMap<String, FleetThreadHost>,
 }
@@ -197,6 +201,7 @@ impl From<&Board> for FleetBoard {
     fn from(board: &Board) -> Self {
         let Board {
             now_ms,
+            clock_skew_ms,
             policy,
             holds,
             providers,
@@ -205,6 +210,7 @@ impl From<&Board> for FleetBoard {
         } = board;
         Self {
             now_ms: *now_ms,
+            clock_skew_ms: *clock_skew_ms,
             policy: policy.into(),
             holds: holds.clone(),
             providers: providers.iter().map(Into::into).collect(),
@@ -231,6 +237,7 @@ impl From<&ThreadPolicy> for FleetThreadPolicy {
             cores_per_thread,
             mb_per_thread,
             hold_ttl_ms,
+            max_clock_skew_ms,
             providers,
             hosts,
         } = policy;
@@ -238,6 +245,7 @@ impl From<&ThreadPolicy> for FleetThreadPolicy {
             cores_per_thread: cores_per_thread.get(),
             mb_per_thread: mb_per_thread.get(),
             hold_ttl_ms: hold_ttl_ms.get(),
+            max_clock_skew_ms: max_clock_skew_ms.get(),
             providers: providers.clone(),
             hosts: hosts.iter().map(|(id, host)| (id.clone(), host.into())).collect(),
         }

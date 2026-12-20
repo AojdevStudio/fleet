@@ -7,4 +7,4 @@ import type { FleetThreadPolicy } from "./FleetThreadPolicy";
 /**
  * [`Board`], field for field. Times are the broker's clock in Unix milliseconds.
  */
-export type FleetBoard = { nowMs: number, policy: FleetThreadPolicy, holds: { [key in string]: string }, providers: Array<FleetBoardProvider>, totals: FleetBoardTotals, requests: Array<FleetBoardRequest>, };
+export type FleetBoard = { nowMs: number, clockSkewMs: number, policy: FleetThreadPolicy, holds: { [key in string]: string }, providers: Array<FleetBoardProvider>, totals: FleetBoardTotals, requests: Array<FleetBoardRequest>, };

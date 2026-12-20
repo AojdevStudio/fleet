@@ -2092,6 +2092,357 @@ fn item2_prepare_downgrade_clears_stamped_expired_rows_for_pre_lease_broker() {
     assert_eq!(std::fs::read(&path).unwrap(), after);
 }
 
+fn skew_broker(hold_ttl_ms: u64, max_clock_skew_ms: u64, two_envs: bool) -> Broker {
+    let mut b = short_ttl_broker(hold_ttl_ms, two_envs);
+    b.policy.max_clock_skew_ms = std::num::NonZeroU64::new(max_clock_skew_ms).unwrap();
+    b
+}
+
+/// Captures tracing log output inside a closure without mutating global subscribers.
+fn capture_tracing<F: FnOnce() -> R, R>(f: F) -> (R, String) {
+    use std::io::Write;
+    use std::sync::Mutex;
+
+    #[derive(Clone)]
+    struct BufWriter(Arc<Mutex<Vec<u8>>>);
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for BufWriter {
+        type Writer = GuardWriter;
+        fn make_writer(&'a self) -> Self::Writer {
+            GuardWriter(Arc::clone(&self.0))
+        }
+    }
+    struct GuardWriter(Arc<Mutex<Vec<u8>>>);
+    impl Write for GuardWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .with_ansi(false)
+        .with_writer(BufWriter(Arc::clone(&buf)))
+        .finish();
+    let result = tracing::subscriber::with_default(subscriber, f);
+    let logs = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+    (result, logs)
+}
+
+/// Item 3 regression: positive clock skew is exposed on `Board.clock_skew_ms` and logs a `WARN`
+/// when `high_water_ms - wall_now_ms > max_clock_skew_ms`.
+#[test]
+fn item3_clock_skew_exposed_on_board_and_logs_warning_above_threshold() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("threads.sqlite3");
+    let broker = skew_broker(1_000, 5_000, false);
+
+    // Commit a grant at t=10_000 -> broker_clock.high_water_ms = 10_000.
+    broker
+        .apply_at(&path, &reserve_req("a", 10_000, false), 10_000)
+        .unwrap();
+
+    // At wall=10_000 (skew 0) and wall=5_000 (skew 5_000 == threshold): no warning.
+    let (b_sync, logs_sync) = capture_tracing(|| broker.board(&path, Limit::default(), || Ok(10_000)).unwrap());
+    assert_eq!(b_sync.clock_skew_ms, 0);
+    assert!(logs_sync.is_empty(), "unexpected warning at 0 skew: {logs_sync}");
+
+    let (b_at_limit, logs_at_limit) = capture_tracing(|| broker.board(&path, Limit::default(), || Ok(5_000)).unwrap());
+    assert_eq!(b_at_limit.clock_skew_ms, 5_000);
+    assert!(
+        logs_at_limit.is_empty(),
+        "unexpected warning at threshold: {logs_at_limit}"
+    );
+
+    // At wall=4_000 (skew 6_000 > 5_000): board reports clock_skew_ms=6_000 and logs WARN.
+    let (b_over, logs_over) = capture_tracing(|| broker.board(&path, Limit::default(), || Ok(4_000)).unwrap());
+    assert_eq!(b_over.clock_skew_ms, 6_000);
+    assert_eq!(b_over.now_ms, 10_000);
+    assert!(logs_over.contains("WARN"), "missing WARN log: {logs_over}");
+    assert!(logs_over.contains("clock_skew_ms=6000"), "{logs_over}");
+    assert!(logs_over.contains("reset-clock"), "{logs_over}");
+}
+
+/// Item 3 regression: when `high_water_ms - wall_now_ms > max_clock_skew_ms`, the broker refuses
+/// new grants (even with future-synchronized samples) answering `waiting` or `ran_locally` with
+/// `evidence.clock_skew`, while still refusing late reports and never reviving expired holds.
+#[test]
+fn item3_clock_skew_beyond_threshold_refuses_new_grants_with_evidence_and_never_revives() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("threads.sqlite3");
+    let broker = skew_broker(1_000, 5_000, true);
+
+    // Grant `a` at 10_000 (deadline 11_000), then advance clock to 100_000 and durably expire `a`.
+    broker.apply_at(&path, &reserve_req("a", 10_000, true), 10_000).unwrap();
+    let exp = serde_json::to_value(
+        broker
+            .apply_at(&path, &reserve_req_opt_in("a", 100_000, true), 100_000)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(exp["state"], "expired");
+
+    // Also grant `live` at 100_000 (deadline 101_000) on east while clock is still 100_000.
+    let gl = serde_json::to_value(
+        broker
+            .apply_at(&path, &reserve_req("live", 100_000, true), 100_000)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(gl["state"], "launch");
+    assert_eq!(gl["target"]["environmentId"], "east");
+
+    // Wall clock drops back to 10_500 (skew = 89_500 > 5_000).
+    // Even if a caller sends samples synchronized to the future mark (100_000), new grants are refused!
+    let (plain_resp, logs) = capture_tracing(|| {
+        serde_json::to_value(
+            broker
+                .apply_at(&path, &reserve_req("sync-attack", 100_000, true), 10_500)
+                .unwrap(),
+        )
+        .unwrap()
+    });
+    assert_eq!(plain_resp["state"], "waiting", "{plain_resp}");
+    assert_eq!(plain_resp["verdicts"]["west"], "stale", "{plain_resp}");
+    assert_eq!(plain_resp["evidence"]["clock_skew"]["skew_ms"], 89_500, "{plain_resp}");
+    assert_eq!(
+        plain_resp["evidence"]["clock_skew"]["max_clock_skew_ms"], 5_000,
+        "{plain_resp}"
+    );
+    assert!(logs.contains("WARN"), "missing WARN on write: {logs}");
+
+    // Stored evidence returned by `status` also explains the clock-skew refusal.
+    let st = serde_json::to_value(
+        broker
+            .apply_at(
+                &path,
+                &Request::Status {
+                    key: "sync-attack".into(),
+                    allow_expired: Some(true),
+                },
+                10_500,
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(st["evidence"]["clock_skew"]["skew_ms"], 89_500, "{st}");
+
+    // With `local`, the broker answers `ran_locally`, holds nothing, and includes clock_skew evidence.
+    let local_resp = serde_json::to_value(
+        broker
+            .apply_at(&path, &local_reserve_req("local-skew", 100_000, "laptop"), 10_500)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(local_resp["state"], "ran_locally", "{local_resp}");
+    assert_eq!(local_resp["evidence"]["clock_skew"]["skew_ms"], 89_500, "{local_resp}");
+
+    // Late finish on expired `a` is still refused without modifying DB bytes.
+    let snap = std::fs::read(&path).unwrap();
+    let late_err = broker
+        .apply_at(
+            &path,
+            &Request::Finish {
+                key: "a".into(),
+                child: "child-a".into(),
+                fence: Some(Fence(1)),
+            },
+            10_500,
+        )
+        .unwrap_err();
+    assert!(late_err.message.contains("expired"), "{}", late_err.message);
+    assert_eq!(std::fs::read(&path).unwrap(), snap);
+
+    // Finishing still-live hold `live` (deadline 101_000 > 100_000) still works to release capacity.
+    let done = serde_json::to_value(
+        broker
+            .apply_at(
+                &path,
+                &Request::Finish {
+                    key: "live".into(),
+                    child: "child-live".into(),
+                    fence: Some(Fence(2)),
+                },
+                10_500,
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(done["state"], "finished", "{done}");
+}
+
+/// Item 3 regression: offline `reset_clock` dry-run shows mark, wall clock, and mark-dependent
+/// holds without writing; `--apply` resets `high_water_ms` to wall clock; and a stamped expired
+/// hold STAYS EXPIRED after the reset even when wall clock is earlier than its original deadline.
+#[test]
+fn item3_reset_clock_dry_run_applied_and_stamped_hold_stays_expired() {
+    use super::super::threads_admin::reset_clock;
+
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("threads.sqlite3");
+    let broker = skew_broker(1_000, 5_000, true);
+
+    // 1. Grant `a` at 10_000 (deadline 11_000).
+    broker.apply_at(&path, &reserve_req("a", 10_000, true), 10_000).unwrap();
+    // 2. Clock jumps to 100_000; `b` reclaims east (stamps `a.expired_ms = 100_000`, sets mark = 100_000,
+    //    gives `b` granted_ms = 100_000, expires_at_ms = 101_000).
+    let gb = serde_json::to_value(
+        broker
+            .apply_at(&path, &reserve_req("b", 100_000, true), 100_000)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(gb["state"], "launch");
+    assert_eq!(gb["target"]["environmentId"], "east");
+
+    // 3. Wall clock recovers to 10_500 (BEFORE `a`'s original deadline 11_000!).
+    let before = std::fs::read(&path).unwrap();
+
+    // Refuses while `serve.lock` is held.
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(folder.path().join("serve.lock"))
+        .unwrap();
+    rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive).unwrap();
+    assert!(reset_clock(folder.path(), &broker.policy, false, 10_500).is_err());
+    drop(lock);
+
+    // Dry run reports mark, wall clock, skew, stamped expired count, and dependent hold `b`, writing nothing.
+    let dry = reset_clock(folder.path(), &broker.policy, false, 10_500).unwrap();
+    assert!(!dry.applied);
+    assert_eq!(dry.previous_high_water_ms, Some(100_000));
+    assert_eq!(dry.wall_now_ms, 10_500);
+    assert_eq!(dry.clock_skew_ms, 89_500);
+    assert_eq!(dry.stamped_expired_count, 1);
+    assert_eq!(dry.dependent_holds.len(), 1);
+    assert_eq!(dry.dependent_holds[0].key, "b");
+    assert_eq!(std::fs::read(&path).unwrap(), before, "dry run modified store");
+
+    // Apply resets `high_water_ms` to `10_500`.
+    let applied = reset_clock(folder.path(), &broker.policy, true, 10_500).unwrap();
+    assert!(applied.applied);
+    assert_eq!(applied.previous_high_water_ms, Some(100_000));
+    assert_eq!(applied.new_high_water_ms, Some(10_500));
+
+    // Re-running `--apply` is idempotent and leaves bytes unchanged.
+    let after = std::fs::read(&path).unwrap();
+    let again = reset_clock(folder.path(), &broker.policy, true, 10_500).unwrap();
+    assert!(!again.applied);
+    assert_eq!(std::fs::read(&path).unwrap(), after);
+
+    // CRITICAL: After mark reset to 10_500 (< a's original deadline 11_000), stamped hold `a`
+    // STAYS EXPIRED on board, status, reserve, and finish!
+    let board = broker.board(&path, Limit::default(), || Ok(10_500)).unwrap();
+    assert_eq!(board.clock_skew_ms, 0);
+    assert_eq!(board.now_ms, 10_500);
+    assert_eq!(board.totals.expired, 1);
+    assert_eq!(board.holds, BTreeMap::from([("b".into(), "east".into())]));
+    assert!(!board.holds.contains_key("a"));
+
+    let st_a = serde_json::to_value(
+        broker
+            .apply_at(
+                &path,
+                &Request::Status {
+                    key: "a".into(),
+                    allow_expired: Some(true),
+                },
+                10_500,
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(st_a["state"], "expired");
+
+    let snap = std::fs::read(&path).unwrap();
+    let err_a = broker
+        .apply_at(
+            &path,
+            &Request::Finish {
+                key: "a".into(),
+                child: "child-a".into(),
+                fence: Some(Fence(1)),
+            },
+            10_500,
+        )
+        .unwrap_err();
+    assert!(err_a.message.contains("expired"), "{}", err_a.message);
+    assert_eq!(std::fs::read(&path).unwrap(), snap);
+
+    // And new grants at real wall time (10_500) now succeed on `west`!
+    let fresh = serde_json::to_value(
+        broker
+            .apply_at(&path, &reserve_req("fresh", 10_500, true), 10_500)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(fresh["state"], "launch", "{fresh}");
+    assert_eq!(fresh["target"]["environmentId"], "west");
+}
+
+/// Item 3 safety check: if `broker_clock` was pushed ahead without a subsequent write (so a hold's
+/// deadline passed the mark without being stamped yet), `reset_clock --apply` stamps that hold
+/// expired in the same transaction so lowering the mark cannot revive it.
+#[test]
+fn item3_reset_clock_stamps_past_mark_unstamped_hold_so_it_never_revives() {
+    use super::super::threads_admin::reset_clock;
+
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("threads.sqlite3");
+    let broker = skew_broker(1_000, 5_000, false);
+
+    // Grant `a` at 10_000 (deadline 11_000), then simulate `broker_clock` jumped to 100_000 directly.
+    broker
+        .apply_at(&path, &reserve_req("a", 10_000, false), 10_000)
+        .unwrap();
+    {
+        let db = Connection::open(&path).unwrap();
+        db.execute("UPDATE broker_clock SET high_water_ms = 100000 WHERE id = 1", [])
+            .unwrap();
+    }
+    // Refused finish saw `a` expired at 100_000 and left `expired_ms` NULL.
+    assert!(
+        broker
+            .apply_at(
+                &path,
+                &Request::Finish {
+                    key: "a".into(),
+                    child: "child-a".into(),
+                    fence: Some(Fence(1)),
+                },
+                10_500,
+            )
+            .is_err()
+    );
+
+    // Reset clock at 10_500: dry run flags `a` in `past_mark_unstamped_keys`; apply stamps `a` expired.
+    let dry = reset_clock(folder.path(), &broker.policy, false, 10_500).unwrap();
+    assert_eq!(dry.past_mark_unstamped_keys, vec!["a".to_owned()]);
+    let applied = reset_clock(folder.path(), &broker.policy, true, 10_500).unwrap();
+    assert!(applied.applied);
+    assert_eq!(applied.past_mark_unstamped_keys, vec!["a".to_owned()]);
+
+    // `a` stays expired even at wall=10_500 (< original deadline 11_000).
+    let err = broker
+        .apply_at(
+            &path,
+            &Request::Finish {
+                key: "a".into(),
+                child: "child-a".into(),
+                fence: Some(Fence(1)),
+            },
+            10_500,
+        )
+        .unwrap_err();
+    assert!(err.message.contains("expired"), "{}", err.message);
+}
+
 // --- F3.6: Counterexample trace replays for every failing ThreadPlacement.tla config ---
 
 fn local_reserve_req(key: &str, now: u64, local_env: &str) -> Request {

@@ -3582,10 +3582,12 @@
       "readAt": "2026-10-03T11:59:56Z",
       "board": {
         "nowMs": 1791028796000,
+        "clockSkewMs": 0,
         "policy": {
           "coresPerThread": 2,
           "mbPerThread": 2000,
           "holdTtlMs": 1800000,
+          "maxClockSkewMs": 60000,
           "providers": {},
           "hosts": {
             "dev-box": {

@@ -41,6 +41,9 @@ mb_per_thread = 1500
 # Optional lifetime of an unconfirmed hold before it expires and frees capacity.
 # Defaults to 1800000 ms (30 minutes). Valid range: 1 to 604800000 ms (7 days).
 hold_ttl_ms = 1800000
+# Optional maximum positive skew (stored broker_clock high-water mark minus wall clock)
+# before warning and refusing new grants. Defaults to 60000 ms (60 seconds). Valid range: 1 to 604800000 ms.
+max_clock_skew_ms = 60000
 
 # Optional fleet-wide concurrent hold caps per provider prefix (the part before `/` in `model`).
 # Providers not listed here stay uncapped by provider limit. Set a provider to 0 to block all grants.
@@ -58,8 +61,9 @@ projects = ["example.org/team/project", "scratch"]
 ```
 
 `hold_ttl_ms` is optional and defaults to `1800000` ms (30 minutes). Config load validates that it
-is between `1` and `604800000` ms (7 days). `[threads.providers]` is optional. Existing
-configurations without either field continue working unchanged. Provider names must be nonempty,
+is between `1` and `604800000` ms (7 days). `max_clock_skew_ms` is optional and defaults to `60000`
+ms (60 seconds, valid range `1` to `604800000` ms). `[threads.providers]` is optional. Existing
+configurations without those fields continue working unchanged. Provider names must be nonempty,
 with no surrounding whitespace and no `/`.
 
 These are trial budgets for light work. Measure them before rollout. To disable
@@ -212,10 +216,37 @@ at the moment of grant), and a strictly increasing `fence` in SQLite. Changing
 `hold_ttl_ms` later never changes the deadline of an existing hold. Every
 transaction reads the clock only after acquiring its SQLite `BEGIN IMMEDIATE`
 lock, and write transactions persist a monotonic clock high-water mark in
-`broker_clock` (`effective_now = max(wall_clock, high_water_ms)`), so broker
-time never moves backward. On a large forward clock jump, holds expire early
-(the safe direction) and the high-water mark pins broker time until the wall
-clock catches up.
+`broker_clock` (`effective_now = max(wall_clock, high_water_ms)`). Only
+committed clock readings are monotonic: a read-only call or refused write never
+advances `broker_clock`. On a forward clock jump, holds expire early, which is
+the safe direction (freeing capacity rather than double-granting or extending a
+hold past its lifetime), and the committed high-water mark pins broker time
+until the wall clock catches up or an operator recovers it offline.
+
+Clock-skew detection, bound, and recovery:
+- **Detection:** `GET /v1/threads` exposes `clock_skew_ms = max(0, high_water_ms - wall_clock)`.
+  Whenever `clock_skew_ms > max_clock_skew_ms` (default `60000` ms), both board
+  reads and thread transactions log a `WARN` event naming the mark, wall clock,
+  skew, and threshold.
+- **Bound:** while `clock_skew_ms > max_clock_skew_ms`, the broker refuses all
+  new grants (answering `waiting` without `local`, or `ran_locally` with
+  `local`, even if samples carry timestamps synchronized to the future mark)
+  and records a `clock_skew` object explaining why in both the stored decision
+  evidence and the reserve response `evidence`. Existing expired holds stay
+  expired and late `finish` / `not_started` reports are still refused without
+  mutating the store; live holds can still finish or withdraw normally.
+- **Offline recovery:** once the host clock has been verified, stop `fleet serve`
+  and inspect the mark with
+  `fleet thread-store --config <service.toml> reset-clock` (dry run by default).
+  It shows `high_water_ms`, `wall_now_ms`, `clock_skew_ms`, the count of
+  stamped expired holds, and every live hold whose deadline depends on the
+  skewed mark. Run with `--apply` to reset `broker_clock.high_water_ms` to
+  `wall_now_ms`. Resetting is safe only when the store has durable `expired_ms`
+  columns and no unmigrated intermediate holds (the command refuses otherwise
+  and stamps any past-mark unstamped hold expired in the same transaction).
+  Durably stamped holds (`expired_ms IS NOT NULL`) remain expired forever
+  regardless of `high_water_ms`. Live holds that were granted under a skewed
+  clock keep their stored `expires_at_ms` until finished or withdrawn.
 
 In the same write transaction that first treats a hold as expired in order to
 reclaim capacity, commit another write, or answer a repeated `reserve` on that
@@ -274,6 +305,10 @@ With no `[threads]` section it fails with `Thread routing is disabled.`
   records. A record's age is `now_ms` minus its `decided_ms`. A record dated
   after `now_ms`, as when the broker's clock stepped back, has no age. Never
   measure an age from the reader's own clock.
+- `clock_skew_ms` is the positive difference `max(0, high_water_ms - wall_clock)`
+  in milliseconds (`0` when the stored high-water mark is at or behind the wall
+  clock). When it exceeds `policy.max_clock_skew_ms`, the broker logs a warning
+  and refuses new grants until recovered offline.
 - `policy` is the `[threads]` section in force: the per-thread budgets, any
   configured `[threads.providers]` caps, each group with its limit, and each
   environment with its limit.
@@ -331,8 +366,8 @@ Read the board with care:
 - A read's memory grows with the number of stored records and the size of their
   verdict maps, not with the size of the policy.
 - Upgrade order: upgrade the desktop board reader before upgrading the broker,
-  because an older desktop reader rejects the new `hold_ttl_ms` policy field as
-  unknown.
+  because an older desktop reader rejects the new `hold_ttl_ms` and
+  `max_clock_skew_ms` policy fields as unknown.
 - A store from before withdrawals, with no `withdrawn` table, reads with no
   withdrawn keys. A store with no `ran_locally` table reads with no keys in
   that state, and the broker creates that table with its first `ran_locally`

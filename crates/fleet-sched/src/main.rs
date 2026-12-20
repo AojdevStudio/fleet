@@ -248,6 +248,14 @@ enum ThreadStoreAction {
         #[command(flatten)]
         output: Output,
     },
+    /// Inspect or reset a forward-skewed `broker_clock.high_water_ms` back to wall time. Dry run unless --apply is passed.
+    ResetClock {
+        /// Reset `broker_clock.high_water_ms` to the host wall clock (dry run when omitted).
+        #[arg(long)]
+        apply: bool,
+        #[command(flatten)]
+        output: Output,
+    },
 }
 
 fn main() -> ExitCode {
@@ -329,6 +337,18 @@ async fn dispatch(cli: Cli) -> anyhow::Result<i32> {
                         print!(
                             "{}",
                             fleet_sched::service::threads_admin::format_prepare_downgrade_report(&report)
+                        );
+                    }
+                    Ok(0)
+                }
+                ThreadStoreAction::ResetClock { apply, output } => {
+                    let report = fleet_sched::service::threads_admin::reset_clock(&cfg.data, policy, apply, wall_now)?;
+                    if output.json {
+                        println!("{}", serde_json::to_string_pretty(&report)?);
+                    } else {
+                        print!(
+                            "{}",
+                            fleet_sched::service::threads_admin::format_reset_clock_report(&report)
                         );
                     }
                     Ok(0)

@@ -305,7 +305,7 @@ fn run(request: &Request, record: Option<Record>, owner: Option<&str>, held: &BT
         environments: held.clone(),
         providers: BTreeMap::new(),
     };
-    summary(policy().transition(request, record, owner, &holds, Fence(0), NOW, STALE_MS))
+    summary(policy().transition(request, record, owner, &holds, Fence(0), NOW, STALE_MS, 0))
 }
 
 proptest! {
@@ -526,7 +526,7 @@ proptest! {
                         allow_expired: None,
                     };
                     let transition = policy
-                        .transition(&request, existing, None, &holds, last_fence, NOW, STALE_MS)
+                        .transition(&request, existing, None, &holds, last_fence, NOW, STALE_MS, 0)
                         .map_err(TestCaseError::fail)?;
 
                     match transition {
@@ -608,7 +608,7 @@ proptest! {
                         fence: existing.fence,
                     };
                     let transition = policy
-                        .transition(&request, Some(existing), None, &holds, last_fence, NOW, STALE_MS)
+                        .transition(&request, Some(existing), None, &holds, last_fence, NOW, STALE_MS, 0)
                         .map_err(TestCaseError::fail)?;
                     let Transition::Release { .. } = transition else {
                         return Err(TestCaseError::fail(format!("expected release, got {transition:?}")));
@@ -631,7 +631,7 @@ proptest! {
                         fence,
                     };
                     let transition = policy
-                        .transition(&request, Some(existing), None, &holds, last_fence, NOW, STALE_MS)
+                        .transition(&request, Some(existing), None, &holds, last_fence, NOW, STALE_MS, 0)
                         .map_err(TestCaseError::fail)?;
                     let Transition::Withdraw = transition else {
                         return Err(TestCaseError::fail(format!("expected withdraw, got {transition:?}")));
@@ -879,6 +879,7 @@ proptest! {
             let board = crate::core::board::Board::build(
                 policy.clone(),
                 eff_now,
+                high_water.saturating_sub(wall_clock),
                 stored,
                 crate::core::board::Limit::try_from(u32::from(crate::core::board::Limit::MAX)).unwrap_or_default(),
             );
@@ -960,7 +961,7 @@ proptest! {
                         local: local.then(|| "laptop".into()),
                         allow_expired: allow_expired.then_some(true),
                     };
-                    let res = policy.transition(&req, existing.clone(), None, &holds, last_fence, eff_now, STALE_MS);
+                    let res = policy.transition(&req, existing.clone(), None, &holds, last_fence, eff_now, STALE_MS, 0);
                     if oracle_durably_expired {
                         let Ok(Transition::Read(reply)) = res else {
                             return Err(TestCaseError::fail(format!(
@@ -1091,7 +1092,7 @@ proptest! {
                         child: child.clone(),
                         fence: chosen_fence,
                     };
-                    let res = policy.transition(&req, existing.clone(), None, &holds, last_fence, eff_now, STALE_MS);
+                    let res = policy.transition(&req, existing.clone(), None, &holds, last_fence, eff_now, STALE_MS, 0);
                     let Some(ost) = oracle_state else {
                         prop_assert!(res.is_err());
                         continue;
@@ -1143,7 +1144,7 @@ proptest! {
                         environment: env,
                         fence: chosen_fence,
                     };
-                    let res = policy.transition(&req, existing.clone(), None, &holds, last_fence, eff_now, STALE_MS);
+                    let res = policy.transition(&req, existing.clone(), None, &holds, last_fence, eff_now, STALE_MS, 0);
                     let Some(ost) = oracle_state else {
                         prop_assert!(res.is_err());
                         continue;
@@ -1198,7 +1199,7 @@ proptest! {
                         key: key_name.clone(),
                         allow_expired: allow_expired.then_some(true),
                     };
-                    let res = policy.transition(&req, existing, None, &holds, last_fence, eff_now, STALE_MS);
+                    let res = policy.transition(&req, existing, None, &holds, last_fence, eff_now, STALE_MS, 0);
                     match oracle_state {
                         None => prop_assert!(res.is_err()),
                         Some(OracleKey::Expired { .. }) => {

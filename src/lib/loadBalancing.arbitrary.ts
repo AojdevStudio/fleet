@@ -71,7 +71,15 @@ export const board: fc.Arbitrary<FleetBoard> = fc
     const count = (state: FleetRequestState) => listed.filter((r) => r.state === state).length;
     return {
       nowMs,
-      policy: { coresPerThread: 1, mbPerThread: 1000, holdTtlMs: 1_800_000, providers: {}, hosts },
+      clockSkewMs: 0,
+      policy: {
+        coresPerThread: 1,
+        mbPerThread: 1000,
+        holdTtlMs: 1_800_000,
+        maxClockSkewMs: 60_000,
+        providers: {},
+        hosts,
+      },
       holds,
       providers: [],
       totals: {

@@ -109,4 +109,35 @@ fn thread_hold_ttl_uses_default_and_validates_bounds() {
         .unwrap_err()
         .to_string();
     assert!(err.contains("hold_ttl_ms"), "{err}");
+
+    // Default max_clock_skew_ms applies when omitted.
+    let loaded = ServiceConfig::load(&folder.path().join("default.toml")).unwrap();
+    assert_eq!(
+        loaded.threads.expect("threads").max_clock_skew_ms.get(),
+        fleet_sched::core::threads::DEFAULT_MAX_CLOCK_SKEW_MS
+    );
+
+    // Custom valid max_clock_skew_ms parses cleanly.
+    let skew_cfg =
+        format!("{example}\n[threads]\ncores_per_thread = 1\nmb_per_thread = 1000\nmax_clock_skew_ms = 5000\n{suffix}");
+    std::fs::write(folder.path().join("skew.toml"), skew_cfg).unwrap();
+    let loaded = ServiceConfig::load(&folder.path().join("skew.toml")).unwrap();
+    assert_eq!(loaded.threads.expect("threads").max_clock_skew_ms.get(), 5_000);
+
+    // Zero max_clock_skew_ms is refused.
+    let zero_skew =
+        format!("{example}\n[threads]\ncores_per_thread = 1\nmb_per_thread = 1000\nmax_clock_skew_ms = 0\n{suffix}");
+    std::fs::write(folder.path().join("zero_skew.toml"), zero_skew).unwrap();
+    assert!(ServiceConfig::load(&folder.path().join("zero_skew.toml")).is_err());
+
+    // Excessively large max_clock_skew_ms is refused with a clear operator message.
+    let huge_skew = fleet_sched::core::threads::MAX_MAX_CLOCK_SKEW_MS + 1;
+    let huge_skew_cfg = format!(
+        "{example}\n[threads]\ncores_per_thread = 1\nmb_per_thread = 1000\nmax_clock_skew_ms = {huge_skew}\n{suffix}"
+    );
+    std::fs::write(folder.path().join("huge_skew.toml"), huge_skew_cfg).unwrap();
+    let err = ServiceConfig::load(&folder.path().join("huge_skew.toml"))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("max_clock_skew_ms"), "{err}");
 }

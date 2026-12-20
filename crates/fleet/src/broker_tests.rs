@@ -311,9 +311,11 @@ fn board_json() -> impl Strategy<Value = Value> {
         .prop_map(|(provider, limit, holds)| json!({ "provider": provider, "limit": limit, "holds": holds }));
     (
         any::<u64>(),
+        any::<u64>(),
         1..=u32::MAX,
         1..=u32::MAX,
         1..=fleet_sched::core::threads::MAX_HOLD_TTL_MS,
+        1..=fleet_sched::core::threads::MAX_MAX_CLOCK_SKEW_MS,
         proptest::collection::btree_map(ids(), any::<u32>(), 0..3),
         proptest::collection::btree_map(ids(), host, 0..3),
         proptest::collection::btree_map(ids(), ids(), 0..4),
@@ -322,11 +324,25 @@ fn board_json() -> impl Strategy<Value = Value> {
         proptest::collection::vec(request, 0..5),
     )
         .prop_map(
-            |(now_ms, cores, mb, hold_ttl_ms, policy_providers, hosts, holds, providers, t, requests)| {
+            |(
+                now_ms,
+                clock_skew_ms,
+                cores,
+                mb,
+                hold_ttl_ms,
+                max_clock_skew_ms,
+                policy_providers,
+                hosts,
+                holds,
+                providers,
+                t,
+                requests,
+            )| {
                 let mut policy = json!({
                     "cores_per_thread": cores,
                     "mb_per_thread": mb,
                     "hold_ttl_ms": hold_ttl_ms,
+                    "max_clock_skew_ms": max_clock_skew_ms,
                     "hosts": hosts
                 });
                 if !policy_providers.is_empty() {
@@ -334,6 +350,7 @@ fn board_json() -> impl Strategy<Value = Value> {
                 }
                 let mut board = json!({
                     "now_ms": now_ms,
+                    "clock_skew_ms": clock_skew_ms,
                     "policy": policy,
                     "holds": holds,
                     "totals": { "requests": t[0], "waiting": t[1], "held": t[2], "expired": t[3],
@@ -352,6 +369,7 @@ fn board_json() -> impl Strategy<Value = Value> {
 fn back(board: &FleetBoard) -> Board {
     let FleetBoard {
         now_ms,
+        clock_skew_ms,
         policy,
         holds,
         providers,
@@ -362,6 +380,7 @@ fn back(board: &FleetBoard) -> Board {
         cores_per_thread,
         mb_per_thread,
         hold_ttl_ms,
+        max_clock_skew_ms,
         providers: policy_providers,
         hosts,
     } = policy;
@@ -377,10 +396,12 @@ fn back(board: &FleetBoard) -> Board {
     } = *totals;
     Board {
         now_ms: *now_ms,
+        clock_skew_ms: *clock_skew_ms,
         policy: ThreadPolicy {
             cores_per_thread: NonZeroU32::new(*cores_per_thread).unwrap(),
             mb_per_thread: NonZeroU32::new(*mb_per_thread).unwrap(),
             hold_ttl_ms: std::num::NonZeroU64::new(*hold_ttl_ms).unwrap(),
+            max_clock_skew_ms: std::num::NonZeroU64::new(*max_clock_skew_ms).unwrap(),
             providers: policy_providers.clone(),
             hosts: hosts
                 .iter()

@@ -336,6 +336,17 @@ impl Broker {
             0
         };
         let now = wall_now.max(high_water_ms);
+        let clock_skew_ms = high_water_ms.saturating_sub(wall_now);
+        let skew_exceeded = self.policy.clock_skew_exceeded(clock_skew_ms);
+        if skew_exceeded {
+            tracing::warn!(
+                clock_skew_ms,
+                high_water_ms,
+                wall_now_ms = wall_now,
+                max_clock_skew_ms = self.policy.max_clock_skew_ms.get(),
+                "broker clock high-water mark exceeds wall clock beyond max_clock_skew_ms; refusing new grants until reconciled with `fleet thread-store reset-clock`"
+            );
+        }
 
         let mut holds = Holds::default();
         let mut expired_now: Vec<String> = Vec::new();
@@ -520,9 +531,19 @@ impl Broker {
                 last_fence,
                 now,
                 self.stale_ms,
+                clock_skew_ms,
             )
             .map_err(ApiError::bad_request)?;
 
+        let skew_note = skew_exceeded.then(|| {
+            json!({
+                "high_water_ms": high_water_ms,
+                "wall_now_ms": wall_now,
+                "skew_ms": clock_skew_ms,
+                "max_clock_skew_ms": self.policy.max_clock_skew_ms.get(),
+                "reason": "Broker clock high-water mark exceeds wall clock by more than max_clock_skew_ms; refusing new grants until reconciled with `fleet thread-store reset-clock`."
+            })
+        });
         let evidence_of = |decision: &Decision| {
             let mut evidence = json!({
                 "request": request, "policy": self.policy, "held": holds.environments,
@@ -530,6 +551,9 @@ impl Broker {
             });
             if !self.policy.providers.is_empty() {
                 evidence["provider_held"] = json!(holds.providers);
+            }
+            if let Some(note) = &skew_note {
+                evidence["clock_skew"] = note.clone();
             }
             evidence.to_string()
         };
@@ -585,6 +609,7 @@ impl Broker {
         };
 
         let mut wrote = false;
+        let mut skew_refused_grant = false;
         let reply = match transition {
             Transition::Read(reply) => reply,
             Transition::Expire(reply) => {
@@ -625,9 +650,12 @@ impl Broker {
                         fence: grant.fence,
                         verdicts: decision.verdicts,
                     },
-                    _ => Reply::Waiting {
-                        verdicts: decision.verdicts,
-                    },
+                    _ => {
+                        skew_refused_grant = skew_exceeded;
+                        Reply::Waiting {
+                            verdicts: decision.verdicts,
+                        }
+                    }
                 }
             }
             Transition::Local {
@@ -648,6 +676,7 @@ impl Broker {
                     [key, environment],
                 )?;
                 wrote = true;
+                skew_refused_grant = skew_exceeded;
                 Reply::RanLocally {
                     environment: environment.to_owned(),
                 }
@@ -656,6 +685,8 @@ impl Broker {
         let evidence = if matches!(request, Request::Status { .. }) {
             let raw: String = tx.query_row("SELECT evidence FROM requests WHERE key=?1", [key], |r| r.get(0))?;
             Some(serde_json::from_str(&raw).map_err(anyhow::Error::from)?)
+        } else if skew_refused_grant {
+            skew_note.map(|note| json!({ "clock_skew": note }))
         } else {
             None
         };
@@ -700,7 +731,7 @@ impl Broker {
                 match std::fs::metadata(path) {
                     Ok(_) => {}
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        return Ok(Board::build(self.policy.clone(), now_ms, Vec::new(), limit));
+                        return Ok(Board::build(self.policy.clone(), now_ms, 0, Vec::new(), limit));
                     }
                     Err(e) => return Err(unreadable(e).into()),
                 }
@@ -710,9 +741,21 @@ impl Broker {
         // The store's read lock ends when `snapshot` returns. Parsing and sorting run after.
         let SnapshotData {
             now_ms,
+            wall_now_ms,
+            high_water_ms,
+            clock_skew_ms,
             max_known_granted_ms,
             rows,
         } = snapshot(path, &mut clock)?;
+        if self.policy.clock_skew_exceeded(clock_skew_ms) {
+            tracing::warn!(
+                clock_skew_ms,
+                high_water_ms,
+                wall_now_ms,
+                max_clock_skew_ms = self.policy.max_clock_skew_ms.get(),
+                "broker clock high-water mark exceeds wall clock beyond max_clock_skew_ms; run `fleet thread-store reset-clock` offline to inspect and recover"
+            );
+        }
         let mut audit_candidates = Vec::new();
         let mut stored = Vec::with_capacity(rows.len());
         for (key, mut record, decided_ms, verdicts, intermediate_evidence) in rows {
@@ -766,7 +809,7 @@ impl Broker {
         if audit.has_conflicts() {
             return Err(ApiError::conflict(audit.format_error()));
         }
-        Ok(Board::build(self.policy.clone(), now_ms, stored, limit))
+        Ok(Board::build(self.policy.clone(), now_ms, clock_skew_ms, stored, limit))
     }
 }
 
@@ -777,6 +820,9 @@ type RawRow = (String, Record, Option<String>, Option<String>, Option<String>);
 
 struct SnapshotData {
     now_ms: u64,
+    wall_now_ms: u64,
+    high_water_ms: u64,
+    clock_skew_ms: u64,
     max_known_granted_ms: Option<u64>,
     rows: Vec<RawRow>,
 }
@@ -898,8 +944,12 @@ fn snapshot(path: &Path, clock: impl FnOnce() -> Result<u64, ApiError>) -> Resul
         )
         .into());
     };
+    let wall_now_ms = clock()?;
     Ok(SnapshotData {
-        now_ms: clock()?.max(high_water_ms),
+        now_ms: wall_now_ms.max(high_water_ms),
+        wall_now_ms,
+        high_water_ms,
+        clock_skew_ms: high_water_ms.saturating_sub(wall_now_ms),
         max_known_granted_ms,
         rows,
     })

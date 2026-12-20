@@ -329,8 +329,9 @@ These times exclude real networking, inference and large working trees.
 ## Configuration and recovery
 
 For an isolated integration, upgrade the desktop board reader before upgrading
-the broker (older desktop readers reject the new `hold_ttl_ms` field as
-unknown), then update the broker, then the T3 servers. A broker older than this
+the broker (older desktop readers reject the new `hold_ttl_ms` and
+`max_clock_skew_ms` fields as unknown), then update the broker, then the T3
+servers. A broker older than this
 patch refuses the `local` field, so every delegate stays on its own machine and
 nothing is placed. Patch the parent and every participating peer.
 Use [one broker with thread limits](../../docs/T3-THREADS.md) and configure

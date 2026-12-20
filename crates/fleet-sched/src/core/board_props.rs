@@ -9,7 +9,9 @@ use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
 
 use super::*;
 use crate::core::ids::Fence;
-use crate::core::threads::{Environment, Holds, Host, MAX_HOLD_TTL_MS, Request, Transition, provider_of};
+use crate::core::threads::{
+    Environment, Holds, Host, MAX_HOLD_TTL_MS, MAX_MAX_CLOCK_SKEW_MS, Request, Transition, provider_of,
+};
 
 const IDS: [&str; 5] = ["east", "west", "north", "south", "retired"];
 
@@ -71,16 +73,20 @@ fn policy() -> impl Strategy<Value = ThreadPolicy> {
         1..=u32::MAX,
         1..=u32::MAX,
         1..=MAX_HOLD_TTL_MS,
+        1..=MAX_MAX_CLOCK_SKEW_MS,
         prop::collection::btree_map("[a-z]{1,4}", any::<u32>(), 0..3),
         prop::collection::btree_map("[a-z]{1,4}", host, 0..3),
     )
-        .prop_map(|(cores, mb, hold_ttl_ms, providers, hosts)| ThreadPolicy {
-            cores_per_thread: NonZeroU32::new(cores).unwrap_or(NonZeroU32::MIN),
-            mb_per_thread: NonZeroU32::new(mb).unwrap_or(NonZeroU32::MIN),
-            hold_ttl_ms: NonZeroU64::new(hold_ttl_ms).unwrap_or(NonZeroU64::MIN),
-            providers,
-            hosts,
-        })
+        .prop_map(
+            |(cores, mb, hold_ttl_ms, max_clock_skew_ms, providers, hosts)| ThreadPolicy {
+                cores_per_thread: NonZeroU32::new(cores).unwrap_or(NonZeroU32::MIN),
+                mb_per_thread: NonZeroU32::new(mb).unwrap_or(NonZeroU32::MIN),
+                hold_ttl_ms: NonZeroU64::new(hold_ttl_ms).unwrap_or(NonZeroU64::MIN),
+                max_clock_skew_ms: NonZeroU64::new(max_clock_skew_ms).unwrap_or(NonZeroU64::MIN),
+                providers,
+                hosts,
+            },
+        )
 }
 
 /// Any record the store could hold, including shapes the broker never writes.
@@ -234,7 +240,7 @@ proptest! {
                 provider,
             })
             .collect();
-        let board = Board::build(policy, now, stored.clone(), limit);
+        let board = Board::build(policy, now, 0, stored.clone(), limit);
         prop_assert_eq!(board.totals, Totals {
             requests: count(stored.len()),
             waiting: of(RequestState::Waiting),
@@ -261,7 +267,7 @@ proptest! {
         let mut order: Vec<(u64, String)> = stored.iter().map(|s| (s.decided_ms, s.key.clone())).collect();
         order.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
         order.truncate(usize::from(limit.0));
-        let board = Board::build(policy, now, stored, limit);
+        let board = Board::build(policy, now, 0, stored, limit);
         let page: Vec<(u64, String)> = board.requests.iter().map(|r| (r.decided_ms, r.key.clone())).collect();
         prop_assert_eq!(page, order);
     }
@@ -269,7 +275,7 @@ proptest! {
     /// A board survives JSON both ways unchanged.
     #[test]
     fn a_board_round_trips_through_json(policy in policy(), (now, stored) in store(), limit in limit()) {
-        let board = Board::build(policy, now, stored, limit);
+        let board = Board::build(policy, now, 0, stored, limit);
         let text = serde_json::to_string(&board).map_err(|e| TestCaseError::fail(e.to_string()))?;
         let back: Board = serde_json::from_str(&text).map_err(|e| TestCaseError::fail(format!("{e} in {text}")))?;
         prop_assert_eq!(back, board);
@@ -279,7 +285,7 @@ proptest! {
     /// policy no longer names, written in environment ID order.
     #[test]
     fn verdicts_are_the_stored_ones_in_environment_order(policy in policy(), (now, stored) in store(), limit in limit()) {
-        let board = Board::build(policy, now, stored.clone(), limit);
+        let board = Board::build(policy, now, 0, stored.clone(), limit);
         for request in &board.requests {
             let Some(s) = stored.iter().find(|s| s.key == request.key) else {
                 return Err(TestCaseError::fail(format!("{} was never stored", request.key)));
@@ -296,7 +302,7 @@ proptest! {
     #[test]
     fn the_state_is_what_status_answers(policy in policy(), (now, stored) in store()) {
         let all = Limit::try_from(u32::from(Limit::MAX)).unwrap_or_default();
-        let board = Board::build(policy.clone(), now, stored.clone(), all);
+        let board = Board::build(policy.clone(), now, 0, stored.clone(), all);
         prop_assert_eq!(board.requests.len(), stored.len());
         for s in &stored {
             let status = Request::Status {
@@ -304,7 +310,7 @@ proptest! {
                 allow_expired: Some(true),
             };
             let transition = policy
-                .transition(&status, Some(s.record.clone()), None, &Holds::default(), Fence(0), now, 0)
+                .transition(&status, Some(s.record.clone()), None, &Holds::default(), Fence(0), now, 0, 0)
                 .map_err(TestCaseError::fail)?;
             let Transition::Read(reply) = transition else {
                 return Err(TestCaseError::fail(format!("status changed {}", s.key)));

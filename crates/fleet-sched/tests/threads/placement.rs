@@ -491,3 +491,97 @@ projects = ["example/repo"]
     assert_eq!(applied_json["applied"], true);
     assert_eq!(applied_json["withdrawn_keys"], serde_json::json!(["first"]));
 }
+
+#[test]
+fn cli_thread_store_reset_clock_dry_run_and_apply() {
+    let mut fleet = configure(STEADY);
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(fleet.path("service.toml"))
+        .unwrap()
+        .write_all(
+            br#"
+[threads]
+cores_per_thread = 1
+mb_per_thread = 1000
+hold_ttl_ms = 200
+max_clock_skew_ms = 5000
+[threads.hosts.rack]
+limit = 1
+[threads.hosts.rack.environments.east]
+limit = 1
+protect_cores = 0
+protect_mb = 0
+projects = ["example/repo"]
+"#,
+        )
+        .unwrap();
+    std::fs::create_dir_all(fleet.path("service-data")).unwrap();
+    let store = fleet.path("service-data/threads.sqlite3");
+    let far_future = u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap()
+        + 86_400_000;
+    {
+        let db = rusqlite::Connection::open(&store).unwrap();
+        db.execute_batch(&format!(
+            r#"
+            CREATE TABLE requests (
+                key TEXT PRIMARY KEY, project TEXT NOT NULL, model TEXT NOT NULL,
+                environment TEXT, child TEXT UNIQUE, evidence TEXT NOT NULL,
+                granted_ms INTEGER, expires_at_ms INTEGER, fence INTEGER, expired_ms INTEGER
+            );
+            CREATE TABLE withdrawn (key TEXT PRIMARY KEY REFERENCES requests(key));
+            CREATE TABLE broker_clock (id INTEGER PRIMARY KEY CHECK (id = 1), high_water_ms INTEGER NOT NULL);
+            INSERT INTO broker_clock VALUES (1, {far_future});
+            INSERT INTO requests VALUES
+                ('stamped', 'example/repo', 'codex/example', 'east', NULL,
+                 '{{"now": 10000, "decision": {{"target": null, "verdicts": {{"east": {{"free": 1}}}}}}}}',
+                 10000, 10200, 1, {far_future});
+            "#
+        ))
+        .unwrap();
+    }
+    let before = std::fs::read(&store).unwrap();
+
+    // Refuses while broker is running.
+    fleet.start_service();
+    let locked = Command::new(FLEET)
+        .args(["thread-store", "--config"])
+        .arg(fleet.path("service.toml"))
+        .args(["reset-clock", "--json"])
+        .output()
+        .unwrap();
+    assert!(!locked.status.success());
+    fleet.stop_service();
+
+    // Dry run reports skew and does not write.
+    let dry = Command::new(FLEET)
+        .args(["thread-store", "--config"])
+        .arg(fleet.path("service.toml"))
+        .args(["reset-clock", "--json"])
+        .output()
+        .unwrap();
+    assert!(dry.status.success(), "{}", String::from_utf8_lossy(&dry.stderr));
+    let dry_json: Value = serde_json::from_slice(&dry.stdout).unwrap();
+    assert_eq!(dry_json["applied"], false);
+    assert_eq!(dry_json["previous_high_water_ms"], far_future);
+    assert!(dry_json["clock_skew_ms"].as_u64().unwrap() > 5_000);
+    assert_eq!(std::fs::read(&store).unwrap(), before);
+
+    // Apply resets `high_water_ms` back to wall time while keeping `stamped` expired.
+    let applied = Command::new(FLEET)
+        .args(["thread-store", "--config"])
+        .arg(fleet.path("service.toml"))
+        .args(["reset-clock", "--apply", "--json"])
+        .output()
+        .unwrap();
+    assert!(applied.status.success(), "{}", String::from_utf8_lossy(&applied.stderr));
+    let applied_json: Value = serde_json::from_slice(&applied.stdout).unwrap();
+    assert_eq!(applied_json["applied"], true);
+    assert!(applied_json["new_high_water_ms"].as_u64().unwrap() < far_future);
+}
