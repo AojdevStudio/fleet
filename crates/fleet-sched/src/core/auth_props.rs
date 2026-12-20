@@ -9,6 +9,116 @@ use super::*;
 
 const MACHINES: [&str; 4] = ["mac-build-01", "linux-build-01", "linux-vm-01", "mac-mini-02"];
 
+/// Independent hand-written expected policy for every `/v1` route as literal
+/// `(method, path, required_role, binding)` tuples. Production `Route::required_role` and
+/// `Route::binding` are verified against this fixture rather than used as their own oracle.
+const EXPECTED_ROUTE_POLICY: &[(HttpMethod, &str, Role, RouteBinding)] = &[
+    (HttpMethod::Post, "/threads", Role::Client, RouteBinding::None),
+    (HttpMethod::Get, "/threads", Role::Client, RouteBinding::None),
+    (HttpMethod::Post, "/jobs", Role::Client, RouteBinding::None),
+    (HttpMethod::Get, "/jobs", Role::Client, RouteBinding::None),
+    (HttpMethod::Get, "/jobs/{id}", Role::Client, RouteBinding::None),
+    (HttpMethod::Get, "/jobs/{id}/wait", Role::Client, RouteBinding::None),
+    (HttpMethod::Post, "/jobs/{id}/cancel", Role::Client, RouteBinding::None),
+    (
+        HttpMethod::Post,
+        "/jobs/{id}/resolve",
+        Role::Operator,
+        RouteBinding::None,
+    ),
+    (
+        HttpMethod::Post,
+        "/machines/{machine}/quarantines/{attempt}/clear",
+        Role::Operator,
+        RouteBinding::None,
+    ),
+    (HttpMethod::Get, "/jobs/{id}/explain", Role::Client, RouteBinding::None),
+    (HttpMethod::Get, "/jobs/{id}/logs", Role::Client, RouteBinding::None),
+    (
+        HttpMethod::Get,
+        "/jobs/{id}/artifacts",
+        Role::Client,
+        RouteBinding::None,
+    ),
+    (
+        HttpMethod::Get,
+        "/jobs/{id}/artifacts/{index}",
+        Role::Client,
+        RouteBinding::None,
+    ),
+    (HttpMethod::Get, "/capacity", Role::Client, RouteBinding::None),
+    (HttpMethod::Get, "/classes", Role::Client, RouteBinding::None),
+    (HttpMethod::Put, "/bundles/{commit}", Role::Client, RouteBinding::None),
+    (HttpMethod::Get, "/bundles/{commit}", Role::Worker, RouteBinding::None),
+    (
+        HttpMethod::Get,
+        "/workers/{machine}/settings",
+        Role::Worker,
+        RouteBinding::WorkerMachine,
+    ),
+    (
+        HttpMethod::Post,
+        "/workers/{machine}/observe",
+        Role::Worker,
+        RouteBinding::WorkerMachine,
+    ),
+    (
+        HttpMethod::Get,
+        "/workers/{machine}/orders",
+        Role::Worker,
+        RouteBinding::WorkerMachine,
+    ),
+    (
+        HttpMethod::Post,
+        "/attempts/{attempt}/started",
+        Role::Worker,
+        RouteBinding::AttemptMachine,
+    ),
+    (
+        HttpMethod::Post,
+        "/attempts/{attempt}/heartbeat",
+        Role::Worker,
+        RouteBinding::AttemptMachine,
+    ),
+    (
+        HttpMethod::Post,
+        "/attempts/{attempt}/finished",
+        Role::Worker,
+        RouteBinding::AttemptMachine,
+    ),
+    (
+        HttpMethod::Post,
+        "/attempts/{attempt}/log",
+        Role::Worker,
+        RouteBinding::AttemptMachine,
+    ),
+    (
+        HttpMethod::Post,
+        "/attempts/{attempt}/artifacts",
+        Role::Worker,
+        RouteBinding::AttemptMachine,
+    ),
+    (
+        HttpMethod::Put,
+        "/attempts/{attempt}/artifacts/{index}",
+        Role::Worker,
+        RouteBinding::AttemptMachine,
+    ),
+];
+
+fn expected_policy(route: Route) -> (Role, RouteBinding) {
+    let key = (route.method(), route.path());
+    EXPECTED_ROUTE_POLICY
+        .iter()
+        .find_map(|&(method, path, role, binding)| ((method, path) == key).then_some((role, binding)))
+        .unwrap_or_else(|| {
+            panic!(
+                "route {route:?} ({} {}) missing from EXPECTED_ROUTE_POLICY",
+                key.0, key.1
+            )
+        })
+}
+
 fn config() -> ProptestConfig {
     let base = ProptestConfig::default();
     if std::env::var_os("PROPTEST_CASES").is_some() {
@@ -26,7 +136,7 @@ fn arb_bound_route() -> impl Strategy<Value = Route> {
     let bound: Vec<Route> = Route::ALL
         .iter()
         .copied()
-        .filter(|route| route.binding() != RouteBinding::None)
+        .filter(|&route| expected_policy(route).1 != RouteBinding::None)
         .collect();
     (0..bound.len()).prop_map(move |index| bound[index])
 }
@@ -131,6 +241,35 @@ fn route_table_has_unique_method_path_pairs_and_covers_every_variant() {
 }
 
 #[test]
+fn production_route_table_matches_expected_policy_fixture() {
+    let expected: BTreeSet<(HttpMethod, &str, Role, RouteBinding)> = EXPECTED_ROUTE_POLICY.iter().copied().collect();
+    assert_eq!(
+        expected.len(),
+        EXPECTED_ROUTE_POLICY.len(),
+        "EXPECTED_ROUTE_POLICY must have no duplicate entries"
+    );
+    let expected_endpoints: BTreeSet<(HttpMethod, &str)> = EXPECTED_ROUTE_POLICY
+        .iter()
+        .map(|&(method, path, _, _)| (method, path))
+        .collect();
+    assert_eq!(
+        expected_endpoints.len(),
+        EXPECTED_ROUTE_POLICY.len(),
+        "EXPECTED_ROUTE_POLICY must have unique (method, path) pairs"
+    );
+
+    let actual: BTreeSet<(HttpMethod, &str, Role, RouteBinding)> = Route::ALL
+        .iter()
+        .map(|&route| (route.method(), route.path(), route.required_role(), route.binding()))
+        .collect();
+    assert_eq!(actual.len(), Route::ALL.len(), "Route::ALL must have no duplicates");
+    assert_eq!(
+        actual, expected,
+        "production Route table drifted from EXPECTED_ROUTE_POLICY"
+    );
+}
+
+#[test]
 fn token_debug_never_leaks_secret_and_rejects_empty() {
     let secret = "super-secret-throwaway-token-xyz";
     let token = Token::parse(secret).unwrap_or_else(|e| panic!("valid token: {e}"));
@@ -190,10 +329,11 @@ proptest! {
     ) {
         let (set, pairs) = credential_set();
         let (grant, secret) = &pairs[cred_idx];
+        let (expected_role, expected_binding) = expected_policy(route);
         let result = authorize(&set, Some(secret.as_str()), route, target_machine.as_ref());
 
-        let expected_ok = grant.role() == route.required_role()
-            && match route.binding() {
+        let expected_ok = grant.role() == expected_role
+            && match expected_binding {
                 RouteBinding::None => true,
                 RouteBinding::WorkerMachine | RouteBinding::AttemptMachine => {
                     target_machine.is_some() && grant.machine() == target_machine.as_ref()
@@ -202,15 +342,15 @@ proptest! {
 
         if expected_ok {
             let caller = result.expect("matching role and binding must be accepted");
-            prop_assert_eq!(caller.role(), route.required_role());
-            if route.binding() != RouteBinding::None {
+            prop_assert_eq!(caller.role(), expected_role);
+            if expected_binding != RouteBinding::None {
                 prop_assert_eq!(caller.machine(), target_machine.as_ref());
             }
         } else {
             let err = result.expect_err("out-of-scope credential must be refused");
             match err {
                 AuthFailure::Forbidden(AccessDenied::WrongRole { required, actual }) => {
-                    prop_assert_eq!(required, route.required_role());
+                    prop_assert_eq!(required, expected_role);
                     prop_assert_eq!(actual, grant.role());
                     prop_assert_ne!(required, actual);
                 }
@@ -221,7 +361,7 @@ proptest! {
                     prop_assert_ne!(bound, target);
                 }
                 AuthFailure::Forbidden(AccessDenied::MissingTargetMachine) => {
-                    prop_assert_ne!(route.binding(), RouteBinding::None);
+                    prop_assert_ne!(expected_binding, RouteBinding::None);
                     prop_assert!(target_machine.is_none());
                 }
                 AuthFailure::Unauthenticated => {
@@ -253,12 +393,12 @@ proptest! {
         let own_routes: Vec<Route> = Route::ALL
             .iter()
             .copied()
-            .filter(|r| r.required_role() == role)
+            .filter(|&r| expected_policy(r).0 == role)
             .collect();
         prop_assert!(!own_routes.is_empty(), "every role must own at least one route");
 
         for route in own_routes {
-            let target = (route.binding() != RouteBinding::None).then_some(&machine);
+            let target = (expected_policy(route).1 != RouteBinding::None).then_some(&machine);
             let caller = authorize(&set, Some(secret), route, target)
                 .expect("credential must be accepted on its own route");
             prop_assert_eq!(caller.role(), role);
@@ -328,17 +468,48 @@ proptest! {
         }])
         .expect("valid set");
 
+        let (expected_role, _) = expected_policy(route);
         let res = authorize(&set, Some(legacy_secret), route, target_machine.as_ref());
-        if route.required_role() == Role::Client {
+        if expected_role == Role::Client {
             prop_assert!(res.is_ok());
         } else {
             prop_assert_eq!(
                 res,
                 Err(AuthFailure::Forbidden(AccessDenied::WrongRole {
-                    required: route.required_role(),
+                    required: expected_role,
                     actual: Role::Client,
                 }))
             );
+        }
+    }
+
+    /// Route::resolve returns Matched for every table entry, MethodNotAllowed for unlisted methods
+    /// on known paths, and NotFound for unknown or trailing-slash paths.
+    #[test]
+    fn route_resolve_matches_table_and_denies_unlisted(
+        route in arb_route(),
+        extra_segment in "[a-z0-9_-]{1,16}",
+    ) {
+        prop_assert_eq!(
+            Route::resolve(Some(route.method()), route.path()),
+            RouteMatch::Matched(route)
+        );
+        prop_assert_eq!(Route::resolve(None, route.path()), RouteMatch::MethodNotAllowed);
+
+        for candidate in [HttpMethod::Get, HttpMethod::Post, HttpMethod::Put] {
+            let expected = Route::ALL
+                .iter()
+                .copied()
+                .find(|r| r.method() == candidate && r.path() == route.path())
+                .map_or(RouteMatch::MethodNotAllowed, RouteMatch::Matched);
+            prop_assert_eq!(Route::resolve(Some(candidate), route.path()), expected);
+        }
+
+        let trailing = format!("{}/", route.path());
+        let unlisted = format!("/unlisted/{extra_segment}");
+        for bad_path in [trailing.as_str(), unlisted.as_str(), "", "/v1/jobs"] {
+            prop_assert_eq!(Route::resolve(Some(route.method()), bad_path), RouteMatch::NotFound);
+            prop_assert_eq!(Route::resolve(None, bad_path), RouteMatch::NotFound);
         }
     }
 }

@@ -237,8 +237,19 @@ impl fmt::Display for HttpMethod {
     }
 }
 
+/// Result of resolving an HTTP method and `/v1`-relative matched route pattern against [`Route::ALL`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteMatch {
+    /// Exact `(method, path)` entry in the route table.
+    Matched(Route),
+    /// The path pattern exists in the route table, but not for this HTTP method (`405`).
+    MethodNotAllowed,
+    /// No route in the table owns this path pattern (`404`).
+    NotFound,
+}
+
 /// Whether a route also binds the caller to a specific machine.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RouteBinding {
     /// Role check only.
     None,
@@ -430,6 +441,29 @@ impl Route {
             Route::AttemptLog => "/attempts/{attempt}/log",
             Route::AttemptArtifactsManifest => "/attempts/{attempt}/artifacts",
             Route::AttemptArtifactFile => "/attempts/{attempt}/artifacts/{index}",
+        }
+    }
+
+    /// Resolves an HTTP method and `/v1`-relative matched route pattern against [`Route::ALL`].
+    ///
+    /// Pass `None` for HTTP methods not in [`HttpMethod`] (such as `DELETE` or `PATCH`): a known
+    /// path returns [`RouteMatch::MethodNotAllowed`], and any other path returns
+    /// [`RouteMatch::NotFound`].
+    #[must_use]
+    pub fn resolve(method: Option<HttpMethod>, path: &str) -> RouteMatch {
+        let mut path_exists = false;
+        for &route in Route::ALL {
+            if route.path() == path {
+                path_exists = true;
+                if method == Some(route.method()) {
+                    return RouteMatch::Matched(route);
+                }
+            }
+        }
+        if path_exists {
+            RouteMatch::MethodNotAllowed
+        } else {
+            RouteMatch::NotFound
         }
     }
 

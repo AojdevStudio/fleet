@@ -6,11 +6,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::{Body, Bytes};
-use axum::extract::{Extension, Path, Query, Request, State};
+use axum::extract::{Extension, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
-use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{MethodRouter, get, post, put};
+use axum::routing::{MethodFilter, MethodRouter, on};
 use axum::{Json, Router};
 use futures::StreamExt;
 use serde::Deserialize;
@@ -24,7 +23,7 @@ use crate::api::{
     self, ArtifactManifest, ArtifactsView, AssignOrder, AttemptAnswer, ClassList, Explanation, FinishedRequest,
     JobView, MachineCapacity, Orders, SubmitRequest, SubmitResponse, WorkerSettings,
 };
-use crate::core::auth::{self, AuthFailure, Caller, Route};
+use crate::core::auth::{self, Caller, HttpMethod, Route};
 use crate::core::{
     AttemptId, CleanupOutcome, Effect, Event, ExitStatus, Ignored, JobId, JobState, MachineId, Observation, Scheduler,
     Timestamp,
@@ -38,19 +37,54 @@ const MAX_WAIT: Duration = Duration::from_secs(600);
 /// The most log bytes one answer carries.
 const LOG_CHUNK: u64 = 1024 * 1024;
 
+/// Builds the `/v1` router exhaustively from [`Route::ALL`].
+///
+/// Every variant of [`Route`] maps to its handler here using `route.method()` and `route.path()`.
+/// Default-deny authentication and role enforcement live in the outermost middleware applied by
+/// [`super::PreparedService::protect`], not in this builder.
 pub(super) fn router() -> Router<Arc<App>> {
     let mut by_path: BTreeMap<&'static str, MethodRouter<Arc<App>>> = BTreeMap::new();
     for &route in Route::ALL {
-        let guarded = route_endpoint(route).route_layer(middleware::from_fn(move |request: Request, next: Next| {
-            require_route_role(route, request, next)
-        }));
+        let filter = match route.method() {
+            HttpMethod::Get => MethodFilter::GET,
+            HttpMethod::Post => MethodFilter::POST,
+            HttpMethod::Put => MethodFilter::PUT,
+        };
+        let endpoint: MethodRouter<Arc<App>> = match route {
+            Route::ThreadsHandle => on(filter, super::threads::handle),
+            Route::ThreadsBoard => on(filter, super::threads::board),
+            Route::JobsSubmit => on(filter, submit),
+            Route::JobsList => on(filter, list_jobs),
+            Route::JobGet => on(filter, job),
+            Route::JobWait => on(filter, wait_job),
+            Route::JobCancel => on(filter, cancel),
+            Route::JobResolve => on(filter, resolve),
+            Route::QuarantineClear => on(filter, clear_quarantine),
+            Route::JobExplain => on(filter, explain),
+            Route::JobLogs => on(filter, logs),
+            Route::JobArtifacts => on(filter, artifacts),
+            Route::JobArtifactFile => on(filter, artifact_file),
+            Route::Capacity => on(filter, capacity),
+            Route::Classes => on(filter, classes),
+            Route::BundlePut => on(filter, put_bundle),
+            Route::BundleGet => on(filter, get_bundle),
+            Route::WorkerSettings => on(filter, settings),
+            Route::WorkerObserve => on(filter, observe),
+            Route::WorkerOrders => on(filter, orders),
+            Route::AttemptStarted => on(filter, started),
+            Route::AttemptHeartbeat => on(filter, heartbeat),
+            Route::AttemptFinished => on(filter, finished),
+            Route::AttemptLog => on(filter, append_log),
+            Route::AttemptArtifactsManifest => on(filter, put_manifest),
+            Route::AttemptArtifactFile => on(filter, put_artifact),
+        };
         let path = route.path();
         match by_path.remove(path) {
             Some(existing) => {
-                by_path.insert(path, existing.merge(guarded));
+                by_path.insert(path, existing.merge(endpoint));
             }
             None => {
-                by_path.insert(path, guarded);
+                by_path.insert(path, endpoint);
             }
         }
     }
@@ -61,45 +95,8 @@ pub(super) fn router() -> Router<Arc<App>> {
     router
 }
 
-fn route_endpoint(route: Route) -> MethodRouter<Arc<App>> {
-    match route {
-        Route::ThreadsHandle => post(super::threads::handle),
-        Route::ThreadsBoard => get(super::threads::board),
-        Route::JobsSubmit => post(submit),
-        Route::JobsList => get(list_jobs),
-        Route::JobGet => get(job),
-        Route::JobWait => get(wait_job),
-        Route::JobCancel => post(cancel),
-        Route::JobResolve => post(resolve),
-        Route::QuarantineClear => post(clear_quarantine),
-        Route::JobExplain => get(explain),
-        Route::JobLogs => get(logs),
-        Route::JobArtifacts => get(artifacts),
-        Route::JobArtifactFile => get(artifact_file),
-        Route::Capacity => get(capacity),
-        Route::Classes => get(classes),
-        Route::BundlePut => put(put_bundle),
-        Route::BundleGet => get(get_bundle),
-        Route::WorkerSettings => get(settings),
-        Route::WorkerObserve => post(observe),
-        Route::WorkerOrders => get(orders),
-        Route::AttemptStarted => post(started),
-        Route::AttemptHeartbeat => post(heartbeat),
-        Route::AttemptFinished => post(finished),
-        Route::AttemptLog => post(append_log),
-        Route::AttemptArtifactsManifest => post(put_manifest),
-        Route::AttemptArtifactFile => put(put_artifact),
-    }
-}
-
-async fn require_route_role(route: Route, request: Request, next: Next) -> Response {
-    let Some(caller) = request.extensions().get::<Caller>() else {
-        return ApiError::new(StatusCode::UNAUTHORIZED, AuthFailure::Unauthenticated.to_string()).into_response();
-    };
-    if let Err(denied) = auth::check_role(caller, route) {
-        return ApiError::from(denied).into_response();
-    }
-    next.run(request).await
+fn check_machine_access(caller: &Caller, route: Route, machine: &MachineId) -> Result<()> {
+    auth::check_access(caller, route, Some(machine)).map_err(|denied| ApiError::access_denied(caller, route, &denied))
 }
 
 #[derive(Debug, Deserialize)]
@@ -505,7 +502,7 @@ async fn settings(
     Path(machine): Path<String>,
 ) -> Result<Json<WorkerSettings>> {
     let machine = MachineId(machine);
-    auth::check_access(&caller, Route::WorkerSettings, Some(&machine))?;
+    check_machine_access(&caller, Route::WorkerSettings, &machine)?;
     let lookup = machine.clone();
     let volumes = app
         .owner
@@ -532,7 +529,7 @@ async fn observe(
     Json(observation): Json<Observation>,
 ) -> Result<StatusCode> {
     let machine = MachineId(machine);
-    auth::check_access(&caller, Route::WorkerObserve, Some(&machine))?;
+    check_machine_access(&caller, Route::WorkerObserve, &machine)?;
     let applied = app.owner.apply(Event::Observe(machine, observation)).await?;
     ignored(&applied.effects)?;
     Ok(StatusCode::NO_CONTENT)
@@ -564,7 +561,7 @@ async fn orders(
     Query(query): Query<OrdersQuery>,
 ) -> Result<Json<Orders>> {
     let machine = MachineId(machine);
-    auth::check_access(&caller, Route::WorkerOrders, Some(&machine))?;
+    check_machine_access(&caller, Route::WorkerOrders, &machine)?;
     let have = attempt_list(&query.have)?;
     let stopping = attempt_list(&query.stopping)?;
     let deadline = Instant::now() + Duration::from_millis(query.wait_ms).min(MAX_WAIT);
@@ -699,7 +696,7 @@ async fn require_attempt_owner(app: &App, caller: &Caller, route: Route, attempt
         .read(move |scheduler, _| scheduler.attempt_machine(attempt).cloned())
         .await?
         .ok_or_else(|| ApiError::not_found(format!("There is no attempt {attempt}.")))?;
-    auth::check_access(caller, route, Some(&assigned))?;
+    check_machine_access(caller, route, &assigned)?;
     Ok(())
 }
 
