@@ -574,6 +574,94 @@ token_file = "client.token"
     prepared.protect().unwrap();
 }
 
+/// Verifies the actual compiler diagnostic for calling the `#[cfg(test)]`-only `map_router` hook
+/// through the public API: a positive control compiles cleanly, and calling `map_router` fails
+/// specifically with `E0599` naming `map_router` on `PreparedService`.
+///
+/// This supplements the `compile_fail,E0599` doctest on `PreparedService`, because stable rustdoc
+/// can accept an unrelated error code under `compile_fail,E0599`.
+#[test]
+fn prepared_service_does_not_expose_map_router_in_public_api() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let workspace_root = manifest_dir
+        .parent()
+        .and_then(Path::parent)
+        .expect("fleet-sched lives under crates/fleet-sched");
+    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            let bin = Path::new(env!("CARGO_BIN_EXE_fleet"));
+            bin.parent()
+                .and_then(Path::parent)
+                .expect("fleet binary lives under <target>/<profile>/fleet")
+                .to_path_buf()
+        });
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| std::ffi::OsString::from("cargo"));
+
+    let fixture = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(fixture.path().join("src")).unwrap();
+    std::fs::copy(workspace_root.join("Cargo.lock"), fixture.path().join("Cargo.lock")).unwrap();
+    let manifest_path = fixture.path().join("Cargo.toml");
+    let sched_path = manifest_dir.to_str().expect("UTF-8 manifest path");
+    std::fs::write(
+        &manifest_path,
+        format!(
+            r#"[package]
+name = "fleet-sched-public-api-probe"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+fleet-sched = {{ path = {sched_path:?} }}
+"#
+        ),
+    )
+    .unwrap();
+
+    let run_check = |source: &str| {
+        std::fs::write(fixture.path().join("src/lib.rs"), source).unwrap();
+        std::process::Command::new(&cargo)
+            .args(["check", "--offline", "--manifest-path"])
+            .arg(&manifest_path)
+            .env("CARGO_TARGET_DIR", &target_dir)
+            .output()
+            .unwrap()
+    };
+
+    // Positive control: the public API (`routes` and `protect`) compiles cleanly.
+    let ok = run_check(
+        r#"
+pub fn public_api_ok(service: fleet_sched::service::PreparedService) {
+    let _ = service.routes();
+    let _ = service.protect();
+}
+"#,
+    );
+    assert!(
+        ok.status.success(),
+        "positive control fixture must compile cleanly:\n{}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+
+    // Negative check: calling `map_router` fails with E0599 naming `map_router` on `PreparedService`.
+    let bad = run_check(
+        r#"
+pub fn map_router_absent(service: fleet_sched::service::PreparedService) {
+    let _ = service.map_router(|router| router);
+}
+"#,
+    );
+    let stderr = String::from_utf8_lossy(&bad.stderr);
+    assert!(
+        !bad.status.success(),
+        "calling map_router on PreparedService must fail compilation"
+    );
+    assert!(
+        stderr.contains("error[E0599]") && stderr.contains("map_router") && stderr.contains("PreparedService"),
+        "expected E0599 mentioning map_router and PreparedService, got:\n{stderr}"
+    );
+}
+
 fn route_request(client: &reqwest::Client, base: &str, entry: ExpectedRoute, machine: &str) -> reqwest::RequestBuilder {
     let commit = "0123456789abcdef0123456789abcdef01234567";
     let path = entry
