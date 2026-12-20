@@ -21,6 +21,9 @@
 #   FleetSchedulerAmoRequeue.cfg       must violate AtMostOnceNeverRepeats (exit 12)
 #   FleetSchedulerStarve.cfg           must violate QueuedEventuallyRuns   (exit 13, liveness)
 #   FleetSchedulerLeaseStop.cfg        must violate LeaseStopIsNoResult    (exit 12)
+#   FleetSchedulerQuarantine.cfg       must pass, safety with quarantine   (exit 0)
+#   FleetSchedulerQuarantinePlace.cfg  must violate NoAssignToQuarantined  (exit 12)
+#   FleetSchedulerQuarantineAutoRelease.cfg must violate QuarantineOnlyOperatorClears (exit 12)
 #   ThreadPlacementRedecide.cfg        must violate TerminalStays          (exit 12)
 #   ThreadPlacementSteal.cfg           must violate LocalNeverLaunched     (exit 12)
 # Any tool or config error fails the script.
@@ -97,6 +100,9 @@ fails FleetSchedulerNoFence.cfg FleetScheduler.tla 12 OneAcceptedAttempt
 fails FleetSchedulerAmoRequeue.cfg FleetScheduler.tla 12 AtMostOnceNeverRepeats
 fails FleetSchedulerStarve.cfg FleetScheduler.tla 13 QueuedEventuallyRuns
 fails FleetSchedulerLeaseStop.cfg FleetScheduler.tla 12 LeaseStopIsNoResult
+pass FleetSchedulerQuarantine.cfg FleetScheduler.tla
+fails FleetSchedulerQuarantinePlace.cfg FleetScheduler.tla 12 NoAssignToQuarantined
+fails FleetSchedulerQuarantineAutoRelease.cfg FleetScheduler.tla 12 QuarantineOnlyOperatorClears
 pass ThreadPlacement.cfg ThreadPlacement.tla
 fails ThreadPlacementSplit.cfg ThreadPlacement.tla 12 HostBound
 fails ThreadPlacementStale.cfg ThreadPlacement.tla 12 FreshOnly

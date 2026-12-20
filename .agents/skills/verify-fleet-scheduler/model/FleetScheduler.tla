@@ -46,6 +46,10 @@
 \*                    jobs keep jumping ahead of a large one
 \*   "stop-is-result" the worker's report that it stopped an Idempotent attempt for a lost
 \*                    lease is taken as the job's result
+\*   "quarantine-place" placement ignores open quarantines and assigns new work to a quarantined
+\*                      machine
+\*   "quarantine-auto-release" a worker observation closes a quarantine and drops its reservation
+\*                             without an operator event
 
 EXTENDS Naturals, Sequences, FiniteSets
 
@@ -53,14 +57,15 @@ CONSTANTS
     Bug,          \* see above
     MaxCuts,      \* how many times a worker can be cut off from the scheduler
     MaxCrashes,   \* how many times the scheduler can crash and restart
+    MaxQuarantines, \* how many times attempt cleanup can fail and open a quarantine
     Recycle,      \* jobs whose finished record is collected, so the key can be submitted again
     Ageing        \* jobs age and hold a machine. A hold only ever stops a placement, so the
                   \* safety configs leave it off: every safety violation with holds is also
                   \* reachable without them.
 
 ASSUME Bug \in {"none", "split-reserve", "stale-place", "mem-queue", "no-fence", "amo-requeue",
-                "no-hold", "stop-is-result"}
-ASSUME MaxCuts \in Nat /\ MaxCrashes \in Nat /\ Ageing \in BOOLEAN
+                "no-hold", "stop-is-result", "quarantine-place", "quarantine-auto-release"}
+ASSUME MaxCuts \in Nat /\ MaxCrashes \in Nat /\ MaxQuarantines \in Nat /\ Ageing \in BOOLEAN
 
 Machines == {"m1", "m2"}
 Jobs == {"j1", "j2", "j3"}
@@ -98,20 +103,23 @@ VARIABLES
     order,    \* queued jobs in the order they started waiting
     hold,     \* the machine an aged job holds, or NoMachine
     res,      \* reservations, held from assignment until the Release step
+    quarantines, \* open quarantines keyed by machine and attempt (subset of Res)
     att,      \* attempts the workers know about
     link,     \* "up" or "cut": can the worker on this machine reach the scheduler
     obs,      \* the scheduler's view of each machine's last observation: "fresh" or "stale"
     acked,    \* keys some submitter got an accepted reply for
     pending,  \* split-reserve only: placements that passed the capacity check, not reserved yet
-    cuts, crashes,
+    cuts, crashes, qCount,
     \* history, read only by the properties
     started,     \* <<job, fence>> of every AtMostOnce attempt that started its process
     staleResult, \* the scheduler accepted a result whose fence was not the job's current one
     staleAssign, \* the scheduler assigned a job to a machine with a stale observation
+    quarantineAssign, \* the scheduler assigned a job to a machine with an open quarantine
+    unauthClear, \* a quarantine was closed without the operator ClearQuarantine action
     leaseStops   \* <<job, fence>> of every attempt a worker stopped because its lease ran out
 
-vars == <<jobs, order, hold, res, att, link, obs, acked, pending, cuts, crashes, started,
-          staleResult, staleAssign, leaseStops>>
+vars == <<jobs, order, hold, res, quarantines, att, link, obs, acked, pending, cuts, crashes,
+          qCount, started, staleResult, staleAssign, quarantineAssign, unauthClear, leaseStops>>
 
 Range(s) == {s[i] : i \in DOMAIN s}
 
@@ -120,6 +128,7 @@ SumDemand(S) == IF S = {} THEN 0
                 ELSE LET r == CHOOSE x \in S : TRUE IN Demand[r.j] + SumDemand(S \ {r})
 
 Reserved(m) == SumDemand({r \in res : r.m = m})
+IsQuarantined(m) == \E q \in quarantines : q.m = m
 
 At(j, f, m, p) == [j |-> j, f |-> f, m |-> m, ph |-> p]
 HasAttempt(j, f, m) == \E p \in Phases : At(j, f, m, p) \in att
@@ -140,14 +149,16 @@ TypeOK ==
     /\ Len(order) = Cardinality(Range(order))
     /\ hold \in [Jobs -> Machines \cup {NoMachine}]
     /\ res \subseteq Res
+    /\ quarantines \subseteq Res
     /\ att \subseteq Attempt
     /\ link \in [Machines -> {"up", "cut"}]
     /\ obs \in [Machines -> {"fresh", "stale"}]
     /\ acked \subseteq Jobs
     /\ pending \subseteq [j : Jobs, m : Machines]
-    /\ cuts \in 0..MaxCuts /\ crashes \in 0..MaxCrashes
+    /\ cuts \in 0..MaxCuts /\ crashes \in 0..MaxCrashes /\ qCount \in 0..MaxQuarantines
     /\ started \subseteq Jobs \X Fences
     /\ staleResult \in BOOLEAN /\ staleAssign \in BOOLEAN
+    /\ quarantineAssign \in BOOLEAN /\ unauthClear \in BOOLEAN
     /\ leaseStops \subseteq Jobs \X Fences
 
 Init ==
@@ -155,14 +166,16 @@ Init ==
     /\ order = << >>
     /\ hold = [j \in Jobs |-> NoMachine]
     /\ res = {}
+    /\ quarantines = {}
     /\ att = {}
     /\ link = [m \in Machines |-> "up"]
     /\ obs = [m \in Machines |-> "fresh"]
     /\ acked = {}
     /\ pending = {}
-    /\ cuts = 0 /\ crashes = 0
+    /\ cuts = 0 /\ crashes = 0 /\ qCount = 0
     /\ started = {}
     /\ staleResult = FALSE /\ staleAssign = FALSE
+    /\ quarantineAssign = FALSE /\ unauthClear = FALSE
     /\ leaseStops = {}
 
 \* ---------------------------------------------------------------------------------------------
@@ -178,18 +191,19 @@ Submit(s, k) ==
             /\ order' = Append(order, k)
        ELSE UNCHANGED <<jobs, order, leaseStops>>
     /\ acked' = acked \cup {k}
-    /\ UNCHANGED <<hold, res, att, link, obs, pending, cuts, crashes, started, staleResult,
-                   staleAssign, leaseStops>>
+    /\ UNCHANGED <<hold, res, quarantines, att, link, obs, pending, cuts, crashes, qCount, started,
+                   staleResult, staleAssign, quarantineAssign, unauthClear, leaseStops>>
 
 \* ---------------------------------------------------------------------------------------------
 \* Scheduler: placement (Event::Tick, and the placement a submission triggers)
 
-\* Admission rules 3 (Fresh) and 5 (Fits), and the age hold from Queue order.
+\* Admission rules 3 (NotQuarantined), 4 (Fresh) and 6 (Fits), and the age hold from Queue order.
 Fits(j, m) == Reserved(m) + Demand[j] <= Usable(m)
 HoldAllows(j, m) == Bug = "no-hold" \/ \A k \in Jobs \ {j} : hold[k] # m
 Admits(j, m) ==
     /\ jobs[j].st = "queued"
     /\ jobs[j].f < MaxFence
+    /\ Bug = "quarantine-place" \/ ~IsQuarantined(m)
     /\ Bug = "stale-place" \/ obs[m] = "fresh"
     /\ Fits(j, m)
     /\ HoldAllows(j, m)
@@ -202,12 +216,14 @@ Assign(j, m) ==
     /\ hold' = [hold EXCEPT ![j] = NoMachine]
     /\ order' = Without(order, j)
     /\ staleAssign' = (staleAssign \/ obs[m] = "stale")
+    /\ quarantineAssign' = (quarantineAssign \/ IsQuarantined(m))
 
 Place(j, m) ==
     /\ Bug # "split-reserve"
     /\ Admits(j, m)
     /\ Assign(j, m)
-    /\ UNCHANGED <<att, link, obs, acked, pending, cuts, crashes, started, staleResult, leaseStops>>
+    /\ UNCHANGED <<quarantines, att, link, obs, acked, pending, cuts, crashes, qCount, started,
+                   staleResult, unauthClear, leaseStops>>
 
 \* split-reserve: one transaction checks, a later one reserves without checking again.
 CheckFree(j, m) ==
@@ -215,29 +231,33 @@ CheckFree(j, m) ==
     /\ Admits(j, m)
     /\ ~\E p \in pending : p.j = j
     /\ pending' = pending \cup {[j |-> j, m |-> m]}
-    /\ UNCHANGED <<jobs, order, hold, res, att, link, obs, acked, cuts, crashes, started,
-                   staleResult, staleAssign, leaseStops>>
+    /\ UNCHANGED <<jobs, order, hold, res, quarantines, att, link, obs, acked, cuts, crashes,
+                   qCount, started, staleResult, staleAssign, quarantineAssign, unauthClear,
+                   leaseStops>>
 
 Reserve(j, m) ==
     /\ [j |-> j, m |-> m] \in pending
     /\ jobs[j].st = "queued"
     /\ pending' = pending \ {[j |-> j, m |-> m]}
     /\ Assign(j, m)
-    /\ UNCHANGED <<att, link, obs, acked, cuts, crashes, started, staleResult, leaseStops>>
+    /\ UNCHANGED <<quarantines, att, link, obs, acked, cuts, crashes, qCount, started,
+                   staleResult, unauthClear, leaseStops>>
 
 \* A job waits past the age limit. Every job ages at the same rate, so the oldest waiting job
-\* that holds no machine passes the limit first. It then holds a machine it fits on when empty
-\* and that no other aged job holds.
+\* that holds no machine passes the limit first. It then holds a machine it fits on when empty,
+\* that is not quarantined, and that no other aged job holds.
 Age(j, m) ==
     /\ Ageing
     /\ jobs[j].st = "queued"
     /\ hold[j] = NoMachine
     /\ \A i \in 1..Len(order) : order[i] = j => \A k \in 1..(i - 1) : hold[order[k]] # NoMachine
+    /\ ~IsQuarantined(m)
     /\ Demand[j] <= Usable(m)
     /\ \A k \in Jobs : hold[k] # m
     /\ hold' = [hold EXCEPT ![j] = m]
-    /\ UNCHANGED <<jobs, order, res, att, link, obs, acked, pending, cuts, crashes, started,
-                   staleResult, staleAssign, leaseStops>>
+    /\ UNCHANGED <<jobs, order, res, quarantines, att, link, obs, acked, pending, cuts, crashes,
+                   qCount, started, staleResult, staleAssign, quarantineAssign, unauthClear,
+                   leaseStops>>
 
 \* ---------------------------------------------------------------------------------------------
 \* Worker
@@ -248,8 +268,9 @@ Receive(j, f, m) ==
     /\ jobs[j].st = "leased" /\ jobs[j].m = m /\ jobs[j].f = f
     /\ ~HasAttempt(j, f, m)
     /\ att' = att \cup {At(j, f, m, "leased")}
-    /\ UNCHANGED <<jobs, order, hold, res, link, obs, acked, pending, cuts, crashes, started,
-                   staleResult, staleAssign, leaseStops>>
+    /\ UNCHANGED <<jobs, order, hold, res, quarantines, link, obs, acked, pending, cuts, crashes,
+                   qCount, started, staleResult, staleAssign, quarantineAssign, unauthClear,
+                   leaseStops>>
 
 \* The worker starts the job's process. This is local: it needs no link, only a local lease
 \* that has not run out.
@@ -257,8 +278,8 @@ Start(j, f, m) ==
     /\ At(j, f, m, "leased") \in att
     /\ Move(j, f, m, "leased", "running")
     /\ started' = IF Retry[j] = "AtMostOnce" THEN started \cup {<<j, f>>} ELSE started
-    /\ UNCHANGED <<jobs, order, hold, res, link, obs, acked, pending, cuts, crashes, staleResult,
-                   staleAssign, leaseStops>>
+    /\ UNCHANGED <<jobs, order, hold, res, quarantines, link, obs, acked, pending, cuts, crashes,
+                   qCount, staleResult, staleAssign, quarantineAssign, unauthClear, leaseStops>>
 
 \* A heartbeat with an old fence is refused. The worker stops an Idempotent attempt. An
 \* AtMostOnce attempt keeps running and reports what happened.
@@ -268,8 +289,9 @@ Refused(j, f, m) ==
     /\ ~Holds(j, m, f)
     /\ Retry[j] = "Idempotent"
     /\ Move(j, f, m, "running", "draining")
-    /\ UNCHANGED <<jobs, order, hold, res, link, obs, acked, pending, cuts, crashes, started,
-                   staleResult, staleAssign, leaseStops>>
+    /\ UNCHANGED <<jobs, order, hold, res, quarantines, link, obs, acked, pending, cuts, crashes,
+                   qCount, started, staleResult, staleAssign, quarantineAssign, unauthClear,
+                   leaseStops>>
 
 \* The worker's own copy of the lease runs out while it cannot reach the scheduler. It stops an
 \* Idempotent attempt. An AtMostOnce attempt runs on, so it never takes this step.
@@ -279,8 +301,8 @@ LeaseRunsOut(j, f, m) ==
     /\ At(j, f, m, "running") \in att
     /\ Move(j, f, m, "running", "stopped")
     /\ leaseStops' = leaseStops \cup {<<j, f>>}
-    /\ UNCHANGED <<jobs, order, hold, res, link, obs, acked, pending, cuts, crashes, started,
-                   staleResult, staleAssign>>
+    /\ UNCHANGED <<jobs, order, hold, res, quarantines, link, obs, acked, pending, cuts, crashes,
+                   qCount, started, staleResult, staleAssign, quarantineAssign, unauthClear>>
 
 \* Back in touch, the worker reports ExitStatus::LeaseLost. If the scheduler still holds the
 \* attempt (its own lease had not run out yet, or a restart gave it one more period), the job is
@@ -296,12 +318,12 @@ ReportLeaseLost(j, f, m) ==
             ELSE /\ jobs' = [jobs EXCEPT ![j].st = "queued", ![j].m = NoMachine]
                  /\ order' = Append(order, j)
        ELSE UNCHANGED <<jobs, order>>
-    /\ UNCHANGED <<hold, res, link, obs, acked, pending, cuts, crashes, started, staleResult,
-                   staleAssign, leaseStops>>
+    /\ UNCHANGED <<hold, res, quarantines, link, obs, acked, pending, cuts, crashes, qCount,
+                   started, staleResult, staleAssign, quarantineAssign, unauthClear, leaseStops>>
 
-\* The job's main process exits and the worker reports Event::Finished. The scheduler accepts
-\* the result only from the attempt it holds: same machine, same fence. Children may still run,
-\* so the reservation stays until the Release step.
+\* The job's main process exits and the worker reports Event::Finished with clean cleanup.
+\* The scheduler accepts the result only from the attempt it holds: same machine, same fence.
+\* Children may still run, so the reservation stays until the Release step.
 Finish(j, f, m) ==
     LET accept == IF Bug = "no-fence" THEN jobs[j].st \in {"leased", "needsconf"}
                   ELSE Holds(j, m, f)
@@ -313,39 +335,80 @@ Finish(j, f, m) ==
        THEN /\ jobs' = [jobs EXCEPT ![j].st = "done"]
             /\ staleResult' = (staleResult \/ f # jobs[j].f)
        ELSE UNCHANGED <<jobs, staleResult, leaseStops>>
+    /\ UNCHANGED <<order, hold, res, quarantines, link, obs, acked, pending, cuts, crashes,
+                   qCount, started, staleAssign, quarantineAssign, unauthClear, leaseStops>>
+
+\* Event::Finished with CleanupOutcome::Failed. Same fence rule for the job result, and a
+\* quarantine opens on machine m for this attempt while its reservation stays charged.
+FinishCleanupFailed(j, f, m) ==
+    LET accept == IF Bug = "no-fence" THEN jobs[j].st \in {"leased", "needsconf"}
+                  ELSE Holds(j, m, f)
+        entry == [j |-> j, f |-> f, m |-> m]
+    IN
+    /\ link[m] = "up"
+    /\ At(j, f, m, "running") \in att
+    /\ qCount < MaxQuarantines
+    /\ entry \notin quarantines
+    /\ Move(j, f, m, "running", "draining")
+    /\ IF accept
+       THEN /\ jobs' = [jobs EXCEPT ![j].st = "done"]
+            /\ staleResult' = (staleResult \/ f # jobs[j].f)
+       ELSE UNCHANGED <<jobs, staleResult>>
+    /\ quarantines' = quarantines \cup {entry}
+    /\ qCount' = qCount + 1
     /\ UNCHANGED <<order, hold, res, link, obs, acked, pending, cuts, crashes, started,
-                   staleAssign, leaseStops>>
+                   staleAssign, quarantineAssign, unauthClear, leaseStops>>
 
 \* The worker's next observation no longer lists the attempt: nothing of it is left, so its
-\* reservation goes. The design has no separate release message. This step stands for that
-\* observation.
+\* reservation goes — unless an open quarantine holds that reservation charged.
 Release(j, f, m) ==
+    LET entry == [j |-> j, f |-> f, m |-> m] IN
     /\ link[m] = "up"
     /\ At(j, f, m, "draining") \in att
     /\ att' = att \ {At(j, f, m, "draining")}
-    /\ res' = res \ {[j |-> j, f |-> f, m |-> m]}
-    /\ UNCHANGED <<jobs, order, hold, link, obs, acked, pending, cuts, crashes, started,
-                   staleResult, staleAssign, leaseStops>>
+    /\ IF entry \in quarantines
+       THEN IF Bug = "quarantine-auto-release"
+            THEN /\ quarantines' = quarantines \ {entry}
+                 /\ res' = res \ {entry}
+                 /\ unauthClear' = TRUE
+            ELSE UNCHANGED <<quarantines, res, unauthClear>>
+       ELSE /\ res' = res \ {entry}
+            /\ UNCHANGED <<quarantines, unauthClear>>
+    /\ UNCHANGED <<jobs, order, hold, link, obs, acked, pending, cuts, crashes, qCount, started,
+                   staleResult, staleAssign, quarantineAssign, leaseStops>>
 
 \* A worker back from a cut reports the attempts it has. A reservation for an attempt the
-\* worker does not have, and that the scheduler no longer holds, goes: the lease expired before
-\* the worker started it.
+\* worker does not have, and that the scheduler no longer holds, goes — unless quarantined.
 Reconcile(j, f, m) ==
+    LET entry == [j |-> j, f |-> f, m |-> m] IN
     /\ link[m] = "up"
-    /\ [j |-> j, f |-> f, m |-> m] \in res
+    /\ entry \in res
+    /\ entry \notin quarantines
     /\ ~HasAttempt(j, f, m)
     /\ ~Holds(j, m, f)
-    /\ res' = res \ {[j |-> j, f |-> f, m |-> m]}
-    /\ UNCHANGED <<jobs, order, hold, att, link, obs, acked, pending, cuts, crashes, started,
-                   staleResult, staleAssign, leaseStops>>
+    /\ res' = res \ {entry}
+    /\ UNCHANGED <<jobs, order, hold, quarantines, att, link, obs, acked, pending, cuts, crashes,
+                   qCount, started, staleResult, staleAssign, quarantineAssign, unauthClear,
+                   leaseStops>>
+
+\* Event::ClearQuarantine, from an operator. Closes the open quarantine and releases the
+\* attempt's reservation once nothing of the attempt is live.
+ClearQuarantine(j, f, m) ==
+    LET entry == [j |-> j, f |-> f, m |-> m] IN
+    /\ entry \in quarantines
+    /\ quarantines' = quarantines \ {entry}
+    /\ res' = IF ~HasAttempt(j, f, m) THEN res \ {entry} ELSE res
+    /\ UNCHANGED <<jobs, order, hold, att, link, obs, acked, pending, cuts, crashes, qCount,
+                   started, staleResult, staleAssign, quarantineAssign, unauthClear, leaseStops>>
 
 \* The worker reports a fresh observation.
 Observe(m) ==
     /\ link[m] = "up"
     /\ obs[m] = "stale"
     /\ obs' = [obs EXCEPT ![m] = "fresh"]
-    /\ UNCHANGED <<jobs, order, hold, res, att, link, acked, pending, cuts, crashes, started,
-                   staleResult, staleAssign, leaseStops>>
+    /\ UNCHANGED <<jobs, order, hold, res, quarantines, att, link, acked, pending, cuts, crashes,
+                   qCount, started, staleResult, staleAssign, quarantineAssign, unauthClear,
+                   leaseStops>>
 
 \* ---------------------------------------------------------------------------------------------
 \* Scheduler: failures
@@ -366,8 +429,8 @@ Expire(j) ==
             /\ order' = order
        ELSE /\ jobs' = [jobs EXCEPT ![j].st = "queued", ![j].m = NoMachine]
             /\ order' = Append(order, j)
-    /\ UNCHANGED <<hold, res, link, obs, acked, pending, cuts, crashes, started, staleResult,
-                   staleAssign, leaseStops>>
+    /\ UNCHANGED <<hold, res, quarantines, link, obs, acked, pending, cuts, crashes, qCount,
+                   started, staleResult, staleAssign, quarantineAssign, unauthClear, leaseStops>>
 
 \* Event::Resolve, from the worker or a person, who report truthfully whether the attempt ran.
 Resolve(j) ==
@@ -377,10 +440,11 @@ Resolve(j) ==
             /\ order' = order
        ELSE /\ jobs' = [jobs EXCEPT ![j].st = "queued", ![j].m = NoMachine]
             /\ order' = Append(order, j)
-    /\ UNCHANGED <<hold, res, att, link, obs, acked, pending, cuts, crashes, started, staleResult,
-                   staleAssign, leaseStops>>
+    /\ UNCHANGED <<hold, res, quarantines, att, link, obs, acked, pending, cuts, crashes, qCount,
+                   started, staleResult, staleAssign, quarantineAssign, unauthClear, leaseStops>>
 
-\* The scheduler crashes and starts again from SQLite.
+\* The scheduler crashes and starts again from SQLite. Open quarantines live in the event log
+\* and survive the restart unchanged.
 Restart ==
     /\ crashes < MaxCrashes
     /\ crashes' = crashes + 1
@@ -392,7 +456,8 @@ Restart ==
             /\ order' = << >>
             /\ hold' = [j \in Jobs |-> NoMachine]
        ELSE UNCHANGED <<jobs, order, hold, leaseStops>>
-    /\ UNCHANGED <<res, att, link, acked, cuts, started, staleResult, staleAssign, leaseStops>>
+    /\ UNCHANGED <<res, quarantines, att, link, acked, cuts, qCount, started, staleResult,
+                   staleAssign, quarantineAssign, unauthClear, leaseStops>>
 
 \* ---------------------------------------------------------------------------------------------
 \* Environment
@@ -402,22 +467,24 @@ Cut(m) ==
     /\ cuts < MaxCuts
     /\ cuts' = cuts + 1
     /\ link' = [link EXCEPT ![m] = "cut"]
-    /\ UNCHANGED <<jobs, order, hold, res, att, obs, acked, pending, crashes, started,
-                   staleResult, staleAssign, leaseStops>>
+    /\ UNCHANGED <<jobs, order, hold, res, quarantines, att, obs, acked, pending, crashes, qCount,
+                   started, staleResult, staleAssign, quarantineAssign, unauthClear, leaseStops>>
 
 Reconnect(m) ==
     /\ link[m] = "cut"
     /\ link' = [link EXCEPT ![m] = "up"]
-    /\ UNCHANGED <<jobs, order, hold, res, att, obs, acked, pending, cuts, crashes, started,
-                   staleResult, staleAssign, leaseStops>>
+    /\ UNCHANGED <<jobs, order, hold, res, quarantines, att, obs, acked, pending, cuts, crashes,
+                   qCount, started, staleResult, staleAssign, quarantineAssign, unauthClear,
+                   leaseStops>>
 
 \* A cut-off machine's observation passes the stale limit.
 GoStale(m) ==
     /\ link[m] = "cut"
     /\ obs[m] = "fresh"
     /\ obs' = [obs EXCEPT ![m] = "stale"]
-    /\ UNCHANGED <<jobs, order, hold, res, att, link, acked, pending, cuts, crashes, started,
-                   staleResult, staleAssign, leaseStops>>
+    /\ UNCHANGED <<jobs, order, hold, res, quarantines, att, link, acked, pending, cuts, crashes,
+                   qCount, started, staleResult, staleAssign, quarantineAssign, unauthClear,
+                   leaseStops>>
 
 \* A finished job's record is collected and its key may be submitted again as new work. Only
 \* once no attempt and no reservation of it is left, so its fence can start again at 1.
@@ -426,17 +493,18 @@ Collect(j) ==
     /\ jobs[j].st = "done"
     /\ ~\E a \in att : a.j = j
     /\ ~\E r \in res : r.j = j
+    /\ ~\E q \in quarantines : q.j = j
     /\ jobs' = [jobs EXCEPT ![j] = [st |-> "absent", m |-> NoMachine, f |-> 0]]
     /\ acked' = acked \ {j}
     /\ started' = {p \in started : p[1] # j}
     /\ leaseStops' = {p \in leaseStops : p[1] # j}
-    /\ UNCHANGED <<order, hold, res, att, link, obs, pending, cuts, crashes, staleResult,
-                   staleAssign>>
+    /\ UNCHANGED <<order, hold, res, quarantines, att, link, obs, pending, cuts, crashes, qCount,
+                   staleResult, staleAssign, quarantineAssign, unauthClear>>
 
 \* Every job finished and every process exited: the run is over, not stuck.
 Done ==
     /\ \A j \in Jobs : jobs[j].st = "done"
-    /\ att = {} /\ res = {}
+    /\ att = {} /\ res = {} /\ quarantines = {}
     /\ UNCHANGED vars
 
 \* ---------------------------------------------------------------------------------------------
@@ -447,7 +515,8 @@ Next ==
           Place(j, m) \/ CheckFree(j, m) \/ Reserve(j, m) \/ Age(j, m)
     \/ \E j \in Jobs, f \in Fences, m \in Machines :
           \/ Receive(j, f, m) \/ Start(j, f, m) \/ Refused(j, f, m)
-          \/ Finish(j, f, m) \/ Release(j, f, m) \/ Reconcile(j, f, m)
+          \/ Finish(j, f, m) \/ FinishCleanupFailed(j, f, m)
+          \/ Release(j, f, m) \/ Reconcile(j, f, m) \/ ClearQuarantine(j, f, m)
           \/ LeaseRunsOut(j, f, m) \/ ReportLeaseLost(j, f, m)
     \/ \E j \in Jobs : Expire(j) \/ Resolve(j) \/ Collect(j)
     \/ \E m \in Machines : Observe(m) \/ Cut(m) \/ Reconnect(m) \/ GoStale(m)
@@ -457,9 +526,9 @@ Next ==
 Spec == Init /\ [][Next]_vars
 
 \* Fairness: the scheduler keeps placing and ageing, workers keep working, a cut link comes
-\* back, a connected worker keeps reporting, and someone answers NeedsConfirmation. Each is
-\* weak: an action that stays possible happens. Submitters, cuts, crashes and collection get
-\* no fairness, so they may act or not.
+\* back, a connected worker keeps reporting, someone answers NeedsConfirmation, and an operator
+\* clears open quarantines. Each is weak: an action that stays possible happens. Submitters,
+\* cuts, crashes, cleanup failures and collection get no fairness, so they may act or not.
 FairSpec ==
     /\ Spec
     /\ \A j \in Jobs :
@@ -470,6 +539,7 @@ FairSpec ==
           /\ WF_vars(Receive(j, f, m)) /\ WF_vars(Start(j, f, m))
           /\ WF_vars(Refused(j, f, m)) /\ WF_vars(Finish(j, f, m))
           /\ WF_vars(Release(j, f, m)) /\ WF_vars(Reconcile(j, f, m))
+          /\ WF_vars(ClearQuarantine(j, f, m))
           /\ WF_vars(ReportLeaseLost(j, f, m))
     /\ \A m \in Machines : WF_vars(Reconnect(m)) /\ WF_vars(Observe(m))
 
@@ -502,6 +572,12 @@ AtMostOnceNeverRepeats ==
 
 \* Failure table: a worker's stop for a lost lease is never the job's result. The job runs again.
 LeaseStopIsNoResult == \A j \in Jobs : jobs[j].st = "done" => <<j, jobs[j].f>> \notin leaseStops
+
+\* Quarantine (B4/B5): a quarantined machine receives no new placement, its attempt's
+\* reservation stays charged while quarantined, and only an operator event clears it.
+NoAssignToQuarantined == ~quarantineAssign
+QuarantineHoldsReservation == \A q \in quarantines : q \in res
+QuarantineOnlyOperatorClears == ~unauthClear
 
 \* ---------------------------------------------------------------------------------------------
 \* Liveness

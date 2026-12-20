@@ -44,6 +44,9 @@ skill, which tells the shortest failing path in plain words.
 | `FleetSchedulerAmoRequeue.cfg` | fails `AtMostOnceNeverRepeats` | Queuing an expired AtMostOnce job again runs it a second time beside the cut-off copy. |
 | `FleetSchedulerStarve.cfg` | fails `QueuedEventuallyRuns` | Without the age hold, small jobs keep one unit busy on each machine and j3 never fits. |
 | `FleetSchedulerLeaseStop.cfg` | fails `LeaseStopIsNoResult` | A scheduler that takes the worker's report of a stop for a lost lease as the job's result ends an Idempotent job that should run again. |
+| `FleetSchedulerQuarantine.cfg` | passes | With failed cleanup enabled alongside cuts and restarts, `NoAssignToQuarantined`, `QuarantineHoldsReservation`, and `QuarantineOnlyOperatorClears` hold with every other safety invariant. |
+| `FleetSchedulerQuarantinePlace.cfg` | fails `NoAssignToQuarantined` | Placement that ignores open quarantines assigns new work to a quarantined machine. |
+| `FleetSchedulerQuarantineAutoRelease.cfg` | fails `QuarantineOnlyOperatorClears` | A worker observation that drops a quarantined reservation closes the quarantine without an operator event. |
 
 The fairness assumption: the scheduler keeps placing and ageing jobs, workers keep receiving,
 starting, finishing and reporting that nothing of an attempt is left, a cut link comes back, a connected worker keeps reporting
@@ -77,6 +80,7 @@ Mirror every change to these by hand, then rerun the models.
 | `Age` (fits on the machine when empty) | the hold in `place_queue`, placed with `FleetView::without_fleet_work`, which drops the claims and gives back the CPU and memory Fleet's own processes use |
 | `Start` | `start` and `run_attempt` in `src/worker/attempt.rs`, after `Scheduler::start` |
 | `Finish`, fence check | `Scheduler::finish` |
+| `FinishCleanupFailed`, `ClearQuarantine` | `Scheduler::finish` (with `CleanupOutcome::Failed`), `Scheduler::clear_quarantine`, and `Scheduler::observe` keeping quarantined reservations |
 | `LeaseRunsOut`, `ReportLeaseLost` | `supervise` in `src/worker/attempt.rs` (reports `ExitStatus::LeaseLost`) and `Scheduler::finish` |
 | `Refused` | the heartbeat answer in `supervise` |
 | `Release`, `Reconcile` | `Scheduler::observe`, with `live` from `observe_loop` in `src/worker/mod.rs` |
