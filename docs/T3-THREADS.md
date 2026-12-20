@@ -198,9 +198,10 @@ request to a new broker can leave an empty store file.
   `echo '{"op":"status","key":"parent-42/research-1","allow_expired":true}' | fleet thread`.
   Stored targets in evidence are historical. For legacy callers that omit
   `allow_expired` (or pass `false`), `reserve` and `status` answer `withdrawn`
-  for an expired hold so unchanged T3 clients decode it cleanly and take their
-  normal closed-placement path without launching. Callers that understand the
-  `expired` reply state opt in with `"allow_expired": true`.
+  for an expired hold so unchanged T3 clients decode it cleanly without
+  launching: a recovering follower treats `withdrawn` as a closed placement,
+  whereas an initial decision returns to ordinary local execution. Callers that
+  understand the `expired` reply state opt in with `"allow_expired": true`.
 
 After T3 delivers a terminal result, verify the environment, project, child
 ID and executed model. Then send the actual child ID, optionally including the
