@@ -8,10 +8,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::core::{
-    Admission, AttemptId, ClassName, ClassTable, Config, Demand, DurationMs, Effect, Event, ExitStatus, HostBudget,
-    HostId, IdempotencyKey, Interval, JobId, JobSpec, LoadPerCore, MachineId, MachineSpec, Mib, MilliCores,
-    Observation, Policy, Pressure, Principal, Priority, ProjectName, Scheduler, Submitter, Timestamp, Usage, Verdict,
-    Volume,
+    Admission, AttemptId, ClassName, ClassTable, CleanupOutcome, Config, Demand, DurationMs, Effect, Event, ExitStatus,
+    HostBudget, HostId, IdempotencyKey, Interval, JobId, JobSpec, LoadPerCore, MachineId, MachineSpec, Mib, MilliCores,
+    Observation, Policy, Pressure, Principal, Priority, ProjectName, Scheduler, Submitter, Timestamp, TrustClass,
+    Usage, Verdict, Volume,
 };
 
 /// Machine and class tables shared by both policies.
@@ -61,6 +61,7 @@ pub struct Arrival {
     pub at: Timestamp,
     pub origin: MachineId,
     pub class: ClassName,
+    pub trust: TrustClass,
     pub project: Option<ProjectName>,
     pub duration: DurationMs,
     pub actual: Demand,
@@ -271,6 +272,7 @@ impl<'a> Worker<'a> {
                     Event::Finished {
                         attempt,
                         exit: ExitStatus::Code(0),
+                        cleanup: CleanupOutcome::Clean,
                     },
                 );
                 if !matches!(effects.as_slice(), [Effect::ResultAccepted { .. }]) {
@@ -440,6 +442,7 @@ fn run(setup: &Setup, trace: &Trace, mut scheduler: Option<Scheduler>) -> Result
                 let spec = JobSpec {
                     key: job.id.clone(),
                     class: job.class.clone(),
+                    trust: job.trust,
                     command: vec![job.id.0.clone()],
                     source: None,
                     project: job.project.clone(),

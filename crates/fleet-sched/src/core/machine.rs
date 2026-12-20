@@ -135,6 +135,47 @@ pub struct HealthLimits {
     pub disk_floors: BTreeMap<Volume, Mib>,
 }
 
+/// Trust boundary for a machine or job. Untrusted work runs only on disposable machines, and
+/// trusted work runs only on trusted machines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TrustClass {
+    /// A trusted machine (holds credentials, standing checkouts, or operator access) or a job
+    /// permitted to run there.
+    Trusted,
+    /// A disposable machine (isolated sandbox) or an untrusted job that must run only there.
+    Disposable,
+}
+
+impl fmt::Display for TrustClass {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            TrustClass::Trusted => "trusted",
+            TrustClass::Disposable => "disposable",
+        })
+    }
+}
+
+/// Whether the scheduler may choose a machine automatically.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PlacementMode {
+    /// The scheduler may place jobs here automatically.
+    #[default]
+    Automatic,
+    /// The scheduler never chooses this machine automatically.
+    Manual,
+}
+
+impl fmt::Display for PlacementMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            PlacementMode::Automatic => "automatic",
+            PlacementMode::Manual => "manual",
+        })
+    }
+}
+
 /// One machine's fixed facts, from the inventory and from benchmarks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MachineSpec {
@@ -144,6 +185,11 @@ pub struct MachineSpec {
     pub os: Os,
     /// Its CPU architecture.
     pub arch: Arch,
+    /// Its trust class. Required, with no default.
+    pub trust: TrustClass,
+    /// Whether the scheduler may choose this machine automatically.
+    #[serde(default)]
+    pub placement: PlacementMode,
     /// Its CPU capacity.
     pub cores: MilliCores,
     /// CPU and memory kept free for services and the operator. Its disk part is unused.

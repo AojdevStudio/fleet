@@ -47,6 +47,7 @@ heartbeat_every_ms = 5000
 id = "mac-build-01"
 os = "macos"
 arch = "arm64"
+trust = "trusted"
 cores = 8
 load_knee = 1.5
 swap_limit_mib = 1024

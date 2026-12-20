@@ -6,9 +6,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
 
 use fleet_sched::core::{
-    AttemptId, Claim, ClassName, Demand, DurationMs, Effect, Event, ExitStatus, Fence, FleetView, Interval, JobId,
-    JobRequest, MachineId, MachineView, Mib, MilliCores, Os, Outcome, Policy, Reservation, ReservationPhase,
-    RetryClass, Scheduler, Scope, Stamped, Timestamp, place,
+    AttemptId, Claim, ClassName, CleanupOutcome, Demand, DurationMs, Effect, Event, ExitStatus, Fence, FleetView,
+    Interval, JobId, JobRequest, MachineId, MachineView, Mib, MilliCores, Os, Outcome, PlacementMode, Policy,
+    Principal, Quarantine, Reservation, ReservationPhase, RetryClass, Scheduler, Scope, Stamped, Timestamp, TrustClass,
+    place,
 };
 
 use crate::check;
@@ -49,6 +50,7 @@ fn fleet() -> FleetView {
                         spec,
                         observation,
                         claims: Vec::new(),
+                        quarantines: Vec::new(),
                     },
                 )
             })
@@ -271,6 +273,7 @@ fn invariant_6_catches_an_old_result_that_changed_the_job() {
     let late = Event::Finished {
         attempt: attempt(1, 1),
         exit: ExitStatus::Code(0),
+        cleanup: CleanupOutcome::Clean,
     };
     let mut after = before.clone();
     let ran = Ran {
@@ -285,6 +288,7 @@ fn invariant_6_catches_an_old_result_that_changed_the_job() {
         Event::Finished {
             attempt: attempt(1, 2),
             exit: ExitStatus::Code(0),
+            cleanup: CleanupOutcome::Clean,
         },
     );
     assert!(check::old_result_changes_nothing(&before, &ran, &after).is_err());
@@ -298,6 +302,7 @@ fn the_failure_table_catches_a_lease_stop_taken_for_the_result() {
     let stopped = Event::Finished {
         attempt: attempt(1, 1),
         exit: ExitStatus::LeaseLost,
+        cleanup: CleanupOutcome::Clean,
     };
     let mut after = before.clone();
     let ran = Ran {
@@ -312,6 +317,7 @@ fn the_failure_table_catches_a_lease_stop_taken_for_the_result() {
         Event::Finished {
             attempt: attempt(1, 1),
             exit: ExitStatus::Signal(15),
+            cleanup: CleanupOutcome::Clean,
         },
     );
     assert!(check::unfinished_attempt_runs_again(&before, &ran, &buggy).is_err());
@@ -385,4 +391,91 @@ fn invariant_8_catches_starvation_when_jobs_never_age() {
     let (big, small) = cpu_bound(1_500);
     let (_, trace) = stream(never, big, small, 3);
     assert!(check::served_by(&trace, BIG, Timestamp(EPOCH.0 + 40 * ROUND)).is_err());
+}
+
+#[test]
+fn b1_catches_a_decision_that_mismatches_trust_class() {
+    let mut view = fleet();
+    view.machines
+        .get_mut(&MachineId::from("mac"))
+        .expect("in the fleet")
+        .spec
+        .trust = TrustClass::Disposable;
+    let mut job = request(1, "build");
+    job.spec.trust = TrustClass::Disposable;
+    let mut decision = place(&job, &view, EPOCH);
+    assert_eq!(decision.choice, Some(MachineId::from("mac")));
+    check::chosen_matches_trust(&decision).expect("real decision matches trust");
+    decision.choice = Some(MachineId::from("linux"));
+    assert!(check::chosen_matches_trust(&decision).is_err());
+}
+
+#[test]
+fn b2_catches_a_decision_that_picked_a_manual_only_machine() {
+    let mut view = fleet();
+    view.machines
+        .get_mut(&MachineId::from("linux"))
+        .expect("in the fleet")
+        .spec
+        .placement = PlacementMode::Manual;
+    let mut decision = place(&request(1, "build"), &view, EPOCH);
+    assert_eq!(decision.choice, Some(MachineId::from("mac")));
+    check::chosen_is_automatic(&decision).expect("real decision skips manual machine");
+    decision.choice = Some(MachineId::from("linux"));
+    assert!(check::chosen_is_automatic(&decision).is_err());
+}
+
+#[test]
+fn b4_catches_a_decision_that_picked_a_quarantined_machine() {
+    let mut view = fleet();
+    view.machines
+        .get_mut(&MachineId::from("linux"))
+        .expect("in the fleet")
+        .quarantines
+        .push(Quarantine {
+            machine: MachineId::from("linux"),
+            attempt: attempt(9, 1),
+            reason: "worktree removal failed".to_owned(),
+            opened_at: EPOCH,
+        });
+    let mut decision = place(&request(1, "build"), &view, EPOCH);
+    assert_eq!(decision.choice, Some(MachineId::from("mac")));
+    check::chosen_is_not_quarantined(&decision).expect("real decision skips quarantined machine");
+    decision.choice = Some(MachineId::from("linux"));
+    assert!(check::chosen_is_not_quarantined(&decision).is_err());
+}
+
+#[test]
+fn b5_catches_a_quarantine_closed_without_an_operator_event() {
+    let (mut before, _) = running(RetryClass::Idempotent);
+    before.apply(
+        EPOCH,
+        Event::Finished {
+            attempt: attempt(1, 1),
+            exit: ExitStatus::Code(0),
+            cleanup: CleanupOutcome::Failed {
+                reason: "could not remove folder".to_owned(),
+            },
+        },
+    );
+    assert!(before.is_quarantined(&MachineId::from("linux")));
+    let mut cleared = before.clone();
+    let clear = Event::ClearQuarantine {
+        machine: MachineId::from("linux"),
+        attempt: attempt(1, 1),
+        operator: Principal::from("ops-alice"),
+    };
+    let ran_clear = Ran {
+        now: EPOCH,
+        event: clear.clone(),
+        effects: cleared.apply(EPOCH, clear),
+    };
+    check::only_operator_closes_quarantine(&before, &ran_clear, &cleared).expect("operator event is allowed");
+    // Pretend an Observe event closed the quarantine instead.
+    let fake_observe = Ran {
+        now: EPOCH,
+        event: observe_linux(0).1,
+        effects: Vec::new(),
+    };
+    assert!(check::only_operator_closes_quarantine(&before, &fake_observe, &cleared).is_err());
 }

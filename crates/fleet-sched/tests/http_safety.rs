@@ -15,8 +15,8 @@ use fleet_sched::api::{ArtifactFile, ArtifactManifest, ErrorBody, FinishedReques
 use fleet_sched::config::ServiceConfig;
 use fleet_sched::core::auth::{HttpMethod, Role, Route};
 use fleet_sched::core::{
-    ClassName, IdempotencyKey, JobSpec, LoadPerCore, MachineId, Mib, MilliCores, Observation, Pressure, Principal,
-    Priority, RetryClass, Submitter, Usage, Volume,
+    ClassName, CleanupOutcome, IdempotencyKey, JobSpec, LoadPerCore, MachineId, Mib, MilliCores, Observation, Pressure,
+    Principal, Priority, RetryClass, Submitter, TrustClass, Usage, Volume,
 };
 use fleet_sched::service::{load_credentials, serve_on};
 use sha2::{Digest, Sha256};
@@ -180,6 +180,7 @@ classes = "classes.toml"
 id = "mac-build-01"
 os = "macos"
 arch = "arm64"
+trust = "trusted"
 cores = 8
 load_knee = 2.0
 swap_limit_mib = 1024
@@ -191,6 +192,7 @@ link_mib_per_s = 100
 id = "linux-build-01"
 os = "linux"
 arch = "x86-64"
+trust = "trusted"
 cores = 8
 load_knee = 2.0
 swap_limit_mib = 1024
@@ -288,6 +290,7 @@ fn sample_job(key: &str, retry: RetryClass) -> SubmitRequest {
         spec: JobSpec {
             key: IdempotencyKey::from(key),
             class: ClassName::from("batch"),
+            trust: TrustClass::Trusted,
             command: vec!["true".to_owned()],
             source: None,
             project: None,
@@ -325,6 +328,7 @@ fn route_request(client: &reqwest::Client, base: &str, route: Route, machine: &s
         Route::WorkerObserve => req.json(&healthy_observation()),
         Route::AttemptFinished => req.json(&FinishedRequest {
             exit: fleet_sched::core::ExitStatus::Code(0),
+            cleanup: Some(CleanupOutcome::Clean),
         }),
         Route::AttemptLog => req.body("line\n"),
         Route::AttemptArtifactsManifest => req.json(&ArtifactManifest::default()),
@@ -628,6 +632,7 @@ async fn worker_credential_is_bound_to_one_machine_for_worker_and_attempt_routes
             .bearer_auth(worker_mac_tok)
             .json(&FinishedRequest {
                 exit: fleet_sched::core::ExitStatus::Code(0),
+                cleanup: Some(CleanupOutcome::Clean),
             })
             .send()
             .await

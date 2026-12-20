@@ -232,7 +232,7 @@ async fn orders_loop(worker: Arc<Worker>) {
                     signal.send_replace(true);
                 }
                 None => {
-                    tokio::spawn(attempt::stop_tagged(Arc::clone(&worker), attempt));
+                    tokio::spawn(attempt::stop_orphan(Arc::clone(&worker), attempt));
                 }
             }
         }

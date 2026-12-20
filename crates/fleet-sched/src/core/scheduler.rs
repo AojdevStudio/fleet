@@ -12,9 +12,9 @@ use serde::{Deserialize, Serialize};
 use super::class::{ClassSpec, ClassTable};
 use super::decision::{Decision, FleetView, JobRequest, MachineView};
 use super::event::{Admission, Effect, Event, Ignored, Outcome, Refusal, SubmitError};
-use super::ids::{AttemptId, Fence, HostId, IdempotencyKey, JobId, MachineId};
-use super::job::{ExitStatus, JobSpec, JobState, RequeueCause, RetryClass, WaitReason};
-use super::ledger::{Claim, Reservation, ReservationPhase};
+use super::ids::{AttemptId, Fence, HostId, IdempotencyKey, JobId, MachineId, Principal};
+use super::job::{CleanupOutcome, ExitStatus, JobSpec, JobState, RequeueCause, RetryClass, WaitReason};
+use super::ledger::{Claim, Quarantine, Reservation, ReservationPhase};
 use super::machine::{HostBudget, MachineSpec, Observation, Stamped};
 use super::place::place;
 use super::policy::Policy;
@@ -74,6 +74,7 @@ pub struct Scheduler {
     jobs: BTreeMap<JobId, JobRecord>,
     keys: BTreeMap<IdempotencyKey, JobId>,
     reservations: BTreeMap<AttemptId, Reservation>,
+    quarantines: BTreeMap<MachineId, BTreeMap<AttemptId, Quarantine>>,
     next_job: JobId,
 }
 
@@ -87,6 +88,7 @@ impl Scheduler {
             jobs: BTreeMap::new(),
             keys: BTreeMap::new(),
             reservations: BTreeMap::new(),
+            quarantines: BTreeMap::new(),
             next_job: JobId(1),
         }
     }
@@ -111,6 +113,30 @@ impl Scheduler {
     /// Every reservation, by attempt.
     pub fn reservations(&self) -> impl Iterator<Item = &Reservation> {
         self.reservations.values()
+    }
+
+    /// Every open quarantine, ordered by machine and attempt.
+    pub fn quarantines(&self) -> impl Iterator<Item = &Quarantine> {
+        self.quarantines.values().flat_map(BTreeMap::values)
+    }
+
+    /// Every open quarantine on `machine`, ordered by attempt.
+    pub fn quarantines_for(&self, machine: &MachineId) -> impl Iterator<Item = &Quarantine> {
+        self.quarantines.get(machine).into_iter().flat_map(BTreeMap::values)
+    }
+
+    /// Whether `machine` currently has any open quarantine.
+    #[must_use]
+    pub fn is_quarantined(&self, machine: &MachineId) -> bool {
+        self.quarantines.get(machine).is_some_and(|entries| !entries.is_empty())
+    }
+
+    /// Whether `(machine, attempt)` currently has an open quarantine.
+    #[must_use]
+    pub fn is_attempt_quarantined(&self, machine: &MachineId, attempt: AttemptId) -> bool {
+        self.quarantines
+            .get(machine)
+            .is_some_and(|entries| entries.contains_key(&attempt))
     }
 
     /// The machine `attempt` was assigned to, if that attempt exists.
@@ -156,12 +182,14 @@ impl Scheduler {
                     .cloned()
                     .map(Claim::Reservation)
                     .collect();
+                let quarantines = self.quarantines_for(id).cloned().collect();
                 (
                     id.clone(),
                     MachineView {
                         spec: spec.clone(),
                         observation: self.observations.get(id).cloned(),
                         claims,
+                        quarantines,
                     },
                 )
             })
@@ -230,9 +258,14 @@ impl Scheduler {
             }
             Event::Started(attempt) => effects.push(self.start(now, attempt)),
             Event::Heartbeat(attempt) => effects.push(self.heartbeat(now, attempt)),
-            Event::Finished { attempt, exit } => self.finish(now, attempt, exit, &mut effects),
+            Event::Finished { attempt, exit, cleanup } => self.finish(now, attempt, exit, cleanup, &mut effects),
             Event::Cancel(job) => self.cancel(job, &mut effects),
             Event::Resolve { job, ran } => self.resolve(now, job, ran, &mut effects),
+            Event::ClearQuarantine {
+                machine,
+                attempt,
+                operator,
+            } => self.clear_quarantine(machine, attempt, operator, &mut effects),
             Event::Forget(machine) => self.forget(now, machine, &mut effects),
             Event::Restarted => self.restart(now),
         }
@@ -289,7 +322,11 @@ impl Scheduler {
         self.reservations.retain(|attempt, reservation| {
             let ended = reservation.machine == machine
                 && reservation.phase == ReservationPhase::Live
-                && !observation.live.contains(attempt);
+                && !observation.live.contains(attempt)
+                && !self
+                    .quarantines
+                    .get(&machine)
+                    .is_some_and(|entries| entries.contains_key(attempt));
             if ended {
                 effects.push(Effect::Released {
                     attempt: *attempt,
@@ -313,7 +350,10 @@ impl Scheduler {
         let expired: Vec<Reservation> = self
             .reservations
             .values()
-            .filter(|reservation| matches!(reservation.phase, ReservationPhase::Pending { until } if until <= now))
+            .filter(|reservation| {
+                matches!(reservation.phase, ReservationPhase::Pending { until } if until <= now)
+                    && !self.is_attempt_quarantined(&reservation.machine, reservation.attempt)
+            })
             .cloned()
             .collect();
         for reservation in expired {
@@ -505,46 +545,99 @@ impl Scheduler {
     }
 
     /// Accepts the result of the job's current attempt, once. A leased attempt may report only
-    /// that it never ran. A result for any other attempt changes nothing. An `Idempotent` attempt
-    /// that the worker stopped for its lease is queued again, like one whose lease ran out here.
-    fn finish(&mut self, now: Timestamp, attempt: AttemptId, exit: ExitStatus, effects: &mut Vec<Effect>) {
-        let Some(record) = self.jobs.get_mut(&attempt.job) else {
+    /// that it never ran. A result for any other attempt changes nothing on the job. An
+    /// `Idempotent` attempt that the worker stopped for its lease is queued again, like one whose
+    /// lease ran out here.
+    ///
+    /// A failed cleanup opens a quarantine on the attempt's machine and keeps any held
+    /// reservation charged until an operator clears it, even if the attempt was cancelled or
+    /// superseded while still holding that reservation.
+    fn finish(
+        &mut self,
+        now: Timestamp,
+        attempt: AttemptId,
+        exit: ExitStatus,
+        cleanup: CleanupOutcome,
+        effects: &mut Vec<Effect>,
+    ) {
+        let Some(record) = self.jobs.get(&attempt.job) else {
             effects.push(Effect::Refused {
                 attempt,
                 refusal: Refusal::UnknownJob,
             });
             return;
         };
-        let current = match &record.state {
-            JobState::Running { fence, .. } | JobState::NeedsConfirmation { fence, .. } => *fence == attempt.fence,
-            JobState::Leased { fence, machine, .. } => {
-                let never_ran = matches!(
-                    exit,
-                    ExitStatus::NotStarted | ExitStatus::SourceUnavailable | ExitStatus::SourceMismatch
-                );
-                if *fence == attempt.fence && never_ran && self.reservations.remove(&attempt).is_some() {
-                    effects.push(Effect::Released {
-                        attempt,
-                        machine: machine.clone(),
-                    });
-                }
-                *fence == attempt.fence && never_ran
+
+        let (current, current_machine, already_recorded) = match &record.state {
+            JobState::Running { machine, fence, .. } | JobState::NeedsConfirmation { machine, fence } => {
+                (*fence == attempt.fence, Some(machine.clone()), false)
+            }
+            JobState::Leased { machine, fence, .. } => {
+                let never_ran = exit.never_ran();
+                (*fence == attempt.fence && never_ran, Some(machine.clone()), false)
             }
             JobState::Succeeded { fence } | JobState::Failed { fence, .. } | JobState::RanNoResult { fence }
                 if *fence == attempt.fence =>
             {
-                effects.push(Effect::Refused {
-                    attempt,
-                    refusal: Refusal::AlreadyRecorded,
-                });
-                return;
+                (false, None, true)
             }
             JobState::Queued { .. }
             | JobState::Succeeded { .. }
             | JobState::Failed { .. }
             | JobState::RanNoResult { .. }
-            | JobState::Cancelled => false,
+            | JobState::Cancelled => (false, None, false),
         };
+
+        let failed_reason = match &cleanup {
+            CleanupOutcome::Clean => None,
+            CleanupOutcome::Failed { reason } => Some(reason.clone()),
+        };
+
+        // Open a quarantine whenever cleanup fails for a valid current finish, or for an attempt
+        // whose job has already moved on (cancelled, finished, or superseded) while it still holds
+        // a reservation on its machine. A refused finish for a still-Leased attempt is ignored.
+        let leased_refused =
+            matches!(&record.state, JobState::Leased { fence, .. } if *fence == attempt.fence && !current);
+        if let Some(reason) = &failed_reason
+            && !leased_refused
+        {
+            let quarantine_machine = if current {
+                current_machine.clone()
+            } else {
+                self.reservations
+                    .get(&attempt)
+                    .map(|reservation| reservation.machine.clone())
+            };
+            if let Some(machine) = quarantine_machine
+                && self.config.machines.contains_key(&machine)
+            {
+                self.open_quarantine(now, machine, attempt, reason.clone(), effects);
+            }
+        }
+
+        if already_recorded {
+            effects.push(Effect::Refused {
+                attempt,
+                refusal: Refusal::AlreadyRecorded,
+            });
+            return;
+        }
+
+        let Some(record) = self.jobs.get_mut(&attempt.job) else {
+            return;
+        };
+
+        if current
+            && let JobState::Leased { machine, .. } = &record.state
+            && failed_reason.is_none()
+            && self.reservations.remove(&attempt).is_some()
+        {
+            effects.push(Effect::Released {
+                attempt,
+                machine: machine.clone(),
+            });
+        }
+
         if !current {
             effects.push(Effect::Refused {
                 attempt,
@@ -578,6 +671,83 @@ impl Scheduler {
         effects.push(Effect::ResultAccepted { attempt, outcome });
     }
 
+    fn open_quarantine(
+        &mut self,
+        now: Timestamp,
+        machine: MachineId,
+        attempt: AttemptId,
+        reason: String,
+        effects: &mut Vec<Effect>,
+    ) {
+        let entries = self.quarantines.entry(machine.clone()).or_default();
+        if entries.contains_key(&attempt) {
+            return;
+        }
+        entries.insert(
+            attempt,
+            Quarantine {
+                machine: machine.clone(),
+                attempt,
+                reason: reason.clone(),
+                opened_at: now,
+            },
+        );
+        effects.push(Effect::Quarantined {
+            machine,
+            attempt,
+            reason,
+        });
+    }
+
+    fn clear_quarantine(
+        &mut self,
+        machine: MachineId,
+        attempt: AttemptId,
+        operator: Principal,
+        effects: &mut Vec<Effect>,
+    ) {
+        if !self.config.machines.contains_key(&machine) {
+            effects.push(Effect::Ignored(Ignored::UnknownMachine(machine)));
+            return;
+        }
+        let removed = match self.quarantines.get_mut(&machine) {
+            Some(entries) => {
+                let removed = entries.remove(&attempt).is_some();
+                if entries.is_empty() {
+                    self.quarantines.remove(&machine);
+                }
+                removed
+            }
+            None => false,
+        };
+        if !removed {
+            effects.push(Effect::Ignored(Ignored::NoQuarantine { machine, attempt }));
+            return;
+        }
+        effects.push(Effect::QuarantineCleared {
+            machine: machine.clone(),
+            attempt,
+            operator,
+        });
+        let still_live = self.reservations.get(&attempt).is_some_and(|reservation| {
+            reservation.machine == machine
+                && reservation.phase == ReservationPhase::Live
+                && self
+                    .observations
+                    .get(&machine)
+                    .is_some_and(|stamped| stamped.value.live.contains(&attempt))
+        });
+        if !still_live
+            && self
+                .reservations
+                .get(&attempt)
+                .is_some_and(|reservation| reservation.machine == machine)
+        {
+            self.reservations.remove(&attempt);
+            effects.push(Effect::Released { attempt, machine });
+        }
+    }
+
     fn cancel(&mut self, job: JobId, effects: &mut Vec<Effect>) {
         let Some(record) = self.jobs.get_mut(&job) else {
             effects.push(Effect::Ignored(Ignored::UnknownJob(job)));
@@ -587,7 +757,12 @@ impl Scheduler {
             JobState::Queued { .. } => {}
             JobState::Leased { machine, fence, .. } => {
                 let attempt = AttemptId { job, fence: *fence };
-                if self.reservations.remove(&attempt).is_some() {
+                if !self
+                    .quarantines
+                    .get(machine)
+                    .is_some_and(|entries| entries.contains_key(&attempt))
+                    && self.reservations.remove(&attempt).is_some()
+                {
                     effects.push(Effect::Released {
                         attempt,
                         machine: machine.clone(),
@@ -645,6 +820,7 @@ impl Scheduler {
             return;
         }
         self.observations.remove(&machine);
+        self.quarantines.remove(&machine);
         self.reservations.retain(|attempt, reservation| {
             let gone = reservation.machine == machine;
             if gone {

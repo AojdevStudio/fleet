@@ -5,8 +5,8 @@
 //! timestamped event, so a run can be replayed exactly.
 
 use fleet_sched::core::{
-    AttemptId, Config, Effect, Event, ExitStatus, Fence, JobSpec, JobState, MachineId, Observation, Scheduler,
-    Timestamp,
+    AttemptId, CleanupOutcome, Config, Effect, Event, ExitStatus, Fence, JobSpec, JobState, MachineId, Observation,
+    Principal, Scheduler, Timestamp,
 };
 use proptest::prelude::*;
 
@@ -60,6 +60,7 @@ pub enum Action {
         pick: usize,
         aim: bool,
         exit: ExitStatus,
+        cleanup: CleanupOutcome,
     },
     Cancel {
         pick: usize,
@@ -68,6 +69,10 @@ pub enum Action {
         pick: usize,
         aim: bool,
         ran: bool,
+    },
+    ClearQuarantine {
+        pick: usize,
+        aim: bool,
     },
     Forget {
         machine: usize,
@@ -93,6 +98,15 @@ fn exit_status() -> impl Strategy<Value = ExitStatus> {
     ]
 }
 
+fn cleanup_outcome() -> impl Strategy<Value = CleanupOutcome> {
+    prop_oneof![
+        5 => Just(CleanupOutcome::Clean),
+        1 => Just(CleanupOutcome::Failed {
+            reason: "cleanup failed".to_owned(),
+        }),
+    ]
+}
+
 pub fn action() -> impl Strategy<Value = Action> {
     let pick = any::<usize>();
     let aim = proptest::bool::weighted(0.85);
@@ -103,9 +117,11 @@ pub fn action() -> impl Strategy<Value = Action> {
             .prop_map(|(machine, reading, keep, keep_all)| Action::Observe { machine, reading, keep, keep_all }),
         6 => (pick, aim).prop_map(|(pick, aim)| Action::Start { pick, aim }),
         3 => (pick, aim).prop_map(|(pick, aim)| Action::Heartbeat { pick, aim }),
-        6 => (pick, aim, exit_status()).prop_map(|(pick, aim, exit)| Action::Finish { pick, aim, exit }),
+        6 => (pick, aim, exit_status(), cleanup_outcome())
+            .prop_map(|(pick, aim, exit, cleanup)| Action::Finish { pick, aim, exit, cleanup }),
         1 => pick.prop_map(|pick| Action::Cancel { pick }),
         2 => (pick, aim, any::<bool>()).prop_map(|(pick, aim, ran)| Action::Resolve { pick, aim, ran }),
+        2 => (pick, aim).prop_map(|(pick, aim)| Action::ClearQuarantine { pick, aim }),
         1 => (0usize..4).prop_map(|machine| Action::Forget { machine }),
         1 => Just(Action::Restart),
     ]
@@ -197,7 +213,12 @@ pub fn event(world: &World, scheduler: &Scheduler, action: &Action) -> Option<Ev
             &attempts(scheduler, *aim, |state| matches!(state, JobState::Running { .. })),
             *pick,
         )?),
-        Action::Finish { pick, aim, exit } => Event::Finished {
+        Action::Finish {
+            pick,
+            aim,
+            exit,
+            cleanup,
+        } => Event::Finished {
             attempt: nth(
                 &attempts(scheduler, *aim, |state| {
                     matches!(
@@ -208,6 +229,7 @@ pub fn event(world: &World, scheduler: &Scheduler, action: &Action) -> Option<Ev
                 *pick,
             )?,
             exit: *exit,
+            cleanup: cleanup.clone(),
         },
         Action::Cancel { pick } => Event::Cancel(nth(
             &scheduler.jobs().map(|record| record.id).collect::<Vec<_>>(),
@@ -222,6 +244,31 @@ pub fn event(world: &World, scheduler: &Scheduler, action: &Action) -> Option<Ev
             Event::Resolve {
                 job: nth(&jobs, *pick)?,
                 ran: *ran,
+            }
+        }
+        Action::ClearQuarantine { pick, aim } => {
+            let open: Vec<_> = scheduler
+                .quarantines()
+                .map(|q| (q.machine.clone(), q.attempt))
+                .collect();
+            if *aim {
+                let (machine, attempt) = nth(&open, *pick)?;
+                Event::ClearQuarantine {
+                    machine,
+                    attempt,
+                    operator: Principal::from("operator-test"),
+                }
+            } else {
+                let (machine, _) = machine_id(world, *pick);
+                let attempt = AttemptId {
+                    job: fleet_sched::core::JobId((*pick % 5 + 1) as u64),
+                    fence: Fence(1),
+                };
+                Event::ClearQuarantine {
+                    machine,
+                    attempt,
+                    operator: Principal::from("operator-test"),
+                }
             }
         }
         Action::Forget { machine } => Event::Forget(machine_id(world, *machine).0),

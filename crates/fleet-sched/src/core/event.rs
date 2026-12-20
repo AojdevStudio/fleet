@@ -2,8 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::ids::{AttemptId, ClassName, IdempotencyKey, JobId, MachineId};
-use super::job::{ExitStatus, JobSpec, RequeueCause};
+use super::ids::{AttemptId, ClassName, IdempotencyKey, JobId, MachineId, Principal};
+use super::job::{CleanupOutcome, ExitStatus, JobSpec, RequeueCause};
 use super::machine::Observation;
 use super::units::{Demand, Timestamp};
 
@@ -28,6 +28,8 @@ pub enum Event {
         attempt: AttemptId,
         /// How it ended.
         exit: ExitStatus,
+        /// Whether cleanup succeeded or failed.
+        cleanup: CleanupOutcome,
     },
     /// Someone cancels a job.
     Cancel(JobId),
@@ -37,6 +39,15 @@ pub enum Event {
         job: JobId,
         /// Whether the attempt ran.
         ran: bool,
+    },
+    /// An operator clears an open quarantine on a machine.
+    ClearQuarantine {
+        /// The quarantined machine.
+        machine: MachineId,
+        /// The attempt whose failed cleanup opened the quarantine.
+        attempt: AttemptId,
+        /// The authenticated operator who cleared the quarantine.
+        operator: Principal,
     },
     /// The operator removed a machine for good.
     Forget(MachineId),
@@ -93,6 +104,13 @@ pub enum Ignored {
     JobEnded(JobId),
     /// The job does not need confirmation.
     NothingToResolve(JobId),
+    /// The machine has no open quarantine for this attempt.
+    NoQuarantine {
+        /// The machine.
+        machine: MachineId,
+        /// The attempt.
+        attempt: AttemptId,
+    },
 }
 
 /// The job's accepted outcome.
@@ -193,6 +211,24 @@ pub enum Effect {
         attempt: AttemptId,
         /// The machine.
         machine: MachineId,
+    },
+    /// Failed cleanup opened a quarantine on `machine`.
+    Quarantined {
+        /// The quarantined machine.
+        machine: MachineId,
+        /// The attempt whose cleanup failed.
+        attempt: AttemptId,
+        /// Why cleanup failed.
+        reason: String,
+    },
+    /// An operator cleared an open quarantine on `machine`.
+    QuarantineCleared {
+        /// The machine.
+        machine: MachineId,
+        /// The attempt.
+        attempt: AttemptId,
+        /// The authenticated operator who cleared it.
+        operator: Principal,
     },
     /// The job is cancelled.
     Cancelled {

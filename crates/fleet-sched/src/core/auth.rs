@@ -270,6 +270,8 @@ pub enum Route {
     JobCancel,
     /// `POST /v1/jobs/{id}/resolve`
     JobResolve,
+    /// `POST /v1/machines/{machine}/quarantines/{attempt}/clear`
+    QuarantineClear,
     /// `GET /v1/jobs/{id}/explain`
     JobExplain,
     /// `GET /v1/jobs/{id}/logs`
@@ -317,6 +319,7 @@ impl Route {
         Route::JobWait,
         Route::JobCancel,
         Route::JobResolve,
+        Route::QuarantineClear,
         Route::JobExplain,
         Route::JobLogs,
         Route::JobArtifacts,
@@ -364,7 +367,7 @@ impl Route {
             | Route::AttemptLog
             | Route::AttemptArtifactsManifest
             | Route::AttemptArtifactFile => Role::Worker,
-            Route::JobResolve => Role::Operator,
+            Route::JobResolve | Route::QuarantineClear => Role::Operator,
         }
     }
 
@@ -376,6 +379,7 @@ impl Route {
             | Route::JobsSubmit
             | Route::JobCancel
             | Route::JobResolve
+            | Route::QuarantineClear
             | Route::WorkerObserve
             | Route::AttemptStarted
             | Route::AttemptHeartbeat
@@ -409,6 +413,7 @@ impl Route {
             Route::JobWait => "/jobs/{id}/wait",
             Route::JobCancel => "/jobs/{id}/cancel",
             Route::JobResolve => "/jobs/{id}/resolve",
+            Route::QuarantineClear => "/machines/{machine}/quarantines/{attempt}/clear",
             Route::JobExplain => "/jobs/{id}/explain",
             Route::JobLogs => "/jobs/{id}/logs",
             Route::JobArtifacts => "/jobs/{id}/artifacts",
@@ -447,6 +452,7 @@ impl Route {
             | Route::JobWait
             | Route::JobCancel
             | Route::JobResolve
+            | Route::QuarantineClear
             | Route::JobExplain
             | Route::JobLogs
             | Route::JobArtifacts

@@ -6,7 +6,8 @@ use std::num::{NonZeroU32, NonZeroU64};
 use fleet_sched::core::{
     Allowed, Arch, BytesPerSec, Capability, ClassName, ClassSpec, ClassTable, Config, Demand, DurationMs, HealthLimits,
     IdempotencyKey, Interval, JobSpec, LoadPerCore, MachineId, MachineSpec, Mib, MilliCores, Needs, Observation, Os,
-    Permille, Policy, Pressure, Principal, Priority, RetryClass, Scope, SpeedFactor, Split, Submitter, Usage, Volume,
+    Permille, PlacementMode, Policy, Pressure, Principal, Priority, RetryClass, Scope, SpeedFactor, Split, Submitter,
+    TrustClass, Usage, Volume,
 };
 
 use crate::generate::WORK;
@@ -29,6 +30,8 @@ pub fn machine(id: &str, os: Os, capabilities: &[&str]) -> MachineSpec {
         id: MachineId::from(id),
         os,
         arch: Arch::Arm64,
+        trust: TrustClass::Trusted,
+        placement: PlacementMode::Automatic,
         cores: MilliCores(8_000),
         protected: Demand {
             cpu: MilliCores(1_000),
@@ -107,6 +110,7 @@ pub fn spec(key: &str, class: &str, retry: RetryClass) -> JobSpec {
     JobSpec {
         key: IdempotencyKey::from(key),
         class: ClassName::from(class),
+        trust: TrustClass::Trusted,
         command: vec!["true".to_owned()],
         source: None,
         project: None,

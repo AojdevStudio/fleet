@@ -7,8 +7,9 @@ use fleet_sched::core::{
     Allowed, Arch, AttemptId, Bytes, BytesPerSec, Capability, Claim, ClassName, ClassSpec, ClassTable, CommitHash,
     Demand, DurationMs, Fence, FleetView, Gpu, GpuKind, HealthLimits, HostBudget, HostId, IdempotencyKey, Interval,
     JobId, JobRequest, JobSpec, LoadPerCore, MachineId, MachineSpec, MachineView, Mib, MilliCores, Needs, Observation,
-    Os, Permille, Policy, Pressure, Principal, Priority, ProjectName, RepoUrl, Reservation, ReservationPhase,
-    RetryClass, Scope, SourceRef, SpeedFactor, Split, Stamped, Submitter, Timestamp, TreeHash, Usage, Volume,
+    Os, Permille, PlacementMode, Policy, Pressure, Principal, Priority, ProjectName, Quarantine, RepoUrl, Reservation,
+    ReservationPhase, RetryClass, Scope, SourceRef, SpeedFactor, Split, Stamped, Submitter, Timestamp, TreeHash,
+    TrustClass, Usage, Volume,
 };
 use proptest::prelude::*;
 use proptest::sample::subsequence;
@@ -52,6 +53,14 @@ pub fn arch() -> impl Strategy<Value = Arch> {
     prop_oneof![Just(Arch::Arm64), Just(Arch::X86_64)]
 }
 
+pub fn trust_class() -> impl Strategy<Value = TrustClass> {
+    prop_oneof![Just(TrustClass::Trusted), Just(TrustClass::Disposable)]
+}
+
+pub fn placement_mode() -> impl Strategy<Value = PlacementMode> {
+    prop_oneof![4 => Just(PlacementMode::Automatic), 1 => Just(PlacementMode::Manual)]
+}
+
 prop_compose! {
     pub fn policy()(
         stale in 5_000u64..60_000,
@@ -84,7 +93,15 @@ pub struct Rig {
 
 pub fn rig(id: usize) -> impl Strategy<Value = Rig> {
     (
-        (os(), arch(), 1u64..=16, 0u64..=2000, 0u64..=4096),
+        (
+            os(),
+            arch(),
+            trust_class(),
+            placement_mode(),
+            1u64..=16,
+            0u64..=2000,
+            0u64..=4096,
+        ),
         (500u32..4000, 512u64..8192, proptest::option::of(0u64..5_000)),
         proptest::option::weighted(
             0.2,
@@ -99,7 +116,7 @@ pub fn rig(id: usize) -> impl Strategy<Value = Rig> {
     )
         .prop_map(
             move |(
-                (os, arch, cores, protected_cpu, protected_memory),
+                (os, arch, trust, placement, cores, protected_cpu, protected_memory),
                 (knee, swap, root_floor),
                 gpu,
                 capabilities,
@@ -112,6 +129,8 @@ pub fn rig(id: usize) -> impl Strategy<Value = Rig> {
                         id: MachineId(format!("m{id}")),
                         os,
                         arch,
+                        trust,
+                        placement,
                         cores,
                         protected: Demand {
                             cpu: MilliCores(protected_cpu.min(cores.0)),
@@ -244,6 +263,7 @@ pub fn job_spec() -> impl Strategy<Value = JobSpec> {
     (
         0usize..6,
         proptest::sample::select(CLASSES.to_vec()),
+        trust_class(),
         proptest::option::of(proptest::sample::select(PROJECTS.to_vec())),
         prop_oneof![Just(RetryClass::Idempotent), Just(RetryClass::AtMostOnce)],
         0u8..4,
@@ -251,9 +271,10 @@ pub fn job_spec() -> impl Strategy<Value = JobSpec> {
         proptest::option::of(0u64..2_000_000_000),
     )
         .prop_map(
-            |(key, class, project, retry, priority, demand_override, bundle)| JobSpec {
+            |(key, class, trust, project, retry, priority, demand_override, bundle)| JobSpec {
                 key: IdempotencyKey(format!("k{key}")),
                 class: ClassName::from(class),
+                trust,
                 command: vec!["true".to_owned()],
                 source: bundle.map(|bundle| SourceRef {
                     repo: RepoUrl::from("https://example.invalid/repo.git"),
@@ -312,6 +333,7 @@ pub fn view() -> impl Strategy<Value = (FleetView, Timestamp)> {
                             (observation(&rig), prop_oneof![4 => 0..stale, 1 => stale..stale * 2]),
                         ),
                         proptest::collection::vec(claim(), 0..3),
+                        proptest::option::weighted(0.2, (1u64..10, 1u64..3)),
                     )
                 })
                 .collect();
@@ -320,7 +342,7 @@ pub fn view() -> impl Strategy<Value = (FleetView, Timestamp)> {
         .prop_map(|(policy, machines, hosts, now)| {
             let machines = machines
                 .into_iter()
-                .map(|(spec, observation, claims)| {
+                .map(|(spec, observation, claims, quarantine)| {
                     let claims = claims
                         .into_iter()
                         .map(|claim| match claim {
@@ -335,12 +357,25 @@ pub fn view() -> impl Strategy<Value = (FleetView, Timestamp)> {
                         at: Timestamp(now.0 - age),
                         value,
                     });
+                    let quarantines = quarantine
+                        .map(|(job, fence)| Quarantine {
+                            machine: spec.id.clone(),
+                            attempt: AttemptId {
+                                job: JobId(job),
+                                fence: Fence(fence),
+                            },
+                            reason: "cleanup failed".to_owned(),
+                            opened_at: EPOCH,
+                        })
+                        .into_iter()
+                        .collect();
                     (
                         spec.id.clone(),
                         MachineView {
                             spec,
                             observation,
                             claims,
+                            quarantines,
                         },
                     )
                 })

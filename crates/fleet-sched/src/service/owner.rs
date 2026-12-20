@@ -157,7 +157,11 @@ impl State {
     fn apply(&mut self, event: Event) -> anyhow::Result<Applied> {
         let follow_with_tick = matches!(
             event,
-            Event::Submit(_) | Event::Finished { .. } | Event::Cancel(_) | Event::Resolve { .. }
+            Event::Submit(_)
+                | Event::Finished { .. }
+                | Event::Cancel(_)
+                | Event::Resolve { .. }
+                | Event::ClearQuarantine { .. }
         );
         let at = self.clock.now();
         self.log.append(at, &event)?;

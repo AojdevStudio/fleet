@@ -4,12 +4,12 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 
 use fleet_sched::api::EXIT_CLIENT_ERROR;
 use fleet_sched::client::{Client, SubmitOptions};
 use fleet_sched::config::ServiceConfig;
-use fleet_sched::core::{AttemptId, JobId, MachineId, RetryClass};
+use fleet_sched::core::{AttemptId, JobId, MachineId, RetryClass, TrustClass};
 use fleet_sched::http::{Api, Connection};
 use fleet_sched::worker::WorkerOptions;
 
@@ -56,11 +56,29 @@ struct JobArgs {
     output: Output,
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum TrustArg {
+    Trusted,
+    Disposable,
+}
+
+impl From<TrustArg> for TrustClass {
+    fn from(arg: TrustArg) -> Self {
+        match arg {
+            TrustArg::Trusted => TrustClass::Trusted,
+            TrustArg::Disposable => TrustClass::Disposable,
+        }
+    }
+}
+
 #[derive(Debug, Args)]
 struct SubmitArgs {
     /// The workload class. Fleet infers it from the command when you leave it out.
     #[arg(long)]
     class: Option<String>,
+    /// The trust class of machine this job requires (`trusted` or `disposable`). Required.
+    #[arg(long, value_enum)]
+    trust: TrustArg,
     /// The job is safe to run twice. A lost attempt is queued again.
     #[arg(long, conflicts_with = "at_most_once")]
     idempotent: bool,
@@ -106,6 +124,7 @@ impl SubmitArgs {
         SubmitOptions {
             command: self.command.clone(),
             class: self.class.clone(),
+            trust: self.trust.into(),
             retry: match (self.idempotent, self.at_most_once) {
                 (true, _) => Some(RetryClass::Idempotent),
                 (false, true) => Some(RetryClass::AtMostOnce),
@@ -214,6 +233,15 @@ enum Command {
         #[arg(long)]
         did_not_run: bool,
     },
+    /// Clear an open quarantine on a machine after inspecting or resetting it (operator role).
+    ClearQuarantine {
+        /// The quarantined machine id.
+        machine: String,
+        /// The attempt whose failed cleanup opened the quarantine (for example `12.1`).
+        attempt: AttemptId,
+        #[command(flatten)]
+        output: Output,
+    },
 }
 
 fn main() -> ExitCode {
@@ -300,6 +328,15 @@ async fn dispatch(cli: Cli) -> anyhow::Result<i32> {
         }
         Command::Retry(job) => client(job.output.json)?.retry(JobId(job.job)).await,
         Command::Resolve { job, ran, .. } => client(job.output.json)?.resolve(JobId(job.job), ran).await,
+        Command::ClearQuarantine {
+            machine,
+            attempt,
+            output,
+        } => {
+            client(output.json)?
+                .clear_quarantine(&MachineId(machine), attempt)
+                .await
+        }
     }
 }
 

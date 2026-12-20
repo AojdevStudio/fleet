@@ -7,10 +7,10 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use super::class::ClassSpec;
-use super::ids::{Capability, ClassName, HostId, JobId, MachineId, ProjectName, Volume};
+use super::ids::{AttemptId, Capability, ClassName, HostId, JobId, MachineId, ProjectName, Volume};
 use super::job::JobSpec;
-use super::ledger::Claim;
-use super::machine::{Arch, GpuKind, HostBudget, MachineSpec, Observation, Os, Stamped};
+use super::ledger::{Claim, Quarantine};
+use super::machine::{Arch, GpuKind, HostBudget, MachineSpec, Observation, Os, Stamped, TrustClass};
 use super::policy::Policy;
 use super::units::{Demand, DurationMs, LoadPerCore, Mib, MilliCores, Timestamp, Usage};
 
@@ -23,6 +23,9 @@ pub struct MachineView {
     pub observation: Option<Stamped<Observation>>,
     /// Capacity already counted against it.
     pub claims: Vec<Claim>,
+    /// Open quarantines holding this machine out of placement.
+    #[serde(default)]
+    pub quarantines: Vec<Quarantine>,
 }
 
 impl MachineView {
@@ -166,17 +169,19 @@ pub struct Fit {
 pub enum Check {
     /// 1. The OS, architecture, GPU kind and capabilities meet the class's needs.
     Compatible,
-    /// 2. The machine takes the class and the project.
+    /// 2. The machine takes the trust class, allows automatic placement, and permits the class and project.
     Permitted,
-    /// 3. The newest observation is younger than the stale limit.
+    /// 3. The machine has no open quarantine.
+    NotQuarantined,
+    /// 4. The newest observation is younger than the stale limit.
     Fresh,
-    /// 4. Load, swap, pressure and disk are within the machine's limits.
+    /// 5. Load, swap, pressure and disk are within the machine's limits.
     Healthy,
-    /// 5. The CPU fits.
+    /// 6. The CPU fits.
     CpuFits,
-    /// 6. The memory fits.
+    /// 7. The memory fits.
     MemoryFits,
-    /// 7. A VM's physical host has room.
+    /// 8. A VM's physical host has room.
     HostFits,
 }
 
@@ -198,6 +203,15 @@ pub enum Incompatibility {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum NotPermitted {
+    /// The machine's trust class does not match the job's required trust class.
+    Trust {
+        /// The machine's trust class.
+        machine: TrustClass,
+        /// The trust class the job requires.
+        job: TrustClass,
+    },
+    /// The machine is set to manual placement only.
+    ManualOnly,
     /// The machine does not take this class.
     Class(ClassName),
     /// The machine does not take this project. `None` means the job has no project and the
@@ -246,7 +260,14 @@ pub enum Exclusion {
     Incompatible(Incompatibility),
     /// Check 2 failed.
     NotPermitted(NotPermitted),
-    /// Check 3 failed: the machine never reported.
+    /// Check 3 failed: the machine has an open quarantine.
+    Quarantined {
+        /// The attempt whose failed cleanup opened the quarantine.
+        attempt: AttemptId,
+        /// Why cleanup failed.
+        reason: String,
+    },
+    /// Check 4 failed: the machine never reported.
     NotObserved,
     /// Check 3 failed: the newest observation is too old.
     Stale {
@@ -300,6 +321,7 @@ impl Exclusion {
         match self {
             Exclusion::Incompatible(_) => Check::Compatible,
             Exclusion::NotPermitted(_) => Check::Permitted,
+            Exclusion::Quarantined { .. } => Check::NotQuarantined,
             Exclusion::NotObserved | Exclusion::Stale { .. } => Check::Fresh,
             Exclusion::Unhealthy(_) => Check::Healthy,
             Exclusion::CpuShort { .. } => Check::CpuFits,
@@ -323,6 +345,12 @@ impl fmt::Display for Exclusion {
                 let names: Vec<&str> = missing.iter().map(|capability| capability.0.as_str()).collect();
                 write!(f, "The machine lacks {}.", names.join(", "))
             }
+            Exclusion::NotPermitted(NotPermitted::Trust { machine, job }) => {
+                write!(f, "The machine is {machine}, and the job requires {job}.")
+            }
+            Exclusion::NotPermitted(NotPermitted::ManualOnly) => {
+                f.write_str("The machine is set to manual placement only.")
+            }
             Exclusion::NotPermitted(NotPermitted::Class(class)) => {
                 write!(f, "The machine does not take the class {class}.")
             }
@@ -331,6 +359,12 @@ impl fmt::Display for Exclusion {
             }
             Exclusion::NotPermitted(NotPermitted::Project(None)) => {
                 f.write_str("The machine is set aside for named projects, and the job has no project.")
+            }
+            Exclusion::Quarantined { attempt, reason } => {
+                write!(
+                    f,
+                    "The machine is quarantined after failed cleanup of attempt {attempt}: {reason}"
+                )
             }
             Exclusion::NotObserved => f.write_str("The machine has not reported an observation."),
             Exclusion::Stale { age, limit } => {

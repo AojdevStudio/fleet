@@ -148,6 +148,9 @@ pub fn capacity(scheduler: &Scheduler, now: Timestamp) -> Vec<MachineCapacity> {
                 .collect();
             let mut entry = MachineCapacity {
                 machine: id.clone(),
+                trust: spec.trust,
+                placement: spec.placement,
+                quarantines: machine.quarantines.clone(),
                 fresh: age.is_some_and(|age| age < policy.stale_after),
                 age,
                 ready: false,
@@ -178,6 +181,7 @@ pub fn capacity(scheduler: &Scheduler, now: Timestamp) -> Vec<MachineCapacity> {
                 spec: JobSpec {
                     key: "capacity".into(),
                     class,
+                    trust: spec.trust,
                     command: Vec::new(),
                     source: None,
                     project,

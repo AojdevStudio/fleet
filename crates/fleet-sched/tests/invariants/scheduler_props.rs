@@ -1,8 +1,9 @@
 //! Invariants 1, 4, 5, 6, 7, 8 and 10 on `Scheduler::apply`, over generated event sequences.
 
 use fleet_sched::core::{
-    ClassName, ClassSpec, ClassTable, Config, Demand, DurationMs, Effect, Event, ExitStatus, Interval, JobId, JobState,
-    MachineId, Mib, MilliCores, Os, Policy, Priority, RetryClass, Scheduler, Scope, Timestamp, Usage,
+    ClassName, ClassSpec, ClassTable, CleanupOutcome, Config, Demand, DurationMs, Effect, Event, ExitStatus, Interval,
+    JobId, JobState, MachineId, Mib, MilliCores, Observation, Os, Policy, Principal, Priority, RetryClass, Scheduler,
+    Scope, Timestamp, Usage,
 };
 use proptest::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -22,6 +23,9 @@ proptest! {
         let (scheduler, trace) = run(&world, &steps, |before, ran, after| {
             check::no_overcommit(&after.view())?;
             check::old_result_changes_nothing(before, ran, after)?;
+            check::quarantine_holds_machine_and_reservation(before, ran, after)?;
+            check::only_operator_closes_quarantine(before, ran, after)?;
+            check::no_abandoned_reservations(after)?;
             check::settled_on_report(ran, after)?;
             check::unfinished_attempt_runs_again(before, ran, after)?;
             check::stops_follow_state(ran, after)?;
@@ -37,6 +41,110 @@ proptest! {
         check::no_job_lost(&trace, &scheduler).map_err(TestCaseError::fail)?;
         check::replays_to(&world.config, &trace, &scheduler).map_err(TestCaseError::fail)?;
         check::kept_decisions(&scheduler).map_err(TestCaseError::fail)?;
+    }
+
+    /// B6: after any run containing cancels, failures, and lease expiries, once workers report
+    /// that stopped attempts are gone, every non-active reservation is either released or held by
+    /// an open quarantine — never abandoned. Clearing all open quarantines releases the rest.
+    #[test]
+    fn reservations_after_cancel_failure_or_expiry_release_or_quarantine((world, steps) in plan()) {
+        let (mut scheduler, _trace) = run(&world, &steps, |before, ran, after| {
+            check::quarantine_holds_machine_and_reservation(before, ran, after)?;
+            check::only_operator_closes_quarantine(before, ran, after)?;
+            Ok(())
+        })
+        .map_err(TestCaseError::fail)?;
+
+        // Advance past every pending start and lease expiry, then deliver observations listing
+        // only active running/needs-confirmation current attempts (all cancelled, failed, or
+        // expired attempts have exited).
+        let policy = scheduler.config().policy;
+        let advance = policy.start_within.0 + policy.lease.0 + policy.requeue_margin.0 + 1_000;
+        let drain_at = Timestamp(EPOCH.0 + steps.iter().map(|s| s.advance).sum::<u64>() + advance);
+        scheduler.apply(drain_at, Event::Tick);
+
+        let machines: Vec<MachineId> = scheduler.config().machines.keys().cloned().collect();
+        for machine in &machines {
+            let active_live: BTreeSet<_> = scheduler
+                .jobs()
+                .filter_map(|record| match &record.state {
+                    JobState::Running { machine: m, fence, .. }
+                    | JobState::NeedsConfirmation { machine: m, fence }
+                        if m == machine =>
+                    {
+                        Some(fleet_sched::core::AttemptId {
+                            job: record.id,
+                            fence: *fence,
+                        })
+                    }
+                    _ => None,
+                })
+                .collect();
+            scheduler.apply(
+                drain_at,
+                Event::Observe(
+                    machine.clone(),
+                    Observation {
+                        live: active_live,
+                        ..fixture::idle()
+                    },
+                ),
+            );
+        }
+
+        // Every reservation for a cancelled, failed, succeeded, or superseded attempt must be
+        // backed by an open quarantine — never abandoned.
+        for reservation in scheduler.reservations() {
+            let active = scheduler.job(reservation.attempt.job).is_some_and(|record| {
+                matches!(
+                    &record.state,
+                    JobState::Leased { fence, .. }
+                        | JobState::Running { fence, .. }
+                        | JobState::NeedsConfirmation { fence, .. }
+                        if *fence == reservation.attempt.fence
+                )
+            });
+            if !active {
+                prop_assert!(
+                    scheduler.is_attempt_quarantined(&reservation.machine, reservation.attempt),
+                    "abandoned reservation {:?} after cancel/failure/expiry with no open quarantine",
+                    reservation
+                );
+            }
+        }
+
+        // Once an operator clears every open quarantine, zero non-active reservations remain.
+        let open: Vec<_> = scheduler
+            .quarantines()
+            .map(|q| (q.machine.clone(), q.attempt))
+            .collect();
+        for (machine, attempt) in open {
+            scheduler.apply(
+                drain_at,
+                Event::ClearQuarantine {
+                    machine,
+                    attempt,
+                    operator: Principal::from("ops-drain"),
+                },
+            );
+        }
+        prop_assert!(scheduler.quarantines().next().is_none());
+        for reservation in scheduler.reservations() {
+            let active = scheduler.job(reservation.attempt.job).is_some_and(|record| {
+                matches!(
+                    &record.state,
+                    JobState::Leased { fence, .. }
+                        | JobState::Running { fence, .. }
+                        | JobState::NeedsConfirmation { fence, .. }
+                        if *fence == reservation.attempt.fence
+                )
+            });
+            prop_assert!(
+                active,
+                "reservation {:?} remained after all quarantines were cleared",
+                reservation
+            );
+        }
     }
 
     /// Invariants 1 and 4 when many submits arrive before any observation changes: every machine
@@ -179,6 +287,7 @@ pub fn stream(policy: Policy, big: Demand, small: Demand, run_rounds: u64) -> (S
                 Event::Finished {
                     attempt,
                     exit: ExitStatus::Code(0),
+                    cleanup: CleanupOutcome::Clean,
                 },
             );
         }

@@ -32,10 +32,13 @@ pub use ids::{
     AttemptId, AttemptIdError, Capability, ClassName, CommitHash, Fence, HostId, IdempotencyKey, JobId, MachineId,
     Principal, ProjectName, RepoUrl, TreeHash, Volume,
 };
-pub use job::{ExitStatus, JobSpec, JobState, Priority, RequeueCause, RetryClass, SourceRef, Submitter, WaitReason};
-pub use ledger::{Claim, Reservation, ReservationPhase};
+pub use job::{
+    CleanupOutcome, ExitStatus, JobSpec, JobState, Priority, RequeueCause, RetryClass, SourceRef, Submitter, WaitReason,
+};
+pub use ledger::{Claim, Quarantine, Reservation, ReservationPhase};
 pub use machine::{
-    Allowed, Arch, Gpu, GpuKind, HealthLimits, HostBudget, MachineSpec, Observation, Os, Pressure, Scope, Stamped,
+    Allowed, Arch, Gpu, GpuKind, HealthLimits, HostBudget, MachineSpec, Observation, Os, PlacementMode, Pressure,
+    Scope, Stamped, TrustClass,
 };
 pub use place::place;
 pub use policy::Policy;

@@ -185,7 +185,7 @@ impl Fleet {
     }
 
     fn submit(&self, args: &[&str]) -> u64 {
-        let mut full = vec!["submit"];
+        let mut full = vec!["submit", "--trust", "trusted"];
         full.extend_from_slice(args);
         self.json(&full)["job"].as_u64().unwrap()
     }
@@ -460,6 +460,7 @@ probe = ["sh", "-c", "env > {}"]
 id = "{id}"
 os = "{os}"
 arch = "{arch}"
+trust = "trusted"
 cores = 1000
 load_knee = 1000
 swap_limit_mib = 100000000
@@ -537,6 +538,8 @@ fn the_fleet_schedules_runs_and_recovers() {
         &work,
         &[
             "run",
+            "--trust",
+            "trusted",
             "--class",
             "work",
             "--artifact",
@@ -623,8 +626,14 @@ fn the_fleet_schedules_runs_and_recovers() {
     }
 
     // 4. A child that detaches: it forks twice, starts a new session, leaves the job folder and
-    //    closes its output. It writes its artifact three seconds after the command exits.
-    let detach = "use POSIX; use Cwd; my $d = getcwd(); exit 0 if fork; POSIX::setsid(); exit 0 if fork; chdir q{/}; close STDIN; close STDOUT; close STDERR; sleep 3; open my $f, q{>}, qq{$d/late.txt}; print $f qq{late\\n}; close $f;";
+    //    closes its output. It writes its artifact three seconds after the parent command exits.
+    //    The worker now waits for drain and cleanup before reporting Finished, so we check that
+    //    the reservation stays held after the parent exits while the detached child still runs.
+    let parent_done = fleet.path("parent-done");
+    let detach = format!(
+        "use POSIX; use Cwd; my $d = getcwd(); if (fork) {{ open my $p, q{{>}}, q{{{}}}; close $p; exit 0; }} POSIX::setsid(); exit 0 if fork; chdir q{{/}}; close STDIN; close STDOUT; close STDERR; sleep 3; open my $f, q{{>}}, qq{{$d/late.txt}}; print $f qq{{late\\n}}; close $f;",
+        parent_done.display()
+    );
     let job = fleet.submit(&[
         "--no-source",
         "--class",
@@ -634,17 +643,20 @@ fn the_fleet_schedules_runs_and_recovers() {
         "--",
         "perl",
         "-e",
-        detach,
+        &detach,
     ]);
-    let (code, view) = fleet.wait(job);
-    assert_eq!(code, 0);
-    let attempt = view["attempt"].as_str().unwrap().to_owned();
-    // Several observations arrive in this second. The child sleeps three.
+    let attempt = fleet.running_attempt(job);
+    wait_until("the parent process to exit", Duration::from_secs(10), || {
+        parent_done.exists()
+    });
+    // Several observations arrive in this second. The detached child sleeps three.
     std::thread::sleep(Duration::from_secs(1));
     assert!(
         fleet.reservations().values().flatten().any(|held| *held == attempt),
         "the reservation ended while the detached child still ran"
     );
+    let (code, _view) = fleet.wait(job);
+    assert_eq!(code, 0);
     let saved = fleet.path("late");
     let output = fleet.fleet(
         fleet.root.path(),
@@ -831,6 +843,8 @@ fn run_with_an_artifact_exits_76_when_the_job_needs_confirmation() {
         .arg(fleet.path("token"))
         .args([
             "run",
+            "--trust",
+            "trusted",
             "--no-source",
             "--class",
             "pinned",
@@ -875,7 +889,16 @@ fn jobs_and_probes_never_see_the_worker_token() {
     fleet.wait_ready(&["a"]);
     let output = fleet.fleet(
         fleet.root.path(),
-        &["run", "--no-source", "--class", "probed", "--", "env"],
+        &[
+            "run",
+            "--trust",
+            "trusted",
+            "--no-source",
+            "--class",
+            "probed",
+            "--",
+            "env",
+        ],
     );
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     let job = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -1006,6 +1029,8 @@ fn an_artifact_path_must_name_something_inside_the_folder() {
             fleet.root.path(),
             &[
                 "submit",
+                "--trust",
+                "trusted",
                 "--no-source",
                 "--class",
                 "work",
@@ -1045,7 +1070,10 @@ fn a_folder_left_by_a_crashed_checkout_is_cleared() {
     fleet.start_service();
     fleet.start_worker("a");
     fleet.wait_ready(&["a"]);
-    let output = fleet.fleet(&work, &["run", "--class", "work", "--", "cat", "a.txt"]);
+    let output = fleet.fleet(
+        &work,
+        &["run", "--trust", "trusted", "--class", "work", "--", "cat", "a.txt"],
+    );
     assert_eq!(
         output.status.code(),
         Some(0),

@@ -72,6 +72,7 @@ heartbeat_every_ms = 5000
 id = "mac-build-01"
 os = "macos"
 arch = "arm64"
+trust = "trusted"
 cores = 18
 # Kept free for services and the person at the keyboard.
 protected = { cpu = 2, memory_mib = 8192 }
@@ -92,6 +93,7 @@ link_mib_per_s = 100
 id = "linux-build-01"
 os = "linux"
 arch = "x86-64"
+trust = "trusted"
 cores = 8
 protected = { cpu = 1, memory_mib = 2048 }
 load_knee = 1.5
@@ -108,6 +110,8 @@ link_mib_per_s = 100
 id = "linux-vm-01"
 os = "linux"
 arch = "x86-64"
+trust = "disposable"
+placement = "automatic"
 cores = 8
 protected = { cpu = 1, memory_mib = 1024 }
 load_knee = 1.2

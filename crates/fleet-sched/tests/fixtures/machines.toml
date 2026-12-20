@@ -19,6 +19,7 @@ split = "whole"
 id = "oak"
 os = "linux"
 arch = "arm64"
+trust = "trusted"
 cores = 3000
 memory = 2048
 protected = { cpu = 1000, memory = 512, disk = 0 }
@@ -34,6 +35,7 @@ disk_free = { "/" = 10000 }
 id = "elm"
 os = "linux"
 arch = "arm64"
+trust = "trusted"
 cores = 3000
 memory = 2048
 protected = { cpu = 1000, memory = 512, disk = 0 }

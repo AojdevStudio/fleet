@@ -26,7 +26,8 @@ use crate::api::{
 };
 use crate::core::auth::{self, AuthFailure, Caller, Route};
 use crate::core::{
-    AttemptId, Effect, Event, ExitStatus, Ignored, JobId, JobState, MachineId, Observation, Scheduler, Timestamp,
+    AttemptId, CleanupOutcome, Effect, Event, ExitStatus, Ignored, JobId, JobState, MachineId, Observation, Scheduler,
+    Timestamp,
 };
 
 type Result<T> = std::result::Result<T, ApiError>;
@@ -70,6 +71,7 @@ fn route_endpoint(route: Route) -> MethodRouter<Arc<App>> {
         Route::JobWait => get(wait_job),
         Route::JobCancel => post(cancel),
         Route::JobResolve => post(resolve),
+        Route::QuarantineClear => post(clear_quarantine),
         Route::JobExplain => get(explain),
         Route::JobLogs => get(logs),
         Route::JobArtifacts => get(artifacts),
@@ -259,6 +261,42 @@ async fn resolve(
     Ok(Json(job_view(&app, job).await?))
 }
 
+async fn clear_quarantine(
+    State(app): AppState,
+    Extension(caller): Extension<Caller>,
+    Path((machine, attempt)): Path<(String, String)>,
+) -> Result<Json<MachineCapacity>> {
+    let machine = MachineId(machine);
+    let attempt = parse_attempt(&attempt)?;
+    let applied = app
+        .owner
+        .apply(Event::ClearQuarantine {
+            machine: machine.clone(),
+            attempt,
+            operator: caller.name.clone(),
+        })
+        .await?;
+    ignored(&applied.effects)?;
+    let mut audit = tokio::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(app.data.join("quarantines.jsonl"))
+        .await?;
+    let line = serde_json::json!({ "machine": machine, "attempt": attempt, "operator": caller.name });
+    audit.write_all(format!("{line}\n").as_bytes()).await?;
+    let lookup = machine.clone();
+    let updated = app
+        .owner
+        .read(move |scheduler, now| {
+            views::capacity(scheduler, now)
+                .into_iter()
+                .find(|entry| entry.machine == lookup)
+        })
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("There is no machine {machine}.")))?;
+    Ok(Json(updated))
+}
+
 /// Turns an `Ignored` effect into an error answer.
 fn ignored(effects: &[Effect]) -> Result<()> {
     for effect in effects {
@@ -270,6 +308,10 @@ fn ignored(effects: &[Effect]) -> Result<()> {
                 Ignored::NothingToResolve(job) => {
                     ApiError::new(StatusCode::CONFLICT, format!("Job {job} does not need confirmation."))
                 }
+                Ignored::NoQuarantine { machine, attempt } => ApiError::new(
+                    StatusCode::CONFLICT,
+                    format!("Machine {machine} has no open quarantine for attempt {attempt}."),
+                ),
             });
         }
     }
@@ -637,12 +679,14 @@ async fn finished(
 ) -> Result<Json<AttemptAnswer>> {
     let attempt = parse_attempt(&attempt)?;
     require_attempt_owner(&app, &caller, Route::AttemptFinished, attempt).await?;
+    let cleanup = CleanupOutcome::resolve_wire(request.exit, request.cleanup);
     attempt_event(
         &app,
         attempt,
         Event::Finished {
             attempt,
             exit: request.exit,
+            cleanup,
         },
     )
     .await

@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use super::decision::Exclusion;
 use super::ids::{ClassName, CommitHash, Fence, IdempotencyKey, MachineId, Principal, ProjectName, RepoUrl, TreeHash};
+use super::machine::TrustClass;
 use super::units::{Bytes, Demand, Timestamp};
 
 /// Whether a job may run a second time after its first attempt is lost.
@@ -52,6 +53,8 @@ pub struct JobSpec {
     pub key: IdempotencyKey,
     /// The workload class.
     pub class: ClassName,
+    /// The trust class of machine this job requires. Required, with no default.
+    pub trust: TrustClass,
     /// The program and its arguments.
     pub command: Vec<String>,
     /// The source to check out, if the job needs one.
@@ -89,6 +92,46 @@ pub enum ExitStatus {
     /// result: an `Idempotent` job is queued again. A worker never stops an `AtMostOnce` job for
     /// its lease, so such a report counts as a failure that is never repeated.
     LeaseLost,
+}
+
+impl ExitStatus {
+    /// Whether the worker never started the command for this attempt.
+    #[must_use]
+    pub const fn never_ran(self) -> bool {
+        matches!(
+            self,
+            ExitStatus::NotStarted | ExitStatus::SourceUnavailable | ExitStatus::SourceMismatch
+        )
+    }
+}
+
+/// Whether the worker cleaned up the attempt's processes and files cleanly.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CleanupOutcome {
+    /// Every tagged process exited and the worktree, job folder, and marker were removed.
+    Clean,
+    /// Cleanup failed, with a sentence explaining why.
+    Failed {
+        /// What failed during cleanup.
+        reason: String,
+    },
+}
+
+impl CleanupOutcome {
+    /// Resolves an optional wire cleanup field fail-closed.
+    ///
+    /// An older worker that omits `cleanup` is treated as failed unless `exit.never_ran()` is true.
+    #[must_use]
+    pub fn resolve_wire(exit: ExitStatus, reported: Option<CleanupOutcome>) -> CleanupOutcome {
+        match reported {
+            Some(outcome) => outcome,
+            None if exit.never_ran() => CleanupOutcome::Clean,
+            None => CleanupOutcome::Failed {
+                reason: "The worker sent a finish report without a cleanup outcome.".to_owned(),
+            },
+        }
+    }
 }
 
 /// Why a job went back to the queue.

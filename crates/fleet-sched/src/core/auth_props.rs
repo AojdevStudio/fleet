@@ -91,23 +91,24 @@ fn route_table_has_unique_method_path_pairs_and_covers_every_variant() {
             Route::JobWait => 5,
             Route::JobCancel => 6,
             Route::JobResolve => 7,
-            Route::JobExplain => 8,
-            Route::JobLogs => 9,
-            Route::JobArtifacts => 10,
-            Route::JobArtifactFile => 11,
-            Route::Capacity => 12,
-            Route::Classes => 13,
-            Route::BundlePut => 14,
-            Route::BundleGet => 15,
-            Route::WorkerSettings => 16,
-            Route::WorkerObserve => 17,
-            Route::WorkerOrders => 18,
-            Route::AttemptStarted => 19,
-            Route::AttemptHeartbeat => 20,
-            Route::AttemptFinished => 21,
-            Route::AttemptLog => 22,
-            Route::AttemptArtifactsManifest => 23,
-            Route::AttemptArtifactFile => 24,
+            Route::QuarantineClear => 8,
+            Route::JobExplain => 9,
+            Route::JobLogs => 10,
+            Route::JobArtifacts => 11,
+            Route::JobArtifactFile => 12,
+            Route::Capacity => 13,
+            Route::Classes => 14,
+            Route::BundlePut => 15,
+            Route::BundleGet => 16,
+            Route::WorkerSettings => 17,
+            Route::WorkerObserve => 18,
+            Route::WorkerOrders => 19,
+            Route::AttemptStarted => 20,
+            Route::AttemptHeartbeat => 21,
+            Route::AttemptFinished => 22,
+            Route::AttemptLog => 23,
+            Route::AttemptArtifactsManifest => 24,
+            Route::AttemptArtifactFile => 25,
         }
     };
     let mut seen_indices = BTreeSet::new();
@@ -126,7 +127,7 @@ fn route_table_has_unique_method_path_pairs_and_covers_every_variant() {
             );
         }
     }
-    assert_eq!(seen_indices.len(), 25, "Route::ALL must include every Route variant");
+    assert_eq!(seen_indices.len(), 26, "Route::ALL must include every Route variant");
 }
 
 #[test]

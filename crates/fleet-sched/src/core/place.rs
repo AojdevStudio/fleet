@@ -13,7 +13,7 @@ use super::decision::{
 };
 use super::ids::{Capability, MachineId, Volume};
 use super::job::JobSpec;
-use super::machine::{Gpu, MachineSpec, Observation, Pressure, Scope};
+use super::machine::{Gpu, MachineSpec, Observation, PlacementMode, Pressure, Scope};
 use super::units::{Demand, DurationMs, Mib, Timestamp};
 
 impl Decision {
@@ -88,6 +88,12 @@ fn admit(
     let spec = &machine.spec;
     compatible(&job.class.needs, spec).map_err(Exclusion::Incompatible)?;
     permitted(&job.spec, spec).map_err(Exclusion::NotPermitted)?;
+    if let Some(quarantine) = machine.quarantines.first() {
+        return Err(Exclusion::Quarantined {
+            attempt: quarantine.attempt,
+            reason: quarantine.reason.clone(),
+        });
+    }
 
     let Some(stamped) = &machine.observation else {
         return Err(Exclusion::NotObserved);
@@ -182,6 +188,15 @@ fn compatible(needs: &Needs, spec: &MachineSpec) -> Result<(), Incompatibility> 
 }
 
 fn permitted(job: &JobSpec, spec: &MachineSpec) -> Result<(), NotPermitted> {
+    if spec.trust != job.trust {
+        return Err(NotPermitted::Trust {
+            machine: spec.trust,
+            job: job.trust,
+        });
+    }
+    if spec.placement == PlacementMode::Manual {
+        return Err(NotPermitted::ManualOnly);
+    }
     if !spec.allowed.classes.includes(&job.class) {
         return Err(NotPermitted::Class(job.class.clone()));
     }

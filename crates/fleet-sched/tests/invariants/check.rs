@@ -7,9 +7,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use fleet_sched::core::{
-    AttemptId, Claim, Config, Decision, Demand, Effect, Event, ExitStatus, FleetView, HostId, JobId, JobRequest,
-    JobState, MachineId, MachineSpec, MachineView, ReservationPhase, RetryClass, Scheduler, Scope, Timestamp, Verdict,
-    place,
+    AttemptId, Claim, CleanupOutcome, Config, Decision, Demand, Effect, Event, ExitStatus, FleetView, HostId, JobId,
+    JobRequest, JobState, MachineId, MachineSpec, MachineView, PlacementMode, ReservationPhase, RetryClass, Scheduler,
+    Scope, Timestamp, Verdict, place,
 };
 
 use crate::run::Ran;
@@ -158,6 +158,46 @@ pub fn chosen_is_compatible_and_permitted(decision: &Decision) -> Checked {
     Ok(())
 }
 
+/// B1: the chosen machine matches the job's required trust class.
+pub fn chosen_matches_trust(decision: &Decision) -> Checked {
+    let Some(chosen) = &decision.choice else {
+        return Ok(());
+    };
+    let machine_trust = decision.inputs.view.machines[chosen].spec.trust;
+    let job_trust = decision.inputs.job.spec.trust;
+    if machine_trust != job_trust {
+        return Err(format!(
+            "{chosen} has trust class {machine_trust}, but job {} requires {job_trust}.",
+            decision.inputs.job.id
+        ));
+    }
+    Ok(())
+}
+
+/// B2: a machine marked `placement = "manual"` is never chosen automatically.
+pub fn chosen_is_automatic(decision: &Decision) -> Checked {
+    let Some(chosen) = &decision.choice else {
+        return Ok(());
+    };
+    if decision.inputs.view.machines[chosen].spec.placement == PlacementMode::Manual {
+        return Err(format!(
+            "{chosen} is manual-only and must never be chosen automatically."
+        ));
+    }
+    Ok(())
+}
+
+/// B4: a quarantined machine receives no new placement.
+pub fn chosen_is_not_quarantined(decision: &Decision) -> Checked {
+    let Some(chosen) = &decision.choice else {
+        return Ok(());
+    };
+    if !decision.inputs.view.machines[chosen].quarantines.is_empty() {
+        return Err(format!("{chosen} is quarantined and must receive no new placement."));
+    }
+    Ok(())
+}
+
 /// The choice rule: a job with an eligible machine gets one, and the choice is eligible and
 /// within the tolerance of the best estimate.
 pub fn choice_follows_rule(decision: &Decision) -> Checked {
@@ -205,22 +245,157 @@ pub fn replays(decision: &Decision) -> Checked {
 pub fn decision(decision: &Decision) -> Checked {
     chosen_is_fresh(decision)?;
     chosen_is_compatible_and_permitted(decision)?;
+    chosen_matches_trust(decision)?;
+    chosen_is_automatic(decision)?;
+    chosen_is_not_quarantined(decision)?;
     chosen_has_room(decision)?;
     choice_follows_rule(decision)?;
     replays(decision)
 }
 
 /// Invariant 6, first half: a worker message about an attempt that is not the job's newest one
-/// changes nothing.
+/// changes nothing on the job. When cleanup is clean (or the attempt holds no reservation), it
+/// changes nothing at all; when cleanup failed for an attempt that still holds a reservation,
+/// it only opens that quarantine without altering the job.
 pub fn old_result_changes_nothing(before: &Scheduler, ran: &Ran, after: &Scheduler) -> Checked {
-    let Event::Finished { attempt, .. } = &ran.event else {
+    let Event::Finished { attempt, cleanup, .. } = &ran.event else {
         return Ok(());
     };
     let Some(record) = before.job(attempt.job) else {
         return Ok(());
     };
-    if attempt.fence != record.last_fence && before != after {
-        return Err(format!("A result for old attempt {attempt} changed the scheduler."));
+    if attempt.fence == record.last_fence {
+        return Ok(());
+    }
+    let reserved_machine = before
+        .reservations()
+        .find(|r| r.attempt == *attempt)
+        .map(|r| r.machine.clone());
+    match (cleanup, reserved_machine) {
+        (CleanupOutcome::Failed { .. }, Some(machine)) => {
+            if before.job(attempt.job) != after.job(attempt.job) {
+                return Err(format!("A result for old attempt {attempt} changed the job record."));
+            }
+            if !after.is_attempt_quarantined(&machine, *attempt) {
+                return Err(format!(
+                    "Failed cleanup for old reserved attempt {attempt} did not quarantine {machine}."
+                ));
+            }
+            Ok(())
+        }
+        _ => {
+            if before != after {
+                return Err(format!("A result for old attempt {attempt} changed the scheduler."));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// B4: failed cleanup opens a quarantine, quarantined machines receive no new placement, and open
+/// quarantines keep their attempt's reservation charged.
+pub fn quarantine_holds_machine_and_reservation(before: &Scheduler, ran: &Ran, after: &Scheduler) -> Checked {
+    for effect in &ran.effects {
+        if let Effect::Assign { machine, attempt, .. } = effect
+            && before.is_quarantined(machine)
+        {
+            return Err(format!(
+                "Attempt {attempt} was assigned to quarantined machine {machine}."
+            ));
+        }
+    }
+    for q in before.quarantines() {
+        if after.is_attempt_quarantined(&q.machine, q.attempt) {
+            let had_res = before
+                .reservations()
+                .any(|r| r.machine == q.machine && r.attempt == q.attempt);
+            let still_has_res = after
+                .reservations()
+                .any(|r| r.machine == q.machine && r.attempt == q.attempt);
+            if had_res && !still_has_res {
+                return Err(format!(
+                    "Quarantined attempt {} on {} lost its reservation while quarantine stayed open.",
+                    q.attempt, q.machine
+                ));
+            }
+        }
+    }
+    if let Event::Finished {
+        attempt,
+        exit,
+        cleanup: CleanupOutcome::Failed { .. },
+    } = &ran.event
+        && let Some(reservation) = before.reservations().find(|r| r.attempt == *attempt)
+    {
+        let leased_refused = before.job(attempt.job).is_some_and(|record| {
+            matches!(&record.state, JobState::Leased { fence, .. } if *fence == attempt.fence && !exit.never_ran())
+        });
+        if !leased_refused {
+            if !after.is_attempt_quarantined(&reservation.machine, *attempt) {
+                return Err(format!(
+                    "Failed cleanup for reserved attempt {attempt} did not open a quarantine on {}.",
+                    reservation.machine
+                ));
+            }
+            if !after
+                .reservations()
+                .any(|r| r.machine == reservation.machine && r.attempt == *attempt)
+            {
+                return Err(format!(
+                    "Failed cleanup for attempt {attempt} released its reservation on {}.",
+                    reservation.machine
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// B5: only an operator `ClearQuarantine` event closes an open quarantine on a fleet machine.
+pub fn only_operator_closes_quarantine(before: &Scheduler, ran: &Ran, after: &Scheduler) -> Checked {
+    for q in before.quarantines() {
+        if !after.config().machines.contains_key(&q.machine) {
+            continue;
+        }
+        if !after.is_attempt_quarantined(&q.machine, q.attempt) {
+            let cleared_by_operator = matches!(
+                &ran.event,
+                Event::ClearQuarantine { machine, attempt, .. }
+                    if machine == &q.machine && *attempt == q.attempt
+            );
+            if !cleared_by_operator {
+                return Err(format!(
+                    "Quarantine ({}, {}) was closed by {:?} instead of an operator ClearQuarantine event.",
+                    q.machine, q.attempt, ran.event
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// B6: after cancel, failure, or lease expiry, any settled reservation is released or held by an
+/// open quarantine, never abandoned.
+pub fn no_abandoned_reservations(scheduler: &Scheduler) -> Checked {
+    for reservation in scheduler.reservations() {
+        let active_for_job = scheduler.job(reservation.attempt.job).is_some_and(|record| {
+            matches!(
+                &record.state,
+                JobState::Leased { fence, .. }
+                    | JobState::Running { fence, .. }
+                    | JobState::NeedsConfirmation { fence, .. }
+                    if *fence == reservation.attempt.fence
+            )
+        });
+        if !active_for_job
+            && !scheduler.is_attempt_quarantined(&reservation.machine, reservation.attempt)
+            && matches!(reservation.phase, ReservationPhase::Pending { .. })
+        {
+            return Err(format!(
+                "Pending reservation {} on {} was abandoned after its job moved on.",
+                reservation.attempt, reservation.machine
+            ));
+        }
     }
     Ok(())
 }
@@ -230,7 +405,7 @@ pub fn old_result_changes_nothing(before: &Scheduler, ran: &Ran, after: &Schedul
 /// running, or needing confirmation). Or the worker stopped an `Idempotent` attempt because its
 /// own lease ran out. Either way the job is queued again.
 pub fn unfinished_attempt_runs_again(before: &Scheduler, ran: &Ran, after: &Scheduler) -> Checked {
-    let Event::Finished { attempt, exit } = &ran.event else {
+    let Event::Finished { attempt, exit, .. } = &ran.event else {
         return Ok(());
     };
     let Some(record) = before.job(attempt.job) else {
@@ -308,7 +483,7 @@ pub fn stops_follow_state(ran: &Ran, after: &Scheduler) -> Checked {
 }
 
 /// Invariant 6, second half: after a machine reports, it holds no live reservation for an
-/// attempt the report no longer lists.
+/// attempt the report no longer lists, unless that attempt has an open quarantine.
 pub fn settled_on_report(ran: &Ran, after: &Scheduler) -> Checked {
     let Event::Observe(machine, observation) = &ran.event else {
         return Ok(());
@@ -317,9 +492,10 @@ pub fn settled_on_report(ran: &Ran, after: &Scheduler) -> Checked {
         &reservation.machine == machine
             && reservation.phase == ReservationPhase::Live
             && !observation.live.contains(&reservation.attempt)
+            && !after.is_attempt_quarantined(machine, reservation.attempt)
     }) {
         Some(stuck) => Err(format!(
-            "{machine} reported without {}, and its reservation stayed.",
+            "{machine} reported without {}, and its reservation stayed without an open quarantine.",
             stuck.attempt
         )),
         None => Ok(()),
@@ -353,6 +529,7 @@ pub fn at_most_once_never_repeats(trace: &[Ran], retry: impl Fn(JobId) -> Option
             Event::Finished {
                 attempt,
                 exit: ExitStatus::NotStarted,
+                ..
             } if started.get(&attempt.job) == Some(attempt) => {
                 started.remove(&attempt.job);
             }
@@ -410,6 +587,9 @@ pub fn replays_to(config: &Config, trace: &[Ran], scheduler: &Scheduler) -> Chec
     }
     if fresh != *scheduler {
         return Err("Replaying the event list gave a different state.".to_owned());
+    }
+    if fresh.quarantines().collect::<Vec<_>>() != scheduler.quarantines().collect::<Vec<_>>() {
+        return Err("Replaying the event list gave different open quarantines.".to_owned());
     }
     let json = serde_json::to_string(scheduler).map_err(|error| format!("The state did not serialize: {error}"))?;
     let back: Scheduler = serde_json::from_str(&json).map_err(|error| format!("The state did not parse: {error}"))?;

@@ -14,7 +14,8 @@ use crate::core::auth::{Caller, Grant};
 use crate::core::{
     Allowed, Arch, BytesPerSec, Capability, ClassName, ClassSpec, ClassTable, Config, Demand, DurationMs, Gpu, GpuKind,
     HealthLimits, HostBudget, HostId, Interval, LoadPerCore, MachineId, MachineSpec, Mib, MilliCores, Needs, Os,
-    Permille, Policy, Principal, ProbeCommand, ProjectName, RetryClass, Scope, SpeedFactor, Split, Volume,
+    Permille, PlacementMode, Policy, Principal, ProbeCommand, ProjectName, RetryClass, Scope, SpeedFactor, Split,
+    TrustClass, Volume,
 };
 
 /// The credential name assigned to the legacy top-level `token_file`, which grants `client` only.
@@ -378,6 +379,9 @@ struct MachineFile {
     id: String,
     os: Os,
     arch: Arch,
+    trust: Option<TrustClass>,
+    #[serde(default)]
+    placement: PlacementMode,
     cores: f64,
     #[serde(default)]
     protected: ProtectedFile,
@@ -404,6 +408,9 @@ impl MachineFile {
     ) -> Result<MachineSpec, ConfigError> {
         check_name(&self.id, "machine")?;
         let id = self.id;
+        let Some(trust) = self.trust else {
+            return fail(format!("Machine {id} must set trust = \"trusted\" or \"disposable\"."));
+        };
         let allowed_classes = match self.classes {
             None => Scope::Any,
             Some(names) => {
@@ -441,6 +448,8 @@ impl MachineFile {
         Ok(MachineSpec {
             os: self.os,
             arch: self.arch,
+            trust,
+            placement: self.placement,
             cores: cores(self.cores, &format!("The core count of machine {id}"))?,
             protected: Demand {
                 cpu: cores(self.protected.cpu, &format!("The protected CPU of machine {id}"))?,
