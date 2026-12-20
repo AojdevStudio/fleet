@@ -407,7 +407,9 @@ Every `/v1` route requires one of three roles, defined in `crates/fleet-sched/sr
   machine.
 - `operator`: resolving `NeedsConfirmation` jobs (`POST /v1/jobs/{id}/resolve`). The service
   records the authenticated operator credential's `name` in `resolutions.jsonl` and ignores any
-  `who` field in the request body.
+  `who` field in the request body. The scheduler accepts the resolution before the separate append
+  to `resolutions.jsonl`, so an append failure can leave an accepted resolution without its audit
+  line.
 
 A legacy configuration that sets only the top-level `token_file` continues serving `client`
 routes (including `/v1/threads`) and is refused (`403`) on every `worker` and `operator` route,
