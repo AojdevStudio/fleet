@@ -1,16 +1,15 @@
 //! The HTTP routes under `/v1`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::Json;
 use axum::body::{Body, Bytes};
 use axum::extract::{Extension, Path, Query, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{MethodFilter, MethodRouter, on};
-use axum::{Json, Router};
 use futures::StreamExt;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -18,12 +17,13 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
+use super::registry::{ServiceRouter, axum_method};
 use super::{ApiError, App, views};
 use crate::api::{
     self, ArtifactManifest, ArtifactsView, AssignOrder, AttemptAnswer, ClassList, Explanation, FinishedRequest,
     JobView, MachineCapacity, Orders, SubmitRequest, SubmitResponse, WorkerSettings,
 };
-use crate::core::auth::{self, Caller, HttpMethod, Route};
+use crate::core::auth::{self, Caller, Route};
 use crate::core::{
     AttemptId, Effect, Event, ExitStatus, Ignored, JobId, JobState, MachineId, Observation, Scheduler, Timestamp,
 };
@@ -36,59 +36,44 @@ const MAX_WAIT: Duration = Duration::from_secs(600);
 /// The most log bytes one answer carries.
 const LOG_CHUNK: u64 = 1024 * 1024;
 
-/// Builds the `/v1` router exhaustively from [`Route::ALL`].
+/// Registers every service route through [`ServiceRouter::register`].
 ///
-/// Every variant of [`Route`] maps to its handler here using `route.method()` and `route.path()`.
-/// Default-deny authentication and role enforcement live in the outermost middleware applied by
-/// [`super::PreparedService::protect`], not in this builder.
-pub(super) fn router() -> Router<Arc<App>> {
-    let mut by_path: BTreeMap<&'static str, MethodRouter<Arc<App>>> = BTreeMap::new();
+/// Every variant of [`Route`] maps to its handler here using `route.method()` and `route.path()`,
+/// and every registration is recorded in the router's inventory for [`super::PreparedService::protect`]
+/// to verify against [`Route::ALL`]. Default-deny authentication and role enforcement live in the
+/// outermost middleware applied by [`super::PreparedService::protect`].
+pub(super) fn register_all(mut router: ServiceRouter) -> ServiceRouter {
+    router = router.register(Method::GET, "/health", || async { "ok" });
     for &route in Route::ALL {
-        let filter = match route.method() {
-            HttpMethod::Get => MethodFilter::GET,
-            HttpMethod::Post => MethodFilter::POST,
-            HttpMethod::Put => MethodFilter::PUT,
+        let method = axum_method(route.method());
+        let path = format!("/v1{}", route.path());
+        router = match route {
+            Route::ThreadsHandle => router.register(method, path, super::threads::handle),
+            Route::ThreadsBoard => router.register(method, path, super::threads::board),
+            Route::JobsSubmit => router.register(method, path, submit),
+            Route::JobsList => router.register(method, path, list_jobs),
+            Route::JobGet => router.register(method, path, job),
+            Route::JobWait => router.register(method, path, wait_job),
+            Route::JobCancel => router.register(method, path, cancel),
+            Route::JobResolve => router.register(method, path, resolve),
+            Route::JobExplain => router.register(method, path, explain),
+            Route::JobLogs => router.register(method, path, logs),
+            Route::JobArtifacts => router.register(method, path, artifacts),
+            Route::JobArtifactFile => router.register(method, path, artifact_file),
+            Route::Capacity => router.register(method, path, capacity),
+            Route::Classes => router.register(method, path, classes),
+            Route::BundlePut => router.register(method, path, put_bundle),
+            Route::BundleGet => router.register(method, path, get_bundle),
+            Route::WorkerSettings => router.register(method, path, settings),
+            Route::WorkerObserve => router.register(method, path, observe),
+            Route::WorkerOrders => router.register(method, path, orders),
+            Route::AttemptStarted => router.register(method, path, started),
+            Route::AttemptHeartbeat => router.register(method, path, heartbeat),
+            Route::AttemptFinished => router.register(method, path, finished),
+            Route::AttemptLog => router.register(method, path, append_log),
+            Route::AttemptArtifactsManifest => router.register(method, path, put_manifest),
+            Route::AttemptArtifactFile => router.register(method, path, put_artifact),
         };
-        let endpoint: MethodRouter<Arc<App>> = match route {
-            Route::ThreadsHandle => on(filter, super::threads::handle),
-            Route::ThreadsBoard => on(filter, super::threads::board),
-            Route::JobsSubmit => on(filter, submit),
-            Route::JobsList => on(filter, list_jobs),
-            Route::JobGet => on(filter, job),
-            Route::JobWait => on(filter, wait_job),
-            Route::JobCancel => on(filter, cancel),
-            Route::JobResolve => on(filter, resolve),
-            Route::JobExplain => on(filter, explain),
-            Route::JobLogs => on(filter, logs),
-            Route::JobArtifacts => on(filter, artifacts),
-            Route::JobArtifactFile => on(filter, artifact_file),
-            Route::Capacity => on(filter, capacity),
-            Route::Classes => on(filter, classes),
-            Route::BundlePut => on(filter, put_bundle),
-            Route::BundleGet => on(filter, get_bundle),
-            Route::WorkerSettings => on(filter, settings),
-            Route::WorkerObserve => on(filter, observe),
-            Route::WorkerOrders => on(filter, orders),
-            Route::AttemptStarted => on(filter, started),
-            Route::AttemptHeartbeat => on(filter, heartbeat),
-            Route::AttemptFinished => on(filter, finished),
-            Route::AttemptLog => on(filter, append_log),
-            Route::AttemptArtifactsManifest => on(filter, put_manifest),
-            Route::AttemptArtifactFile => on(filter, put_artifact),
-        };
-        let path = route.path();
-        match by_path.remove(path) {
-            Some(existing) => {
-                by_path.insert(path, existing.merge(endpoint));
-            }
-            None => {
-                by_path.insert(path, endpoint);
-            }
-        }
-    }
-    let mut router = Router::new();
-    for (path, method_router) in by_path {
-        router = router.route(path, method_router);
     }
     router
 }

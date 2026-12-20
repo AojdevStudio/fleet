@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use axum::http::StatusCode;
 use axum::response::Redirect;
@@ -18,7 +18,7 @@ use fleet_sched::core::{
     ClassName, IdempotencyKey, JobSpec, LoadPerCore, MachineId, Mib, MilliCores, Observation, Pressure, Principal,
     Priority, RetryClass, Submitter, Usage, Volume,
 };
-use fleet_sched::service::{load_credentials, prepare, serve_on};
+use fleet_sched::service::{RegisteredEndpoint, load_credentials, prepare, serve_on};
 use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
 use tokio::process::Command;
@@ -177,11 +177,7 @@ speed = 1.0
 link_mib_per_s = 100
 "#;
 
-async fn start_real_service_with_router(
-    body_toml: &str,
-    token_files: &[(&str, &str)],
-    transform: impl FnOnce(Router) -> Router,
-) -> LiveService {
+async fn start_real_service_raw(body_toml: &str, token_files: &[(&str, &str)]) -> LiveService {
     let dir = tempfile::tempdir().unwrap();
     for (name, content) in token_files {
         std::fs::write(dir.path().join(name), format!("{content}\n")).unwrap();
@@ -208,7 +204,7 @@ classes = "classes.toml"
     )
     .unwrap();
     let config = ServiceConfig::load(&toml_path).unwrap();
-    let service = prepare(config).unwrap().map_router(transform).protect();
+    let service = prepare(config).unwrap().protect().unwrap();
     let handle = tokio::spawn(async move {
         let _ = serve_on(listener, service).await;
     });
@@ -217,10 +213,6 @@ classes = "classes.toml"
         base: format!("http://{addr}"),
         handle,
     }
-}
-
-async fn start_real_service_raw(body_toml: &str, token_files: &[(&str, &str)]) -> LiveService {
-    start_real_service_with_router(body_toml, token_files, |router| router).await
 }
 
 async fn start_real_service(extra_toml: &str, token_files: &[(&str, &str)]) -> LiveService {
@@ -504,6 +496,44 @@ fn production_route_table_matches_expected_policy_fixture() {
         actual, expected,
         "production Route::ALL table must equal hand-written EXPECTED_ROUTE_POLICY"
     );
+}
+
+#[tokio::test]
+async fn prepared_service_v1_inventory_matches_expected_policy_fixture() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("client.token"), "tok-inv-client-001\n").unwrap();
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("classes.toml"),
+        dir.path().join("classes.toml"),
+    )
+    .unwrap();
+    let toml_path = dir.path().join("service.toml");
+    std::fs::write(
+        &toml_path,
+        format!(
+            r#"
+listen = "127.0.0.1:0"
+data = "data"
+classes = "classes.toml"
+token_file = "client.token"
+{STANDARD_POLICY}
+"#
+        ),
+    )
+    .unwrap();
+    let config = ServiceConfig::load(&toml_path).unwrap();
+    let prepared = prepare(config).unwrap();
+
+    let expected: BTreeSet<RegisteredEndpoint> = EXPECTED_ROUTE_POLICY
+        .iter()
+        .map(|entry| RegisteredEndpoint::new(entry.method.to_string(), format!("/v1{}", entry.path)))
+        .collect();
+    assert_eq!(
+        prepared.v1_routes(),
+        expected,
+        "prepared service /v1 router inventory must equal hand-written EXPECTED_ROUTE_POLICY"
+    );
+    prepared.protect().unwrap();
 }
 
 fn route_request(client: &reqwest::Client, base: &str, entry: ExpectedRoute, machine: &str) -> reqwest::RequestBuilder {
@@ -1339,172 +1369,6 @@ async fn unlisted_v1_method_path_pairs_never_reach_a_handler() {
             resp.status()
         );
     }
-}
-
-/// Behavioural proof that the outermost `/v1` middleware is default-deny regardless of how a
-/// handler is attached to the router: `.route`, `.nest` under `/v1`, `.merge`, or `.fallback`.
-#[tokio::test]
-async fn default_deny_blocks_unlisted_v1_handlers_regardless_of_registration() {
-    let client_tok = "tok-client-dd-001";
-    let worker_mac_tok = "tok-worker-mac-dd-002";
-    let worker_linux_tok = "tok-worker-linux-dd-003";
-    let op_alice_tok = "tok-op-alice-dd-004";
-    let op_bob_tok = "tok-op-bob-dd-005";
-
-    let route_hits = Arc::new(AtomicUsize::new(0));
-    let nest_direct_hits = Arc::new(AtomicUsize::new(0));
-    let nest_sub_hits = Arc::new(AtomicUsize::new(0));
-    let merge_hits = Arc::new(AtomicUsize::new(0));
-    let fallback_hits = Arc::new(AtomicUsize::new(0));
-
-    let svc = start_real_service_with_router(
-        &format!("{STANDARD_POLICY}\n{ROLE_CREDENTIALS}\n{DEFAULT_MACHINES}"),
-        &[
-            ("client.token", client_tok),
-            ("worker-mac.token", worker_mac_tok),
-            ("worker-linux.token", worker_linux_tok),
-            ("operator-alice.token", op_alice_tok),
-            ("operator-bob.token", op_bob_tok),
-        ],
-        {
-            let route_hits = Arc::clone(&route_hits);
-            let nest_direct_hits = Arc::clone(&nest_direct_hits);
-            let nest_sub_hits = Arc::clone(&nest_sub_hits);
-            let merge_hits = Arc::clone(&merge_hits);
-            let fallback_hits = Arc::clone(&fallback_hits);
-            move |router| {
-                router
-                    .route(
-                        "/v1/extra",
-                        get(move || {
-                            let route_hits = Arc::clone(&route_hits);
-                            async move {
-                                route_hits.fetch_add(1, Ordering::SeqCst);
-                                "reached-route"
-                            }
-                        }),
-                    )
-                    .nest(
-                        "/v1",
-                        Router::new().route(
-                            "/nested-direct",
-                            get(move || {
-                                let nest_direct_hits = Arc::clone(&nest_direct_hits);
-                                async move {
-                                    nest_direct_hits.fetch_add(1, Ordering::SeqCst);
-                                    "reached-nest-direct"
-                                }
-                            }),
-                        ),
-                    )
-                    .nest(
-                        "/v1/nested",
-                        Router::new().route(
-                            "/extra",
-                            get(move || {
-                                let nest_sub_hits = Arc::clone(&nest_sub_hits);
-                                async move {
-                                    nest_sub_hits.fetch_add(1, Ordering::SeqCst);
-                                    "reached-nest-sub"
-                                }
-                            }),
-                        ),
-                    )
-                    .merge(Router::new().route(
-                        "/v1/merged",
-                        get(move || {
-                            let merge_hits = Arc::clone(&merge_hits);
-                            async move {
-                                merge_hits.fetch_add(1, Ordering::SeqCst);
-                                "reached-merge"
-                            }
-                        }),
-                    ))
-                    .fallback(move || {
-                        let fallback_hits = Arc::clone(&fallback_hits);
-                        async move {
-                            fallback_hits.fetch_add(1, Ordering::SeqCst);
-                            "reached-fallback"
-                        }
-                    })
-            }
-        },
-    )
-    .await;
-
-    let http = reqwest::Client::builder().no_proxy().build().unwrap();
-    let credentials = [
-        ("client", client_tok),
-        ("operator", op_alice_tok),
-        ("worker", worker_mac_tok),
-    ];
-    let unlisted_targets: [(&str, &str, &Arc<AtomicUsize>); 6] = [
-        ("/v1/extra", ".route(/v1/extra)", &route_hits),
-        ("/v1/nested-direct", ".nest(/v1, /nested-direct)", &nest_direct_hits),
-        ("/v1/nested/extra", ".nest(/v1/nested, /extra)", &nest_sub_hits),
-        ("/v1/merged", ".merge(/v1/merged)", &merge_hits),
-        (
-            "/v1/fallback-probe",
-            ".fallback() on /v1/fallback-probe",
-            &fallback_hits,
-        ),
-        ("/v1", ".fallback() on /v1", &fallback_hits),
-    ];
-
-    for (path, label, counter) in unlisted_targets {
-        // Authentication runs before route lookup so unlisted /v1 paths return 401 without a
-        // credential rather than disclosing route inventory with 404.
-        let unauth = http.get(format!("{}{path}", svc.base)).send().await.unwrap();
-        assert_eq!(
-            counter.load(Ordering::SeqCst),
-            0,
-            "{label} was reached on unauthenticated request (status {})",
-            unauth.status()
-        );
-        assert_eq!(
-            unauth.status(),
-            StatusCode::UNAUTHORIZED,
-            "unauthenticated GET {path} must return 401"
-        );
-
-        let mut statuses = Vec::new();
-        for (role_label, token) in credentials {
-            let resp = http
-                .get(format!("{}{path}", svc.base))
-                .bearer_auth(token)
-                .send()
-                .await
-                .unwrap();
-            statuses.push((role_label, resp.status()));
-        }
-        assert_eq!(
-            counter.load(Ordering::SeqCst),
-            0,
-            "{label} was reached on authenticated requests (statuses: {statuses:?})"
-        );
-        for (role_label, status) in statuses {
-            assert_eq!(
-                status,
-                StatusCode::NOT_FOUND,
-                "authenticated {role_label} GET {path} must be denied with 404"
-            );
-        }
-    }
-
-    // Positive controls on the same extended service: /health stays open and listed /v1 routes work.
-    assert_eq!(
-        http.get(format!("{}/health", svc.base)).send().await.unwrap().status(),
-        StatusCode::OK
-    );
-    assert_eq!(
-        http.get(format!("{}/v1/capacity", svc.base))
-            .bearer_auth(client_tok)
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::OK
-    );
 }
 
 /// Every 401 and 403 body is generic and identical in shape regardless of credential or refusal
