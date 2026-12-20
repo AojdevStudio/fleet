@@ -113,6 +113,17 @@ impl Scheduler {
         self.reservations.values()
     }
 
+    /// The machine `attempt` was assigned to, if that attempt exists.
+    #[must_use]
+    pub fn attempt_machine(&self, attempt: AttemptId) -> Option<&MachineId> {
+        self.jobs
+            .get(&attempt.job)?
+            .placements
+            .get(&attempt.fence)?
+            .choice
+            .as_ref()
+    }
+
     /// The newest decision about a job: why it waits, or why its newest attempt went where it did.
     #[must_use]
     pub fn explain(&self, id: JobId) -> Option<&Decision> {
