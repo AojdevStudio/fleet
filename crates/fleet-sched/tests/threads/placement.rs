@@ -217,3 +217,87 @@ projects = ["example/repo"]
         assert_eq!(lost["verdicts"]["west"], "provider_limit", "{lost}");
     });
 }
+
+#[test]
+fn hold_expires_over_http_and_refuses_stale_or_expired_reports() {
+    let mut fleet = configure(STEADY);
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(fleet.path("service.toml"))
+        .unwrap()
+        .write_all(
+            br#"
+[threads]
+cores_per_thread = 1
+mb_per_thread = 1000
+hold_ttl_ms = 250
+[threads.hosts.rack]
+limit = 1
+[threads.hosts.rack.environments.east]
+limit = 1
+protect_cores = 0
+protect_mb = 0
+projects = ["example/repo"]
+"#,
+        )
+        .unwrap();
+    let server = fleet.server();
+    let token = fleet.path("token");
+    let invoke = |body: Value| {
+        let mut client = Command::new(FLEET)
+            .args(["thread", "--server", &server, "--token-file"])
+            .arg(&token)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        serde_json::to_writer(client.stdin.take().unwrap(), &body).unwrap();
+        client.wait_with_output().unwrap()
+    };
+    let call = |body: Value| {
+        let out = invoke(body);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let claim = |key: &str| {
+        let sample = serde_json::json!({
+            "at_ms": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis(),
+            "cpu_count": 8, "cpu_used_percent": 10, "available_mb": 8000, "healthy": true,
+            "active": 0, "projects":{"example/repo":"remote"}, "models":["codex/example"]
+        });
+        call(serde_json::json!({"op":"reserve","key":key,"project":"example/repo",
+            "model":"codex/example","samples":{"east":sample}}))
+    };
+    fleet.start_service();
+
+    // First grant carries fence 1; a report with a stale fence is refused.
+    let first = claim("hold-1");
+    assert_eq!(first["state"], "launch", "{first}");
+    assert_eq!(first["fence"], 1, "{first}");
+    let stale = invoke(serde_json::json!({"op":"finish","key":"hold-1","child":"c1","fence":0}));
+    assert!(!stale.status.success());
+    assert!(String::from_utf8_lossy(&stale.stderr).contains("stale fence"));
+
+    // Wait past hold_ttl_ms so hold-1 expires and frees capacity.
+    std::thread::sleep(std::time::Duration::from_millis(350));
+
+    // Late reports on the expired hold are refused; status reports expired.
+    let late_finish = invoke(serde_json::json!({"op":"finish","key":"hold-1","child":"c1","fence":1}));
+    assert!(!late_finish.status.success());
+    assert!(String::from_utf8_lossy(&late_finish.stderr).contains("expired"));
+    let late_withdraw = invoke(serde_json::json!({"op":"not_started","key":"hold-1","environment":"east","fence":1}));
+    assert!(!late_withdraw.status.success());
+    assert!(String::from_utf8_lossy(&late_withdraw.stderr).contains("expired"));
+    assert_eq!(
+        call(serde_json::json!({"op":"status","key":"hold-1"}))["state"],
+        "expired"
+    );
+
+    // Reclaimed capacity grants hold-2 with fence 2; matching fence finishes cleanly.
+    let second = claim("hold-2");
+    assert_eq!(second["state"], "launch", "{second}");
+    assert_eq!(second["fence"], 2, "{second}");
+    let done = call(serde_json::json!({"op":"finish","key":"hold-2","child":"c2","fence":2}));
+    assert_eq!(done["state"], "finished", "{done}");
+}

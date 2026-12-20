@@ -198,7 +198,7 @@ fn a_local_reserve_runs_locally_or_launches_and_never_waits() {
         );
         assert_eq!(
             shown["totals"],
-            serde_json::json!({"requests": 5, "waiting": 1, "held": 2, "finished": 0, "withdrawn": 0,
+            serde_json::json!({"requests": 5, "waiting": 1, "held": 2, "expired": 0, "finished": 0, "withdrawn": 0,
                 "ran_locally": 2, "future_dated": 0}),
             "{shown}"
         );
@@ -278,7 +278,7 @@ fn stores_from_older_brokers_read_and_write() {
         );
         assert_eq!(
             before["totals"],
-            serde_json::json!({"requests": 4, "waiting": 1, "held": 1, "finished": 1, "withdrawn": 1,
+            serde_json::json!({"requests": 4, "waiting": 1, "held": 1, "expired": 0, "finished": 1, "withdrawn": 1,
                 "ran_locally": 0, "future_dated": 0}),
             "{name} {before}"
         );
@@ -304,7 +304,7 @@ fn stores_from_older_brokers_read_and_write() {
         let after = board(&fleet);
         assert_eq!(
             after["totals"],
-            serde_json::json!({"requests": 6, "waiting": 1, "held": 2, "finished": 1, "withdrawn": 1,
+            serde_json::json!({"requests": 6, "waiting": 1, "held": 2, "expired": 0, "finished": 1, "withdrawn": 1,
                 "ran_locally": 1, "future_dated": 0}),
             "{name} {after}"
         );

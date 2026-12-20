@@ -1,8 +1,24 @@
 //! T3 delegates reserve concurrent thread slots, separately from processes run by workers.
 use std::collections::{BTreeMap, BTreeSet};
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroU64};
 
 use serde::{Deserialize, Serialize};
+
+use super::ids::Fence;
+
+/// Default lifetime of an unconfirmed hold before it expires (30 minutes).
+pub const DEFAULT_HOLD_TTL_MS: u64 = 30 * 60 * 1000;
+/// Maximum allowed configured hold lifetime (7 days).
+pub const MAX_HOLD_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+
+const DEFAULT_HOLD_TTL: NonZeroU64 = match NonZeroU64::new(DEFAULT_HOLD_TTL_MS) {
+    Some(value) => value,
+    None => unreachable!(),
+};
+
+fn default_hold_ttl_ms() -> NonZeroU64 {
+    DEFAULT_HOLD_TTL
+}
 
 /// Returns the provider prefix of a `provider/model` string, or the whole string when it has no `/`.
 pub fn provider_of(model: &str) -> &str {
@@ -14,6 +30,8 @@ pub fn provider_of(model: &str) -> &str {
 pub struct ThreadPolicy {
     pub cores_per_thread: NonZeroU32,
     pub mb_per_thread: NonZeroU32,
+    #[serde(default = "default_hold_ttl_ms")]
+    pub hold_ttl_ms: NonZeroU64,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub providers: BTreeMap<String, u32>,
     pub hosts: BTreeMap<String, Host>,
@@ -66,11 +84,17 @@ pub enum Request {
     Finish {
         key: String,
         child: String,
+        /// Optional hold fence returned by `launch`. When supplied, it must match the hold's fence.
+        #[serde(default, deserialize_with = "present_fence", skip_serializing_if = "Option::is_none")]
+        fence: Option<Fence>,
     },
     /// The trusted caller has proof the launch was never sent or was refused before creation.
     NotStarted {
         key: String,
         environment: String,
+        /// Optional hold fence returned by `launch`. When supplied, it must match the hold's fence.
+        #[serde(default, deserialize_with = "present_fence", skip_serializing_if = "Option::is_none")]
+        fence: Option<Fence>,
     },
     Status {
         key: String,
@@ -80,6 +104,11 @@ pub enum Request {
 /// Reads a field that is there as a string. `#[serde(default)]` covers the absent field.
 fn present<'de, D: serde::Deserializer<'de>>(field: D) -> Result<Option<String>, D::Error> {
     String::deserialize(field).map(Some)
+}
+
+/// Reads a present `fence` field as a [`Fence`], refusing explicit `null`.
+fn present_fence<'de, D: serde::Deserializer<'de>>(field: D) -> Result<Option<Fence>, D::Error> {
+    Fence::deserialize(field).map(Some)
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -141,6 +170,13 @@ impl Holds {
         let provider_count = self.providers.entry(provider_of(model).to_owned()).or_default();
         *provider_count = provider_count.saturating_add(1);
     }
+
+    /// Counts `record` against capacity iff it is a live hold at `now`.
+    pub(crate) fn record_at(&mut self, record: &Record, now: u64, hold_ttl_ms: NonZeroU64) {
+        if let StoredState::Held { environment, .. } = record.state_at(now, hold_ttl_ms) {
+            self.add(environment.to_owned(), &record.model);
+        }
+    }
 }
 
 impl ThreadPolicy {
@@ -159,8 +195,12 @@ impl ThreadPolicy {
         })
     }
 
-    /// Count live T3 activity conservatively. A launch visible in both sources can
-    /// cost two slots until completion. Neither a shrinking VM nor a lost reply frees a hold.
+    pub fn valid_hold_ttl(&self) -> bool {
+        self.hold_ttl_ms.get() <= MAX_HOLD_TTL_MS
+    }
+
+    /// Count live T3 activity conservatively. A launch visible in both sources can cost two slots
+    /// until completion. Unconfirmed holds expire after `hold_ttl_ms` so lost replies reclaim capacity.
     pub fn decide(&self, input: &Inputs<'_>) -> Decision {
         let mut verdicts = BTreeMap::new();
         let mut best = 0;
@@ -248,15 +288,32 @@ pub(crate) struct Record {
     pub withdrawn: bool,
     /// The caller's own environment, when Fleet left the request to it. Such a key holds nothing.
     pub ran_locally: Option<String>,
+    /// Unix milliseconds when the hold was granted. `None` for non-granted rows or unmigrated holds.
+    pub granted_ms: Option<u64>,
+    /// Monotonic fence minted when the hold was granted. `None` for non-granted rows or unmigrated holds.
+    pub fence: Option<Fence>,
 }
 
-/// Where a stored key stands. `status` and the board both classify a record through
-/// [`Record::state`], so a new state fails to compile in each until it is handled.
+/// Metadata minted by the core when a reserve grants a hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HoldGrant {
+    pub granted_ms: u64,
+    pub fence: Fence,
+}
+
+/// Where a stored key stands at time `now`. `status`, `transition` and the board all classify a
+/// record through [`Record::state_at`], so a new state fails to compile in each until it is handled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StoredState<'a> {
     Waiting,
     Held {
         environment: &'a str,
+        fence: Option<Fence>,
+    },
+    /// A hold with no child whose lifetime elapsed. It holds no capacity and is never revived.
+    Expired {
+        environment: &'a str,
+        fence: Option<Fence>,
     },
     Finished {
         environment: &'a str,
@@ -271,7 +328,11 @@ pub(crate) enum StoredState<'a> {
 }
 
 impl Record {
-    pub(crate) fn state(&self) -> StoredState<'_> {
+    /// Classifies this stored record at `now` (Unix ms) under `hold_ttl_ms`.
+    ///
+    /// A hold with `granted_ms = Some(g)` expires once `now.saturating_sub(g) >= hold_ttl_ms.get()`.
+    /// A legacy hold with `granted_ms = None` (created before migration) stays live until migrated.
+    pub(crate) fn state_at(&self, now: u64, hold_ttl_ms: NonZeroU64) -> StoredState<'_> {
         if self.withdrawn {
             return StoredState::Withdrawn;
         }
@@ -280,7 +341,22 @@ impl Record {
         }
         match (self.environment.as_deref(), self.child.as_deref()) {
             (Some(environment), Some(child)) => StoredState::Finished { environment, child },
-            (Some(environment), None) => StoredState::Held { environment },
+            (Some(environment), None) => {
+                if self
+                    .granted_ms
+                    .is_some_and(|granted| now.saturating_sub(granted) >= hold_ttl_ms.get())
+                {
+                    StoredState::Expired {
+                        environment,
+                        fence: self.fence,
+                    }
+                } else {
+                    StoredState::Held {
+                        environment,
+                        fence: self.fence,
+                    }
+                }
+            }
             (None, Some(_) | None) => StoredState::Waiting,
         }
     }
@@ -295,10 +371,18 @@ pub(crate) enum Reply {
     },
     Launch {
         target: Target,
+        fence: Fence,
         verdicts: BTreeMap<String, Verdict>,
     },
     Held {
         environment: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        fence: Option<Fence>,
+    },
+    Expired {
+        environment: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        fence: Option<Fence>,
     },
     Finished {
         environment: String,
@@ -318,6 +402,8 @@ pub(crate) enum Transition<'a> {
         project: &'a str,
         model: &'a str,
         decision: Decision,
+        /// Present iff `decision.target.is_some()`.
+        grant: Option<HoldGrant>,
     },
     /// Records the decision and ends the key in [`StoredState::RanLocally`], holding nothing.
     Local {
@@ -345,12 +431,17 @@ impl Request {
 }
 
 impl ThreadPolicy {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "transition keeps all inputs explicit so the core stays pure and clock-free"
+    )]
     pub(crate) fn transition<'a>(
         &self,
         request: &'a Request,
         record: Option<Record>,
         child_owner: Option<&str>,
         holds: &Holds,
+        last_fence: Fence,
         now: u64,
         stale_ms: u64,
     ) -> Result<Transition<'a>, &'static str> {
@@ -369,28 +460,49 @@ impl ThreadPolicy {
             {
                 return Err("This key belongs to a different project or model.");
             }
-            if let Request::NotStarted { environment, .. } = request {
-                if let StoredState::RanLocally { .. } = saved.state() {
-                    return Err(LEFT_LOCAL);
-                }
-                if saved.environment.as_ref() != Some(environment) || saved.child.is_some() {
-                    return Err("Only the assigned machine can return an unused permit.");
-                }
-                return Ok(if saved.withdrawn {
-                    Transition::Read(Reply::Withdrawn)
-                } else {
-                    Transition::Withdraw
-                });
+            let state = saved.state_at(now, self.hold_ttl_ms);
+            if let Request::NotStarted { environment, fence, .. } = request {
+                return match state {
+                    StoredState::RanLocally { .. } => Err(LEFT_LOCAL),
+                    StoredState::Expired { .. } => Err(HOLD_EXPIRED),
+                    StoredState::Withdrawn => {
+                        if saved.environment.as_ref() != Some(environment) || saved.child.is_some() {
+                            return Err("Only the assigned machine can return an unused permit.");
+                        }
+                        if fence.is_some_and(|got| saved.fence != Some(got)) {
+                            return Err(STALE_FENCE);
+                        }
+                        Ok(Transition::Read(Reply::Withdrawn))
+                    }
+                    StoredState::Held {
+                        environment: held_env,
+                        fence: hold_fence,
+                    } => {
+                        if held_env != environment {
+                            return Err("Only the assigned machine can return an unused permit.");
+                        }
+                        if fence.is_some_and(|got| hold_fence != Some(got)) {
+                            return Err(STALE_FENCE);
+                        }
+                        Ok(Transition::Withdraw)
+                    }
+                    StoredState::Waiting | StoredState::Finished { .. } => {
+                        Err("Only the assigned machine can return an unused permit.")
+                    }
+                };
             }
-            let state = saved.state();
-            if let Request::Finish { child, .. } = request {
+            if let Request::Finish { child, fence, .. } = request {
                 let (environment, prior) = match state {
                     StoredState::Withdrawn => return Err("A withdrawn permit has no child."),
                     StoredState::RanLocally { .. } => return Err(LEFT_LOCAL),
                     StoredState::Waiting => return Err("A waiting request has no child to finish."),
-                    StoredState::Held { environment } => (environment, None),
+                    StoredState::Expired { .. } => return Err(HOLD_EXPIRED),
+                    StoredState::Held { environment, .. } => (environment, None),
                     StoredState::Finished { environment, child } => (environment, Some(child)),
                 };
+                if fence.is_some_and(|got| saved.fence != Some(got)) {
+                    return Err(STALE_FENCE);
+                }
                 if child.trim() != child
                     || child.is_empty()
                     || child_owner.is_some_and(|owner| owner != key)
@@ -410,9 +522,16 @@ impl ThreadPolicy {
                         environment: environment.to_owned(),
                     }));
                 }
-                StoredState::Held { environment } => {
+                StoredState::Held { environment, fence } => {
                     return Ok(Transition::Read(Reply::Held {
                         environment: environment.to_owned(),
+                        fence,
+                    }));
+                }
+                StoredState::Expired { environment, fence } => {
+                    return Ok(Transition::Read(Reply::Expired {
+                        environment: environment.to_owned(),
+                        fence,
                     }));
                 }
                 StoredState::Finished { environment, child } => {
@@ -466,16 +585,25 @@ impl ThreadPolicy {
                     decision,
                 }
             }
-            _ => Transition::Save {
-                project,
-                model,
-                decision,
-            },
+            _ => {
+                let grant = decision.target.as_ref().map(|_| HoldGrant {
+                    granted_ms: now,
+                    fence: last_fence.next(),
+                });
+                Transition::Save {
+                    project,
+                    model,
+                    decision,
+                    grant,
+                }
+            }
         })
     }
 }
 
 const LEFT_LOCAL: &str = "This key was left to its own machine and holds no permit.";
+const HOLD_EXPIRED: &str = "This hold has expired.";
+const STALE_FENCE: &str = "This report carries a stale fence.";
 
 #[cfg(test)]
 mod tests {
@@ -575,11 +703,12 @@ mod tests {
             local: None,
         };
         let blocked = policy
-            .transition(&blocked_req, None, None, &Holds::default(), 100, 50)
+            .transition(&blocked_req, None, None, &Holds::default(), Fence(0), 100, 50)
             .expect("valid reserve");
-        let Transition::Save { decision, .. } = blocked else {
+        let Transition::Save { decision, grant, .. } = blocked else {
             panic!("expected waiting save, got {blocked:?}");
         };
+        assert_eq!(grant, None);
         assert_eq!(decision.target, None);
         assert_eq!(
             decision.verdicts,
@@ -603,11 +732,12 @@ mod tests {
             local: None,
         };
         let capped = policy
-            .transition(&capped_req, None, None, &holds, 100, 50)
+            .transition(&capped_req, None, None, &holds, Fence(2), 100, 50)
             .expect("valid reserve");
-        let Transition::Save { decision, .. } = capped else {
+        let Transition::Save { decision, grant, .. } = capped else {
             panic!("expected waiting save, got {capped:?}");
         };
+        assert_eq!(grant, None);
         assert_eq!(decision.target, None);
         assert_eq!(
             decision.verdicts,
@@ -626,7 +756,7 @@ mod tests {
             local: Some("laptop".into()),
         };
         let local_capped = policy
-            .transition(&local_capped_req, None, None, &holds, 100, 50)
+            .transition(&local_capped_req, None, None, &holds, Fence(2), 100, 50)
             .expect("valid local reserve");
         let Transition::Local {
             environment, decision, ..
@@ -653,11 +783,18 @@ mod tests {
             local: None,
         };
         let unconfigured = policy
-            .transition(&unconfigured_req, None, None, &holds, 100, 50)
+            .transition(&unconfigured_req, None, None, &holds, Fence(2), 100, 50)
             .expect("valid reserve");
-        let Transition::Save { decision, .. } = unconfigured else {
+        let Transition::Save { decision, grant, .. } = unconfigured else {
             panic!("expected launch save, got {unconfigured:?}");
         };
+        assert_eq!(
+            grant,
+            Some(HoldGrant {
+                granted_ms: 100,
+                fence: Fence(3),
+            })
+        );
         assert_eq!(
             decision.target.as_ref().map(|t| t.environment_id.as_str()),
             Some("east")

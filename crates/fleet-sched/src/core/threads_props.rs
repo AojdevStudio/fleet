@@ -6,6 +6,7 @@ use proptest::prelude::*;
 use serde_json::{Value, json};
 
 use super::*;
+use crate::core::ids::Fence;
 
 const IDS: [&str; 3] = ["east", "west", "north"];
 /// The policy's environments and one it does not name, as a caller's own machine can be.
@@ -115,6 +116,8 @@ fn record(ran_locally: impl Strategy<Value = Option<String>>) -> impl Strategy<V
             child: child.map(Into::into),
             withdrawn,
             ran_locally,
+            granted_ms: None,
+            fence: None,
         })
 }
 
@@ -147,9 +150,9 @@ fn request(local: impl Strategy<Value = Option<String>>) -> impl Strategy<Value 
                 local,
             }),
         1 => (key.clone(), prop::sample::select(&["child-1", "child-2", " child-1"][..]))
-            .prop_map(|(key, child)| Request::Finish { key, child: child.into() }),
+            .prop_map(|(key, child)| Request::Finish { key, child: child.into(), fence: None }),
         1 => (key.clone(), prop::sample::select(&LOCALS[..]))
-            .prop_map(|(key, environment)| Request::NotStarted { key, environment: environment.into() }),
+            .prop_map(|(key, environment)| Request::NotStarted { key, environment: environment.into(), fence: None }),
         1 => key.prop_map(|key| Request::Status { key }),
     ]
 }
@@ -175,6 +178,7 @@ fn summary(result: Result<Transition<'_>, &str>) -> Value {
             project,
             model,
             decision,
+            grant: _,
         }) => json!({"save": {"project": project, "model": model, "decision": decision}}),
         Ok(Transition::Local {
             project,
@@ -249,7 +253,10 @@ fn main_transition<'a>(
         if let Some(environment) = saved.environment {
             return Ok(Transition::Read(match saved.child {
                 Some(child) => Reply::Finished { environment, child },
-                None => Reply::Held { environment },
+                None => Reply::Held {
+                    environment,
+                    fence: None,
+                },
             }));
         }
         if matches!(request, Request::Status { .. }) {
@@ -283,6 +290,7 @@ fn main_transition<'a>(
             now: NOW,
             stale_ms: STALE_MS,
         }),
+        grant: None,
     })
 }
 
@@ -291,7 +299,7 @@ fn run(request: &Request, record: Option<Record>, owner: Option<&str>, held: &BT
         environments: held.clone(),
         providers: BTreeMap::new(),
     };
-    summary(policy().transition(request, record, owner, &holds, NOW, STALE_MS))
+    summary(policy().transition(request, record, owner, &holds, Fence(0), NOW, STALE_MS))
 }
 
 proptest! {
@@ -319,7 +327,9 @@ proptest! {
     ) {
         let with = run(&reserve(record.as_ref(), samples.clone(), Some(local.clone())), record.clone(), None, &held);
         let without = run(&reserve(record.as_ref(), samples, None), record.clone(), None, &held);
-        let fresh = record.as_ref().is_none_or(|r| r.state() == StoredState::Waiting);
+        let fresh = record
+            .as_ref()
+            .is_none_or(|r| r.state_at(NOW, policy().hold_ttl_ms) == StoredState::Waiting);
         let elsewhere = without["save"]["decision"]["target"]["environmentId"]
             .as_str()
             .is_some_and(|granted| granted != local);
@@ -477,13 +487,12 @@ proptest! {
 
         let mut records: BTreeMap<String, Record> = BTreeMap::new();
         let mut child_seq = 0u32;
+        let mut last_fence = Fence(0);
 
         for op in ops {
             let mut holds = Holds::default();
             for rec in records.values() {
-                if let StoredState::Held { environment } = rec.state() {
-                    holds.add(environment.to_owned(), &rec.model);
-                }
+                holds.record_at(rec, NOW, policy.hold_ttl_ms);
             }
 
             match op {
@@ -495,7 +504,9 @@ proptest! {
                         .as_ref()
                         .map_or_else(|| format!("{}/model", CAP_PROVIDERS[provider]), |r| r.model.clone());
                     let provider_name = provider_of(&model).to_owned();
-                    let was_fresh = existing.as_ref().is_none_or(|r| r.state() == StoredState::Waiting);
+                    let was_fresh = existing
+                        .as_ref()
+                        .is_none_or(|r| r.state_at(NOW, policy.hold_ttl_ms) == StoredState::Waiting);
                     let at_cap = policy.providers.get(&provider_name).is_some_and(|&lim| {
                         holds.providers.get(&provider_name).copied().unwrap_or_default() >= lim
                     });
@@ -508,11 +519,11 @@ proptest! {
                         local: local.then(|| "laptop".into()),
                     };
                     let transition = policy
-                        .transition(&request, existing, None, &holds, NOW, STALE_MS)
+                        .transition(&request, existing, None, &holds, last_fence, NOW, STALE_MS)
                         .map_err(TestCaseError::fail)?;
 
                     match transition {
-                        Transition::Save { decision, .. } => {
+                        Transition::Save { decision, grant, .. } => {
                             if was_fresh && at_cap {
                                 prop_assert!(decision.target.is_none(), "granted over cap for {}", provider_name);
                                 for verdict in decision.verdicts.values() {
@@ -525,6 +536,9 @@ proptest! {
                                     provider_name
                                 );
                             }
+                            if let Some(g) = grant {
+                                last_fence = g.fence;
+                            }
                             records.insert(
                                 key_name,
                                 Record {
@@ -534,6 +548,8 @@ proptest! {
                                     child: None,
                                     withdrawn: false,
                                     ran_locally: None,
+                                    granted_ms: grant.map(|g| g.granted_ms),
+                                    fence: grant.map(|g| g.fence),
                                 },
                             );
                         }
@@ -554,6 +570,8 @@ proptest! {
                                     child: None,
                                     withdrawn: false,
                                     ran_locally: Some(environment.to_owned()),
+                                    granted_ms: None,
+                                    fence: None,
                                 },
                             );
                         }
@@ -566,7 +584,7 @@ proptest! {
                     let Some(existing) = records.get(&key_name).cloned() else {
                         continue;
                     };
-                    if !matches!(existing.state(), StoredState::Held { .. }) {
+                    if !matches!(existing.state_at(NOW, policy.hold_ttl_ms), StoredState::Held { .. }) {
                         continue;
                     }
                     child_seq += 1;
@@ -574,9 +592,10 @@ proptest! {
                     let request = Request::Finish {
                         key: key_name.clone(),
                         child: child.clone(),
+                        fence: existing.fence,
                     };
                     let transition = policy
-                        .transition(&request, Some(existing), None, &holds, NOW, STALE_MS)
+                        .transition(&request, Some(existing), None, &holds, last_fence, NOW, STALE_MS)
                         .map_err(TestCaseError::fail)?;
                     let Transition::Release { .. } = transition else {
                         return Err(TestCaseError::fail(format!("expected release, got {transition:?}")));
@@ -590,15 +609,16 @@ proptest! {
                     let Some(existing) = records.get(&key_name).cloned() else {
                         continue;
                     };
-                    let StoredState::Held { environment } = existing.state() else {
+                    let StoredState::Held { environment, fence } = existing.state_at(NOW, policy.hold_ttl_ms) else {
                         continue;
                     };
                     let request = Request::NotStarted {
                         key: key_name.clone(),
                         environment: environment.to_owned(),
+                        fence,
                     };
                     let transition = policy
-                        .transition(&request, Some(existing), None, &holds, NOW, STALE_MS)
+                        .transition(&request, Some(existing), None, &holds, last_fence, NOW, STALE_MS)
                         .map_err(TestCaseError::fail)?;
                     let Transition::Withdraw = transition else {
                         return Err(TestCaseError::fail(format!("expected withdraw, got {transition:?}")));
@@ -612,7 +632,7 @@ proptest! {
             // Invariant: active holds per provider never exceed the configured cap.
             let mut active_by_provider: BTreeMap<String, u32> = BTreeMap::new();
             for rec in records.values() {
-                if matches!(rec.state(), StoredState::Held { .. }) {
+                if matches!(rec.state_at(NOW, policy.hold_ttl_ms), StoredState::Held { .. }) {
                     *active_by_provider
                         .entry(provider_of(&rec.model).to_owned())
                         .or_default() += 1;
@@ -629,6 +649,336 @@ proptest! {
                 );
             }
             prop_assert_eq!(active_by_provider.get("zero").copied().unwrap_or_default(), 0);
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum LeaseOp {
+    Reserve { key: usize, local: bool },
+    Finish { key: usize, fence_mode: FenceMode },
+    NotStarted { key: usize, fence_mode: FenceMode },
+    Status { key: usize },
+    Advance { delta_ms: u64 },
+}
+
+#[derive(Debug, Clone, Copy)]
+enum FenceMode {
+    Matching,
+    Absent,
+    StaleZero,
+    StalePrevious,
+    Future,
+}
+
+fn fence_mode() -> impl Strategy<Value = FenceMode> {
+    prop_oneof![
+        3 => Just(FenceMode::Matching),
+        2 => Just(FenceMode::Absent),
+        1 => Just(FenceMode::StaleZero),
+        2 => Just(FenceMode::StalePrevious),
+        1 => Just(FenceMode::Future),
+    ]
+}
+
+fn lease_ops() -> impl Strategy<Value = Vec<LeaseOp>> {
+    prop::collection::vec(
+        prop_oneof![
+            5 => (0..10usize, prop::bool::weighted(0.2))
+                .prop_map(|(key, local)| LeaseOp::Reserve { key, local }),
+            3 => (0..10usize, fence_mode())
+                .prop_map(|(key, fence_mode)| LeaseOp::Finish { key, fence_mode }),
+            2 => (0..10usize, fence_mode())
+                .prop_map(|(key, fence_mode)| LeaseOp::NotStarted { key, fence_mode }),
+            1 => (0..10usize).prop_map(|key| LeaseOp::Status { key }),
+            3 => prop_oneof![Just(0u64), Just(1u64), 10u64..150u64]
+                .prop_map(|delta_ms| LeaseOp::Advance { delta_ms }),
+        ],
+        1..80,
+    )
+}
+
+fn pick_fence(mode: FenceMode, current: Option<Fence>, last_fence: Fence) -> Option<Fence> {
+    match mode {
+        FenceMode::Matching => current,
+        FenceMode::Absent => None,
+        FenceMode::StaleZero => Some(Fence(0)),
+        FenceMode::StalePrevious => Some(Fence(current.map_or(0, |f| f.0.saturating_sub(1)))),
+        FenceMode::Future => Some(last_fence.next()),
+    }
+}
+
+proptest! {
+    #![proptest_config(config())]
+
+    /// Across arbitrary reserve, finish, withdrawal, status and monotonic clock sequences:
+    /// 1. Live holds are counted exactly once per environment, host and provider (never twice,
+    ///    never exceeding any configured limit, and expired holds never count).
+    /// 2. An expired hold is never revived by any request or later timestamp; reports on it are
+    ///    always refused and change nothing.
+    /// 3. Every granted hold gets a strictly larger fence than all prior grants, and any report
+    ///    carrying a different fence is refused and changes nothing.
+    #[test]
+    fn hold_expiry_and_fences_preserve_capacity_irreversibility_and_monotonicity(
+        hold_ttl_ms in 10u64..=200u64,
+        host_limit in 1u32..=3,
+        provider_limit in 1u32..=3,
+        ops in lease_ops(),
+    ) {
+        let mut policy: ThreadPolicy = toml::from_str(
+            r#"
+            cores_per_thread = 1
+            mb_per_thread = 1000
+            [hosts.rack]
+            limit = 2
+            [hosts.rack.environments.east]
+            limit = 2
+            protect_cores = 0
+            protect_mb = 0
+            projects = ["repo"]
+            [hosts.rack.environments.west]
+            limit = 2
+            protect_cores = 0
+            protect_mb = 0
+            projects = ["repo"]
+            "#,
+        )
+        .unwrap_or_else(|e| panic!("valid policy: {e}"));
+        policy.hold_ttl_ms = NonZeroU64::new(hold_ttl_ms).unwrap_or(NonZeroU64::MIN);
+        if let Some(rack) = policy.hosts.get_mut("rack") {
+            rack.limit = host_limit;
+        }
+        policy.providers.insert("provider".into(), provider_limit);
+
+        let mut now = 1_000u64;
+        let mut records: BTreeMap<String, Record> = BTreeMap::new();
+        let mut ever_expired: BTreeSet<String> = BTreeSet::new();
+        let mut seen_fences: BTreeSet<Fence> = BTreeSet::new();
+        let mut last_fence = Fence(0);
+        let mut child_seq = 0u32;
+
+        for op in ops {
+            if let LeaseOp::Advance { delta_ms } = op {
+                now = now.saturating_add(delta_ms);
+            }
+
+            // Record any holds that have expired at `now`.
+            for (k, rec) in &records {
+                if matches!(rec.state_at(now, policy.hold_ttl_ms), StoredState::Expired { .. }) {
+                    ever_expired.insert(k.clone());
+                }
+            }
+
+            // Every previously expired key must still be expired (never revived).
+            for k in &ever_expired {
+                let rec = &records[k];
+                prop_assert!(
+                    matches!(rec.state_at(now, policy.hold_ttl_ms), StoredState::Expired { .. }),
+                    "expired key {} revived at now={}: {:?}",
+                    k,
+                    now,
+                    rec
+                );
+            }
+
+            // Count live holds once through `Holds::record_at`.
+            let mut holds = Holds::default();
+            let mut expected_env: BTreeMap<String, u32> = BTreeMap::new();
+            let mut expected_provider: BTreeMap<String, u32> = BTreeMap::new();
+            for rec in records.values() {
+                holds.record_at(rec, now, policy.hold_ttl_ms);
+                if let StoredState::Held { environment, .. } = rec.state_at(now, policy.hold_ttl_ms) {
+                    *expected_env.entry(environment.to_owned()).or_default() += 1;
+                    *expected_provider.entry(provider_of(&rec.model).to_owned()).or_default() += 1;
+                }
+            }
+            prop_assert_eq!(&holds.environments, &expected_env);
+            prop_assert_eq!(&holds.providers, &expected_provider);
+
+            // Live holds never exceed any configured limit.
+            let rack_held: u32 = holds.environments.values().copied().sum();
+            prop_assert!(rack_held <= host_limit, "host held {} > {}", rack_held, host_limit);
+            let prov_held = holds.providers.get("provider").copied().unwrap_or_default();
+            prop_assert!(prov_held <= provider_limit, "provider held {} > {}", prov_held, provider_limit);
+            for &count in holds.environments.values() {
+                prop_assert!(count <= 2, "env held {} > 2", count);
+            }
+
+            let sample = Sample {
+                at_ms: now,
+                active: 0,
+                cpu_count: 16,
+                cpu_used_percent: 0,
+                available_mb: 32_000,
+                healthy: true,
+                projects: BTreeMap::from([("repo".into(), "proj".into())]),
+                models: BTreeSet::from(["provider/model".into()]),
+            };
+            let samples = BTreeMap::from([("east".into(), sample.clone()), ("west".into(), sample)]);
+
+            match op {
+                LeaseOp::Advance { .. } => {}
+                LeaseOp::Reserve { key, local } => {
+                    let key_name = format!("k-{key}");
+                    let existing = records.get(&key_name).cloned();
+                    let was_expired = existing
+                        .as_ref()
+                        .is_some_and(|r| matches!(r.state_at(now, policy.hold_ttl_ms), StoredState::Expired { .. }));
+                    let req = Request::Reserve {
+                        key: key_name.clone(),
+                        project: "repo".into(),
+                        model: "provider/model".into(),
+                        samples,
+                        local: local.then(|| "laptop".into()),
+                    };
+                    let res = policy.transition(&req, existing.clone(), None, &holds, last_fence, now, STALE_MS);
+                    if was_expired {
+                        let Ok(Transition::Read(Reply::Expired { .. })) = res else {
+                            return Err(TestCaseError::fail(format!(
+                                "expired key {key_name} was not read as Expired: {res:?}"
+                            )));
+                        };
+                        continue;
+                    }
+                    match res.map_err(TestCaseError::fail)? {
+                        Transition::Save { decision, grant, .. } => {
+                            prop_assert_eq!(decision.target.is_some(), grant.is_some());
+                            if let Some(g) = grant {
+                                prop_assert!(g.fence > last_fence, "fence {} did not grow past {}", g.fence, last_fence);
+                                prop_assert!(seen_fences.insert(g.fence), "duplicate fence {}", g.fence);
+                                prop_assert_eq!(g.granted_ms, now);
+                                last_fence = g.fence;
+                            }
+                            records.insert(
+                                key_name,
+                                Record {
+                                    project: "repo".into(),
+                                    model: "provider/model".into(),
+                                    environment: decision.target.map(|t| t.environment_id),
+                                    child: None,
+                                    withdrawn: false,
+                                    ran_locally: None,
+                                    granted_ms: grant.map(|g| g.granted_ms),
+                                    fence: grant.map(|g| g.fence),
+                                },
+                            );
+                        }
+                        Transition::Local { environment, .. } => {
+                            records.insert(
+                                key_name,
+                                Record {
+                                    project: "repo".into(),
+                                    model: "provider/model".into(),
+                                    environment: None,
+                                    child: None,
+                                    withdrawn: false,
+                                    ran_locally: Some(environment.to_owned()),
+                                    granted_ms: None,
+                                    fence: None,
+                                },
+                            );
+                        }
+                        Transition::Read(_) => {}
+                        other => return Err(TestCaseError::fail(format!("unexpected reserve transition: {other:?}"))),
+                    }
+                }
+                LeaseOp::Finish { key, fence_mode } => {
+                    let key_name = format!("k-{key}");
+                    let existing = records.get(&key_name).cloned();
+                    let chosen_fence = pick_fence(fence_mode, existing.as_ref().and_then(|r| r.fence), last_fence);
+                    child_seq += 1;
+                    let child = format!("child-{child_seq}");
+                    let req = Request::Finish {
+                        key: key_name.clone(),
+                        child: child.clone(),
+                        fence: chosen_fence,
+                    };
+                    let res = policy.transition(&req, existing.clone(), None, &holds, last_fence, now, STALE_MS);
+                    let Some(prev) = existing else {
+                        prop_assert!(res.is_err());
+                        continue;
+                    };
+                    let stale_fence = chosen_fence.is_some_and(|got| prev.fence != Some(got));
+                    match prev.state_at(now, policy.hold_ttl_ms) {
+                        StoredState::Expired { .. } => {
+                            prop_assert!(res.is_err(), "finish succeeded on expired key {}", key_name);
+                        }
+                        StoredState::Held { .. } if stale_fence => {
+                            prop_assert!(res.is_err(), "finish succeeded with stale fence {:?} vs {:?}", chosen_fence, prev.fence);
+                        }
+                        StoredState::Held { .. } => {
+                            let Ok(Transition::Release { .. }) = res else {
+                                return Err(TestCaseError::fail(format!("valid finish failed: {res:?}")));
+                            };
+                            if let Some(rec) = records.get_mut(&key_name) {
+                                rec.child = Some(child);
+                            }
+                        }
+                        _ => {
+                            if stale_fence {
+                                prop_assert!(res.is_err());
+                            }
+                        }
+                    }
+                }
+                LeaseOp::NotStarted { key, fence_mode } => {
+                    let key_name = format!("k-{key}");
+                    let existing = records.get(&key_name).cloned();
+                    let chosen_fence = pick_fence(fence_mode, existing.as_ref().and_then(|r| r.fence), last_fence);
+                    let env = existing
+                        .as_ref()
+                        .and_then(|r| r.environment.clone())
+                        .unwrap_or_else(|| "east".into());
+                    let req = Request::NotStarted {
+                        key: key_name.clone(),
+                        environment: env,
+                        fence: chosen_fence,
+                    };
+                    let res = policy.transition(&req, existing.clone(), None, &holds, last_fence, now, STALE_MS);
+                    let Some(prev) = existing else {
+                        prop_assert!(res.is_err());
+                        continue;
+                    };
+                    let stale_fence = chosen_fence.is_some_and(|got| prev.fence != Some(got));
+                    match prev.state_at(now, policy.hold_ttl_ms) {
+                        StoredState::Expired { .. } => {
+                            prop_assert!(res.is_err(), "not_started succeeded on expired key {}", key_name);
+                        }
+                        StoredState::Held { .. } if stale_fence => {
+                            prop_assert!(res.is_err(), "not_started succeeded with stale fence {:?} vs {:?}", chosen_fence, prev.fence);
+                        }
+                        StoredState::Held { .. } => {
+                            let Ok(Transition::Withdraw) = res else {
+                                return Err(TestCaseError::fail(format!("valid not_started failed: {res:?}")));
+                            };
+                            if let Some(rec) = records.get_mut(&key_name) {
+                                rec.withdrawn = true;
+                            }
+                        }
+                        _ => {
+                            if stale_fence {
+                                prop_assert!(res.is_err());
+                            }
+                        }
+                    }
+                }
+                LeaseOp::Status { key } => {
+                    let key_name = format!("k-{key}");
+                    let existing = records.get(&key_name).cloned();
+                    let req = Request::Status { key: key_name.clone() };
+                    let res = policy.transition(&req, existing.clone(), None, &holds, last_fence, now, STALE_MS);
+                    if let Some(prev) = existing
+                        && matches!(prev.state_at(now, policy.hold_ttl_ms), StoredState::Expired { .. })
+                    {
+                        prop_assert!(
+                            matches!(res, Ok(Transition::Read(Reply::Expired { .. }))),
+                            "status on expired key {} answered {:?}",
+                            key_name,
+                            res
+                        );
+                    }
+                }
+            }
         }
     }
 }

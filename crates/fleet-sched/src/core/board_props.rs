@@ -2,13 +2,14 @@
 //! 300 cases each. `PROPTEST_CASES` overrides that for a deeper run.
 use std::collections::BTreeMap;
 use std::fmt;
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroU64};
 
 use proptest::prelude::*;
 use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
 
 use super::*;
-use crate::core::threads::{Environment, Holds, Host, Request, Transition, provider_of};
+use crate::core::ids::Fence;
+use crate::core::threads::{Environment, Holds, Host, MAX_HOLD_TTL_MS, Request, Transition, provider_of};
 
 const IDS: [&str; 5] = ["east", "west", "north", "south", "retired"];
 
@@ -69,12 +70,14 @@ fn policy() -> impl Strategy<Value = ThreadPolicy> {
     (
         1..=u32::MAX,
         1..=u32::MAX,
+        1..=MAX_HOLD_TTL_MS,
         prop::collection::btree_map("[a-z]{1,4}", any::<u32>(), 0..3),
         prop::collection::btree_map("[a-z]{1,4}", host, 0..3),
     )
-        .prop_map(|(cores, mb, providers, hosts)| ThreadPolicy {
+        .prop_map(|(cores, mb, hold_ttl_ms, providers, hosts)| ThreadPolicy {
             cores_per_thread: NonZeroU32::new(cores).unwrap_or(NonZeroU32::MIN),
             mb_per_thread: NonZeroU32::new(mb).unwrap_or(NonZeroU32::MIN),
+            hold_ttl_ms: NonZeroU64::new(hold_ttl_ms).unwrap_or(NonZeroU64::MIN),
             providers,
             hosts,
         })
@@ -89,15 +92,20 @@ fn record() -> impl Strategy<Value = Record> {
         prop::option::of("child-[0-9]{1,2}"),
         any::<bool>(),
         prop::option::of(id()),
+        prop::option::of(1u64..10_000u64),
     )
-        .prop_map(|(project, model, environment, child, withdrawn, ran_locally)| Record {
-            project,
-            model,
-            environment,
-            child,
-            withdrawn,
-            ran_locally,
-        })
+        .prop_map(
+            |(project, model, environment, child, withdrawn, ran_locally, fence)| Record {
+                project,
+                model,
+                environment,
+                child,
+                withdrawn,
+                ran_locally,
+                granted_ms: None,
+                fence: fence.map(Fence),
+            },
+        )
 }
 
 /// A clock and stored requests whose decision times sit on both sides of it, ties and the clock
@@ -108,6 +116,7 @@ fn store() -> impl Strategy<Value = (u64, Vec<Stored>)> {
         record(),
         offset,
         any::<bool>(),
+        any::<bool>(),
         prop::collection::btree_map(id(), verdict(), 0..4),
     );
     (
@@ -117,11 +126,15 @@ fn store() -> impl Strategy<Value = (u64, Vec<Stored>)> {
         .prop_flat_map(|(now, entries)| {
             let stored: Vec<Stored> = entries
                 .into_iter()
-                .map(|(key, (record, offset, future, verdicts))| Stored {
-                    key,
-                    record,
-                    decided_ms: if future { now + offset } else { now - offset },
-                    verdicts,
+                .map(|(key, (mut record, offset, future, has_grant_time, verdicts))| {
+                    let decided_ms = if future { now + offset } else { now - offset };
+                    record.granted_ms = has_grant_time.then_some(decided_ms);
+                    Stored {
+                        key,
+                        record,
+                        decided_ms,
+                        verdicts,
+                    }
                 })
                 .collect();
             (Just(now), Just(stored).prop_shuffle())
@@ -132,8 +145,8 @@ fn limit() -> impl Strategy<Value = Limit> {
     (1u32..=50).prop_map(|n| Limit::try_from(n).unwrap_or_default())
 }
 
-/// The state the rules give, written out from the record without [`Record::state`].
-fn expected(r: &Record) -> RequestState {
+/// The state the rules give, written out from the record without [`Record::state_at`].
+fn expected(r: &Record, now: u64, hold_ttl_ms: NonZeroU64) -> RequestState {
     if r.withdrawn {
         RequestState::Withdrawn
     } else if r.ran_locally.is_some() {
@@ -141,7 +154,11 @@ fn expected(r: &Record) -> RequestState {
     } else if r.environment.is_some() && r.child.is_some() {
         RequestState::Finished
     } else if r.environment.is_some() {
-        RequestState::Held
+        if r.granted_ms.is_some_and(|g| now.saturating_sub(g) >= hold_ttl_ms.get()) {
+            RequestState::Expired
+        } else {
+            RequestState::Held
+        }
     } else {
         RequestState::Waiting
     }
@@ -181,7 +198,10 @@ proptest! {
     /// the clock, whatever the page.
     #[test]
     fn totals_count_every_request_by_its_state(policy in policy(), (now, stored) in store(), limit in limit()) {
-        let states: Vec<RequestState> = stored.iter().map(|s| expected(&s.record)).collect();
+        let states: Vec<RequestState> = stored
+            .iter()
+            .map(|s| expected(&s.record, now, policy.hold_ttl_ms))
+            .collect();
         let of = |state: RequestState| count(states.iter().filter(|s| **s == state).count());
         let holds: BTreeMap<String, String> = stored
             .iter()
@@ -212,11 +232,13 @@ proptest! {
                 provider,
             })
             .collect();
+        let ttl = policy.hold_ttl_ms;
         let board = Board::build(policy, now, stored.clone(), limit);
         prop_assert_eq!(board.totals, Totals {
             requests: count(stored.len()),
             waiting: of(RequestState::Waiting),
             held: of(RequestState::Held),
+            expired: of(RequestState::Expired),
             finished: of(RequestState::Finished),
             withdrawn: of(RequestState::Withdrawn),
             ran_locally: of(RequestState::RanLocally),
@@ -228,7 +250,7 @@ proptest! {
             let Some(s) = stored.iter().find(|s| s.key == request.key) else {
                 return Err(TestCaseError::fail(format!("{} was never stored", request.key)));
             };
-            prop_assert_eq!(request.state, expected(&s.record), "{}", request.key);
+            prop_assert_eq!(request.state, expected(&s.record, now, ttl), "{}", request.key);
         }
     }
 
@@ -278,7 +300,7 @@ proptest! {
         for s in &stored {
             let status = Request::Status { key: s.key.clone() };
             let transition = policy
-                .transition(&status, Some(s.record.clone()), None, &Holds::default(), now, 0)
+                .transition(&status, Some(s.record.clone()), None, &Holds::default(), Fence(0), now, 0)
                 .map_err(TestCaseError::fail)?;
             let Transition::Read(reply) = transition else {
                 return Err(TestCaseError::fail(format!("status changed {}", s.key)));

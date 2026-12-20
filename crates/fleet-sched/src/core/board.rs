@@ -65,6 +65,8 @@ pub struct Totals {
     pub requests: u32,
     pub waiting: u32,
     pub held: u32,
+    #[serde(default)]
+    pub expired: u32,
     pub finished: u32,
     pub withdrawn: u32,
     pub ran_locally: u32,
@@ -96,6 +98,8 @@ pub enum RequestState {
     /// unknown to the broker.
     Waiting,
     Held,
+    /// The hold elapsed past `hold_ttl_ms` with no child reported. It holds no capacity.
+    Expired,
     Finished,
     Withdrawn,
     /// The broker left the request to the caller's own machine and holds nothing for it. Whether a
@@ -128,12 +132,12 @@ impl Board {
                 // One match gives each stored state its board state, its count, its environment and
                 // any hold.
                 let granted = s.record.environment.clone();
-                let (state, environment) = match s.record.state() {
+                let (state, environment) = match s.record.state_at(now_ms, policy.hold_ttl_ms) {
                     StoredState::Waiting => {
                         bump(&mut totals.waiting);
                         (RequestState::Waiting, granted)
                     }
-                    StoredState::Held { environment } => {
+                    StoredState::Held { environment, .. } => {
                         bump(&mut totals.held);
                         holds.insert(s.key.clone(), environment.to_owned());
                         bump(
@@ -142,6 +146,10 @@ impl Board {
                                 .or_default(),
                         );
                         (RequestState::Held, granted)
+                    }
+                    StoredState::Expired { .. } => {
+                        bump(&mut totals.expired);
+                        (RequestState::Expired, granted)
                     }
                     StoredState::Finished { .. } => {
                         bump(&mut totals.finished);

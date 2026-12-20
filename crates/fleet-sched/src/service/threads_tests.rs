@@ -9,11 +9,13 @@ use super::*;
 const STORE: &str = r#"
 CREATE TABLE requests (
     key TEXT PRIMARY KEY, project TEXT NOT NULL, model TEXT NOT NULL,
-    environment TEXT, child TEXT UNIQUE, evidence TEXT NOT NULL
+    environment TEXT, child TEXT UNIQUE, evidence TEXT NOT NULL,
+    granted_ms INTEGER, fence INTEGER
 );
 CREATE TABLE withdrawn (key TEXT PRIMARY KEY REFERENCES requests(key));
 INSERT INTO requests VALUES ('held', 'example/repo', 'codex/example', 'east', NULL,
-    '{"now": 1000, "decision": {"target": null, "verdicts": {"east": {"free": 1}}}}');
+    '{"now": 1000, "decision": {"target": null, "verdicts": {"east": {"free": 1}}}}',
+    1000, 1);
 "#;
 
 /// Whether a second connection can take the store's write lock at once.
@@ -135,7 +137,7 @@ fn read_with_evidence(evidence: &str) -> Result<Board, ApiError> {
     let db = Connection::open(&path).unwrap();
     db.execute_batch(STORE).unwrap();
     db.execute(
-        "INSERT INTO requests VALUES ('broken', 'example/repo', 'codex/example', NULL, NULL, ?1)",
+        "INSERT INTO requests (key, project, model, environment, child, evidence) VALUES ('broken', 'example/repo', 'codex/example', NULL, NULL, ?1)",
         [evidence],
     )
     .unwrap();
@@ -251,7 +253,7 @@ fn a_snapshot_copies_only_what_the_board_shows() {
             evidence.len()
         );
         db.execute(
-            "INSERT INTO requests VALUES (?1, 'example/repo', 'codex/example', NULL, NULL, ?2)",
+            "INSERT INTO requests (key, project, model, environment, child, evidence) VALUES (?1, 'example/repo', 'codex/example', NULL, NULL, ?2)",
             rusqlite::params![format!("bulk-{i:02}"), evidence],
         )
         .unwrap();
@@ -264,4 +266,398 @@ fn a_snapshot_copies_only_what_the_board_shows() {
         "the snapshot returned {bytes} bytes for {} records",
         rows.len()
     );
+}
+
+#[test]
+fn a_hold_past_its_lifetime_no_longer_counts_on_the_board() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("threads.sqlite3");
+    Connection::open(&path).unwrap().execute_batch(STORE).unwrap();
+    // STORE holds `held` granted at t=1000. Two hours later it must no longer hold a slot.
+    let board = broker()
+        .board(&path, Limit::default(), || Ok(1000 + 2 * 60 * 60 * 1000))
+        .unwrap();
+    assert!(
+        board.holds.is_empty(),
+        "expired hold still counted against capacity: {:?}",
+        board.holds
+    );
+    assert_eq!(board.totals.held, 0);
+    assert_eq!(board.totals.expired, 1);
+}
+
+fn short_ttl_broker(hold_ttl_ms: u64, two_envs: bool) -> Broker {
+    let west = if two_envs {
+        r#"
+            [hosts.rack.environments.west]
+            limit = 1
+            protect_cores = 0
+            protect_mb = 0
+            projects = ["example/repo"]
+        "#
+    } else {
+        ""
+    };
+    let host_limit = if two_envs { 2 } else { 1 };
+    Broker {
+        policy: toml::from_str(&format!(
+            r#"
+            cores_per_thread = 1
+            mb_per_thread = 1000
+            hold_ttl_ms = {hold_ttl_ms}
+            [hosts.rack]
+            limit = {host_limit}
+            [hosts.rack.environments.east]
+            limit = 1
+            protect_cores = 0
+            protect_mb = 0
+            projects = ["example/repo"]
+            {west}
+            "#
+        ))
+        .unwrap(),
+        stale_ms: 1000,
+    }
+}
+
+fn reserve_req(key: &str, now: u64, two_envs: bool) -> Request {
+    let sample = crate::core::threads::Sample {
+        at_ms: now,
+        active: 0,
+        cpu_count: 8,
+        cpu_used_percent: 10,
+        available_mb: 8000,
+        healthy: true,
+        projects: BTreeMap::from([("example/repo".into(), "remote".into())]),
+        models: BTreeSet::from(["codex/example".into()]),
+    };
+    let mut samples = BTreeMap::from([("east".into(), sample.clone())]);
+    if two_envs {
+        samples.insert("west".into(), sample);
+    }
+    Request::Reserve {
+        key: key.into(),
+        project: "example/repo".into(),
+        model: "codex/example".into(),
+        samples,
+        local: None,
+    }
+}
+
+/// C1 & C2: A granted hold records `granted_ms` and a monotonic `fence`; past `hold_ttl_ms` it no
+/// longer counts against capacity, stays expired across restarts, and lets another key claim the slot.
+#[test]
+fn hold_records_grant_time_and_fence_and_expires_idempotently() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("threads.sqlite3");
+    let broker = short_ttl_broker(1000, false);
+
+    // Grant k1 at t=10_000 -> fence 1, granted_ms 10_000.
+    let g1 = serde_json::to_value(
+        broker
+            .apply_at(&path, &reserve_req("k1", 10_000, false), 10_000)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(g1["state"], "launch");
+    assert_eq!(g1["fence"], 1);
+    let db = Connection::open(&path).unwrap();
+    let (granted, fence): (Option<i64>, Option<i64>) = db
+        .query_row("SELECT granted_ms, fence FROM requests WHERE key='k1'", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    assert_eq!((granted, fence), (Some(10_000), Some(1)));
+    drop(db);
+
+    // Before expiry (t=10_999), k1 still holds east so k2 waits.
+    let w2 = serde_json::to_value(
+        broker
+            .apply_at(&path, &reserve_req("k2", 10_999, false), 10_999)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(w2["state"], "waiting");
+
+    // At expiry (t=11_000), k1 no longer counts against capacity; board shows expired, not held.
+    let board_before = broker.board(&path, Limit::default(), || Ok(11_000)).unwrap();
+    assert!(board_before.holds.is_empty());
+    assert_eq!(board_before.totals.held, 0);
+    assert_eq!(board_before.totals.expired, 1);
+
+    // k2 now claims east with fence 2; k1 stays expired and is never revived.
+    let g2 = serde_json::to_value(
+        broker
+            .apply_at(&path, &reserve_req("k2", 11_000, false), 11_000)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(g2["state"], "launch");
+    assert_eq!(g2["fence"], 2);
+    let k1_again = serde_json::to_value(
+        broker
+            .apply_at(&path, &reserve_req("k1", 11_000, false), 11_000)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(k1_again["state"], "expired");
+    assert_eq!(k1_again["fence"], 1);
+
+    // Restart / re-read at the same time reproduces the exact same live holds and totals.
+    let restarted = short_ttl_broker(1000, false);
+    let board_after = restarted.board(&path, Limit::default(), || Ok(11_000)).unwrap();
+    assert_eq!(board_after.holds, BTreeMap::from([("k2".into(), "east".into())]));
+    assert_eq!(board_after.totals.held, 1);
+    assert_eq!(board_after.totals.expired, 1);
+    let board_repeat = restarted.board(&path, Limit::default(), || Ok(11_000)).unwrap();
+    assert_eq!(board_after, board_repeat);
+}
+
+/// C3 & C6: Reports for an expired hold or with an old/mismatched fence are refused and leave the
+/// store byte-for-byte unchanged. Matching fences and omitted fences (unpatched T3 clients) work.
+#[test]
+fn expired_and_stale_fence_reports_are_refused_without_modifying_store() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("threads.sqlite3");
+    let broker = short_ttl_broker(1000, false);
+
+    // Explicit null fence is rejected at JSON parse time.
+    assert!(
+        serde_json::from_value::<Request>(json!({"op": "finish", "key": "k1", "child": "c1", "fence": null})).is_err()
+    );
+    assert!(
+        serde_json::from_value::<Request>(
+            json!({"op": "not_started", "key": "k1", "environment": "east", "fence": null})
+        )
+        .is_err()
+    );
+
+    // Grant k1 at t=10_000 (fence 1).
+    let g1 = serde_json::to_value(
+        broker
+            .apply_at(&path, &reserve_req("k1", 10_000, false), 10_000)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(g1["fence"], 1);
+    let snap_live = std::fs::read(&path).unwrap();
+
+    // While live (t=10_500), stale/wrong fences on finish and not_started are refused and write nothing.
+    for bad_fence in [Fence(0), Fence(2), Fence(99)] {
+        let err = broker
+            .apply_at(
+                &path,
+                &Request::Finish {
+                    key: "k1".into(),
+                    child: "c1".into(),
+                    fence: Some(bad_fence),
+                },
+                10_500,
+            )
+            .unwrap_err();
+        assert!(err.message.contains("stale fence"), "{}", err.message);
+        let err = broker
+            .apply_at(
+                &path,
+                &Request::NotStarted {
+                    key: "k1".into(),
+                    environment: "east".into(),
+                    fence: Some(bad_fence),
+                },
+                10_500,
+            )
+            .unwrap_err();
+        assert!(err.message.contains("stale fence"), "{}", err.message);
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), snap_live);
+
+    // After expiry (t=11_000), every finish/not_started (matching fence, stale fence, or no fence) is refused.
+    for fence in [None, Some(Fence(0)), Some(Fence(1))] {
+        let err = broker
+            .apply_at(
+                &path,
+                &Request::Finish {
+                    key: "k1".into(),
+                    child: "c1".into(),
+                    fence,
+                },
+                11_000,
+            )
+            .unwrap_err();
+        assert!(err.message.contains("expired"), "{}", err.message);
+        let err = broker
+            .apply_at(
+                &path,
+                &Request::NotStarted {
+                    key: "k1".into(),
+                    environment: "east".into(),
+                    fence,
+                },
+                11_000,
+            )
+            .unwrap_err();
+        assert!(err.message.contains("expired"), "{}", err.message);
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), snap_live);
+
+    // Matching fence succeeds on finish (k2) and not_started (k3).
+    let g2 = serde_json::to_value(
+        broker
+            .apply_at(&path, &reserve_req("k2", 11_000, false), 11_000)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(g2["fence"], 2);
+    let f2 = serde_json::to_value(
+        broker
+            .apply_at(
+                &path,
+                &Request::Finish {
+                    key: "k2".into(),
+                    child: "child-2".into(),
+                    fence: Some(Fence(2)),
+                },
+                11_100,
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(f2["state"], "finished");
+
+    let g3 = serde_json::to_value(
+        broker
+            .apply_at(&path, &reserve_req("k3", 11_200, false), 11_200)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(g3["fence"], 3);
+    let w3 = serde_json::to_value(
+        broker
+            .apply_at(
+                &path,
+                &Request::NotStarted {
+                    key: "k3".into(),
+                    environment: "east".into(),
+                    fence: Some(Fence(3)),
+                },
+                11_300,
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(w3["state"], "withdrawn");
+
+    // Unpatched T3 client omitting `fence` continues to succeed on live holds (C6).
+    let g4 = serde_json::to_value(
+        broker
+            .apply_at(&path, &reserve_req("k4", 11_400, false), 11_400)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(g4["fence"], 4);
+    let f4 = serde_json::to_value(
+        broker
+            .apply_at(
+                &path,
+                &Request::Finish {
+                    key: "k4".into(),
+                    child: "child-4".into(),
+                    fence: None,
+                },
+                11_500,
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(f4["state"], "finished");
+}
+
+/// C4: Legacy fixture databases (`threads-main.sqlite3` and `threads-board.sqlite3`) without
+/// `granted_ms`/`fence` open cleanly, never expire pre-migration holds instantly, migrate on write
+/// by stamping `granted_ms = migration_now` and monotonic fences, and expire normally thereafter.
+#[test]
+fn legacy_fixture_databases_open_and_migrate_safely() {
+    let fixtures_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let broker = short_ttl_broker(5_000, true);
+    let migration_now = 1_800_000_000_000u64;
+
+    for name in ["threads-main.sqlite3", "threads-board.sqlite3"] {
+        let folder = tempfile::tempdir().unwrap();
+        let copy = folder.path().join("threads.sqlite3");
+        std::fs::copy(fixtures_dir.join(name), &copy).unwrap();
+
+        // Read-only board before migration sees `old-held` as live (never expired instantly).
+        let before = broker.board(&copy, Limit::default(), || Ok(migration_now)).unwrap();
+        assert_eq!(
+            before.holds,
+            BTreeMap::from([("old-held".into(), "east".into())]),
+            "{name}"
+        );
+        assert_eq!(before.totals.held, 1, "{name}");
+        assert_eq!(before.totals.expired, 0, "{name}");
+
+        // First write migrates `requests`, backfills `old-held` at migration_now with fence 1,
+        // and grants `new-key` on west with fence 2.
+        let reply = serde_json::to_value(
+            broker
+                .apply_at(&copy, &reserve_req("new-key", migration_now, true), migration_now)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(reply["state"], "launch", "{name} {reply}");
+        assert_eq!(reply["target"]["environmentId"], "west", "{name} {reply}");
+        assert_eq!(reply["fence"], 2, "{name} {reply}");
+
+        let db = Connection::open(&copy).unwrap();
+        let (old_granted, old_fence): (Option<i64>, Option<i64>) = db
+            .query_row("SELECT granted_ms, fence FROM requests WHERE key='old-held'", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(
+            (old_granted, old_fence),
+            (Some(i64::try_from(migration_now).unwrap()), Some(1)),
+            "{name}"
+        );
+        let (new_granted, new_fence): (Option<i64>, Option<i64>) = db
+            .query_row("SELECT granted_ms, fence FROM requests WHERE key='new-key'", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(
+            (new_granted, new_fence),
+            (Some(i64::try_from(migration_now).unwrap()), Some(2)),
+            "{name}"
+        );
+        drop(db);
+
+        // Just before TTL ends, both holds are live.
+        let mid = broker
+            .board(&copy, Limit::default(), || Ok(migration_now + 4_999))
+            .unwrap();
+        assert_eq!(mid.totals.held, 2, "{name}");
+        assert_eq!(mid.totals.expired, 0, "{name}");
+
+        // Once TTL elapses after migration_now, both holds expire and a new reserve claims east with fence 3.
+        let after = broker
+            .board(&copy, Limit::default(), || Ok(migration_now + 5_000))
+            .unwrap();
+        assert!(after.holds.is_empty(), "{name} {:?}", after.holds);
+        assert_eq!(after.totals.held, 0, "{name}");
+        assert_eq!(after.totals.expired, 2, "{name}");
+
+        let reclaimed = serde_json::to_value(
+            broker
+                .apply_at(
+                    &copy,
+                    &reserve_req("reclaimed", migration_now + 5_000, true),
+                    migration_now + 5_000,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(reclaimed["state"], "launch", "{name} {reclaimed}");
+        assert_eq!(reclaimed["target"]["environmentId"], "east", "{name} {reclaimed}");
+        assert_eq!(reclaimed["fence"], 3, "{name} {reclaimed}");
+    }
 }
