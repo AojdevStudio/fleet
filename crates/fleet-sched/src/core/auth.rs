@@ -238,7 +238,7 @@ impl fmt::Display for HttpMethod {
 }
 
 /// Whether a route also binds the caller to a specific machine.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RouteBinding {
     /// Role check only.
     None,
