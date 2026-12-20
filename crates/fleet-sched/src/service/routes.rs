@@ -10,7 +10,7 @@ use axum::extract::{Extension, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{MethodRouter, get, post, put};
+use axum::routing::{MethodFilter, MethodRouter, on};
 use axum::{Json, Router};
 use futures::StreamExt;
 use serde::Deserialize;
@@ -24,7 +24,7 @@ use crate::api::{
     self, ArtifactManifest, ArtifactsView, AssignOrder, AttemptAnswer, ClassList, Explanation, FinishedRequest,
     JobView, MachineCapacity, Orders, SubmitRequest, SubmitResponse, WorkerSettings,
 };
-use crate::core::auth::{self, AuthFailure, Caller, Route};
+use crate::core::auth::{self, AuthFailure, Caller, HttpMethod, Route};
 use crate::core::{
     AttemptId, Effect, Event, ExitStatus, Ignored, JobId, JobState, MachineId, Observation, Scheduler, Timestamp,
 };
@@ -37,10 +37,47 @@ const MAX_WAIT: Duration = Duration::from_secs(600);
 /// The most log bytes one answer carries.
 const LOG_CHUNK: u64 = 1024 * 1024;
 
+/// Builds the entire `/v1` router from [`Route::ALL`].
+///
+/// Every handler is attached through the exhaustive `match route` below using `route.method()`
+/// and `route.path()`, and wrapped with [`require_route_role`] in this same function. Nothing
+/// else in the crate attaches a route under `/v1`.
 pub(super) fn router() -> Router<Arc<App>> {
     let mut by_path: BTreeMap<&'static str, MethodRouter<Arc<App>>> = BTreeMap::new();
     for &route in Route::ALL {
-        let guarded = route_endpoint(route).route_layer(middleware::from_fn(move |request: Request, next: Next| {
+        let filter = match route.method() {
+            HttpMethod::Get => MethodFilter::GET,
+            HttpMethod::Post => MethodFilter::POST,
+            HttpMethod::Put => MethodFilter::PUT,
+        };
+        let endpoint: MethodRouter<Arc<App>> = match route {
+            Route::ThreadsHandle => on(filter, super::threads::handle),
+            Route::ThreadsBoard => on(filter, super::threads::board),
+            Route::JobsSubmit => on(filter, submit),
+            Route::JobsList => on(filter, list_jobs),
+            Route::JobGet => on(filter, job),
+            Route::JobWait => on(filter, wait_job),
+            Route::JobCancel => on(filter, cancel),
+            Route::JobResolve => on(filter, resolve),
+            Route::JobExplain => on(filter, explain),
+            Route::JobLogs => on(filter, logs),
+            Route::JobArtifacts => on(filter, artifacts),
+            Route::JobArtifactFile => on(filter, artifact_file),
+            Route::Capacity => on(filter, capacity),
+            Route::Classes => on(filter, classes),
+            Route::BundlePut => on(filter, put_bundle),
+            Route::BundleGet => on(filter, get_bundle),
+            Route::WorkerSettings => on(filter, settings),
+            Route::WorkerObserve => on(filter, observe),
+            Route::WorkerOrders => on(filter, orders),
+            Route::AttemptStarted => on(filter, started),
+            Route::AttemptHeartbeat => on(filter, heartbeat),
+            Route::AttemptFinished => on(filter, finished),
+            Route::AttemptLog => on(filter, append_log),
+            Route::AttemptArtifactsManifest => on(filter, put_manifest),
+            Route::AttemptArtifactFile => on(filter, put_artifact),
+        };
+        let guarded = endpoint.route_layer(middleware::from_fn(move |request: Request, next: Next| {
             require_route_role(route, request, next)
         }));
         let path = route.path();
@@ -58,36 +95,6 @@ pub(super) fn router() -> Router<Arc<App>> {
         router = router.route(path, method_router);
     }
     router
-}
-
-fn route_endpoint(route: Route) -> MethodRouter<Arc<App>> {
-    match route {
-        Route::ThreadsHandle => post(super::threads::handle),
-        Route::ThreadsBoard => get(super::threads::board),
-        Route::JobsSubmit => post(submit),
-        Route::JobsList => get(list_jobs),
-        Route::JobGet => get(job),
-        Route::JobWait => get(wait_job),
-        Route::JobCancel => post(cancel),
-        Route::JobResolve => post(resolve),
-        Route::JobExplain => get(explain),
-        Route::JobLogs => get(logs),
-        Route::JobArtifacts => get(artifacts),
-        Route::JobArtifactFile => get(artifact_file),
-        Route::Capacity => get(capacity),
-        Route::Classes => get(classes),
-        Route::BundlePut => put(put_bundle),
-        Route::BundleGet => get(get_bundle),
-        Route::WorkerSettings => get(settings),
-        Route::WorkerObserve => post(observe),
-        Route::WorkerOrders => get(orders),
-        Route::AttemptStarted => post(started),
-        Route::AttemptHeartbeat => post(heartbeat),
-        Route::AttemptFinished => post(finished),
-        Route::AttemptLog => post(append_log),
-        Route::AttemptArtifactsManifest => post(put_manifest),
-        Route::AttemptArtifactFile => put(put_artifact),
-    }
 }
 
 async fn require_route_role(route: Route, request: Request, next: Next) -> Response {
