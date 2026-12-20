@@ -1,10 +1,10 @@
 //! Checked HTTP route registration for the scheduler service.
 //!
 //! Every handler mounted on the service goes through [`ServiceRouter::register`], which records
-//! the registered `(method, path)` pair in an inventory. [`ServiceRouter::validate_v1_table`]
-//! compares that inventory against [`Route::ALL`] before the service can become a
-//! [`super::GuardedService`], so an unlisted `/v1` route, a missing table entry, or a duplicate
-//! registration fails startup instead of turning into a silent 404.
+//! the registered `(method, path)` pair in an inventory. [`ServiceRouter::validate_inventory`]
+//! compares the entire inventory against [`Route::ALL`] plus [`PUBLIC_ENDPOINTS`] before the
+//! service can become a [`super::GuardedService`], so any unlisted `/v1` or non-`/v1` route,
+//! missing route, or duplicate registration fails startup instead of slipping onto the router.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -17,6 +17,12 @@ use axum::routing::{MethodFilter, MethodRouter, on};
 
 use super::App;
 use crate::core::auth::{HttpMethod, Route};
+
+/// Explicit, hand-written allow-list of non-`/v1` endpoints permitted on the service router.
+///
+/// Any registered endpoint outside `/v1` that is not listed here fails
+/// [`super::PreparedService::protect`].
+pub const PUBLIC_ENDPOINTS: &[(&str, &str)] = &[("GET", "/health")];
 
 /// One HTTP endpoint registered on the service router.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -44,13 +50,13 @@ impl fmt::Display for RegisteredEndpoint {
     }
 }
 
-/// Returned by [`super::PreparedService::protect`] when the registered `/v1` router inventory
-/// does not match [`Route::ALL`].
+/// Returned by [`super::PreparedService::protect`] when the registered router inventory does not
+/// match [`Route::ALL`] plus [`PUBLIC_ENDPOINTS`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouteInventoryError {
-    /// Endpoints registered under `/v1` (or able to match `/v1`) with no entry in [`Route::ALL`].
+    /// Registered endpoints absent from [`Route::ALL`] and [`PUBLIC_ENDPOINTS`].
     pub unlisted: BTreeSet<RegisteredEndpoint>,
-    /// Entries in [`Route::ALL`] that were never registered on the router.
+    /// Entries in [`Route::ALL`] or [`PUBLIC_ENDPOINTS`] that were never registered on the router.
     pub missing: BTreeSet<RegisteredEndpoint>,
     /// Endpoints registered more than once on the router.
     pub duplicates: BTreeSet<RegisteredEndpoint>,
@@ -70,7 +76,7 @@ impl fmt::Display for RouteInventoryError {
         }
         write!(
             f,
-            "The /v1 router inventory does not match the role table ({}).",
+            "The service router inventory does not match the role table and public allow-list ({}).",
             parts.join("; ")
         )
     }
@@ -112,8 +118,8 @@ impl ServiceRouter {
             return self;
         }
         let Ok(filter) = MethodFilter::try_from(method) else {
-            // Extension HTTP methods stay in `inventory` so any `/v1` registration still fails
-            // `validate_v1_table` instead of being dropped silently.
+            // Extension HTTP methods stay in `inventory` so any unlisted registration still fails
+            // `validate_inventory` instead of being dropped silently.
             return self;
         };
         let endpoint = on(filter, handler);
@@ -128,6 +134,12 @@ impl ServiceRouter {
         self
     }
 
+    /// Every endpoint registered on the service router, including both `/v1` routes and public
+    /// routes.
+    pub(super) fn all_endpoints(&self) -> BTreeSet<RegisteredEndpoint> {
+        self.inventory.clone()
+    }
+
     /// Every registered endpoint that falls under `/v1` or could match `/v1` via a root wildcard.
     pub(super) fn v1_endpoints(&self) -> BTreeSet<RegisteredEndpoint> {
         self.inventory
@@ -137,15 +149,18 @@ impl ServiceRouter {
             .collect()
     }
 
-    /// Compares the recorded `/v1` inventory against [`Route::ALL`] and returns an error if any
-    /// `/v1` registration is unlisted, any table route is missing, or any route was registered
-    /// twice.
-    pub(super) fn validate_v1_table(&self) -> Result<(), RouteInventoryError> {
-        let expected: BTreeSet<RegisteredEndpoint> = Route::ALL
+    /// Compares the entire recorded router inventory against [`Route::ALL`] plus
+    /// [`PUBLIC_ENDPOINTS`] and returns an error if any registration is unlisted (under `/v1` or
+    /// outside `/v1`), any expected route is missing, or any route was registered twice.
+    pub(super) fn validate_inventory(&self) -> Result<(), RouteInventoryError> {
+        let mut expected: BTreeSet<RegisteredEndpoint> = Route::ALL
             .iter()
             .map(|&route| RegisteredEndpoint::new(route.method().to_string(), format!("/v1{}", route.path())))
             .collect();
-        let actual = self.v1_endpoints();
+        for &(method, path) in PUBLIC_ENDPOINTS {
+            expected.insert(RegisteredEndpoint::new(method, path));
+        }
+        let actual = self.all_endpoints();
 
         let unlisted: BTreeSet<RegisteredEndpoint> = actual.difference(&expected).cloned().collect();
         let missing: BTreeSet<RegisteredEndpoint> = expected.difference(&actual).cloned().collect();

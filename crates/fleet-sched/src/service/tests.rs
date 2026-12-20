@@ -107,8 +107,39 @@ fn prepare_fixture() -> (tempfile::TempDir, PreparedService) {
 async fn protect_accepts_exact_production_inventory() {
     let (_dir, prepared) = prepare_fixture();
     assert_eq!(prepared.v1_routes().len(), 25);
+    assert_eq!(prepared.routes().len(), 26);
+    assert!(prepared.routes().contains(&RegisteredEndpoint::new("GET", "/health")));
     let guarded = prepared.protect();
     assert!(guarded.is_ok(), "production inventory must pass protect(): {guarded:?}");
+}
+
+#[tokio::test]
+async fn protect_refuses_unlisted_non_v1_registration() {
+    let (_dir, prepared) = prepare_fixture();
+    let err = prepared
+        .register_route(Method::GET, "/debug", || async { "unlisted" })
+        .register_route(Method::POST, "/health", || async { "unlisted-method" })
+        .register_route(Method::GET, "/metrics", || async { "unlisted" })
+        .protect()
+        .unwrap_err();
+
+    let expected_unlisted = BTreeSet::from([
+        RegisteredEndpoint::new("GET", "/debug"),
+        RegisteredEndpoint::new("POST", "/health"),
+        RegisteredEndpoint::new("GET", "/metrics"),
+    ]);
+    assert_eq!(
+        err,
+        RouteInventoryError {
+            unlisted: expected_unlisted,
+            missing: BTreeSet::new(),
+            duplicates: BTreeSet::new(),
+        }
+    );
+    let message = err.to_string();
+    assert!(message.contains("GET /debug"), "{message}");
+    assert!(message.contains("POST /health"), "{message}");
+    assert!(message.contains("GET /metrics"), "{message}");
 }
 
 #[tokio::test]

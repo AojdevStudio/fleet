@@ -519,8 +519,11 @@ fn production_route_table_matches_expected_policy_fixture() {
     );
 }
 
+/// Independent hand-written literal allow-list of non-`/v1` public endpoints on the served router.
+const EXPECTED_PUBLIC_ENDPOINTS: &[(&str, &str)] = &[("GET", "/health")];
+
 #[tokio::test]
-async fn prepared_service_v1_inventory_matches_expected_policy_fixture() {
+async fn prepared_service_full_inventory_matches_expected_policy_fixture() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("client.token"), "tok-inv-client-001\n").unwrap();
     std::fs::copy(
@@ -545,14 +548,28 @@ token_file = "client.token"
     let config = ServiceConfig::load(&toml_path).unwrap();
     let prepared = prepare(config).unwrap();
 
-    let expected: BTreeSet<RegisteredEndpoint> = EXPECTED_ROUTE_POLICY
+    let expected_v1: BTreeSet<RegisteredEndpoint> = EXPECTED_ROUTE_POLICY
         .iter()
         .map(|entry| RegisteredEndpoint::new(entry.method.to_string(), format!("/v1{}", entry.path)))
         .collect();
     assert_eq!(
         prepared.v1_routes(),
-        expected,
+        expected_v1,
         "prepared service /v1 router inventory must equal hand-written EXPECTED_ROUTE_POLICY"
+    );
+
+    let mut expected_all = expected_v1;
+    for &(method, path) in EXPECTED_PUBLIC_ENDPOINTS {
+        assert!(
+            expected_all.insert(RegisteredEndpoint::new(method, path)),
+            "duplicate public endpoint {method} {path} in fixture"
+        );
+    }
+    assert_eq!(expected_all.len(), 26, "expected 25 /v1 routes plus GET /health");
+    assert_eq!(
+        prepared.routes(),
+        expected_all,
+        "prepared service entire router inventory must equal hand-written EXPECTED_ROUTE_POLICY + EXPECTED_PUBLIC_ENDPOINTS"
     );
     prepared.protect().unwrap();
 }

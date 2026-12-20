@@ -35,7 +35,7 @@ use crate::core::auth::{self, AccessDenied, Caller, Credential, CredentialSet, H
 pub use log::EventLog;
 use owner::Owner;
 use registry::ServiceRouter;
-pub use registry::{RegisteredEndpoint, RouteInventoryError};
+pub use registry::{PUBLIC_ENDPOINTS, RegisteredEndpoint, RouteInventoryError};
 
 const UNAUTHORIZED_MESSAGE: &str = "The request has no valid bearer token. Check the token file.";
 const FORBIDDEN_MESSAGE: &str = "The credential is not authorized for this request.";
@@ -176,6 +176,13 @@ pub struct PreparedService {
 }
 
 impl PreparedService {
+    /// Returns the entire endpoint inventory recorded when the service router was built (every
+    /// `/v1` route plus the explicit public allow-list).
+    #[must_use]
+    pub fn routes(&self) -> BTreeSet<RegisteredEndpoint> {
+        self.router.all_endpoints()
+    }
+
     /// Returns the `/v1` endpoints recorded when the service router was built.
     #[must_use]
     pub fn v1_routes(&self) -> BTreeSet<RegisteredEndpoint> {
@@ -212,20 +219,22 @@ impl PreparedService {
         self
     }
 
-    /// Validates the recorded `/v1` route inventory against [`Route::ALL`] and applies the single
-    /// `/v1` authentication and default-deny authorization middleware to the whole router.
+    /// Validates the entire recorded router inventory against [`Route::ALL`] plus
+    /// [`PUBLIC_ENDPOINTS`] and applies the single `/v1` authentication and default-deny
+    /// authorization middleware to the whole router.
     ///
-    /// This is the only constructor for [`GuardedService`]. Startup fails if any registered `/v1`
-    /// endpoint is absent from [`Route::ALL`], if any [`Route::ALL`] entry was not registered, or
-    /// if a route was registered twice. The outermost middleware stays on the whole router as a
-    /// second run-time default-deny layer.
+    /// This is the only constructor for [`GuardedService`]. Startup fails if any registered
+    /// endpoint (under `/v1` or outside `/v1`) is absent from [`Route::ALL`] and
+    /// [`PUBLIC_ENDPOINTS`], if any expected entry was not registered, or if a route was
+    /// registered twice. The outermost middleware stays on the whole router as a second run-time
+    /// default-deny layer.
     ///
     /// # Errors
     ///
-    /// Returns [`RouteInventoryError`] when the recorded `/v1` router inventory does not match
-    /// [`Route::ALL`].
+    /// Returns [`RouteInventoryError`] when the recorded router inventory does not match
+    /// [`Route::ALL`] plus [`PUBLIC_ENDPOINTS`].
     pub fn protect(self) -> Result<GuardedService, RouteInventoryError> {
-        self.router.validate_v1_table()?;
+        self.router.validate_inventory()?;
         let router = self.router.into_axum_router(Arc::clone(&self.app));
         #[cfg(test)]
         let router = match self.test_router_transform {
