@@ -153,29 +153,7 @@ impl Drop for LiveService {
     }
 }
 
-async fn start_real_service(extra_toml: &str, token_files: &[(&str, &str)]) -> LiveService {
-    let dir = tempfile::tempdir().unwrap();
-    for (name, content) in token_files {
-        std::fs::write(dir.path().join(name), format!("{content}\n")).unwrap();
-    }
-    std::fs::copy(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("classes.toml"),
-        dir.path().join("classes.toml"),
-    )
-    .unwrap();
-    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let toml_path = dir.path().join("service.toml");
-    std::fs::write(
-        &toml_path,
-        format!(
-            r#"
-listen = "{addr}"
-data = "data"
-classes = "classes.toml"
-
-{extra_toml}
-
+const DEFAULT_MACHINES: &str = r#"
 [[machines]]
 id = "mac-build-01"
 os = "macos"
@@ -197,6 +175,30 @@ swap_limit_mib = 1024
 work_volume = "/"
 speed = 1.0
 link_mib_per_s = 100
+"#;
+
+async fn start_real_service_raw(body_toml: &str, token_files: &[(&str, &str)]) -> LiveService {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, content) in token_files {
+        std::fs::write(dir.path().join(name), format!("{content}\n")).unwrap();
+    }
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("classes.toml"),
+        dir.path().join("classes.toml"),
+    )
+    .unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let toml_path = dir.path().join("service.toml");
+    std::fs::write(
+        &toml_path,
+        format!(
+            r#"
+listen = "{addr}"
+data = "data"
+classes = "classes.toml"
+
+{body_toml}
 "#
         ),
     )
@@ -210,6 +212,10 @@ link_mib_per_s = 100
         base: format!("http://{addr}"),
         handle,
     }
+}
+
+async fn start_real_service(extra_toml: &str, token_files: &[(&str, &str)]) -> LiveService {
+    start_real_service_raw(&format!("{extra_toml}\n{DEFAULT_MACHINES}"), token_files).await
 }
 
 const STANDARD_POLICY: &str = r#"
@@ -772,12 +778,114 @@ async fn resolve_records_operator_credential_name_and_ignores_body_who() {
 #[tokio::test]
 async fn legacy_token_file_is_client_only() {
     let token = "legacy-only-throwaway-token";
-    let svc = start_real_service(
-        &format!("token_file = \"token\"\n{STANDARD_POLICY}"),
-        &[("token", token)],
-    )
-    .await;
+    let thread_broker_toml = format!(
+        r#"
+token_file = "token"
+{STANDARD_POLICY}
+
+[threads]
+cores_per_thread = 1
+mb_per_thread = 1000
+
+[threads.hosts.rack]
+limit = 2
+
+[threads.hosts.rack.environments.east]
+limit = 2
+protect_cores = 0
+protect_mb = 0
+projects = ["example/repo"]
+"#
+    );
+    // Matches live production: only legacy `token_file`, thread routing enabled, zero machines.
+    let svc = start_real_service_raw(&thread_broker_toml, &[("token", token)]).await;
     let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 1. GET /v1/threads returns 200 with an empty board before any reservation.
+    let empty_resp = http
+        .get(format!("{}/v1/threads", svc.base))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(empty_resp.status(), StatusCode::OK);
+    let empty_board: serde_json::Value = empty_resp.json().await.unwrap();
+    assert_eq!(empty_board["requests"], serde_json::json!([]));
+    assert_eq!(empty_board["holds"], serde_json::json!({}));
+    assert_eq!(empty_board["totals"]["requests"], 0);
+
+    // 2. POST /v1/threads reserve returns 200 with a launch grant.
+    let now_ms = u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap();
+    let reserve_resp = http
+        .post(format!("{}/v1/threads", svc.base))
+        .bearer_auth(token)
+        .json(&serde_json::json!({
+            "op": "reserve",
+            "key": "legacy-thread-1",
+            "project": "example/repo",
+            "model": "codex/example",
+            "samples": {
+                "east": {
+                    "at_ms": now_ms,
+                    "active": 0,
+                    "cpu_count": 8,
+                    "cpu_used_percent": 10,
+                    "available_mb": 8000,
+                    "healthy": true,
+                    "projects": { "example/repo": "proj-1" },
+                    "models": ["codex/example"]
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reserve_resp.status(), StatusCode::OK);
+    let reserve_body: serde_json::Value = reserve_resp.json().await.unwrap();
+    assert_eq!(reserve_body["key"], "legacy-thread-1");
+    assert_eq!(reserve_body["state"], "launch");
+    assert_eq!(reserve_body["target"]["environmentId"], "east");
+    assert_eq!(reserve_body["target"]["projectId"], "proj-1");
+    assert_eq!(reserve_body["target"]["providerInstanceId"], "codex");
+    assert_eq!(reserve_body["target"]["model"], "example");
+
+    // 3. POST /v1/threads status returns 200 showing the reservation is held on east.
+    let status_resp = http
+        .post(format!("{}/v1/threads", svc.base))
+        .bearer_auth(token)
+        .json(&serde_json::json!({ "op": "status", "key": "legacy-thread-1" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(status_resp.status(), StatusCode::OK);
+    let status_body: serde_json::Value = status_resp.json().await.unwrap();
+    assert_eq!(status_body["key"], "legacy-thread-1");
+    assert_eq!(status_body["state"], "held");
+    assert_eq!(status_body["environment"], "east");
+    assert_eq!(status_body["evidence"]["decision"]["target"]["environmentId"], "east");
+
+    // 4. GET /v1/threads returns 200 with the one matching held key.
+    let held_resp = http
+        .get(format!("{}/v1/threads", svc.base))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(held_resp.status(), StatusCode::OK);
+    let held_board: serde_json::Value = held_resp.json().await.unwrap();
+    let requests = held_board["requests"].as_array().unwrap();
+    assert_eq!(requests.len(), 1, "{held_board}");
+    assert_eq!(requests[0]["key"], "legacy-thread-1");
+    assert_eq!(requests[0]["state"], "held");
+    assert_eq!(requests[0]["environment"], "east");
+    assert_eq!(held_board["holds"], serde_json::json!({ "legacy-thread-1": "east" }));
+    assert_eq!(held_board["totals"]["requests"], 1);
 
     // Every client route passes auth; every worker and operator route is refused with 403.
     for &route in Route::ALL {
