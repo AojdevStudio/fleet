@@ -72,7 +72,9 @@ heartbeat_every_ms = 5000
 id = "mac-build-01"
 os = "macos"
 arch = "arm64"
+# Required, no default: "trusted" or "disposable". Jobs run only on a matching trust class.
 trust = "trusted"
+# Optional, defaults to "automatic". Set placement = "manual" to prevent automatic placement.
 cores = 18
 # Kept free for services and the person at the keyboard.
 protected = { cpu = 2, memory_mib = 8192 }
