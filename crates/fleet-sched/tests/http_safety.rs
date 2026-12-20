@@ -1809,3 +1809,130 @@ async fn auth_error_bodies_are_generic_and_hide_credential_names() {
         );
     }
 }
+
+/// Sends a raw HTTP/1.1 GET request over TCP with verbatim header lines so no HTTP client library
+/// can normalise duplicate headers, double spaces, or trailing whitespace.
+async fn send_raw_http_get(addr: &str, path: &str, raw_headers: &[&str]) -> (u16, String) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let mut request = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
+    for line in raw_headers {
+        request.push_str(line);
+        request.push_str("\r\n");
+    }
+    request.push_str("\r\n");
+    stream.write_all(request.as_bytes()).await.unwrap();
+
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).await.unwrap();
+    let text = String::from_utf8(response).unwrap();
+    let (head, body) = text
+        .split_once("\r\n\r\n")
+        .unwrap_or_else(|| panic!("malformed HTTP response: {text:?}"));
+    let status_line = head.lines().next().unwrap();
+    let status: u16 = status_line.split_whitespace().nth(1).unwrap().parse().unwrap();
+    (status, body.to_owned())
+}
+
+/// Localhost raw-HTTP defensive contract for `Authorization` headers on `/v1`:
+/// - `Bearer` scheme is matched case-insensitively (RFC 9110).
+/// - Trailing horizontal whitespace (` ` / `\t`) is trimmed by the HTTP/1.1 layer and accepted.
+/// - Missing header, omitted/wrong scheme, double space after scheme, empty token, prefix,
+///   extension, 70 KB token, and duplicate `Authorization` headers (in any order) all return
+///   `401` with the exact generic error body.
+#[tokio::test]
+async fn credential_header_defensive_contract_on_localhost() {
+    let client_tok = "tok-client-hdr-001";
+    let worker_mac_tok = "tok-worker-mac-hdr-002";
+    let worker_linux_tok = "tok-worker-linux-hdr-003";
+    let op_alice_tok = "tok-op-alice-hdr-004";
+    let op_bob_tok = "tok-op-bob-hdr-005";
+    let svc = start_real_service(
+        &format!("{STANDARD_POLICY}\n{ROLE_CREDENTIALS}"),
+        &[
+            ("client.token", client_tok),
+            ("worker-mac.token", worker_mac_tok),
+            ("worker-linux.token", worker_linux_tok),
+            ("operator-alice.token", op_alice_tok),
+            ("operator-bob.token", op_bob_tok),
+        ],
+    )
+    .await;
+    let addr = svc.base.strip_prefix("http://").unwrap();
+    let generic_401_body = r#"{"error":"The request has no valid bearer token. Check the token file."}"#;
+
+    // Positive controls: accepted scheme spellings and HTTP-layer-trimmed trailing whitespace.
+    let accepted_cases: [(&str, &[&str]); 6] = [
+        ("Bearer title case", &["Authorization: Bearer tok-client-hdr-001"]),
+        ("bearer lowercase", &["Authorization: bearer tok-client-hdr-001"]),
+        ("BEARER uppercase", &["Authorization: BEARER tok-client-hdr-001"]),
+        ("BeArEr mixed case", &["Authorization: BeArEr tok-client-hdr-001"]),
+        ("trailing space", &["Authorization: Bearer tok-client-hdr-001 "]),
+        ("trailing tab", &["Authorization: Bearer tok-client-hdr-001\t"]),
+    ];
+    for (label, headers) in accepted_cases {
+        let (status, body) = send_raw_http_get(addr, "/v1/capacity", headers).await;
+        assert_eq!(
+            status, 200,
+            "accepted case '{label}' returned {status} with body {body:?}"
+        );
+        assert!(
+            body.starts_with('['),
+            "accepted case '{label}' returned unexpected body {body:?}"
+        );
+    }
+
+    // Negative cases: every invalid or ambiguous Authorization header returns 401 + generic body.
+    let huge_header = format!("Authorization: Bearer {}", "a".repeat(70 * 1024));
+    let rejected_cases: Vec<(&str, Vec<&str>)> = vec![
+        ("no header", vec![]),
+        ("scheme omitted", vec!["Authorization: tok-client-hdr-001"]),
+        ("wrong scheme Basic", vec!["Authorization: Basic dXNlcjpwYXNz"]),
+        ("wrong scheme Token", vec!["Authorization: Token tok-client-hdr-001"]),
+        (
+            "two spaces after scheme",
+            vec!["Authorization: Bearer  tok-client-hdr-001"],
+        ),
+        ("empty token with space", vec!["Authorization: Bearer "]),
+        ("empty token without space", vec!["Authorization: Bearer"]),
+        ("prefix of valid token", vec!["Authorization: Bearer tok-client-hdr-00"]),
+        (
+            "extension of valid token",
+            vec!["Authorization: Bearer tok-client-hdr-001x"],
+        ),
+        ("70 KB token", vec![huge_header.as_str()]),
+        (
+            "duplicate headers good-then-bad",
+            vec![
+                "Authorization: Bearer tok-client-hdr-001",
+                "Authorization: Bearer tok-wrong-999",
+            ],
+        ),
+        (
+            "duplicate headers bad-then-good",
+            vec![
+                "Authorization: Bearer tok-wrong-999",
+                "Authorization: Bearer tok-client-hdr-001",
+            ],
+        ),
+        (
+            "duplicate headers good-then-good",
+            vec![
+                "Authorization: Bearer tok-client-hdr-001",
+                "Authorization: Bearer tok-client-hdr-001",
+            ],
+        ),
+    ];
+    for (label, headers) in rejected_cases {
+        let (status, body) = send_raw_http_get(addr, "/v1/capacity", &headers).await;
+        assert_eq!(
+            status, 401,
+            "rejected case '{label}' must return 401, got {status} with body {body:?}"
+        );
+        assert_eq!(
+            body, generic_401_body,
+            "rejected case '{label}' must return exact generic 401 body"
+        );
+    }
+}

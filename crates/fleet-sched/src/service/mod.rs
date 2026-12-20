@@ -409,20 +409,35 @@ fn to_http_method(method: &Method) -> Option<HttpMethod> {
     }
 }
 
+fn extract_bearer_token(headers: &axum::http::HeaderMap) -> Result<&str, &'static str> {
+    let mut values = headers.get_all(header::AUTHORIZATION).iter();
+    let Some(first) = values.next() else {
+        return Err("missing-authorization");
+    };
+    if values.next().is_some() {
+        return Err("multiple-authorization-headers");
+    }
+    let text = first.to_str().map_err(|_| "non-utf8-authorization")?;
+    let Some((scheme, token)) = text.split_once(' ') else {
+        return Err("missing-or-malformed-bearer");
+    };
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return Err("wrong-auth-scheme");
+    }
+    if token.is_empty() {
+        return Err("empty-bearer");
+    }
+    Ok(token)
+}
+
 async fn authorize_v1(State(app): State<Arc<App>>, mut request: Request, next: Next) -> Response {
     if !is_v1_path(request.uri().path()) {
         return next.run(request).await;
     }
 
-    let raw_bearer = request
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "));
-    let (caller, unauth_reason) = match raw_bearer {
-        None => (None, "missing-or-malformed-bearer"),
-        Some("") => (None, "empty-bearer"),
-        Some(token) => match app.credentials.authenticate(token) {
+    let (caller, unauth_reason) = match extract_bearer_token(request.headers()) {
+        Err(reason) => (None, reason),
+        Ok(token) => match app.credentials.authenticate(token) {
             Some(caller) => (Some(caller.clone()), ""),
             None => (None, "unknown-token"),
         },
