@@ -3585,6 +3585,7 @@
         "policy": {
           "coresPerThread": 2,
           "mbPerThread": 2000,
+          "holdTtlMs": 1800000,
           "providers": {},
           "hosts": {
             "dev-box": {
@@ -3646,6 +3647,7 @@
           "requests": 6,
           "waiting": 1,
           "held": 2,
+          "expired": 0,
           "finished": 1,
           "withdrawn": 1,
           "ranLocally": 1,

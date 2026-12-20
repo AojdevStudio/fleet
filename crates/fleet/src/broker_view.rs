@@ -110,6 +110,8 @@ pub struct FleetBoardProvider {
 pub struct FleetThreadPolicy {
     pub cores_per_thread: u32,
     pub mb_per_thread: u32,
+    #[ts(type = "number")]
+    pub hold_ttl_ms: u64,
     pub providers: BTreeMap<String, u32>,
     pub hosts: BTreeMap<String, FleetThreadHost>,
 }
@@ -139,6 +141,7 @@ pub struct FleetBoardTotals {
     pub requests: u32,
     pub waiting: u32,
     pub held: u32,
+    pub expired: u32,
     pub finished: u32,
     pub withdrawn: u32,
     pub ran_locally: u32,
@@ -165,6 +168,7 @@ pub struct FleetBoardRequest {
 pub enum FleetRequestState {
     Waiting,
     Held,
+    Expired,
     Finished,
     Withdrawn,
     RanLocally,
@@ -226,12 +230,14 @@ impl From<&ThreadPolicy> for FleetThreadPolicy {
         let ThreadPolicy {
             cores_per_thread,
             mb_per_thread,
+            hold_ttl_ms,
             providers,
             hosts,
         } = policy;
         Self {
             cores_per_thread: cores_per_thread.get(),
             mb_per_thread: mb_per_thread.get(),
+            hold_ttl_ms: hold_ttl_ms.get(),
             providers: providers.clone(),
             hosts: hosts.iter().map(|(id, host)| (id.clone(), host.into())).collect(),
         }
@@ -274,6 +280,7 @@ impl From<&Totals> for FleetBoardTotals {
             requests,
             waiting,
             held,
+            expired,
             finished,
             withdrawn,
             ran_locally,
@@ -283,6 +290,7 @@ impl From<&Totals> for FleetBoardTotals {
             requests,
             waiting,
             held,
+            expired,
             finished,
             withdrawn,
             ran_locally,
@@ -309,6 +317,7 @@ impl From<&BoardRequest> for FleetBoardRequest {
             state: match state {
                 RequestState::Waiting => FleetRequestState::Waiting,
                 RequestState::Held => FleetRequestState::Held,
+                RequestState::Expired => FleetRequestState::Expired,
                 RequestState::Finished => FleetRequestState::Finished,
                 RequestState::Withdrawn => FleetRequestState::Withdrawn,
                 RequestState::RanLocally => FleetRequestState::RanLocally,

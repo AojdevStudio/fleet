@@ -104,7 +104,7 @@ function statusLine(broker: FleetBroker): string {
 function Board({ model }: { model: BoardModel }) {
   const stale = model.stale ? T.readAt(moment(model.readAt)) : null;
   const t = model.totals;
-  const counts: [FleetRequestState, number][] = [["waiting", t.waiting], ["held", t.held], ["finished", t.finished], ["withdrawn", t.withdrawn], ["ranLocally", t.ranLocally]];
+  const counts: [FleetRequestState, number][] = [["waiting", t.waiting], ["held", t.held], ["expired", t.expired], ["finished", t.finished], ["withdrawn", t.withdrawn], ["ranLocally", t.ranLocally]];
   return (
     <div className="grid items-start gap-x-6 lg:grid-cols-[minmax(0,1fr)_240px]">
       <Section
@@ -178,6 +178,7 @@ function Request({ r }: { r: RequestRow }) {
 const STATE_CLASS: Record<FleetRequestState, string> = {
   waiting: "text-warn",
   held: "text-accent",
+  expired: "text-ink-2",
   finished: "text-ink-2",
   withdrawn: "text-ink-2",
   ranLocally: "text-ink-2",

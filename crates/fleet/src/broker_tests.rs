@@ -275,7 +275,7 @@ const VERDICTS: [&str; 12] = [
     "cpu",
     "memory",
 ];
-const STATES: [&str; 5] = ["waiting", "held", "finished", "withdrawn", "ran_locally"];
+const STATES: [&str; 6] = ["waiting", "held", "expired", "finished", "withdrawn", "ran_locally"];
 
 fn verdict() -> impl Strategy<Value = Value> {
     prop_oneof![
@@ -313,16 +313,22 @@ fn board_json() -> impl Strategy<Value = Value> {
         any::<u64>(),
         1..=u32::MAX,
         1..=u32::MAX,
+        1..=fleet_sched::core::threads::MAX_HOLD_TTL_MS,
         proptest::collection::btree_map(ids(), any::<u32>(), 0..3),
         proptest::collection::btree_map(ids(), host, 0..3),
         proptest::collection::btree_map(ids(), ids(), 0..4),
         proptest::collection::vec(provider_entry, 0..3),
-        proptest::array::uniform7(any::<u32>()),
+        proptest::array::uniform8(any::<u32>()),
         proptest::collection::vec(request, 0..5),
     )
         .prop_map(
-            |(now_ms, cores, mb, policy_providers, hosts, holds, providers, t, requests)| {
-                let mut policy = json!({ "cores_per_thread": cores, "mb_per_thread": mb, "hosts": hosts });
+            |(now_ms, cores, mb, hold_ttl_ms, policy_providers, hosts, holds, providers, t, requests)| {
+                let mut policy = json!({
+                    "cores_per_thread": cores,
+                    "mb_per_thread": mb,
+                    "hold_ttl_ms": hold_ttl_ms,
+                    "hosts": hosts
+                });
                 if !policy_providers.is_empty() {
                     policy["providers"] = json!(policy_providers);
                 }
@@ -330,8 +336,8 @@ fn board_json() -> impl Strategy<Value = Value> {
                     "now_ms": now_ms,
                     "policy": policy,
                     "holds": holds,
-                    "totals": { "requests": t[0], "waiting": t[1], "held": t[2], "finished": t[3], "withdrawn": t[4],
-                        "ran_locally": t[5], "future_dated": t[6] },
+                    "totals": { "requests": t[0], "waiting": t[1], "held": t[2], "expired": t[3],
+                        "finished": t[4], "withdrawn": t[5], "ran_locally": t[6], "future_dated": t[7] },
                     "requests": requests,
                 });
                 if !providers.is_empty() {
@@ -355,6 +361,7 @@ fn back(board: &FleetBoard) -> Board {
     let FleetThreadPolicy {
         cores_per_thread,
         mb_per_thread,
+        hold_ttl_ms,
         providers: policy_providers,
         hosts,
     } = policy;
@@ -362,6 +369,7 @@ fn back(board: &FleetBoard) -> Board {
         requests: count,
         waiting,
         held,
+        expired,
         finished,
         withdrawn,
         ran_locally,
@@ -372,6 +380,7 @@ fn back(board: &FleetBoard) -> Board {
         policy: ThreadPolicy {
             cores_per_thread: NonZeroU32::new(*cores_per_thread).unwrap(),
             mb_per_thread: NonZeroU32::new(*mb_per_thread).unwrap(),
+            hold_ttl_ms: std::num::NonZeroU64::new(*hold_ttl_ms).unwrap(),
             providers: policy_providers.clone(),
             hosts: hosts
                 .iter()
@@ -417,6 +426,7 @@ fn back(board: &FleetBoard) -> Board {
             requests: count,
             waiting,
             held,
+            expired,
             finished,
             withdrawn,
             ran_locally,
@@ -443,6 +453,7 @@ fn back_request(request: &FleetBoardRequest) -> BoardRequest {
         state: match state {
             FleetRequestState::Waiting => RequestState::Waiting,
             FleetRequestState::Held => RequestState::Held,
+            FleetRequestState::Expired => RequestState::Expired,
             FleetRequestState::Finished => RequestState::Finished,
             FleetRequestState::Withdrawn => RequestState::Withdrawn,
             FleetRequestState::RanLocally => RequestState::RanLocally,
