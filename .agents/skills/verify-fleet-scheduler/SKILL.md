@@ -108,11 +108,18 @@ guard, since Fleet may choose the caller's machine whatever the capacity. A
 reserve with `local` whose choice is the shared host is Grant.
 The model checks HostBound, FreshOnly and OneGrant. The Split, Stale and Lost
 configs break each one respectively. It also checks TerminalStays (an ended key
-stays ended across retries, capacity changes and a restart) and
-LocalNeverLaunched (an ended key never launched, so a held key is never ended).
-The Redecide config lets an ended key be granted again and breaks
-TerminalStays. The Steal config lets KeepLocal end a held key and breaks
-LocalNeverLaunched. Run the same verify-models command above.
+stays ended across retries, capacity changes and a restart), LocalNeverLaunched
+(an ended key never launched, so a held key is never ended), ExpiredNeverRevived
+(a hold that expires past its lifetime releases capacity and is never revived),
+StaleReportRefused (a Finish or NotStarted report for an expired hold or with an
+old fence is refused), and FenceMonotonic (every granted hold carries a strictly
+growing positive fence). The Redecide config lets an ended key be granted again
+and breaks TerminalStays. The Steal config lets KeepLocal end a held key and
+breaks LocalNeverLaunched. The Revive config lets Grant re-grant an expired hold
+and breaks ExpiredNeverRevived. The StaleReport config accepts a report on an
+expired hold or with a stale fence and breaks StaleReportRefused. The NoFence
+config reuses fence 1 across grants and breaks FenceMonotonic. Run the same
+verify-models command above.
 This is a safety check. It assumes no automatic retry and makes no progress claim
 if the parent disappears. Property tests check the numerical admission rule.
 
