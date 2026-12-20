@@ -435,6 +435,7 @@ fn b4_catches_a_decision_that_picked_a_quarantined_machine() {
         .push(Quarantine {
             machine: MachineId::from("linux"),
             attempt: attempt(9, 1),
+            demand: Demand::default(),
             reason: "worktree removal failed".to_owned(),
             opened_at: EPOCH,
         });

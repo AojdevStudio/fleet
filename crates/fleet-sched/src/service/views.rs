@@ -5,8 +5,8 @@ use std::collections::BTreeSet;
 use crate::api::{self, Explanation, JobView, MachineCapacity};
 use crate::core::{
     AttemptId, Claim, ClassName, ClassSpec, Demand, DurationMs, ExitStatus, JobId, JobRecord, JobRequest, JobSpec,
-    JobState, MachineId, Needs, Principal, Priority, RetryClass, Scheduler, Scope, Split, Submitter, Timestamp,
-    Verdict, place,
+    JobState, MachineId, MilliCores, Needs, Principal, Priority, RetryClass, Scheduler, Scope, Split, Submitter,
+    Timestamp, Verdict, place,
 };
 
 /// One job as the client sees it.
@@ -21,9 +21,15 @@ pub fn job(record: &JobRecord) -> JobView {
         | JobState::Running { machine, .. }
         | JobState::NeedsConfirmation { machine, .. } => Some(machine.clone()),
         JobState::Succeeded { fence } | JobState::Failed { fence, .. } | JobState::RanNoResult { fence } => record
-            .placements
+            .assigned_machines
             .get(fence)
-            .and_then(|decision| decision.choice.clone()),
+            .cloned()
+            .or_else(|| {
+                record
+                    .placements
+                    .get(fence)
+                    .and_then(|decision| decision.choice.clone())
+            }),
         JobState::Queued { .. } | JobState::Cancelled => None,
     };
     JobView {
@@ -128,12 +134,15 @@ fn seconds(duration: DurationMs) -> f64 {
 }
 
 /// Every machine's capacity now. It asks `place` about a job with no demand, so the fresh,
-/// health and fit checks are the same ones placement uses.
+/// health and fit checks are the same ones placement uses. Any quarantined machine that is no
+/// longer in the current configuration is also included so operators can see and clear its
+/// quarantine.
 #[must_use]
 pub fn capacity(scheduler: &Scheduler, now: Timestamp) -> Vec<MachineCapacity> {
     let view = scheduler.view();
     let policy = view.policy;
-    view.machines
+    let mut entries: Vec<MachineCapacity> = view
+        .machines
         .iter()
         .map(|(id, machine)| {
             let spec = &machine.spec;
@@ -148,8 +157,9 @@ pub fn capacity(scheduler: &Scheduler, now: Timestamp) -> Vec<MachineCapacity> {
                 .collect();
             let mut entry = MachineCapacity {
                 machine: id.clone(),
-                trust: spec.trust,
-                placement: spec.placement,
+                configured: true,
+                trust: Some(spec.trust),
+                placement: Some(spec.placement),
                 quarantines: machine.quarantines.clone(),
                 fresh: age.is_some_and(|age| age < policy.stale_after),
                 age,
@@ -219,5 +229,57 @@ pub fn capacity(scheduler: &Scheduler, now: Timestamp) -> Vec<MachineCapacity> {
             }
             entry
         })
-        .collect()
+        .collect();
+
+    let unknown_quarantined: BTreeSet<MachineId> = scheduler
+        .quarantines()
+        .map(|q| q.machine.clone())
+        .filter(|id| !view.machines.contains_key(id))
+        .collect();
+    for id in unknown_quarantined {
+        entries.push(unknown_machine_capacity(&id, scheduler));
+    }
+    entries
+}
+
+/// Capacity summary for a machine that is not in the current configuration (for example, one
+/// removed from configuration while holding an open quarantine, or right after its last
+/// quarantine was cleared).
+#[must_use]
+pub fn unknown_machine_capacity(id: &MachineId, scheduler: &Scheduler) -> MachineCapacity {
+    let quarantines: Vec<_> = scheduler.quarantines_for(id).cloned().collect();
+    let reservations: Vec<AttemptId> = scheduler
+        .reservations()
+        .filter(|reservation| &reservation.machine == id)
+        .map(|reservation| reservation.attempt)
+        .collect();
+    let reserved = scheduler
+        .reservations()
+        .filter(|reservation| &reservation.machine == id)
+        .map(|reservation| reservation.demand)
+        .fold(Demand::default(), |sum, demand| sum + demand);
+    let problem = match quarantines.first() {
+        Some(first) => format!(
+            "The machine is not in the current configuration (unknown machine) and is quarantined after failed cleanup of attempt {}: {}",
+            first.attempt, first.reason
+        ),
+        None => "The machine is not in the current configuration (unknown machine).".to_owned(),
+    };
+    MachineCapacity {
+        machine: id.clone(),
+        configured: false,
+        trust: None,
+        placement: None,
+        quarantines,
+        fresh: false,
+        age: None,
+        ready: false,
+        problem: Some(problem),
+        free_cpu: None,
+        free_memory: None,
+        cores: MilliCores(0),
+        reserved,
+        reservations,
+        observation: None,
+    }
 }

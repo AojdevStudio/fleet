@@ -39,6 +39,7 @@ proptest! {
         check::at_most_once_never_repeats(&trace, |job| scheduler.job(job).map(|record| record.spec.retry))
             .map_err(TestCaseError::fail)?;
         check::no_job_lost(&trace, &scheduler).map_err(TestCaseError::fail)?;
+        check::quarantine_oracle_matches(&trace, &scheduler).map_err(TestCaseError::fail)?;
         check::replays_to(&world.config, &trace, &scheduler).map_err(TestCaseError::fail)?;
         check::kept_decisions(&scheduler).map_err(TestCaseError::fail)?;
     }

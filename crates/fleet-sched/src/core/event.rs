@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::decision::Decision;
 use super::ids::{AttemptId, ClassName, IdempotencyKey, JobId, MachineId, Principal};
 use super::job::{CleanupOutcome, ExitStatus, JobSpec, RequeueCause};
 use super::machine::Observation;
@@ -17,6 +18,23 @@ pub enum Event {
     Observe(MachineId, Observation),
     /// Time passed. Expire what ran out, then place queued jobs.
     Tick,
+    /// Time passed. Expire pending starts and lapsed leases without running placement.
+    Expire,
+    /// A recorded placement of an attempt onto a machine, logged by the service so replay keeps
+    /// historical assignments on their original machine regardless of configuration changes.
+    Assigned {
+        /// The assigned attempt.
+        attempt: AttemptId,
+        /// The machine chosen when the attempt was placed.
+        machine: MachineId,
+        /// The demand reserved for the attempt.
+        demand: Demand,
+        /// The start deadline.
+        start_by: Timestamp,
+        /// The stored placement decision for `explain`, when recorded.
+        #[serde(default)]
+        decision: Option<Box<Decision>>,
+    },
     /// A worker asks to start an assigned attempt. It runs the command only if the answer is
     /// [`Effect::StartAccepted`].
     Started(AttemptId),
@@ -30,6 +48,18 @@ pub enum Event {
         exit: ExitStatus,
         /// Whether cleanup succeeded or failed.
         cleanup: CleanupOutcome,
+    },
+    /// Failed cleanup opened a quarantine on a machine, carrying its full identity and charged
+    /// demand so replay reproduces the exact quarantine regardless of configuration changes.
+    OpenQuarantine {
+        /// The quarantined machine.
+        machine: MachineId,
+        /// The attempt whose cleanup failed.
+        attempt: AttemptId,
+        /// The demand held charged on the machine while the quarantine stays open.
+        demand: Demand,
+        /// Why cleanup failed.
+        reason: String,
     },
     /// Someone cancels a job.
     Cancel(JobId),
@@ -218,6 +248,8 @@ pub enum Effect {
         machine: MachineId,
         /// The attempt whose cleanup failed.
         attempt: AttemptId,
+        /// The demand held charged on the machine while the quarantine stays open.
+        demand: Demand,
         /// Why cleanup failed.
         reason: String,
     },

@@ -259,13 +259,40 @@ async fn clear_quarantine(
         })
         .await?;
     ignored(&applied.effects)?;
-    let mut audit = tokio::fs::OpenOptions::new()
+    // The committed `Event::ClearQuarantine` in the SQLite event log is the authoritative audit
+    // record. The separate `quarantines.jsonl` append is best-effort: log failures instead of
+    // returning an error for an already-committed clear.
+    let audit_path = app.data.join("quarantines.jsonl");
+    let line = serde_json::json!({ "machine": machine, "attempt": attempt, "operator": caller.name });
+    match tokio::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(app.data.join("quarantines.jsonl"))
-        .await?;
-    let line = serde_json::json!({ "machine": machine, "attempt": attempt, "operator": caller.name });
-    audit.write_all(format!("{line}\n").as_bytes()).await?;
+        .open(&audit_path)
+        .await
+    {
+        Ok(mut audit) => {
+            if let Err(error) = audit.write_all(format!("{line}\n").as_bytes()).await {
+                tracing::error!(
+                    %machine,
+                    %attempt,
+                    operator = %caller.name,
+                    path = %audit_path.display(),
+                    %error,
+                    "committed quarantine clear could not be appended to quarantines.jsonl"
+                );
+            }
+        }
+        Err(error) => {
+            tracing::error!(
+                %machine,
+                %attempt,
+                operator = %caller.name,
+                path = %audit_path.display(),
+                %error,
+                "committed quarantine clear could not open quarantines.jsonl"
+            );
+        }
+    }
     let lookup = machine.clone();
     let updated = app
         .owner
@@ -273,9 +300,9 @@ async fn clear_quarantine(
             views::capacity(scheduler, now)
                 .into_iter()
                 .find(|entry| entry.machine == lookup)
+                .unwrap_or_else(|| views::unknown_machine_capacity(&lookup, scheduler))
         })
-        .await?
-        .ok_or_else(|| ApiError::not_found(format!("There is no machine {machine}.")))?;
+        .await?;
     Ok(Json(updated))
 }
 

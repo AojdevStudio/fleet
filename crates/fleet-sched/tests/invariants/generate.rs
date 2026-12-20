@@ -364,6 +364,7 @@ pub fn view() -> impl Strategy<Value = (FleetView, Timestamp)> {
                                 job: JobId(job),
                                 fence: Fence(fence),
                             },
+                            demand: Demand::default(),
                             reason: "cleanup failed".to_owned(),
                             opened_at: EPOCH,
                         })
