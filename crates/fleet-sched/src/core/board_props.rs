@@ -93,9 +93,10 @@ fn record() -> impl Strategy<Value = Record> {
         any::<bool>(),
         prop::option::of(id()),
         prop::option::of(1u64..10_000u64),
+        prop::option::of(1u64..10_000u64),
     )
         .prop_map(
-            |(project, model, environment, child, withdrawn, ran_locally, fence)| Record {
+            |(project, model, environment, child, withdrawn, ran_locally, fence, expired_ms)| Record {
                 project,
                 model,
                 environment,
@@ -103,7 +104,9 @@ fn record() -> impl Strategy<Value = Record> {
                 withdrawn,
                 ran_locally,
                 granted_ms: None,
+                expires_at_ms: None,
                 fence: fence.map(Fence),
+                expired_ms,
             },
         )
 }
@@ -129,6 +132,7 @@ fn store() -> impl Strategy<Value = (u64, Vec<Stored>)> {
                 .map(|(key, (mut record, offset, future, has_grant_time, verdicts))| {
                     let decided_ms = if future { now + offset } else { now - offset };
                     record.granted_ms = has_grant_time.then_some(decided_ms);
+                    record.expires_at_ms = has_grant_time.then_some(decided_ms.saturating_add(1_000));
                     Stored {
                         key,
                         record,
@@ -145,8 +149,8 @@ fn limit() -> impl Strategy<Value = Limit> {
     (1u32..=50).prop_map(|n| Limit::try_from(n).unwrap_or_default())
 }
 
-/// The state the rules give, written out from the record without [`Record::state_at`].
-fn expected(r: &Record, now: u64, hold_ttl_ms: NonZeroU64) -> RequestState {
+/// The state the rules give, written out from the record's durable columns without [`Record::durable_state`].
+fn expected(r: &Record) -> RequestState {
     if r.withdrawn {
         RequestState::Withdrawn
     } else if r.ran_locally.is_some() {
@@ -154,7 +158,7 @@ fn expected(r: &Record, now: u64, hold_ttl_ms: NonZeroU64) -> RequestState {
     } else if r.environment.is_some() && r.child.is_some() {
         RequestState::Finished
     } else if r.environment.is_some() {
-        if r.granted_ms.is_some_and(|g| now.saturating_sub(g) >= hold_ttl_ms.get()) {
+        if r.expired_ms.is_some() {
             RequestState::Expired
         } else {
             RequestState::Held
@@ -198,10 +202,7 @@ proptest! {
     /// the clock, whatever the page.
     #[test]
     fn totals_count_every_request_by_its_state(policy in policy(), (now, stored) in store(), limit in limit()) {
-        let states: Vec<RequestState> = stored
-            .iter()
-            .map(|s| expected(&s.record, now, policy.hold_ttl_ms))
-            .collect();
+        let states: Vec<RequestState> = stored.iter().map(|s| expected(&s.record)).collect();
         let of = |state: RequestState| count(states.iter().filter(|s| **s == state).count());
         let holds: BTreeMap<String, String> = stored
             .iter()
@@ -232,7 +233,6 @@ proptest! {
                 provider,
             })
             .collect();
-        let ttl = policy.hold_ttl_ms;
         let board = Board::build(policy, now, stored.clone(), limit);
         prop_assert_eq!(board.totals, Totals {
             requests: count(stored.len()),
@@ -250,7 +250,7 @@ proptest! {
             let Some(s) = stored.iter().find(|s| s.key == request.key) else {
                 return Err(TestCaseError::fail(format!("{} was never stored", request.key)));
             };
-            prop_assert_eq!(request.state, expected(&s.record, now, ttl), "{}", request.key);
+            prop_assert_eq!(request.state, expected(&s.record), "{}", request.key);
         }
     }
 
@@ -298,7 +298,10 @@ proptest! {
         let board = Board::build(policy.clone(), now, stored.clone(), all);
         prop_assert_eq!(board.requests.len(), stored.len());
         for s in &stored {
-            let status = Request::Status { key: s.key.clone() };
+            let status = Request::Status {
+                key: s.key.clone(),
+                allow_expired: Some(true),
+            };
             let transition = policy
                 .transition(&status, Some(s.record.clone()), None, &Holds::default(), Fence(0), now, 0)
                 .map_err(TestCaseError::fail)?;

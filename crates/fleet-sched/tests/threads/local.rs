@@ -298,7 +298,11 @@ fn stores_from_older_brokers_read_and_write() {
         let elsewhere = reserve(&fleet, "old-waiting", &serde_json::json!({"local": "laptop"}));
         assert_eq!(elsewhere["target"]["environmentId"], "west", "{name} {elsewhere}");
         assert_eq!(reserve(&fleet, "new-plain", &serde_json::json!({}))["state"], "waiting");
-        assert_eq!(tables(&fleet), ["ran_locally", "requests", "withdrawn"], "{name}");
+        assert_eq!(
+            tables(&fleet),
+            ["broker_clock", "ran_locally", "requests", "withdrawn"],
+            "{name}"
+        );
         fleet.stop_service();
         fleet.start_service();
         let after = board(&fleet);

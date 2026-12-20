@@ -282,22 +282,27 @@ projects = ["example/repo"]
     // Wait past hold_ttl_ms so hold-1 expires and frees capacity.
     std::thread::sleep(std::time::Duration::from_millis(350));
 
-    // Late reports on the expired hold are refused; status reports expired.
+    // Late reports on the expired hold are refused without mutating the store.
     let late_finish = invoke(serde_json::json!({"op":"finish","key":"hold-1","child":"c1","fence":1}));
     assert!(!late_finish.status.success());
     assert!(String::from_utf8_lossy(&late_finish.stderr).contains("expired"));
     let late_withdraw = invoke(serde_json::json!({"op":"not_started","key":"hold-1","environment":"east","fence":1}));
     assert!(!late_withdraw.status.success());
     assert!(String::from_utf8_lossy(&late_withdraw.stderr).contains("expired"));
-    assert_eq!(
-        call(serde_json::json!({"op":"status","key":"hold-1"}))["state"],
-        "expired"
-    );
 
-    // Reclaimed capacity grants hold-2 with fence 2; matching fence finishes cleanly.
+    // Reclaimed capacity durably expires hold-1 and grants hold-2 with fence 2; matching fence finishes cleanly.
     let second = claim("hold-2");
     assert_eq!(second["state"], "launch", "{second}");
     assert_eq!(second["fence"], 2, "{second}");
+    // Legacy status (no allow_expired) reports withdrawn; opt-in status reports expired.
+    assert_eq!(
+        call(serde_json::json!({"op":"status","key":"hold-1"}))["state"],
+        "withdrawn"
+    );
+    assert_eq!(
+        call(serde_json::json!({"op":"status","key":"hold-1","allow_expired":true}))["state"],
+        "expired"
+    );
     let done = call(serde_json::json!({"op":"finish","key":"hold-2","child":"c2","fence":2}));
     assert_eq!(done["state"], "finished", "{done}");
 }

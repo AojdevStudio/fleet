@@ -130,9 +130,9 @@ impl Board {
                     bump(&mut totals.future_dated);
                 }
                 // One match gives each stored state its board state, its count, its environment and
-                // any hold.
+                // any hold. Uses durable state so read-only board snapshots never observe a revived hold.
                 let granted = s.record.environment.clone();
-                let (state, environment) = match s.record.state_at(now_ms, policy.hold_ttl_ms) {
+                let (state, environment) = match s.record.durable_state() {
                     StoredState::Waiting => {
                         bump(&mut totals.waiting);
                         (RequestState::Waiting, granted)

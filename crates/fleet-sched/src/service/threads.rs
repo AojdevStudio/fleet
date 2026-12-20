@@ -102,50 +102,84 @@ fn table_columns(tx: &rusqlite::Transaction<'_>, table: &str) -> rusqlite::Resul
         .collect()
 }
 
-/// Migrates a pre-lease `requests` table to add `granted_ms` and `fence` columns.
+/// Ensures the `requests` table has all hold-lease columns and backfills any live hold whose
+/// lease metadata is missing — including rows inserted by an older binary after a downgrade.
 ///
-/// Safe rule for pre-migration holds: any live hold without a grant time is treated as granted at
-/// migration time (`now`), so it is never expired instantly, and receives a strictly increasing
-/// fence in deterministic key order.
+/// Safe rule for pre-migration / downgraded holds:
+/// - Any live hold without `granted_ms` is treated as granted at `now` (`expires_at_ms = now + hold_ttl_ms`),
+///   so it is never expired instantly.
+/// - Any intermediate `ebd5116`-shaped live hold with `granted_ms` set and `expires_at_ms` NULL gets
+///   `expires_at_ms = granted_ms + hold_ttl_ms`.
+/// - Any live hold missing `fence` receives a strictly increasing fence in deterministic key order.
 fn migrate_requests(
     tx: &rusqlite::Transaction<'_>,
-    has_granted: bool,
-    has_fence: bool,
     now: u64,
+    hold_ttl_ms: std::num::NonZeroU64,
 ) -> Result<(), ApiError> {
-    if has_granted && has_fence {
-        return Ok(());
-    }
-    if !has_granted {
-        tx.execute_batch("ALTER TABLE requests ADD COLUMN granted_ms INTEGER")?;
-    }
-    if !has_fence {
-        tx.execute_batch("ALTER TABLE requests ADD COLUMN fence INTEGER")?;
+    let columns = table_columns(tx, "requests")?;
+    for (col, ddl) in [
+        ("granted_ms", "ALTER TABLE requests ADD COLUMN granted_ms INTEGER"),
+        ("expires_at_ms", "ALTER TABLE requests ADD COLUMN expires_at_ms INTEGER"),
+        ("fence", "ALTER TABLE requests ADD COLUMN fence INTEGER"),
+        ("expired_ms", "ALTER TABLE requests ADD COLUMN expired_ms INTEGER"),
+    ] {
+        if !columns.contains(col) {
+            tx.execute_batch(ddl)?;
+        }
     }
     let mut max_fence = from_sql_opt_u64(
         tx.query_row("SELECT MAX(fence) FROM requests", [], |r| r.get::<_, Option<i64>>(0))?,
         0,
     )?
     .unwrap_or(0);
-    let keys: Vec<String> = {
+    struct BackfillRow {
+        key: String,
+        granted_ms: Option<u64>,
+        expires_at_ms: Option<u64>,
+        fence: Option<u64>,
+    }
+    let rows: Vec<BackfillRow> = {
         let mut stmt = tx.prepare(
-            "SELECT key FROM requests
-             WHERE environment IS NOT NULL AND child IS NULL
+            "SELECT key, granted_ms, expires_at_ms, fence FROM requests
+             WHERE environment IS NOT NULL
+               AND child IS NULL
+               AND expired_ms IS NULL
                AND NOT EXISTS (SELECT 1 FROM withdrawn WHERE withdrawn.key=requests.key)
-               AND (granted_ms IS NULL OR fence IS NULL)
+               AND (granted_ms IS NULL OR expires_at_ms IS NULL OR fence IS NULL)
              ORDER BY key",
         )?;
-        stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
+        stmt.query_map([], |r| {
+            Ok(BackfillRow {
+                key: r.get(0)?,
+                granted_ms: from_sql_opt_u64(r.get(1)?, 1)?,
+                expires_at_ms: from_sql_opt_u64(r.get(2)?, 2)?,
+                fence: from_sql_opt_u64(r.get(3)?, 3)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?
     };
-    let now_sql = to_sql_u64(now)?;
-    for key in keys {
-        max_fence = max_fence.saturating_add(1);
-        let fence_sql = to_sql_u64(max_fence)?;
+    for row in rows {
+        let granted = row.granted_ms.unwrap_or(now);
+        let expires_at = row
+            .expires_at_ms
+            .unwrap_or_else(|| granted.saturating_add(hold_ttl_ms.get()));
+        let assigned_fence = match row.fence {
+            Some(existing) => existing,
+            None => {
+                max_fence = max_fence.saturating_add(1);
+                max_fence
+            }
+        };
         tx.execute(
             "UPDATE requests
-             SET granted_ms=COALESCE(granted_ms, ?1), fence=COALESCE(fence, ?2)
-             WHERE key=?3",
-            params![now_sql, fence_sql, key],
+             SET granted_ms=?1, expires_at_ms=?2, fence=?3
+             WHERE key=?4",
+            params![
+                to_sql_u64(granted)?,
+                to_sql_u64(expires_at)?,
+                to_sql_u64(assigned_fence)?,
+                row.key
+            ],
         )?;
     }
     Ok(())
@@ -153,105 +187,162 @@ fn migrate_requests(
 
 impl Broker {
     fn apply(&self, path: &Path, request: &Request) -> Result<Response, ApiError> {
-        self.apply_at(path, request, now_ms()?)
+        self.apply_with_clock(path, request, now_ms)
     }
 
+    #[cfg(test)]
     fn apply_at(&self, path: &Path, request: &Request, now: u64) -> Result<Response, ApiError> {
+        self.apply_with_clock(path, request, || Ok(now))
+    }
+
+    fn apply_with_clock(
+        &self,
+        path: &Path,
+        request: &Request,
+        mut clock: impl FnMut() -> Result<u64, ApiError>,
+    ) -> Result<Response, ApiError> {
         let key = request.key();
         let mut db = Connection::open(path)?;
+        db.busy_timeout(std::time::Duration::from_secs(5))?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute_batch(
-            "CREATE TABLE IF NOT EXISTS requests (
-            key TEXT PRIMARY KEY, project TEXT NOT NULL, model TEXT NOT NULL,
-            environment TEXT, child TEXT UNIQUE, evidence TEXT NOT NULL,
-            granted_ms INTEGER, fence INTEGER
-        );
-        CREATE TABLE IF NOT EXISTS withdrawn (key TEXT PRIMARY KEY REFERENCES requests(key))",
-        )?;
-        let columns = table_columns(&tx, "requests")?;
-        let has_granted = columns.contains("granted_ms");
-        let has_fence = columns.contains("fence");
-        let granted_col = if has_granted { "granted_ms" } else { "NULL" };
-        let fence_col = if has_fence { "fence" } else { "NULL" };
-        // Only the first local decision creates `ran_locally`, so a store that never had one is
-        // written exactly as an older broker would write it. A missing table holds no such key.
-        let has_local = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='ran_locally')",
-            [],
-            |r| r.get::<_, bool>(0),
-        )?;
-        let ran_locally = if has_local {
-            "(SELECT environment FROM ran_locally WHERE key=?1)"
-        } else {
-            "NULL"
-        };
-        let record = tx
-            .query_row(
-                &format!(
-                    "SELECT project,model,environment,child,EXISTS(SELECT 1 FROM withdrawn WHERE key=?1),
-                    {ran_locally},{granted_col},{fence_col} FROM requests WHERE key=?1"
-                ),
-                [key],
-                |r| {
-                    Ok(Record {
-                        project: r.get(0)?,
-                        model: r.get(1)?,
-                        environment: r.get(2)?,
-                        child: r.get(3)?,
-                        withdrawn: r.get(4)?,
-                        ran_locally: r.get(5)?,
-                        granted_ms: from_sql_opt_u64(r.get(6)?, 6)?,
-                        fence: from_sql_opt_u64(r.get(7)?, 7)?.map(Fence),
-                    })
-                },
-            )
-            .optional()?;
-        let owner = if let Request::Finish { child, .. } = request {
-            tx.query_row("SELECT key FROM requests WHERE child=?1", [child], |r| {
-                r.get::<_, String>(0)
-            })
-            .optional()?
-        } else {
-            None
-        };
-        let mut holds = Holds::default();
-        let mut unmigrated_holds: u64 = 0;
-        {
-            let mut query = tx.prepare(&format!(
-                "SELECT project, model, environment, {granted_col}, {fence_col} FROM requests
-             WHERE environment IS NOT NULL AND child IS NULL
-               AND NOT EXISTS (SELECT 1 FROM withdrawn WHERE withdrawn.key=requests.key)"
-            ))?;
-            let rows = query.query_map([], |r| {
-                Ok(Record {
-                    project: r.get(0)?,
-                    model: r.get(1)?,
-                    environment: r.get(2)?,
-                    child: None,
-                    withdrawn: false,
-                    ran_locally: None,
-                    granted_ms: from_sql_opt_u64(r.get(3)?, 3)?,
-                    fence: from_sql_opt_u64(r.get(4)?, 4)?.map(Fence),
-                })
-            })?;
-            for row in rows {
-                let candidate = row?;
-                if candidate.granted_ms.is_none() || candidate.fence.is_none() {
-                    unmigrated_holds = unmigrated_holds.saturating_add(1);
-                }
-                holds.record_at(&candidate, now, self.policy.hold_ttl_ms);
-            }
-        }
-        let max_stored_fence = if has_fence {
+        // Read the clock only after the immediate write lock is held.
+        let wall_now = clock()?;
+        let tables: BTreeSet<String> = tx
+            .prepare("SELECT name FROM sqlite_master WHERE type='table'")?
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let has_requests = tables.contains("requests");
+        let has_withdrawn = tables.contains("withdrawn");
+        let has_local = tables.contains("ran_locally");
+        let has_clock = tables.contains("broker_clock");
+        let high_water_ms = if has_clock {
             from_sql_opt_u64(
-                tx.query_row("SELECT MAX(fence) FROM requests", [], |r| r.get::<_, Option<i64>>(0))?,
+                tx.query_row("SELECT high_water_ms FROM broker_clock WHERE id=1", [], |r| {
+                    r.get::<_, Option<i64>>(0)
+                })
+                .optional()?
+                .flatten(),
                 0,
             )?
             .unwrap_or(0)
         } else {
             0
         };
-        let last_fence = Fence(max_stored_fence.saturating_add(unmigrated_holds));
+        let now = wall_now.max(high_water_ms);
+
+        let mut holds = Holds::default();
+        let mut expired_now: Vec<String> = Vec::new();
+        let mut unmigrated_fences: u64 = 0;
+        let (record, owner, last_fence) = if has_requests {
+            let columns = table_columns(&tx, "requests")?;
+            let has_granted = columns.contains("granted_ms");
+            let has_expires_at = columns.contains("expires_at_ms");
+            let has_fence = columns.contains("fence");
+            let has_expired = columns.contains("expired_ms");
+            let granted_col = if has_granted { "granted_ms" } else { "NULL" };
+            let expires_at_col = if has_expires_at { "expires_at_ms" } else { "NULL" };
+            let fence_col = if has_fence { "fence" } else { "NULL" };
+            let expired_col = if has_expired { "expired_ms" } else { "NULL" };
+            let withdrawn_expr = if has_withdrawn {
+                "EXISTS(SELECT 1 FROM withdrawn WHERE key=?1)"
+            } else {
+                "0"
+            };
+            let withdrawn_join = if has_withdrawn {
+                "AND NOT EXISTS (SELECT 1 FROM withdrawn WHERE withdrawn.key=requests.key)"
+            } else {
+                ""
+            };
+            let ran_locally = if has_local {
+                "(SELECT environment FROM ran_locally WHERE key=?1)"
+            } else {
+                "NULL"
+            };
+            let record = tx
+                .query_row(
+                    &format!(
+                        "SELECT project,model,environment,child,{withdrawn_expr},
+                        {ran_locally},{granted_col},{expires_at_col},{fence_col},{expired_col}
+                        FROM requests WHERE key=?1"
+                    ),
+                    [key],
+                    |r| {
+                        Ok(Record {
+                            project: r.get(0)?,
+                            model: r.get(1)?,
+                            environment: r.get(2)?,
+                            child: r.get(3)?,
+                            withdrawn: r.get(4)?,
+                            ran_locally: r.get(5)?,
+                            granted_ms: from_sql_opt_u64(r.get(6)?, 6)?,
+                            expires_at_ms: from_sql_opt_u64(r.get(7)?, 7)?,
+                            fence: from_sql_opt_u64(r.get(8)?, 8)?.map(Fence),
+                            expired_ms: from_sql_opt_u64(r.get(9)?, 9)?,
+                        })
+                    },
+                )
+                .optional()?;
+            let owner = if let Request::Finish { child, .. } = request {
+                tx.query_row("SELECT key FROM requests WHERE child=?1", [child], |r| {
+                    r.get::<_, String>(0)
+                })
+                .optional()?
+            } else {
+                None
+            };
+            let expired_filter = if has_expired { "AND expired_ms IS NULL" } else { "" };
+            {
+                let mut query = tx.prepare(&format!(
+                    "SELECT key, project, model, environment, {granted_col}, {expires_at_col}, {fence_col}
+                     FROM requests
+                     WHERE environment IS NOT NULL AND child IS NULL
+                       {withdrawn_join}
+                       {expired_filter}"
+                ))?;
+                let rows = query.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        Record {
+                            project: r.get(1)?,
+                            model: r.get(2)?,
+                            environment: r.get(3)?,
+                            child: None,
+                            withdrawn: false,
+                            ran_locally: None,
+                            granted_ms: from_sql_opt_u64(r.get(4)?, 4)?,
+                            expires_at_ms: from_sql_opt_u64(r.get(5)?, 5)?,
+                            fence: from_sql_opt_u64(r.get(6)?, 6)?.map(Fence),
+                            expired_ms: None,
+                        },
+                    ))
+                })?;
+                for row in rows {
+                    let (cand_key, candidate) = row?;
+                    if candidate.fence.is_none() {
+                        unmigrated_fences = unmigrated_fences.saturating_add(1);
+                    }
+                    if candidate.needs_durable_expiry(now, self.policy.hold_ttl_ms) {
+                        expired_now.push(cand_key);
+                    } else {
+                        holds.record_at(&candidate, now, self.policy.hold_ttl_ms);
+                    }
+                }
+            }
+            let max_stored_fence = if has_fence {
+                from_sql_opt_u64(
+                    tx.query_row("SELECT MAX(fence) FROM requests", [], |r| r.get::<_, Option<i64>>(0))?,
+                    0,
+                )?
+                .unwrap_or(0)
+            } else {
+                0
+            };
+            (record, owner, Fence(max_stored_fence.saturating_add(unmigrated_fences)))
+        } else {
+            (None, None, Fence(0))
+        };
+
+        let already_finished_child = record.as_ref().and_then(|r| r.child.clone());
         let transition = self
             .policy
             .transition(
@@ -264,6 +355,7 @@ impl Broker {
                 self.stale_ms,
             )
             .map_err(ApiError::bad_request)?;
+
         let evidence_of = |decision: &Decision| {
             let mut evidence = json!({
                 "request": request, "policy": self.policy, "held": holds.environments,
@@ -274,6 +366,34 @@ impl Broker {
             }
             evidence.to_string()
         };
+        let prepare_write = || -> Result<(), ApiError> {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS requests (
+                    key TEXT PRIMARY KEY, project TEXT NOT NULL, model TEXT NOT NULL,
+                    environment TEXT, child TEXT UNIQUE, evidence TEXT NOT NULL,
+                    granted_ms INTEGER, expires_at_ms INTEGER, fence INTEGER, expired_ms INTEGER
+                );
+                CREATE TABLE IF NOT EXISTS withdrawn (key TEXT PRIMARY KEY REFERENCES requests(key));
+                CREATE TABLE IF NOT EXISTS broker_clock (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    high_water_ms INTEGER NOT NULL
+                );",
+            )?;
+            migrate_requests(&tx, now, self.policy.hold_ttl_ms)?;
+            let now_sql = to_sql_u64(now)?;
+            for expired_key in &expired_now {
+                tx.execute(
+                    "UPDATE requests SET expired_ms=COALESCE(expired_ms, ?1) WHERE key=?2",
+                    params![now_sql, expired_key],
+                )?;
+            }
+            tx.execute(
+                "INSERT INTO broker_clock (id, high_water_ms) VALUES (1, ?1)
+                 ON CONFLICT(id) DO UPDATE SET high_water_ms=MAX(high_water_ms, excluded.high_water_ms)",
+                [now_sql],
+            )?;
+            Ok(())
+        };
         let save = |project: &str,
                     model: &str,
                     environment: Option<&str>,
@@ -281,28 +401,42 @@ impl Broker {
                     evidence: String|
          -> Result<usize, ApiError> {
             let granted_ms = grant.map(|g| to_sql_u64(g.granted_ms)).transpose()?;
+            let expires_at_ms = grant.map(|g| to_sql_u64(g.expires_at_ms)).transpose()?;
             let fence = grant.map(|g| to_sql_u64(g.fence.0)).transpose()?;
             Ok(tx.execute(
-                "INSERT INTO requests (key,project,model,environment,evidence,granted_ms,fence)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7)
+                "INSERT INTO requests (key,project,model,environment,evidence,granted_ms,expires_at_ms,fence,expired_ms)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,NULL)
                  ON CONFLICT(key) DO UPDATE SET
                      environment=excluded.environment,
                      evidence=excluded.evidence,
                      granted_ms=excluded.granted_ms,
-                     fence=excluded.fence",
-                params![key, project, model, environment, evidence, granted_ms, fence],
+                     expires_at_ms=excluded.expires_at_ms,
+                     fence=excluded.fence,
+                     expired_ms=NULL",
+                params![key, project, model, environment, evidence, granted_ms, expires_at_ms, fence],
             )?)
         };
+
+        let mut wrote = false;
         let reply = match transition {
             Transition::Read(reply) => reply,
+            Transition::Expire(reply) => {
+                prepare_write()?;
+                wrote = true;
+                reply
+            }
             Transition::Withdraw => {
-                migrate_requests(&tx, has_granted, has_fence, now)?;
+                prepare_write()?;
                 tx.execute("INSERT INTO withdrawn (key) VALUES (?1)", [key])?;
+                wrote = true;
                 Reply::Withdrawn
             }
             Transition::Release { environment, child } => {
-                migrate_requests(&tx, has_granted, has_fence, now)?;
-                tx.execute("UPDATE requests SET child=?1 WHERE key=?2", params![child, key])?;
+                if already_finished_child.as_deref() != Some(child) {
+                    prepare_write()?;
+                    tx.execute("UPDATE requests SET child=?1 WHERE key=?2", params![child, key])?;
+                    wrote = true;
+                }
                 Reply::Finished {
                     environment,
                     child: child.to_owned(),
@@ -314,9 +448,10 @@ impl Broker {
                 decision,
                 grant,
             } => {
-                migrate_requests(&tx, has_granted, has_fence, now)?;
+                prepare_write()?;
                 let environment = decision.target.as_ref().map(|t| t.environment_id.as_str());
                 save(project, model, environment, grant, evidence_of(&decision))?;
+                wrote = true;
                 match (decision.target, grant) {
                     (Some(target), Some(grant)) => Reply::Launch {
                         target,
@@ -334,7 +469,7 @@ impl Broker {
                 environment,
                 decision,
             } => {
-                migrate_requests(&tx, has_granted, has_fence, now)?;
+                prepare_write()?;
                 save(project, model, None, None, evidence_of(&decision))?;
                 tx.execute_batch(
                     "CREATE TABLE IF NOT EXISTS ran_locally (
@@ -345,6 +480,7 @@ impl Broker {
                     "INSERT INTO ran_locally (key,environment) VALUES (?1,?2)",
                     [key, environment],
                 )?;
+                wrote = true;
                 Reply::RanLocally {
                     environment: environment.to_owned(),
                 }
@@ -356,7 +492,9 @@ impl Broker {
         } else {
             None
         };
-        tx.commit()?;
+        if wrote {
+            tx.commit()?;
+        }
         Ok(Response {
             key: key.to_owned(),
             reply,
@@ -467,6 +605,19 @@ fn snapshot(path: &Path, clock: impl FnOnce() -> Result<u64, ApiError>) -> Resul
     } else {
         "NULL"
     };
+    let high_water_ms = if tables.contains("broker_clock") {
+        from_sql_opt_u64(
+            tx.query_row("SELECT high_water_ms FROM broker_clock WHERE id=1", [], |r| {
+                r.get::<_, Option<i64>>(0)
+            })
+            .optional()?
+            .flatten(),
+            0,
+        )?
+        .unwrap_or(0)
+    } else {
+        0
+    };
     let rows = if tables.contains("requests") {
         let columns = table_columns(&tx, "requests")?;
         let granted_col = if columns.contains("granted_ms") {
@@ -474,12 +625,22 @@ fn snapshot(path: &Path, clock: impl FnOnce() -> Result<u64, ApiError>) -> Resul
         } else {
             "NULL"
         };
+        let expires_at_col = if columns.contains("expires_at_ms") {
+            "expires_at_ms"
+        } else {
+            "NULL"
+        };
         let fence_col = if columns.contains("fence") { "fence" } else { "NULL" };
+        let expired_col = if columns.contains("expired_ms") {
+            "expired_ms"
+        } else {
+            "NULL"
+        };
         tx.prepare(&format!(
             "SELECT key,project,model,environment,child,{withdrawn},
                 iif(json_valid(evidence),evidence->'$.now',NULL),
                 iif(json_valid(evidence),evidence->'$.decision.verdicts',NULL),{ran_locally},
-                {granted_col},{fence_col}
+                {granted_col},{expires_at_col},{fence_col},{expired_col}
              FROM requests"
         ))?
         .query_map([], |r| {
@@ -493,7 +654,9 @@ fn snapshot(path: &Path, clock: impl FnOnce() -> Result<u64, ApiError>) -> Resul
                     withdrawn: r.get(5)?,
                     ran_locally: r.get(8)?,
                     granted_ms: from_sql_opt_u64(r.get(9)?, 9)?,
-                    fence: from_sql_opt_u64(r.get(10)?, 10)?.map(Fence),
+                    expires_at_ms: from_sql_opt_u64(r.get(10)?, 10)?,
+                    fence: from_sql_opt_u64(r.get(11)?, 11)?.map(Fence),
+                    expired_ms: from_sql_opt_u64(r.get(12)?, 12)?,
                 },
                 r.get(6)?,
                 r.get(7)?,
@@ -509,7 +672,7 @@ fn snapshot(path: &Path, clock: impl FnOnce() -> Result<u64, ApiError>) -> Resul
         )
         .into());
     };
-    Ok((clock()?, rows))
+    Ok((clock()?.max(high_water_ms), rows))
 }
 
 #[cfg(test)]

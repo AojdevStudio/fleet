@@ -80,6 +80,10 @@ pub enum Request {
         /// absent field means none. An explicit `null` is refused like any other malformed name.
         #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
         local: Option<String>,
+        /// Explicit opt-in for callers that decode the `expired` reply state.
+        /// Callers that omit this field (or pass `false`) receive `withdrawn` for an expired hold.
+        #[serde(default, deserialize_with = "present_bool", skip_serializing_if = "Option::is_none")]
+        allow_expired: Option<bool>,
     },
     Finish {
         key: String,
@@ -98,12 +102,21 @@ pub enum Request {
     },
     Status {
         key: String,
+        /// Explicit opt-in for callers that decode the `expired` reply state.
+        /// Callers that omit this field (or pass `false`) receive `withdrawn` for an expired hold.
+        #[serde(default, deserialize_with = "present_bool", skip_serializing_if = "Option::is_none")]
+        allow_expired: Option<bool>,
     },
 }
 
 /// Reads a field that is there as a string. `#[serde(default)]` covers the absent field.
 fn present<'de, D: serde::Deserializer<'de>>(field: D) -> Result<Option<String>, D::Error> {
     String::deserialize(field).map(Some)
+}
+
+/// Reads a present boolean field, refusing explicit `null`.
+fn present_bool<'de, D: serde::Deserializer<'de>>(field: D) -> Result<Option<bool>, D::Error> {
+    bool::deserialize(field).map(Some)
 }
 
 /// Reads a present `fence` field as a [`Fence`], refusing explicit `null`.
@@ -279,7 +292,7 @@ impl ThreadPolicy {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Record {
     pub project: String,
     pub model: String,
@@ -290,19 +303,27 @@ pub(crate) struct Record {
     pub ran_locally: Option<String>,
     /// Unix milliseconds when the hold was granted. `None` for non-granted rows or unmigrated holds.
     pub granted_ms: Option<u64>,
+    /// Unix milliseconds deadline fixed at grant (`granted_ms + hold_ttl_ms` at grant time).
+    /// Changing `hold_ttl_ms` later never alters an existing hold's deadline.
+    pub expires_at_ms: Option<u64>,
     /// Monotonic fence minted when the hold was granted. `None` for non-granted rows or unmigrated holds.
     pub fence: Option<Fence>,
+    /// Unix milliseconds when a write transaction durably expired this hold.
+    /// Once `Some(_)`, the hold is expired forever regardless of clock or policy changes.
+    pub expired_ms: Option<u64>,
 }
 
 /// Metadata minted by the core when a reserve grants a hold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct HoldGrant {
     pub granted_ms: u64,
+    pub expires_at_ms: u64,
     pub fence: Fence,
 }
 
-/// Where a stored key stands at time `now`. `status`, `transition` and the board all classify a
-/// record through [`Record::state_at`], so a new state fails to compile in each until it is handled.
+/// Where a stored key stands. Read-only views (`board` and `status`) classify records through
+/// [`Record::durable_state`] so reads never observe a revived hold; write transactions classify
+/// records through [`Record::state_at`] and persist `expired_ms` before reclaiming capacity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StoredState<'a> {
     Waiting,
@@ -328,11 +349,11 @@ pub(crate) enum StoredState<'a> {
 }
 
 impl Record {
-    /// Classifies this stored record at `now` (Unix ms) under `hold_ttl_ms`.
+    /// Classifies this record from durable database state alone (never wall clock or policy TTL).
     ///
-    /// A hold with `granted_ms = Some(g)` expires once `now.saturating_sub(g) >= hold_ttl_ms.get()`.
-    /// A legacy hold with `granted_ms = None` (created before migration) stays live until migrated.
-    pub(crate) fn state_at(&self, now: u64, hold_ttl_ms: NonZeroU64) -> StoredState<'_> {
+    /// A hold that no write transaction has expired yet has not had its capacity reclaimed, so
+    /// showing it as `Held` is accurate and prevents read paths from ever observing a revived hold.
+    pub(crate) fn durable_state(&self) -> StoredState<'_> {
         if self.withdrawn {
             return StoredState::Withdrawn;
         }
@@ -342,10 +363,7 @@ impl Record {
         match (self.environment.as_deref(), self.child.as_deref()) {
             (Some(environment), Some(child)) => StoredState::Finished { environment, child },
             (Some(environment), None) => {
-                if self
-                    .granted_ms
-                    .is_some_and(|granted| now.saturating_sub(granted) >= hold_ttl_ms.get())
-                {
+                if self.expired_ms.is_some() {
                     StoredState::Expired {
                         environment,
                         fence: self.fence,
@@ -359,6 +377,48 @@ impl Record {
             }
             (None, Some(_) | None) => StoredState::Waiting,
         }
+    }
+
+    /// Fixed deadline for this hold, or the fallback `granted_ms + fallback_ttl_ms` for an
+    /// intermediate pre-deadline row that has not been migrated yet. Pre-lease rows with neither
+    /// column return `None` so they are never expired before migration.
+    pub(crate) fn deadline(&self, fallback_ttl_ms: NonZeroU64) -> Option<u64> {
+        self.expires_at_ms
+            .or_else(|| self.granted_ms.map(|g| g.saturating_add(fallback_ttl_ms.get())))
+    }
+
+    /// Classifies this stored record at `now` (Unix ms) inside a transaction.
+    ///
+    /// A hold with durable `expired_ms` is always `Expired`. Otherwise a hold whose fixed deadline
+    /// has been reached (`now >= deadline`) is `Expired` and must be durably marked in the same
+    /// write transaction that reclaims or reports its expiry.
+    pub(crate) fn state_at(&self, now: u64, fallback_ttl_ms: NonZeroU64) -> StoredState<'_> {
+        match self.durable_state() {
+            StoredState::Held { environment, fence }
+                if self.deadline(fallback_ttl_ms).is_some_and(|deadline| now >= deadline) =>
+            {
+                StoredState::Expired { environment, fence }
+            }
+            other => other,
+        }
+    }
+
+    /// Whether this record is currently live in durable state (`expired_ms == None`) but has
+    /// reached its deadline at `now` and must be durably expired by a write transaction.
+    pub(crate) fn needs_durable_expiry(&self, now: u64, fallback_ttl_ms: NonZeroU64) -> bool {
+        matches!(self.durable_state(), StoredState::Held { .. })
+            && matches!(self.state_at(now, fallback_ttl_ms), StoredState::Expired { .. })
+    }
+}
+
+fn expired_reply(allow_expired: bool, environment: &str, fence: Option<Fence>) -> Reply {
+    if allow_expired {
+        Reply::Expired {
+            environment: environment.to_owned(),
+            fence,
+        }
+    } else {
+        Reply::Withdrawn
     }
 }
 
@@ -398,6 +458,8 @@ pub(crate) enum Reply {
 #[derive(Debug)]
 pub(crate) enum Transition<'a> {
     Withdraw,
+    /// Durably expires holds past their deadline (including this key) and returns `reply`.
+    Expire(Reply),
     Save {
         project: &'a str,
         model: &'a str,
@@ -424,7 +486,7 @@ impl Request {
         match self {
             Self::Reserve { key, .. }
             | Self::Finish { key, .. }
-            | Self::Status { key }
+            | Self::Status { key, .. }
             | Self::NotStarted { key, .. } => key,
         }
     }
@@ -460,6 +522,27 @@ impl ThreadPolicy {
             {
                 return Err("This key belongs to a different project or model.");
             }
+            if let Request::Status { allow_expired, .. } = request {
+                return Ok(Transition::Read(match saved.durable_state() {
+                    StoredState::Withdrawn => Reply::Withdrawn,
+                    StoredState::RanLocally { environment } => Reply::RanLocally {
+                        environment: environment.to_owned(),
+                    },
+                    StoredState::Held { environment, fence } => Reply::Held {
+                        environment: environment.to_owned(),
+                        fence,
+                    },
+                    StoredState::Expired { environment, fence } => {
+                        expired_reply(allow_expired.unwrap_or(false), environment, fence)
+                    }
+                    StoredState::Finished { environment, child } => Reply::Finished {
+                        environment: environment.to_owned(),
+                        child: child.to_owned(),
+                    },
+                    StoredState::Waiting => Reply::Pending,
+                }));
+            }
+            let durable = saved.durable_state();
             let state = saved.state_at(now, self.hold_ttl_ms);
             if let Request::NotStarted { environment, fence, .. } = request {
                 return match state {
@@ -515,6 +598,10 @@ impl ThreadPolicy {
                     child,
                 });
             }
+            let allow_expired = match request {
+                Request::Reserve { allow_expired, .. } => allow_expired.unwrap_or(false),
+                _ => false,
+            };
             match state {
                 StoredState::Withdrawn => return Ok(Transition::Read(Reply::Withdrawn)),
                 StoredState::RanLocally { environment } => {
@@ -529,19 +616,17 @@ impl ThreadPolicy {
                     }));
                 }
                 StoredState::Expired { environment, fence } => {
-                    return Ok(Transition::Read(Reply::Expired {
-                        environment: environment.to_owned(),
-                        fence,
-                    }));
+                    let reply = expired_reply(allow_expired, environment, fence);
+                    if matches!(durable, StoredState::Expired { .. }) {
+                        return Ok(Transition::Read(reply));
+                    }
+                    return Ok(Transition::Expire(reply));
                 }
                 StoredState::Finished { environment, child } => {
                     return Ok(Transition::Read(Reply::Finished {
                         environment: environment.to_owned(),
                         child: child.to_owned(),
                     }));
-                }
-                StoredState::Waiting if matches!(request, Request::Status { .. }) => {
-                    return Ok(Transition::Read(Reply::Pending));
                 }
                 // A reserve for a waiting key decides again below.
                 StoredState::Waiting => {}
@@ -588,6 +673,7 @@ impl ThreadPolicy {
             _ => {
                 let grant = decision.target.as_ref().map(|_| HoldGrant {
                     granted_ms: now,
+                    expires_at_ms: now.saturating_add(self.hold_ttl_ms.get()),
                     fence: last_fence.next(),
                 });
                 Transition::Save {
@@ -701,6 +787,7 @@ mod tests {
             model: "blocked/model-c".into(),
             samples: samples.clone(),
             local: None,
+            allow_expired: None,
         };
         let blocked = policy
             .transition(&blocked_req, None, None, &Holds::default(), Fence(0), 100, 50)
@@ -730,6 +817,7 @@ mod tests {
             model: "acme/model-a".into(),
             samples: samples.clone(),
             local: None,
+            allow_expired: None,
         };
         let capped = policy
             .transition(&capped_req, None, None, &holds, Fence(2), 100, 50)
@@ -754,6 +842,7 @@ mod tests {
             model: "acme/model-a".into(),
             samples: samples.clone(),
             local: Some("laptop".into()),
+            allow_expired: None,
         };
         let local_capped = policy
             .transition(&local_capped_req, None, None, &holds, Fence(2), 100, 50)
@@ -781,6 +870,7 @@ mod tests {
             model: "other/model-b".into(),
             samples,
             local: None,
+            allow_expired: None,
         };
         let unconfigured = policy
             .transition(&unconfigured_req, None, None, &holds, Fence(2), 100, 50)
@@ -792,6 +882,7 @@ mod tests {
             grant,
             Some(HoldGrant {
                 granted_ms: 100,
+                expires_at_ms: 100 + DEFAULT_HOLD_TTL_MS,
                 fence: Fence(3),
             })
         );
