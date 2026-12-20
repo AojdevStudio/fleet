@@ -475,4 +475,34 @@ proptest! {
             );
         }
     }
+
+    /// Route::resolve returns Matched for every table entry, MethodNotAllowed for unlisted methods
+    /// on known paths, and NotFound for unknown or trailing-slash paths.
+    #[test]
+    fn route_resolve_matches_table_and_denies_unlisted(
+        route in arb_route(),
+        extra_segment in "[a-z0-9_-]{1,16}",
+    ) {
+        prop_assert_eq!(
+            Route::resolve(Some(route.method()), route.path()),
+            RouteMatch::Matched(route)
+        );
+        prop_assert_eq!(Route::resolve(None, route.path()), RouteMatch::MethodNotAllowed);
+
+        for candidate in [HttpMethod::Get, HttpMethod::Post, HttpMethod::Put] {
+            let expected = Route::ALL
+                .iter()
+                .copied()
+                .find(|r| r.method() == candidate && r.path() == route.path())
+                .map_or(RouteMatch::MethodNotAllowed, RouteMatch::Matched);
+            prop_assert_eq!(Route::resolve(Some(candidate), route.path()), expected);
+        }
+
+        let trailing = format!("{}/", route.path());
+        let unlisted = format!("/unlisted/{extra_segment}");
+        for bad_path in [trailing.as_str(), unlisted.as_str(), "", "/v1/jobs"] {
+            prop_assert_eq!(Route::resolve(Some(route.method()), bad_path), RouteMatch::NotFound);
+            prop_assert_eq!(Route::resolve(None, bad_path), RouteMatch::NotFound);
+        }
+    }
 }
