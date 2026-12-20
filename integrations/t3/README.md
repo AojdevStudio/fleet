@@ -85,7 +85,7 @@ delegate with placement on waits at most the 5 second decision, plus any link
 write already under way in T3's own database.
 
 Deciding once also has a cost. In five ways a slot stays held at Fleet with
-no child, and nothing returns it automatically:
+no child until its hold lifetime (`hold_ttl_ms`, default 30 minutes) expires:
 
 - Fleet grants a peer and T3 never sees the reply, or sees a `launch` it
   cannot use (it came after the deadline, or names a machine, provider or
@@ -365,25 +365,30 @@ Fleet cannot verify that attestation independently.
 
 T3 gives a normal release 250 ms before returning the result and retrying
 the pending release separately. If the link fails permanently, inspect the
-held key. No timer frees ambiguous holds. The bounded model of one request
-ID, what it checks and what it leaves out, is described in
+held key. Fleet expires unconfirmed holds automatically once `hold_ttl_ms`
+elapses (default 30 minutes) and refuses late `finish` or `not_started` reports
+for expired holds or stale fences; the current T3 patches do not yet echo the
+`fence` from `launch`, and Fleet accepts omitted fences for compatibility. The
+bounded model of one request ID, what it checks and what it leaves out, is
+described in
 [verify-fleet-scheduler](../../.agents/skills/verify-fleet-scheduler/SKILL.md).
 
 ### Lost slots
 
-- Fleet's board lists every key that holds a slot, with its environment, in
-  `holds`, whatever the limit. Times live in `requests`, which lists only the
-  newest decisions, up to `limit` and never more than 500, so an older grant
-  has no `decided_ms` in the reply. A call that stayed here without sending a reserve has no board entry
-  at all.
-- `status` shows one key.
-- `not_started` returns a key's slot. Fleet takes the caller's word that no
-  child runs for it.
-- Neither Fleet nor T3 can tell an operator when a held key has no delegate
-  that could still launch. A parent can hold a grant in memory between the
-  reserve and recording its task. This document therefore gives no procedure
-  for returning a lost slot.
-- Leaving a lost slot held costs one slot of placement capacity.
+- Fleet's board lists every live hold, with its environment, in `holds`,
+  whatever the limit, and counts expired holds under `totals.expired`. Times
+  live in `requests`, which lists only the newest decisions, up to `limit` and
+  never more than 500, so an older grant has no `decided_ms` in the reply. A
+  call that stayed here without sending a reserve has no board entry at all.
+- `status` shows one key (including `expired` once `hold_ttl_ms` has passed).
+- `not_started` returns a live key's slot before expiry. Fleet takes the
+  caller's word that no child runs for it.
+- Neither Fleet nor T3 can tell an operator when a live held key has no
+  delegate that could still launch. A parent can hold a grant in memory between
+  the reserve and recording its task. Unconfirmed holds reclaim their slot
+  automatically after `hold_ttl_ms` instead of holding capacity forever.
+- Leaving a lost slot held costs one slot of placement capacity until
+  `hold_ttl_ms` elapses.
 
 ```sh
 curl -s -H "Authorization: Bearer $(cat /path/to/private/token)" "$T3_FLEET_SERVER/v1/threads?limit=500"

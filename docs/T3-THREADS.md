@@ -38,6 +38,9 @@ through this service, independent of how much capacity the guests report.
 [threads]
 cores_per_thread = 1
 mb_per_thread = 1500
+# Optional lifetime of an unconfirmed hold before it expires and frees capacity.
+# Defaults to 1800000 ms (30 minutes). Valid range: 1 to 604800000 ms (7 days).
+hold_ttl_ms = 1800000
 
 # Optional fleet-wide concurrent hold caps per provider prefix (the part before `/` in `model`).
 # Providers not listed here stay uncapped by provider limit. Set a provider to 0 to block all grants.
@@ -54,9 +57,10 @@ protect_mb = 3000
 projects = ["example.org/team/project", "scratch"]
 ```
 
-`[threads.providers]` is optional. Existing configurations without it continue working unchanged and
-apply only host and environment limits. Provider names must be nonempty, with no surrounding
-whitespace and no `/`.
+`hold_ttl_ms` is optional and defaults to `1800000` ms (30 minutes). Config load validates that it
+is between `1` and `604800000` ms (7 days). `[threads.providers]` is optional. Existing
+configurations without either field continue working unchanged. Provider names must be nonempty,
+with no surrounding whitespace and no `/`.
 
 These are trial budgets for light work. Measure them before rollout. To disable
 new grants, set limits to zero. Keep the same data directory and finish pending
@@ -158,10 +162,11 @@ a request that had already ended on the caller's machine.
 
 A caller that sends `local`, never sees the reply to a reserve that Fleet
 granted, and goes on to its ordinary dispatch runs the work itself, so the slot
-stays held with no child. The [board](#read-the-board) lists the key in
-`holds`. `not_started` returns a slot, and Fleet takes the caller's word that no
-child runs for it. Neither Fleet nor the automatic T3 prototype can tell when a
-held key has no delegate that could still launch.
+stays held with no child until `hold_ttl_ms` elapses (default 30 minutes), at
+which point the hold expires and frees its capacity. The [board](#read-the-board)
+lists live holds in `holds` and expired holds under `totals.expired`.
+`not_started` returns a live slot before expiry, and Fleet takes the caller's
+word that no child runs for it.
 
 Fleet refuses a request before it writes any record. An unknown field, another
 project or model for a known key, a malformed key, `local` or model, and thread
@@ -171,8 +176,9 @@ request to a new broker can leave an empty store file.
 ## Act on the reply
 
 - `launch` returns a single-use `target` with `environmentId`, `projectId`,
-  `providerInstanceId` and `model`. Immediately pass it to `delegate_task` with
-  the same key as `clientRequestId`, role research or review, and shared
+  `providerInstanceId` and `model`, together with a monotonically increasing
+  `fence` integer for the hold. Immediately pass `target` to `delegate_task`
+  with the same key as `clientRequestId`, role research or review, and shared
   isolation. Keep the original model options. Do not launch on another machine
   if T3 refuses. Linked delegates run in the destination project's checkout.
 - `waiting` has no target. On a completion or capacity change, repeat reserve
@@ -183,31 +189,40 @@ request to a new broker can leave an empty store file.
   saved environment. A `reserve` with another project or model is refused.
   `status` returns the state and environment with the saved evidence. `finish`
   and `not_started` on it are refused, since it holds nothing.
-- `held` or `finished` means do not launch. Query the last decision with
-  `echo '{"op":"status","key":"parent-42/research-1"}' | fleet thread`.
+- `held`, `expired` or `finished` means do not launch. Query the last decision
+  with `echo '{"op":"status","key":"parent-42/research-1"}' | fleet thread`.
   Stored targets in evidence are historical.
 
 After T3 delivers a terminal result, verify the environment, project, child
-ID and executed model. Then send the actual child ID.
+ID and executed model. Then send the actual child ID, optionally including the
+`fence` returned by `launch`.
 
 ```sh
-echo '{"op":"finish","key":"parent-42/research-1","child":"child-id"}' | fleet thread
+echo '{"op":"finish","key":"parent-42/research-1","child":"child-id","fence":1}' | fleet thread
 ```
 
-Only the parent can attest completion. A timeout, disconnected peer, question,
-or missing reply leaves the hold intact. Reconcile with T3 before releasing it.
-If no launch happened and that cannot be proved, leave the slot held. There is
-no automatic reclamation. SQLite stores the last decision per key and the
-completion ID across restarts. Use unique keys across parents. A trusted
-caller could submit wrong inputs or release a hold early. Neither this
-protocol nor T3 guarantees that all subprocesses have stopped. Worker jobs
-and thread grants have separate budgets. They share no atomic resource limit.
+Only the parent can attest completion. Every granted hold records its grant
+time (`granted_ms`) and a strictly increasing `fence` in SQLite. If no child
+is reported before `hold_ttl_ms` elapses (default 30 minutes), the hold moves
+to `expired`: it no longer counts against environment, host, or provider
+capacity, it is never revived, and any subsequent `finish` or `not_started`
+report for it is refused without modifying the store. When a report supplies
+`fence`, it must match the hold's recorded fence; a stale or mismatched fence
+is refused without modifying the store. Omitting `fence` remains accepted so
+unpatched T3 clients continue to work until T3 is updated to echo the fence.
+Re-reading or restarting the broker evaluates expiry deterministically from
+`granted_ms` and `hold_ttl_ms`, producing the same live holds for the same
+timestamp. Use unique keys across parents. A trusted caller could submit wrong
+inputs or release a hold early. Neither this protocol nor T3 guarantees that
+all subprocesses have stopped. Worker jobs and thread grants have separate
+budgets. They share no atomic resource limit.
 
 A trusted dispatcher that can prove it never started the child may send
-`{"op":"not_started","key":"parent-42/research-1","environment":"east"}`.
-The named environment must match the hold. The key stays `withdrawn` across
+`{"op":"not_started","key":"parent-42/research-1","environment":"east","fence":1}`
+(`fence` optional for unpatched callers). The named environment (and `fence`,
+when provided) must match the live hold. The key stays `withdrawn` across
 restarts and can never launch again. Never infer this from a timeout, a missing
-thread or an empty result. A withdrawn key has no child to finish.
+thread or an empty result. A withdrawn or expired key has no child to finish.
 
 ## Read the board
 
@@ -229,7 +244,7 @@ With no `[threads]` section it fails with `Thread routing is disabled.`
   is `null` for unconfigured providers). It is complete across all environments,
   whatever the `limit` query parameter, and omitted when empty.
 - `totals` counts every stored request, whatever the limit: `requests`,
-  `waiting`, `held`, `finished`, `withdrawn`, `ran_locally`, and
+  `waiting`, `held`, `expired`, `finished`, `withdrawn`, `ran_locally`, and
   `future_dated` (requests decided after `now_ms`).
 - `requests` lists the newest decisions first, at most `limit` (1 to 500,
   default 50). Each has its `key`, `project`, `model`, `state`, the
@@ -246,10 +261,11 @@ are a record of that decision. They can name environments the policy
 no longer has.
 
 Each `state` is what `status` answers for the key: `waiting`, `held`,
-`finished`, `withdrawn` or `ran_locally`. A granted launch is `held` from the moment it was
-granted. `waiting` only means the broker's last decision for the key was to
-wait. The broker does not know whether the caller will ask again, however long
-ago that decision was.
+`expired`, `finished`, `withdrawn` or `ran_locally`. A granted launch is `held`
+from the moment it was granted until it finishes, is withdrawn, or exceeds
+`hold_ttl_ms` (becoming `expired`). `waiting` only means the broker's last
+decision for the key was to wait. The broker does not know whether the caller
+will ask again, however long ago that decision was.
 
 Read the board with care:
 
@@ -274,4 +290,9 @@ Read the board with care:
 - A store from before withdrawals, with no `withdrawn` table, reads with no
   withdrawn keys. A store with no `ran_locally` table reads with no keys in
   that state, and the broker creates that table with its first `ran_locally`
-  record. A store with tables but no `requests` table is an error.
+  record. A store from before hold leases, whose `requests` table lacks
+  `granted_ms` and `fence`, reads active legacy holds as live without expiring
+  them immediately; on the first write the broker adds `granted_ms` and `fence`
+  and stamps active legacy holds with the migration timestamp and monotonic
+  fences so they expire normally one `hold_ttl_ms` after migration. A store
+  with tables but no `requests` table is an error.
