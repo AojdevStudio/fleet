@@ -23,9 +23,14 @@
 #   FleetSchedulerLeaseStop.cfg        must violate LeaseStopIsNoResult    (exit 12)
 #   ThreadPlacementRedecide.cfg        must violate TerminalStays          (exit 12)
 #   ThreadPlacementSteal.cfg           must violate LocalNeverLaunched     (exit 12)
-#   ThreadPlacementRevive.cfg          must violate ExpiredNeverRevived    (exit 12)
-#   ThreadPlacementStaleReport.cfg     must violate StaleReportRefused     (exit 12)
-#   ThreadPlacementNoFence.cfg         must violate FenceMonotonic         (exit 12)
+#   ThreadPlacementRevive.cfg          must violate ExpiredNeverRevived       (exit 12)
+#   ThreadPlacementStaleReport.cfg     must violate StaleReportRefused        (exit 12)
+#   ThreadPlacementNoFence.cfg         must violate FenceMonotonic            (exit 12)
+#   ThreadPlacementRecomputeClock.cfg  must violate ExpiredNeverRevived       (exit 12)
+#   ThreadPlacementRecomputeTtl.cfg    must violate ExpiredNeverRevived       (exit 12)
+#   ThreadPlacementPrelockClock.cfg    must violate StaleReportRefused        (exit 12)
+#   ThreadPlacementDecreasingFence.cfg must violate FenceMonotonic            (exit 12)
+#   ThreadPlacementNoExpiry.cfg        must violate PastDeadlineReclaimed     (exit 12)
 # Any tool or config error fails the script.
 set -eu
 CDPATH='' cd -- "$(dirname "$0")/.."
@@ -109,6 +114,11 @@ fails ThreadPlacementSteal.cfg ThreadPlacement.tla 12 LocalNeverLaunched
 fails ThreadPlacementRevive.cfg ThreadPlacement.tla 12 ExpiredNeverRevived
 fails ThreadPlacementStaleReport.cfg ThreadPlacement.tla 12 StaleReportRefused
 fails ThreadPlacementNoFence.cfg ThreadPlacement.tla 12 FenceMonotonic
+fails ThreadPlacementRecomputeClock.cfg ThreadPlacement.tla 12 ExpiredNeverRevived
+fails ThreadPlacementRecomputeTtl.cfg ThreadPlacement.tla 12 ExpiredNeverRevived
+fails ThreadPlacementPrelockClock.cfg ThreadPlacement.tla 12 StaleReportRefused
+fails ThreadPlacementDecreasingFence.cfg ThreadPlacement.tla 12 FenceMonotonic
+fails ThreadPlacementNoExpiry.cfg ThreadPlacement.tla 12 PastDeadlineReclaimed
 pass AutomaticDispatch.cfg AutomaticDispatch.tla
 # Not planted bugs: a slot held with no child is reachable, which is the stated cost, and each of
 # the two paths below reaches it on its own.
