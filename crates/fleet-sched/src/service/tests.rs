@@ -215,6 +215,12 @@ async fn default_deny_blocks_unlisted_v1_handlers_regardless_of_registration() {
             let nest_sub_hits = Arc::clone(&nest_sub_hits);
             let merge_hits = Arc::clone(&merge_hits);
             let fallback_hits = Arc::clone(&fallback_hits);
+            // Test-only bypass of ServiceRouter to prove the outermost `/v1` default-deny layer
+            // blocks `.route`, `.nest`, `.merge`, and `.fallback` at runtime.
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "unit test proves runtime default-deny blocks direct axum Router attachments"
+            )]
             move |router| {
                 router
                     .route(
@@ -354,4 +360,413 @@ async fn default_deny_blocks_unlisted_v1_handlers_regardless_of_registration() {
     );
 
     handle.abort();
+}
+
+/// Tripwire on exemptions to the `clippy::disallowed_methods` single-assembly-boundary lint.
+///
+/// The guarantee itself is the compiler-resolved Clippy lint in `crates/fleet-sched/clippy.toml`
+/// enforced by `scripts/verify.sh` (`cargo clippy --workspace --all-targets -- -D warnings`).
+/// This test pins every `#[allow(...)]` and `#[expect(...)]` exemption targeting
+/// `disallowed_methods` (or `disallowed_types`) across `crates/fleet-sched` to a hand-written
+/// literal list of `(file, enclosing item)` pairs so a new exemption cannot slip in silently.
+#[test]
+fn disallowed_methods_exemptions_match_pinned_allow_list() {
+    let expected: Vec<(&str, &str)> = vec![
+        ("src/service/mod.rs", "PreparedService::protect"),
+        ("src/service/mod.rs", "serve_on"),
+        ("src/service/registry.rs", "ServiceRouter::into_axum_router"),
+        (
+            "src/service/tests.rs",
+            "default_deny_blocks_unlisted_v1_handlers_regardless_of_registration",
+        ),
+        ("tests/http_safety.rs", "client_hides_token_in_typed_error"),
+        ("tests/http_safety.rs", "client_hides_untyped_error_body"),
+        ("tests/http_safety.rs", "client_ignores_proxy_environment"),
+        ("tests/http_safety.rs", "client_rejects_redirects"),
+        ("tests/http_safety.rs", "serve"),
+    ];
+
+    let crate_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut rs_files = Vec::new();
+    for subdir in ["src", "tests", "examples"] {
+        let dir = crate_root.join(subdir);
+        if dir.is_dir() {
+            collect_rs_files(&dir, &mut rs_files);
+        }
+    }
+    rs_files.sort();
+    assert!(!rs_files.is_empty(), "expected Rust source files under fleet-sched");
+
+    let mut actual: Vec<(String, String)> = Vec::new();
+    for path in rs_files {
+        let rel = path
+            .strip_prefix(crate_root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        let source = std::fs::read_to_string(&path).unwrap();
+        for enclosing in find_disallowed_lint_exemptions(&source) {
+            actual.push((rel.clone(), enclosing));
+        }
+    }
+    actual.sort();
+
+    let expected_owned: Vec<(String, String)> = expected
+        .into_iter()
+        .map(|(file, item)| (file.to_owned(), item.to_owned()))
+        .collect();
+    assert_eq!(
+        actual, expected_owned,
+        "clippy::disallowed_methods exemptions in fleet-sched drifted from the pinned allow-list"
+    );
+}
+
+fn collect_rs_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            collect_rs_files(&path, out);
+        } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
+            out.push(path);
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Tok {
+    Ident(String),
+    Punct(char),
+    Str,
+}
+
+fn tokenize_rust(source: &str) -> Vec<Tok> {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut tokens = Vec::new();
+
+    while i < len {
+        let b = bytes[i];
+        // Line comment.
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Block comment (supports nesting).
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i += 2;
+            let mut depth = 1_usize;
+            while i < len && depth > 0 {
+                if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // Raw string literal: r"...", r#"..."#, br#"..."#, cr#"..."#.
+        if (b == b'r' || ((b == b'b' || b == b'c') && i + 1 < len && bytes[i + 1] == b'r'))
+            && let Some(end) = scan_raw_string(bytes, i)
+        {
+            tokens.push(Tok::Str);
+            i = end;
+            continue;
+        }
+        // Normal / byte / c string literal.
+        if b == b'"' || ((b == b'b' || b == b'c') && i + 1 < len && bytes[i + 1] == b'"') {
+            i += if b == b'"' { 1 } else { 2 };
+            while i < len {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            tokens.push(Tok::Str);
+            continue;
+        }
+        // Character literal or lifetime: skip char literal `'x'` / `'\n'` / `b'x'`.
+        if b == b'\'' || (b == b'b' && i + 1 < len && bytes[i + 1] == b'\'') {
+            let start = if b == b'\'' { i } else { i + 1 };
+            if let Some(end) = scan_char_literal(bytes, start) {
+                i = end;
+                continue;
+            }
+        }
+        // Identifier.
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            tokens.push(Tok::Ident(source[start..i].to_owned()));
+            continue;
+        }
+        // Punctuation we care about.
+        if matches!(b, b'#' | b'!' | b'[' | b']' | b'{' | b'}' | b'(' | b')' | b';' | b':') {
+            tokens.push(Tok::Punct(char::from(b)));
+        }
+        i += 1;
+    }
+    tokens
+}
+
+fn scan_raw_string(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start;
+    if matches!(bytes.get(i), Some(b'b' | b'c')) {
+        i += 1;
+    }
+    if bytes.get(i) != Some(&b'r') {
+        return None;
+    }
+    i += 1;
+    let mut hashes = 0_usize;
+    while bytes.get(i) == Some(&b'#') {
+        hashes += 1;
+        i += 1;
+    }
+    if bytes.get(i) != Some(&b'"') {
+        return None;
+    }
+    i += 1;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            let mut matched = 0;
+            while matched < hashes && bytes.get(i + 1 + matched) == Some(&b'#') {
+                matched += 1;
+            }
+            if matched == hashes {
+                return Some(i + 1 + hashes);
+            }
+        }
+        i += 1;
+    }
+    Some(bytes.len())
+}
+
+fn scan_char_literal(bytes: &[u8], quote_idx: usize) -> Option<usize> {
+    let len = bytes.len();
+    if quote_idx + 2 >= len {
+        return None;
+    }
+    if bytes[quote_idx + 1] == b'\\' {
+        let mut i = quote_idx + 2;
+        while i < len && bytes[i] != b'\'' && bytes[i] != b'\n' {
+            i += 1;
+        }
+        if i < len && bytes[i] == b'\'' {
+            return Some(i + 1);
+        }
+        return None;
+    }
+    if bytes[quote_idx + 2] == b'\'' {
+        return Some(quote_idx + 3);
+    }
+    None
+}
+
+fn find_disallowed_lint_exemptions(source: &str) -> Vec<String> {
+    let tokens = tokenize_rust(source);
+    let mut results = Vec::new();
+    // Each entry corresponds to an open `{` brace; `Some(label)` if that brace opened a named
+    // `mod`, `impl`, or `fn` scope, `None` for any inner block.
+    let mut brace_scopes: Vec<Option<String>> = Vec::new();
+    let mut pending_scope: Option<String> = None;
+    let mut i = 0;
+
+    while i < tokens.len() {
+        // Detect attribute: `#[ ... ]` or `#![ ... ]`.
+        if tokens[i] == Tok::Punct('#') {
+            let (is_inner, bracket_start) =
+                if tokens.get(i + 1) == Some(&Tok::Punct('!')) && tokens.get(i + 2) == Some(&Tok::Punct('[')) {
+                    (true, i + 2)
+                } else if tokens.get(i + 1) == Some(&Tok::Punct('[')) {
+                    (false, i + 1)
+                } else {
+                    i += 1;
+                    continue;
+                };
+
+            let Some(bracket_end) = matching_bracket(&tokens, bracket_start, '[', ']') else {
+                break;
+            };
+            let attr_tokens = &tokens[bracket_start + 1..bracket_end];
+            if attr_exempts_disallowed_lint(attr_tokens) {
+                let enclosing = if is_inner {
+                    current_scope_name(&brace_scopes).unwrap_or_else(|| "<module>".to_owned())
+                } else {
+                    match current_scope_name(&brace_scopes) {
+                        // Inside a function body: attribute applies to a statement/expression
+                        // inside that function.
+                        Some(scope) if inside_fn(&brace_scopes) => scope,
+                        // At module or impl level: attribute applies to the immediately following
+                        // item (skipping sibling attributes, visibility, and qualifiers).
+                        parent => {
+                            let item =
+                                next_item_name(&tokens, bracket_end + 1).unwrap_or_else(|| "<unknown>".to_owned());
+                            match parent {
+                                Some(prefix) => format!("{prefix}::{item}"),
+                                None => item,
+                            }
+                        }
+                    }
+                };
+                results.push(enclosing);
+            }
+            i = bracket_end + 1;
+            continue;
+        }
+
+        // Track `fn <name>`, `impl ... <Type>`, and `mod <name>` headers before their opening `{`.
+        if let Tok::Ident(word) = &tokens[i] {
+            match word.as_str() {
+                "fn" => {
+                    if let Some(Tok::Ident(name)) = tokens.get(i + 1) {
+                        pending_scope = Some(format!("fn:{name}"));
+                    }
+                }
+                "mod" => {
+                    if let Some(Tok::Ident(name)) = tokens.get(i + 1) {
+                        pending_scope = Some(format!("mod:{name}"));
+                    }
+                }
+                "impl" => {
+                    if let Some(target) = impl_target_name(&tokens, i + 1) {
+                        pending_scope = Some(format!("impl:{target}"));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        match tokens[i] {
+            Tok::Punct('{') => {
+                brace_scopes.push(pending_scope.take());
+            }
+            Tok::Punct('}') => {
+                brace_scopes.pop();
+                pending_scope = None;
+            }
+            Tok::Punct(';') => {
+                pending_scope = None;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    results
+}
+
+fn matching_bracket(tokens: &[Tok], open_idx: usize, open: char, close: char) -> Option<usize> {
+    let mut depth = 0_usize;
+    for (idx, tok) in tokens.iter().enumerate().skip(open_idx) {
+        if *tok == Tok::Punct(open) {
+            depth += 1;
+        } else if *tok == Tok::Punct(close) {
+            depth -= 1;
+            if depth == 0 {
+                return Some(idx);
+            }
+        }
+    }
+    None
+}
+
+fn attr_exempts_disallowed_lint(attr_tokens: &[Tok]) -> bool {
+    let has_allow_or_expect = attr_tokens
+        .iter()
+        .any(|tok| matches!(tok, Tok::Ident(id) if id == "allow" || id == "expect"));
+    let has_disallowed = attr_tokens
+        .iter()
+        .any(|tok| matches!(tok, Tok::Ident(id) if id == "disallowed_methods" || id == "disallowed_types"));
+    has_allow_or_expect && has_disallowed
+}
+
+fn inside_fn(brace_scopes: &[Option<String>]) -> bool {
+    brace_scopes.iter().flatten().any(|label| label.starts_with("fn:"))
+}
+
+fn current_scope_name(brace_scopes: &[Option<String>]) -> Option<String> {
+    let parts: Vec<&str> = brace_scopes
+        .iter()
+        .flatten()
+        .map(|label| label.split_once(':').map_or(label.as_str(), |(_, name)| name))
+        .collect();
+    if parts.is_empty() { None } else { Some(parts.join("::")) }
+}
+
+fn impl_target_name(tokens: &[Tok], start: usize) -> Option<String> {
+    let mut i = start;
+    let mut last_ident: Option<String> = None;
+    let mut seen_for = false;
+    while i < tokens.len() {
+        match &tokens[i] {
+            Tok::Punct('{') | Tok::Punct(';') => break,
+            Tok::Ident(word) if word == "where" => break,
+            Tok::Ident(word) if word == "for" => {
+                seen_for = true;
+                last_ident = None;
+            }
+            Tok::Ident(word) if seen_for || last_ident.is_none() => {
+                last_ident = Some(word.clone());
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    last_ident
+}
+
+fn next_item_name(tokens: &[Tok], mut i: usize) -> Option<String> {
+    while i < tokens.len() {
+        // Skip stacked outer attributes `#[...]`.
+        if tokens[i] == Tok::Punct('#') && tokens.get(i + 1) == Some(&Tok::Punct('[')) {
+            let end = matching_bracket(tokens, i + 1, '[', ']')?;
+            i = end + 1;
+            continue;
+        }
+        match &tokens[i] {
+            Tok::Ident(word) if word == "pub" => {
+                i += 1;
+                if tokens.get(i) == Some(&Tok::Punct('(')) {
+                    i = matching_bracket(tokens, i, '(', ')')? + 1;
+                }
+            }
+            Tok::Ident(word) if matches!(word.as_str(), "async" | "unsafe" | "const" | "default" | "extern") => {
+                i += 1;
+                if word == "extern" && matches!(tokens.get(i), Some(Tok::Str)) {
+                    i += 1;
+                }
+            }
+            Tok::Ident(word)
+                if matches!(
+                    word.as_str(),
+                    "fn" | "mod" | "struct" | "enum" | "trait" | "type" | "static"
+                ) =>
+            {
+                if let Some(Tok::Ident(name)) = tokens.get(i + 1) {
+                    return Some(name.clone());
+                }
+                return Some(word.clone());
+            }
+            Tok::Ident(word) if word == "impl" => {
+                return impl_target_name(tokens, i + 1).map(|target| format!("impl {target}"));
+            }
+            _ => return None,
+        }
+    }
+    None
 }

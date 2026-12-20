@@ -232,6 +232,12 @@ impl PreparedService {
             Some(transform) => (transform.0)(router),
             None => router,
         };
+        // Sole production middleware layering site; wraps the verified router in the outermost
+        // `/v1` authentication and default-deny authorization layer.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "sole production router layering site in PreparedService::protect"
+        )]
         let router = router.layer(middleware::from_fn_with_state(self.app, authorize_v1));
         Ok(GuardedService {
             router,
@@ -336,6 +342,11 @@ pub async fn serve(config: ServiceConfig) -> anyhow::Result<()> {
 pub async fn serve_on(listener: tokio::net::TcpListener, service: GuardedService) -> anyhow::Result<()> {
     tracing::info!(address = %listener.local_addr()?, "fleet serve is listening");
     let GuardedService { router, lock, tick } = service;
+    // Sole production HTTP serving site; requires a `GuardedService` from `PreparedService::protect`.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "sole production HTTP serving site in service::serve_on"
+    )]
     axum::serve(listener, router).await?;
     // The lock and tick task are held for the life of the service.
     drop(tick);

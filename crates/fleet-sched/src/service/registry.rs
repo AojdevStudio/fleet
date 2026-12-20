@@ -166,7 +166,15 @@ impl ServiceRouter {
     pub(super) fn into_axum_router(self, app: Arc<App>) -> Router {
         let mut router = Router::new();
         for (path, method_router) in self.by_path {
-            router = router.route(&path, method_router);
+            // Sole production route attachment site; every entry was recorded in `self.inventory`
+            // by `ServiceRouter::register` and verified before materialization.
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "sole production route assembly site in ServiceRouter::into_axum_router"
+            )]
+            {
+                router = router.route(&path, method_router);
+            }
         }
         router.with_state(app)
     }

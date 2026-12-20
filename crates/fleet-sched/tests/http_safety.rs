@@ -35,6 +35,11 @@ fn capacity(server: &str) -> Command {
     command
 }
 
+// Test helper serving tiny fake HTTP peer routers (redirects, proxies, bad responses) for CLI client tests.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "integration test helper serves fake peer routers for CLI client safety tests"
+)]
 async fn serve(router: Router) -> String {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -43,6 +48,10 @@ async fn serve(router: Router) -> String {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "fake redirect peer router in CLI client safety test"
+)]
 async fn client_rejects_redirects() {
     let reached = Arc::new(AtomicBool::new(false));
     let destination = Router::new().route(
@@ -83,6 +92,10 @@ async fn client_rejects_redirects() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "fake proxy and peer routers in CLI client safety test"
+)]
 async fn client_ignores_proxy_environment() {
     let reached = Arc::new(AtomicBool::new(false));
     let proxy = serve(Router::new().fallback({
@@ -109,6 +122,10 @@ async fn client_ignores_proxy_environment() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "fake error-response peer router in CLI client safety test"
+)]
 async fn client_hides_untyped_error_body() {
     let server = serve(Router::new().route("/v1/capacity", get(|| async { (StatusCode::BAD_GATEWAY, TOKEN) }))).await;
     let output = capacity(&server).output().await.unwrap();
@@ -121,6 +138,10 @@ async fn client_hides_untyped_error_body() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "fake error-response peer router in CLI client safety test"
+)]
 async fn client_hides_token_in_typed_error() {
     let server = serve(Router::new().route(
         "/v1/capacity",
