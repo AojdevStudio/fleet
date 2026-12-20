@@ -859,6 +859,107 @@ where
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+    use crate::core::{Fence, JobId};
+
+    #[tokio::test]
+    async fn stop_tagged_loop_fails_when_process_survives_forced_stop() {
+        let attempt = AttemptId {
+            job: JobId(7),
+            fence: Fence(1),
+        };
+        let signals = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&signals);
+        let result = stop_tagged_loop(
+            attempt,
+            Duration::from_millis(20),
+            Duration::from_millis(5),
+            || async { vec![sysinfo::Pid::from_u32(42_424)] },
+            move |_pid, signal| {
+                recorded.lock().expect("lock signals").push(signal);
+            },
+        )
+        .await;
+        let reason = result.expect_err("a surviving process must count as failed cleanup");
+        assert!(reason.contains("forced stop"), "{reason}");
+        let sent = signals.lock().expect("lock signals");
+        assert!(sent.contains(&rustix::process::Signal::TERM), "{sent:?}");
+        assert!(sent.contains(&rustix::process::Signal::KILL), "{sent:?}");
+        assert!(matches!(
+            combine_cleanup(Err(reason), Ok(())),
+            CleanupOutcome::Failed { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn stop_tagged_loop_succeeds_when_processes_exit() {
+        let attempt = AttemptId {
+            job: JobId(8),
+            fence: Fence(1),
+        };
+        let scans = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&scans);
+        let result = stop_tagged_loop(
+            attempt,
+            Duration::from_millis(50),
+            Duration::from_millis(5),
+            move || {
+                let n = count.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if n == 0 {
+                        vec![sysinfo::Pid::from_u32(42_425)]
+                    } else {
+                        Vec::new()
+                    }
+                }
+            },
+            |_pid, _signal| {},
+        )
+        .await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(combine_cleanup(result, Ok(())), CleanupOutcome::Clean);
+    }
+
+    #[test]
+    fn cleanup_outcome_wire_rule_fails_closed_for_ran_and_allows_never_ran() {
+        for exit in [
+            ExitStatus::Code(0),
+            ExitStatus::Code(1),
+            ExitStatus::Signal(9),
+            ExitStatus::LeaseLost,
+        ] {
+            assert!(
+                matches!(CleanupOutcome::resolve_wire(exit, None), CleanupOutcome::Failed { .. }),
+                "{exit:?} without cleanup must fail closed"
+            );
+        }
+        for exit in [
+            ExitStatus::NotStarted,
+            ExitStatus::SourceUnavailable,
+            ExitStatus::SourceMismatch,
+        ] {
+            assert_eq!(
+                CleanupOutcome::resolve_wire(exit, None),
+                CleanupOutcome::Clean,
+                "{exit:?} never ran so omitted cleanup stays clean"
+            );
+            let explicit_fail = CleanupOutcome::Failed {
+                reason: "folder locked".to_owned(),
+            };
+            assert_eq!(
+                CleanupOutcome::resolve_wire(exit, Some(explicit_fail.clone())),
+                explicit_fail,
+                "explicit failed cleanup on {exit:?} must still be honored"
+            );
+        }
+    }
+}
+
 /// Reads a pipe and sends what it reads to the log.
 async fn pump(mut pipe: impl AsyncRead + Unpin, log: LogSink) {
     let mut buffer = vec![0_u8; 64 * 1024];

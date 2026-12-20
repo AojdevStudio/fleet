@@ -879,3 +879,201 @@ token_file = "b.token"
     assert!(err.contains("client-one") && err.contains("operator-one"), "{err}");
     assert!(!err.contains(shared_secret), "error leaked token: {err}");
 }
+
+#[tokio::test]
+async fn submit_without_trust_is_rejected_with_clear_error() {
+    let client_tok = "tok-client-b1-001";
+    let svc = start_real_service(
+        &format!("token_file = \"token\"\n{STANDARD_POLICY}"),
+        &[("token", client_tok)],
+    )
+    .await;
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    let missing_trust = serde_json::json!({
+        "spec": {
+            "key": "no-trust-key",
+            "class": "batch",
+            "command": ["true"],
+            "source": null,
+            "project": null,
+            "submitter": { "who": "ci", "machine": "mac-build-01" },
+            "retry": "idempotent",
+            "priority": 0,
+            "demand_override": null,
+            "artifacts": []
+        }
+    });
+    let resp = http
+        .post(format!("{}/v1/jobs", svc.base))
+        .bearer_auth(client_tok)
+        .json(&missing_trust)
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        resp.status().is_client_error(),
+        "job without trust must be rejected with 4xx, got {}",
+        resp.status()
+    );
+    let body = resp.text().await.unwrap();
+    assert!(body.contains("trust"), "error must mention missing trust: {body}");
+}
+
+#[tokio::test]
+async fn finished_without_cleanup_fails_closed_except_never_ran() {
+    let client_tok = "tok-client-fc-001";
+    let worker_mac_tok = "tok-worker-mac-fc-002";
+    let worker_linux_tok = "tok-worker-linux-fc-003";
+    let op_alice_tok = "tok-op-alice-fc-004";
+    let op_bob_tok = "tok-op-bob-fc-005";
+    let svc = start_real_service(
+        &format!("{STANDARD_POLICY}\n{ROLE_CREDENTIALS}"),
+        &[
+            ("client.token", client_tok),
+            ("worker-mac.token", worker_mac_tok),
+            ("worker-linux.token", worker_linux_tok),
+            ("operator-alice.token", op_alice_tok),
+            ("operator-bob.token", op_bob_tok),
+        ],
+    )
+    .await;
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // Observe only on mac-build-01 so assignments go there.
+    assert_eq!(
+        http.post(format!("{}/v1/workers/mac-build-01/observe", svc.base))
+            .bearer_auth(worker_mac_tok)
+            .json(&healthy_observation())
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+
+    // 1. Attempt 1.1 never started, old worker omits `cleanup`: stays clean, reservation released.
+    assert_eq!(
+        http.post(format!("{}/v1/jobs", svc.base))
+            .bearer_auth(client_tok)
+            .json(&sample_job("fc-never-ran", RetryClass::Idempotent))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        http.post(format!("{}/v1/attempts/1.1/finished", svc.base))
+            .bearer_auth(worker_mac_tok)
+            .json(&serde_json::json!({ "exit": "not-started" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    // Job 1 was requeued and re-assigned as 1.2 because mac-build-01 was NOT quarantined.
+    let cap_before: Vec<serde_json::Value> = http
+        .get(format!("{}/v1/capacity", svc.base))
+        .bearer_auth(client_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mac = cap_before.iter().find(|m| m["machine"] == "mac-build-01").unwrap();
+    assert_eq!(mac["quarantines"].as_array().unwrap().len(), 0, "{mac}");
+
+    // 2. Attempt 1.2 starts and old worker sends `{"exit": {"code": 0}}` without `cleanup`:
+    //    must fail closed -> quarantine opens on mac-build-01 and reservation stays charged even
+    //    after an observation omits 1.2.
+    assert_eq!(
+        http.post(format!("{}/v1/attempts/1.2/started", svc.base))
+            .bearer_auth(worker_mac_tok)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        http.post(format!("{}/v1/attempts/1.2/finished", svc.base))
+            .bearer_auth(worker_mac_tok)
+            .json(&serde_json::json!({ "exit": { "code": 0 } }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    // Worker reports nothing live anymore; quarantine must still hold reservation 1.2.
+    assert_eq!(
+        http.post(format!("{}/v1/workers/mac-build-01/observe", svc.base))
+            .bearer_auth(worker_mac_tok)
+            .json(&healthy_observation())
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    let cap_after: Vec<serde_json::Value> = http
+        .get(format!("{}/v1/capacity", svc.base))
+        .bearer_auth(client_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mac = cap_after.iter().find(|m| m["machine"] == "mac-build-01").unwrap();
+    assert_eq!(mac["ready"], serde_json::Value::Bool(false), "{mac}");
+    assert_eq!(mac["quarantines"].as_array().unwrap().len(), 1, "{mac}");
+    assert!(
+        mac["problem"].as_str().unwrap().contains("quarantined"),
+        "capacity problem must name quarantine: {mac}"
+    );
+    assert!(
+        mac["reservations"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("1.2")),
+        "quarantined reservation must stay charged: {mac}"
+    );
+
+    // Client and worker cannot clear quarantine; operator can and audit records credential name.
+    for tok in [client_tok, worker_mac_tok] {
+        assert_eq!(
+            http.post(format!("{}/v1/machines/mac-build-01/quarantines/1.2/clear", svc.base))
+                .bearer_auth(tok)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    let cleared = http
+        .post(format!("{}/v1/machines/mac-build-01/quarantines/1.2/clear", svc.base))
+        .bearer_auth(op_alice_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cleared.status(), StatusCode::OK);
+    let mac_cleared: serde_json::Value = cleared.json().await.unwrap();
+    assert_eq!(mac_cleared["ready"], serde_json::Value::Bool(true), "{mac_cleared}");
+    assert_eq!(mac_cleared["quarantines"].as_array().unwrap().len(), 0, "{mac_cleared}");
+    assert!(
+        mac_cleared["reservations"].as_array().unwrap().is_empty(),
+        "{mac_cleared}"
+    );
+
+    let audit = std::fs::read_to_string(svc.dir.path().join("data/quarantines.jsonl")).unwrap();
+    let line: serde_json::Value = serde_json::from_str(audit.lines().last().unwrap()).unwrap();
+    assert_eq!(
+        line,
+        serde_json::json!({ "machine": "mac-build-01", "attempt": "1.2", "operator": "operator-alice" })
+    );
+}

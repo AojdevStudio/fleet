@@ -1085,5 +1085,318 @@ fn a_folder_left_by_a_crashed_checkout_is_cleared() {
     assert_eq!(String::from_utf8_lossy(&output.stdout), "committed\n");
 }
 
+/// B1 & B2 end-to-end: trusted and disposable jobs land only on matching machines, manual-only
+/// machines are never chosen automatically, and `fleet submit` without `--trust` is rejected.
+#[test]
+fn trust_and_manual_placement_govern_real_scheduling() {
+    let root = tempfile::tempdir().unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let os = if cfg!(target_os = "macos") { "macos" } else { "linux" };
+    let arch = if cfg!(target_arch = "aarch64") {
+        "arm64"
+    } else {
+        "x86-64"
+    };
+    std::fs::write(root.path().join("token"), "test-token\n").unwrap();
+    for m in ["trusted-auto", "disposable-auto", "trusted-manual"] {
+        std::fs::write(
+            root.path().join(format!("worker-{m}.token")),
+            format!("worker-{m}-token\n"),
+        )
+        .unwrap();
+    }
+    std::fs::write(
+        root.path().join("classes.toml"),
+        r#"
+[work]
+cpu = 400
+memory_mib = 64
+retry = "idempotent"
+baseline_s = 1.0
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.path().join("service.toml"),
+        format!(
+            r#"
+listen = "127.0.0.1:{port}"
+data = "service-data"
+token_file = "token"
+classes = "classes.toml"
+
+[[credentials]]
+name = "worker-trusted-auto"
+role = "worker"
+machine = "trusted-auto"
+token_file = "worker-trusted-auto.token"
+
+[[credentials]]
+name = "worker-disposable-auto"
+role = "worker"
+machine = "disposable-auto"
+token_file = "worker-disposable-auto.token"
+
+[[credentials]]
+name = "worker-trusted-manual"
+role = "worker"
+machine = "trusted-manual"
+token_file = "worker-trusted-manual.token"
+
+[policy]{QUICK}
+
+[[machines]]
+id = "trusted-auto"
+os = "{os}"
+arch = "{arch}"
+trust = "trusted"
+cores = 1000
+load_knee = 1000
+swap_limit_mib = 100000000
+work_volume = "/"
+speed = 1.0
+link_mib_per_s = 100
+
+[[machines]]
+id = "disposable-auto"
+os = "{os}"
+arch = "{arch}"
+trust = "disposable"
+cores = 1000
+load_knee = 1000
+swap_limit_mib = 100000000
+work_volume = "/"
+speed = 4.0
+link_mib_per_s = 100
+
+[[machines]]
+id = "trusted-manual"
+os = "{os}"
+arch = "{arch}"
+trust = "trusted"
+placement = "manual"
+cores = 1000
+load_knee = 1000
+swap_limit_mib = 100000000
+work_volume = "/"
+speed = 10.0
+link_mib_per_s = 100
+"#
+        ),
+    )
+    .unwrap();
+    let mut fleet = Fleet {
+        root,
+        port,
+        service: None,
+        workers: BTreeMap::new(),
+    };
+    fleet.start_service();
+    fleet.start_worker("trusted-auto");
+    fleet.start_worker("disposable-auto");
+    fleet.start_worker("trusted-manual");
+    fleet.wait_ready(&["trusted-auto", "disposable-auto"]);
+    // Wait until trusted-manual has also sent a fresh observation.
+    wait_until("trusted-manual to be fresh", Duration::from_secs(10), || {
+        fleet
+            .json(&["capacity"])
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["machine"] == "trusted-manual")
+            .is_some_and(|m| m["fresh"] == Value::Bool(true))
+    });
+
+    // CLI refuses submit without --trust.
+    let missing = fleet.fleet(
+        fleet.root.path(),
+        &["submit", "--no-source", "--class", "work", "--", "true"],
+    );
+    assert!(!missing.status.success());
+    assert!(
+        String::from_utf8_lossy(&missing.stderr).contains("--trust"),
+        "{}",
+        String::from_utf8_lossy(&missing.stderr)
+    );
+
+    // Disposable job lands ONLY on disposable-auto even though trusted-manual is faster.
+    let disp_job = fleet.json(&[
+        "submit",
+        "--trust",
+        "disposable",
+        "--no-source",
+        "--class",
+        "work",
+        "--",
+        "true",
+    ])["job"]
+        .as_u64()
+        .unwrap();
+    let (code, view) = fleet.wait(disp_job);
+    assert_eq!(code, 0);
+    assert_eq!(view["machine"], "disposable-auto");
+    let explained = fleet.json(&["explain", &disp_job.to_string()]);
+    let lines: Vec<&str> = explained["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l.as_str().unwrap())
+        .collect();
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("trusted-auto") && l.contains("requires disposable")),
+        "{lines:?}"
+    );
+
+    // Trusted job lands ONLY on trusted-auto, never on disposable-auto (4x faster) or trusted-manual (10x faster).
+    let trusted_job = fleet.submit(&["--no-source", "--class", "work", "--", "true"]);
+    let (code, view) = fleet.wait(trusted_job);
+    assert_eq!(code, 0);
+    assert_eq!(view["machine"], "trusted-auto");
+    let explained = fleet.json(&["explain", &trusted_job.to_string()]);
+    let lines: Vec<&str> = explained["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l.as_str().unwrap())
+        .collect();
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("trusted-manual") && l.contains("manual placement only")),
+        "{lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("disposable-auto") && l.contains("requires trusted")),
+        "{lines:?}"
+    );
+}
+
+/// B3, B4, B5 end-to-end: when a real worker cannot remove its job folder, it reports failed
+/// cleanup, which opens a quarantine on that machine, keeps the reservation charged, shows in
+/// `capacity` and `explain`, blocks new placements there, survives service restart, and closes
+/// only when an operator calls `clear-quarantine`.
+#[test]
+fn failed_folder_cleanup_quarantines_machine_until_operator_clears_it() {
+    let mut fleet = configure(STEADY);
+    fleet.start_service();
+    fleet.start_worker("a");
+    fleet.start_worker("b");
+    fleet.wait_ready(&["a", "b"]);
+
+    // Job 1 runs on `a` (faster) and makes a subdirectory read-only so `remove_dir_all` fails.
+    let job1 = fleet.submit(&[
+        "--no-source",
+        "--class",
+        "work",
+        "--",
+        "sh",
+        "-c",
+        "mkdir locked && touch locked/file && chmod 500 locked",
+    ]);
+    let (code, view) = fleet.wait(job1);
+    assert_eq!(code, 0, "{view}");
+    assert_eq!(view["machine"], "a");
+    let attempt1 = view["attempt"].as_str().unwrap().to_owned();
+
+    // Wait a couple observation rounds so a clean attempt would have released its reservation.
+    std::thread::sleep(Duration::from_millis(800));
+
+    // Capacity shows `a` is quarantined, not ready, and still holding attempt1's reservation.
+    let cap = fleet.json(&["capacity"]);
+    let cap_a = cap.as_array().unwrap().iter().find(|m| m["machine"] == "a").unwrap();
+    assert_eq!(cap_a["ready"], Value::Bool(false), "{cap_a}");
+    assert_eq!(cap_a["quarantines"].as_array().unwrap().len(), 1, "{cap_a}");
+    assert!(cap_a["problem"].as_str().unwrap().contains("quarantined"), "{cap_a}");
+    assert!(
+        cap_a["reservations"]
+            .as_array()
+            .unwrap()
+            .contains(&Value::String(attempt1.clone())),
+        "quarantined reservation must stay charged: {cap_a}"
+    );
+
+    // Job 2 must land on `b`, and `explain` must say `a` was excluded because it is quarantined.
+    let job2 = fleet.submit(&["--no-source", "--class", "work", "--", "true"]);
+    let (code, view2) = fleet.wait(job2);
+    assert_eq!(code, 0, "{view2}");
+    assert_eq!(view2["machine"], "b");
+    let explained = fleet.json(&["explain", &job2.to_string()]);
+    let lines: Vec<&str> = explained["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l.as_str().unwrap())
+        .collect();
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("a: excluded. The machine is quarantined")),
+        "{lines:?}"
+    );
+
+    // Restarting the service reproduces the open quarantine on `a` (B5 replay).
+    fleet.stop_service();
+    fleet.start_service();
+    let cap_replayed = fleet.json(&["capacity"]);
+    let cap_a_replayed = cap_replayed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["machine"] == "a")
+        .unwrap();
+    assert_eq!(
+        cap_a_replayed["quarantines"].as_array().unwrap().len(),
+        1,
+        "{cap_a_replayed}"
+    );
+    assert!(
+        cap_a_replayed["reservations"]
+            .as_array()
+            .unwrap()
+            .contains(&Value::String(attempt1.clone())),
+        "{cap_a_replayed}"
+    );
+
+    // Unlock the directory so teardown and future runs on `a` are clean.
+    let locked = fleet.path("worker-a").join("jobs").join(&attempt1).join("locked");
+    if locked.exists() {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let _ = std::fs::remove_dir_all(fleet.path("worker-a").join("jobs").join(&attempt1));
+    }
+
+    // Client and worker credentials cannot clear the quarantine.
+    for token_file in ["token", "worker-a.token"] {
+        let refused = fleet.fleet_with_token(token_file, fleet.root.path(), &["clear-quarantine", "a", &attempt1]);
+        assert!(!refused.status.success(), "{token_file} should be refused");
+    }
+
+    // Operator clears the quarantine, releasing the reservation and making `a` ready again.
+    let cleared = fleet.json_with_token("operator.token", &["clear-quarantine", "a", &attempt1]);
+    assert_eq!(cleared["quarantines"].as_array().unwrap().len(), 0, "{cleared}");
+    assert!(cleared["reservations"].as_array().unwrap().is_empty(), "{cleared}");
+    fleet.wait_ready(&["a"]);
+
+    let audit = std::fs::read_to_string(fleet.path("service-data").join("quarantines.jsonl")).unwrap();
+    let entry: Value = serde_json::from_str(audit.lines().last().unwrap()).unwrap();
+    assert_eq!(entry["operator"], "ops-test");
+    assert_eq!(entry["machine"], "a");
+    assert_eq!(entry["attempt"], attempt1);
+
+    // Next job goes back to `a` (the faster machine).
+    let job3 = fleet.submit(&["--no-source", "--class", "work", "--", "true"]);
+    let (code, view3) = fleet.wait(job3);
+    assert_eq!(code, 0, "{view3}");
+    assert_eq!(view3["machine"], "a");
+}
+
 #[path = "threads/mod.rs"]
 mod threads;

@@ -3,14 +3,26 @@
 use std::path::Path;
 
 use fleet_sched::config::{LEGACY_CLIENT_NAME, ServiceConfig};
-use fleet_sched::core::MachineId;
 use fleet_sched::core::auth::{Grant, Role};
+use fleet_sched::core::{MachineId, PlacementMode, TrustClass};
 
 #[test]
 fn the_example_configuration_and_classes_parse() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("fleet-sched.example.toml");
     let config = ServiceConfig::load(&path).unwrap();
     assert_eq!(config.core.machines.len(), 3);
+    assert_eq!(
+        config.core.machines[&MachineId::from("mac-build-01")].trust,
+        TrustClass::Trusted
+    );
+    assert_eq!(
+        config.core.machines[&MachineId::from("linux-vm-01")].trust,
+        TrustClass::Disposable
+    );
+    assert_eq!(
+        config.core.machines[&MachineId::from("mac-build-01")].placement,
+        PlacementMode::Automatic
+    );
     assert_eq!(config.classes.len(), 13);
     assert_eq!(config.core.hosts.len(), 1);
     assert!(config.credentials.iter().any(|c| c.caller.role() == Role::Client));
@@ -220,4 +232,129 @@ fn thread_provider_limits_parse_and_refuse_invalid_provider_names() {
             .to_string();
         assert!(error.contains("provider names"), "{bad}: {error}");
     }
+}
+
+#[test]
+fn machines_require_trust_and_default_placement_to_automatic() {
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("classes.toml"),
+        folder.path().join("classes.toml"),
+    )
+    .unwrap();
+    let header = r#"
+listen = "127.0.0.1:7480"
+data = "data"
+token_file = "shared.token"
+classes = "classes.toml"
+
+[policy]
+stale_after_ms = 15000
+lease_ms = 30000
+requeue_margin_ms = 10000
+start_within_ms = 120000
+aging_interval_ms = 60000
+hold_after_ms = 600000
+near_best_percent = 20
+tick_ms = 1000
+observe_every_ms = 3000
+heartbeat_every_ms = 5000
+"#;
+    let load = |name: &str, machines: &str| {
+        let file = folder.path().join(name);
+        std::fs::write(&file, format!("{header}\n{machines}")).unwrap();
+        ServiceConfig::load(&file)
+    };
+
+    // Missing trust is rejected with a clear error naming the machine and valid values.
+    let err = load(
+        "missing-trust.toml",
+        r#"
+[[machines]]
+id = "no-trust-01"
+os = "linux"
+arch = "x86-64"
+cores = 4
+load_knee = 1.5
+swap_limit_mib = 512
+work_volume = "/"
+speed = 1.0
+link_mib_per_s = 100
+"#,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("no-trust-01") && err.contains("trusted") && err.contains("disposable"),
+        "{err}"
+    );
+
+    // Unknown trust value is rejected.
+    let err = load(
+        "bad-trust.toml",
+        r#"
+[[machines]]
+id = "bad-trust-01"
+os = "linux"
+arch = "x86-64"
+trust = "untrusted"
+cores = 4
+load_knee = 1.5
+swap_limit_mib = 512
+work_volume = "/"
+speed = 1.0
+link_mib_per_s = 100
+"#,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("trusted") && err.contains("disposable"), "{err}");
+
+    // Valid trusted/disposable machines parse; placement defaults to automatic and accepts manual.
+    let cfg = load(
+        "valid-trust-placement.toml",
+        r#"
+[[machines]]
+id = "auto-trusted"
+os = "linux"
+arch = "x86-64"
+trust = "trusted"
+cores = 4
+load_knee = 1.5
+swap_limit_mib = 512
+work_volume = "/"
+speed = 1.0
+link_mib_per_s = 100
+
+[[machines]]
+id = "manual-disposable"
+os = "linux"
+arch = "x86-64"
+trust = "disposable"
+placement = "manual"
+cores = 4
+load_knee = 1.5
+swap_limit_mib = 512
+work_volume = "/"
+speed = 1.0
+link_mib_per_s = 100
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        cfg.core.machines[&MachineId::from("auto-trusted")].trust,
+        TrustClass::Trusted
+    );
+    assert_eq!(
+        cfg.core.machines[&MachineId::from("auto-trusted")].placement,
+        PlacementMode::Automatic
+    );
+    assert_eq!(
+        cfg.core.machines[&MachineId::from("manual-disposable")].trust,
+        TrustClass::Disposable
+    );
+    assert_eq!(
+        cfg.core.machines[&MachineId::from("manual-disposable")].placement,
+        PlacementMode::Manual
+    );
 }

@@ -479,3 +479,55 @@ fn b5_catches_a_quarantine_closed_without_an_operator_event() {
     };
     assert!(check::only_operator_closes_quarantine(&before, &fake_observe, &cleared).is_err());
 }
+
+#[test]
+fn b4_catches_a_quarantined_reservation_released_on_observe() {
+    let (mut before, _) = running(RetryClass::Idempotent);
+    before.apply(
+        EPOCH,
+        Event::Finished {
+            attempt: attempt(1, 1),
+            exit: ExitStatus::Code(0),
+            cleanup: CleanupOutcome::Failed {
+                reason: "worktree stuck".to_owned(),
+            },
+        },
+    );
+    let obs = observe_linux(0).1;
+    let mut after = before.clone();
+    let ran = Ran {
+        now: EPOCH,
+        event: obs.clone(),
+        effects: after.apply(EPOCH, obs),
+    };
+    check::quarantine_holds_machine_and_reservation(&before, &ran, &after)
+        .expect("real scheduler keeps reservation while quarantined");
+
+    // Plant a bug where the reservation vanished even though the quarantine stayed open.
+    let mut buggy_json: serde_json::Value = serde_json::to_value(&after).expect("serialize");
+    buggy_json["reservations"] = serde_json::json!({});
+    let buggy: Scheduler = serde_json::from_value(buggy_json).expect("deserialize");
+    assert!(check::quarantine_holds_machine_and_reservation(&before, &ran, &buggy).is_err());
+}
+
+#[test]
+fn b6_catches_an_abandoned_pending_reservation_after_cancel() {
+    let mut scheduler = Scheduler::new(config());
+    drive(
+        &mut scheduler,
+        [
+            observe_linux(0),
+            (0, Event::Submit(spec("k1", "build", RetryClass::Idempotent))),
+            (0, Event::Tick),
+        ],
+    );
+    let mut cancelled = scheduler.clone();
+    cancelled.apply(EPOCH, Event::Cancel(JobId(1)));
+    check::no_abandoned_reservations(&cancelled).expect("real cancel releases pending reservation");
+
+    // Plant a bug where the job is cancelled but the pending reservation was left behind.
+    let mut buggy_json: serde_json::Value = serde_json::to_value(&scheduler).expect("serialize");
+    buggy_json["jobs"]["1"]["state"] = serde_json::json!("cancelled");
+    let buggy: Scheduler = serde_json::from_value(buggy_json).expect("deserialize");
+    assert!(check::no_abandoned_reservations(&buggy).is_err());
+}
