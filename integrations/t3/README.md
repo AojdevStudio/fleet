@@ -328,10 +328,11 @@ These times exclude real networking, inference and large working trees.
 
 ## Configuration and recovery
 
-For an isolated integration, update the broker first, then the T3 servers. A
-broker older than this patch refuses the `local` field, so every delegate
-stays on its own machine and nothing is placed. Patch the parent and every
-participating peer.
+For an isolated integration, upgrade the desktop board reader before upgrading
+the broker (older desktop readers reject the new `hold_ttl_ms` field as
+unknown), then update the broker, then the T3 servers. A broker older than this
+patch refuses the `local` field, so every delegate stays on its own machine and
+nothing is placed. Patch the parent and every participating peer.
 Use [one broker with thread limits](../../docs/T3-THREADS.md) and configure
 the parent before starting it. Use comma-separated canonical repository keys.
 
@@ -365,43 +366,60 @@ Fleet cannot verify that attestation independently.
 
 T3 gives a normal release 250 ms before returning the result and retrying
 the pending release separately. If the link fails permanently, inspect the
-held key. Fleet expires unconfirmed holds automatically once `hold_ttl_ms`
-elapses (default 30 minutes) and refuses late `finish` or `not_started` reports
-for expired holds or stale fences; the current T3 patches do not yet echo the
-`fence` from `launch`, and Fleet accepts omitted fences for compatibility. The
-bounded model of one request ID, what it checks and what it leaves out, is
-described in
+held key. Fleet records each hold's fixed deadline (`granted_ms + hold_ttl_ms`
+at grant time), durably marks it expired when a write transaction reclaims or
+reports past-deadline capacity, and refuses late `finish` or `not_started`
+reports for expired holds or stale fences without mutating the store. The
+current T3 patches do not yet echo `fence` from `launch` or pass
+`"allow_expired": true`; Fleet accepts omitted fences on live holds and answers
+`withdrawn` for expired holds to non-opted-in callers so unchanged T3 followers
+decode the reply and take their normal closed-placement path without launching.
+
+Because the current T3 client reports only terminal completion (with no hold
+renewal while a child runs), a child that legitimately runs longer than
+`hold_ttl_ms` loses its broker reservation while it is still running, its late
+`finish` report is refused, and a delayed launch can start after its hold was
+already reclaimed. Real host or provider load can therefore exceed the
+configured broker limit in those cases. The bounded model of one request ID,
+what it checks and what it leaves out, is described in
 [verify-fleet-scheduler](../../.agents/skills/verify-fleet-scheduler/SKILL.md).
 
 ### Lost slots
 
 - Fleet's board lists every live hold, with its environment, in `holds`,
-  whatever the limit, and counts expired holds under `totals.expired`. Times
-  live in `requests`, which lists only the newest decisions, up to `limit` and
-  never more than 500, so an older grant has no `decided_ms` in the reply. A
-  call that stayed here without sending a reserve has no board entry at all.
-- `status` shows one key (including `expired` once `hold_ttl_ms` has passed).
+  whatever the limit, and counts durably expired holds under `totals.expired`.
+  A hold that no write transaction has expired yet has not had its capacity
+  reclaimed, so the read-only board still shows it as `held`. Times live in
+  `requests`, which lists only the newest decisions, up to `limit` and never
+  more than 500, so an older grant has no `decided_ms` in the reply. A call
+  that stayed here without sending a reserve has no board entry at all.
+- `status` shows one key (answering `expired` when `"allow_expired": true` is
+  passed after a write has expired it, or `withdrawn` for legacy callers).
 - `not_started` returns a live key's slot before expiry. Fleet takes the
   caller's word that no child runs for it.
 - Neither Fleet nor T3 can tell an operator when a live held key has no
   delegate that could still launch. A parent can hold a grant in memory between
-  the reserve and recording its task. Unconfirmed holds reclaim their slot
-  automatically after `hold_ttl_ms` instead of holding capacity forever.
+  the reserve and recording its task. Unconfirmed holds become reclaimable
+  automatically after `hold_ttl_ms` instead of holding capacity forever, though
+  a slow live child or delayed launch can still outlive the hold as noted above.
 - Leaving a lost slot held costs one slot of placement capacity until
-  `hold_ttl_ms` elapses.
+  `hold_ttl_ms` elapses and a write transaction reclaims it.
 
 ```sh
 curl -s -H "Authorization: Bearer $(cat /path/to/private/token)" "$T3_FLEET_SERVER/v1/threads?limit=500"
-echo '{"op":"status","key":"<key>"}' | fleet thread
+echo '{"op":"status","key":"<key>","allow_expired":true}' | fleet thread
 ```
 
-To roll back, stop new submissions, drain or cancel pending T3 tasks and
-reconcile holds first. Clear the allowlist and restart the isolated parent.
-Keep the broker data and a version that understands withdrawn keys. The old
-broker would count withdrawn permits as held. It reads a `ran_locally` key as a
-waiting one, which holds nothing. In the other direction, a key that main's
-broker left `waiting` can end as `ran_locally` when this patch ends it.
-Discard the disposable checkout only after the experiment ends. Production services remain unchanged.
+To roll back or downgrade the broker, stop new submissions, drain or cancel
+pending T3 tasks and reconcile live holds first. An older broker ignores hold
+expiry and writes new holds with `NULL` lease metadata; if re-upgraded later,
+the new broker backfills those rows on the next write by the same safe rule.
+Clear the allowlist and restart the isolated parent. Keep the broker data and a
+version that understands withdrawn keys. The old broker would count withdrawn
+permits as held. It reads a `ran_locally` key as a waiting one, which holds
+nothing. In the other direction, a key that main's broker left `waiting` can
+end as `ran_locally` when this patch ends it. Discard the disposable checkout
+only after the experiment ends. Production services remain unchanged.
 
 ## Nightly updates for participating T3 servers
 

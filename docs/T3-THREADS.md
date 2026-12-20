@@ -189,9 +189,14 @@ request to a new broker can leave an empty store file.
   saved environment. A `reserve` with another project or model is refused.
   `status` returns the state and environment with the saved evidence. `finish`
   and `not_started` on it are refused, since it holds nothing.
-- `held`, `expired` or `finished` means do not launch. Query the last decision
-  with `echo '{"op":"status","key":"parent-42/research-1"}' | fleet thread`.
-  Stored targets in evidence are historical.
+- `held`, `expired`, `withdrawn` or `finished` means do not launch. Query the
+  last decision with
+  `echo '{"op":"status","key":"parent-42/research-1","allow_expired":true}' | fleet thread`.
+  Stored targets in evidence are historical. For legacy callers that omit
+  `allow_expired` (or pass `false`), `reserve` and `status` answer `withdrawn`
+  for an expired hold so unchanged T3 clients decode it cleanly and take their
+  normal closed-placement path without launching. Callers that understand the
+  `expired` reply state opt in with `"allow_expired": true`.
 
 After T3 delivers a terminal result, verify the environment, project, child
 ID and executed model. Then send the actual child ID, optionally including the
@@ -202,20 +207,55 @@ echo '{"op":"finish","key":"parent-42/research-1","child":"child-id","fence":1}'
 ```
 
 Only the parent can attest completion. Every granted hold records its grant
-time (`granted_ms`) and a strictly increasing `fence` in SQLite. If no child
-is reported before `hold_ttl_ms` elapses (default 30 minutes), the hold moves
-to `expired`: it no longer counts against environment, host, or provider
-capacity, it is never revived, and any subsequent `finish` or `not_started`
-report for it is refused without modifying the store. When a report supplies
-`fence`, it must match the hold's recorded fence; a stale or mismatched fence
-is refused without modifying the store. Omitting `fence` remains accepted so
-unpatched T3 clients continue to work until T3 is updated to echo the fence.
-Re-reading or restarting the broker evaluates expiry deterministically from
-`granted_ms` and `hold_ttl_ms`, producing the same live holds for the same
-timestamp. Use unique keys across parents. A trusted caller could submit wrong
-inputs or release a hold early. Neither this protocol nor T3 guarantees that
-all subprocesses have stopped. Worker jobs and thread grants have separate
-budgets. They share no atomic resource limit.
+time (`granted_ms`), its fixed deadline (`expires_at_ms = granted_ms + hold_ttl_ms`
+at the moment of grant), and a strictly increasing `fence` in SQLite. Changing
+`hold_ttl_ms` later never changes the deadline of an existing hold. Every
+transaction reads the clock only after acquiring its SQLite `BEGIN IMMEDIATE`
+lock, and write transactions persist a monotonic clock high-water mark in
+`broker_clock` (`effective_now = max(wall_clock, high_water_ms)`), so broker
+time never moves backward. On a large forward clock jump, holds expire early
+(the safe direction) and the high-water mark pins broker time until the wall
+clock catches up.
+
+In the same write transaction that first treats a hold as expired in order to
+reclaim capacity, commit another write, or answer a repeated `reserve` on that
+expired key, the broker stamps `expired_ms` on the row. Once `expired_ms` is
+set, the hold is expired forever: no clock rollback, restart, or longer
+`hold_ttl_ms` can make it count as live again or let a late `finish` or
+`not_started` succeed. A `finish` or `not_started` report for an expired hold
+(whether `expired_ms` is already stamped or `effective_now >= expires_at_ms`)
+or carrying a mismatched `fence` is refused without modifying the database
+bytes. Omitting `fence` remains accepted on live holds so unpatched T3 clients
+continue to work until T3 is updated to echo the fence.
+
+Write vs. read paths:
+- **Writes** (take `BEGIN IMMEDIATE`, migrate/backfill missing metadata, stamp
+  `expired_ms` on past-deadline holds, advance `broker_clock.high_water_ms`):
+  `reserve` when deciding a new or waiting key (`launch`, `waiting`,
+  `ran_locally`), `reserve` on an existing hold that has just reached its
+  deadline, `finish` transitioning a live hold to `finished`, and `not_started`
+  transitioning a live hold to `withdrawn`.
+- **Read-only** (never write the database): `GET /v1/threads` (the board),
+  `status`, `reserve` on an already-decided non-waiting key whose durable state
+  does not change, idempotent retries of an already-finished `finish` or
+  already-withdrawn `not_started`, and every refused request.
+
+Because `GET /v1/threads` and `status` classify holds from durable database
+state (`expired_ms`) rather than recomputing from the wall clock, reads can
+never observe a revived hold: a hold that no write transaction has expired has
+not had its capacity reclaimed, so showing it as `held` is accurate, and once a
+write transaction stamps `expired_ms` it stays `expired` on every read forever.
+
+Important limitation: the current T3 client reports only terminal completion
+and does not renew or heartbeat holds while a child runs. A child that
+legitimately runs longer than `hold_ttl_ms` loses its broker reservation while
+it is still running, its late `finish` report is refused, and a delayed launch
+can start after its hold was already reclaimed. In those cases, real host or
+provider load can exceed the configured broker limits. Use unique keys across
+parents. A trusted caller could submit wrong inputs or release a hold early.
+Neither this protocol nor T3 guarantees that all subprocesses have stopped.
+Worker jobs and thread grants have separate budgets. They share no atomic
+resource limit.
 
 A trusted dispatcher that can prove it never started the child may send
 `{"op":"not_started","key":"parent-42/research-1","environment":"east","fence":1}`
@@ -260,12 +300,15 @@ and changes nothing, so it stays the time the slot was granted. The verdicts
 are a record of that decision. They can name environments the policy
 no longer has.
 
-Each `state` is what `status` answers for the key: `waiting`, `held`,
-`expired`, `finished`, `withdrawn` or `ran_locally`. A granted launch is `held`
-from the moment it was granted until it finishes, is withdrawn, or exceeds
-`hold_ttl_ms` (becoming `expired`). `waiting` only means the broker's last
-decision for the key was to wait. The broker does not know whether the caller
-will ask again, however long ago that decision was.
+Each `state` is what `status` with `"allow_expired": true` answers for the key:
+`waiting`, `held`, `expired`, `finished`, `withdrawn` or `ran_locally`. A
+granted launch stays `held` until it finishes, is withdrawn, or is durably
+expired by a write transaction once `expires_at_ms` has passed (becoming
+`expired`). Without `"allow_expired": true`, `status` and `reserve` answer
+`withdrawn` for an expired hold so unchanged T3 clients decode it safely.
+`waiting` only means the broker's last decision for the key was to wait. The
+broker does not know whether the caller will ask again, however long ago that
+decision was.
 
 Read the board with care:
 
@@ -287,12 +330,56 @@ Read the board with care:
   longer time this. They prove the read lock ends when the copy is done.
 - A read's memory grows with the number of stored records and the size of their
   verdict maps, not with the size of the policy.
+- Upgrade order: upgrade the desktop board reader before upgrading the broker,
+  because an older desktop reader rejects the new `hold_ttl_ms` policy field as
+  unknown.
 - A store from before withdrawals, with no `withdrawn` table, reads with no
   withdrawn keys. A store with no `ran_locally` table reads with no keys in
   that state, and the broker creates that table with its first `ran_locally`
   record. A store from before hold leases, whose `requests` table lacks
-  `granted_ms` and `fence`, reads active legacy holds as live without expiring
-  them immediately; on the first write the broker adds `granted_ms` and `fence`
-  and stamps active legacy holds with the migration timestamp and monotonic
-  fences so they expire normally one `hold_ttl_ms` after migration. A store
-  with tables but no `requests` table is an error.
+  `granted_ms`, `expires_at_ms`, `fence`, or `expired_ms`, reads active legacy
+  holds as live without expiring them immediately; on the first write the broker
+  adds any missing columns, creates `broker_clock`, and backfills every live
+  hold with missing metadata using `granted_ms = now`, `expires_at_ms = now + hold_ttl_ms`,
+  and monotonic fences (or `expires_at_ms = granted_ms + hold_ttl_ms` for an
+  intermediate row that already has `granted_ms`).
+- Downgrade and re-upgrade: downgrading the broker to an older binary requires
+  draining the broker and reconciling live holds first, because an older binary
+  ignores expiry and inserts new holds with `NULL` lease metadata. If that
+  happens anyway, re-upgrading finds and backfills every live hold with `NULL`
+  metadata on the next write by the same safe rule even when all columns already
+  exist. A store with tables but no `requests` table is an error.
+
+## Bounded model and trace replays
+
+`.agents/skills/verify-fleet-scheduler/model/ThreadPlacement.tla` checks the
+broker's lease, fencing, clock, and capacity rules with `everystate` (`sh scripts/verify-models.sh`).
+
+- **Bounds:** 2 distinct keys (`"a"`, `"b"`), 1 shared host slot, wall clock in
+  `0..2` (stepping forward or backward), `hold_ttl_ms` in `{1, 2}` (changeable
+  between steps), at most 1 restart, 1 pending lock-contended `Finish` request,
+  and at most 3 grants per trace.
+- **Not covered by these bounds:** more than two concurrent keys, multi-slot
+  hosts, multiple providers, SQLite file corruption or disk-full failures, and
+  whether a remote T3 child process is still running after its hold expires.
+
+Each planted-bug configuration fails for its named trace-derived invariant, and
+a named Rust regression test in `crates/fleet-sched/src/service/threads_tests.rs`
+replays the counterexample sequence against the real SQLite broker and asserts
+the implementation refuses or preserves the invariant:
+
+| Configuration | Violated invariant | Replay test |
+| --- | --- | --- |
+| `ThreadPlacementSplit.cfg` | `HostBound` | `replay_thread_placement_split` |
+| `ThreadPlacementStale.cfg` | `FreshOnly` | `replay_thread_placement_stale` |
+| `ThreadPlacementLost.cfg` | `OneGrant` | `replay_thread_placement_lost` |
+| `ThreadPlacementRedecide.cfg` | `TerminalStays` | `replay_thread_placement_redecide` |
+| `ThreadPlacementSteal.cfg` | `LocalNeverLaunched` | `replay_thread_placement_steal` |
+| `ThreadPlacementRevive.cfg` | `ExpiredNeverRevived` | `replay_thread_placement_revive` |
+| `ThreadPlacementStaleReport.cfg` | `StaleReportRefused` | `replay_thread_placement_stale_report` |
+| `ThreadPlacementNoFence.cfg` | `FenceMonotonic` | `replay_thread_placement_no_fence` |
+| `ThreadPlacementRecomputeClock.cfg` | `ExpiredNeverRevived` | `replay_thread_placement_recompute_clock` |
+| `ThreadPlacementRecomputeTtl.cfg` | `ExpiredNeverRevived` | `replay_thread_placement_recompute_ttl` |
+| `ThreadPlacementPrelockClock.cfg` | `StaleReportRefused` | `replay_thread_placement_prelock_clock` |
+| `ThreadPlacementDecreasingFence.cfg` | `FenceMonotonic` | `replay_thread_placement_decreasing_fence` |
+| `ThreadPlacementNoExpiry.cfg` | `PastDeadlineReclaimed` | `replay_thread_placement_no_expiry` |
