@@ -1371,6 +1371,155 @@ async fn unlisted_v1_method_path_pairs_never_reach_a_handler() {
     }
 }
 
+/// Method contract for `HEAD` and `OPTIONS` on `/v1`: unauthenticated requests get `401`,
+/// authenticated requests on known paths get `405` (no implicit `HEAD` on `GET` routes and no
+/// CORS preflight), and authenticated requests on unknown `/v1` paths get `404`.
+#[tokio::test]
+async fn head_and_options_method_contract_on_v1_routes() {
+    let client_tok = "tok-client-method-001";
+    let worker_mac_tok = "tok-worker-mac-method-002";
+    let worker_linux_tok = "tok-worker-linux-method-003";
+    let op_alice_tok = "tok-op-alice-method-004";
+    let op_bob_tok = "tok-op-bob-method-005";
+    let svc = start_real_service(
+        &format!("{STANDARD_POLICY}\n{ROLE_CREDENTIALS}"),
+        &[
+            ("client.token", client_tok),
+            ("worker-mac.token", worker_mac_tok),
+            ("worker-linux.token", worker_linux_tok),
+            ("operator-alice.token", op_alice_tok),
+            ("operator-bob.token", op_bob_tok),
+        ],
+    )
+    .await;
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let commit = "0123456789abcdef0123456789abcdef01234567";
+    let concrete_path = |pattern: &str| {
+        format!(
+            "/v1{}",
+            pattern
+                .replace("{id}", "1")
+                .replace("{index}", "0")
+                .replace("{commit}", commit)
+                .replace("{machine}", "mac-build-01")
+                .replace("{attempt}", "1.1")
+        )
+    };
+
+    // Every GET route in the hand-written fixture must reject HEAD: 401 unauthenticated, 405 with
+    // the route's own valid credential.
+    let get_routes: Vec<ExpectedRoute> = EXPECTED_ROUTE_POLICY
+        .iter()
+        .copied()
+        .filter(|entry| entry.method == HttpMethod::Get)
+        .collect();
+    assert_eq!(get_routes.len(), 13, "expected 13 GET routes in fixture");
+
+    for entry in get_routes {
+        let path = concrete_path(entry.path);
+        let tok = match entry.role {
+            Role::Client => client_tok,
+            Role::Worker => worker_mac_tok,
+            Role::Operator => op_alice_tok,
+        };
+
+        let unauth_head = http.head(format!("{}{path}", svc.base)).send().await.unwrap();
+        assert_eq!(
+            unauth_head.status(),
+            StatusCode::UNAUTHORIZED,
+            "unauthenticated HEAD {path} must return 401"
+        );
+
+        let auth_head = http
+            .head(format!("{}{path}", svc.base))
+            .bearer_auth(tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            auth_head.status(),
+            StatusCode::METHOD_NOT_ALLOWED,
+            "authenticated HEAD {path} with {} credential must return 405",
+            entry.role
+        );
+    }
+
+    // OPTIONS on every distinct known /v1 path: 401 unauthenticated, 405 authenticated.
+    let known_paths: BTreeSet<&str> = EXPECTED_ROUTE_POLICY.iter().map(|entry| entry.path).collect();
+    assert!(!known_paths.is_empty());
+    for pattern in known_paths {
+        let path = concrete_path(pattern);
+
+        let unauth_opt = http
+            .request(reqwest::Method::OPTIONS, format!("{}{path}", svc.base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            unauth_opt.status(),
+            StatusCode::UNAUTHORIZED,
+            "unauthenticated OPTIONS {path} must return 401"
+        );
+
+        let auth_opt = http
+            .request(reqwest::Method::OPTIONS, format!("{}{path}", svc.base))
+            .bearer_auth(client_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            auth_opt.status(),
+            StatusCode::METHOD_NOT_ALLOWED,
+            "authenticated OPTIONS {path} must return 405"
+        );
+    }
+
+    // Unknown /v1 path: 401 unauthenticated, 404 authenticated for both HEAD and OPTIONS.
+    for method in [reqwest::Method::HEAD, reqwest::Method::OPTIONS] {
+        let unauth = http
+            .request(method.clone(), format!("{}/v1/unknown", svc.base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            unauth.status(),
+            StatusCode::UNAUTHORIZED,
+            "unauthenticated {method} /v1/unknown must return 401"
+        );
+        let auth = http
+            .request(method.clone(), format!("{}/v1/unknown", svc.base))
+            .bearer_auth(client_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            auth.status(),
+            StatusCode::NOT_FOUND,
+            "authenticated {method} /v1/unknown must return 404"
+        );
+    }
+
+    // Positive controls: GET on known routes with matching credentials still returns 200.
+    assert_eq!(
+        http.get(format!("{}/v1/capacity", svc.base))
+            .bearer_auth(client_tok)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        http.get(format!("{}/v1/workers/mac-build-01/settings", svc.base))
+            .bearer_auth(worker_mac_tok)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+}
+
 /// Every 401 and 403 body is generic and identical in shape regardless of credential or refusal
 /// reason, and never includes configured credential names or secret tokens.
 #[tokio::test]
