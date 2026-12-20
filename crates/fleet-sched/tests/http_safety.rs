@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use axum::http::StatusCode;
 use axum::response::Redirect;
@@ -18,7 +18,7 @@ use fleet_sched::core::{
     ClassName, IdempotencyKey, JobSpec, LoadPerCore, MachineId, Mib, MilliCores, Observation, Pressure, Principal,
     Priority, RetryClass, Submitter, Usage, Volume,
 };
-use fleet_sched::service::{load_credentials, serve_on};
+use fleet_sched::service::{load_credentials, prepare, serve_on};
 use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
 use tokio::process::Command;
@@ -177,7 +177,11 @@ speed = 1.0
 link_mib_per_s = 100
 "#;
 
-async fn start_real_service_raw(body_toml: &str, token_files: &[(&str, &str)]) -> LiveService {
+async fn start_real_service_with_router(
+    body_toml: &str,
+    token_files: &[(&str, &str)],
+    transform: impl FnOnce(Router) -> Router,
+) -> LiveService {
     let dir = tempfile::tempdir().unwrap();
     for (name, content) in token_files {
         std::fs::write(dir.path().join(name), format!("{content}\n")).unwrap();
@@ -204,14 +208,19 @@ classes = "classes.toml"
     )
     .unwrap();
     let config = ServiceConfig::load(&toml_path).unwrap();
+    let service = prepare(config).unwrap().map_router(transform).protect();
     let handle = tokio::spawn(async move {
-        let _ = serve_on(listener, config).await;
+        let _ = serve_on(listener, service).await;
     });
     LiveService {
         dir,
         base: format!("http://{addr}"),
         handle,
     }
+}
+
+async fn start_real_service_raw(body_toml: &str, token_files: &[(&str, &str)]) -> LiveService {
+    start_real_service_with_router(body_toml, token_files, |router| router).await
 }
 
 async fn start_real_service(extra_toml: &str, token_files: &[(&str, &str)]) -> LiveService {
@@ -1176,11 +1185,9 @@ token_file = "b.token"
     assert!(!err.contains(shared_secret), "error leaked token: {err}");
 }
 
-// Both tests below exist because each closes a gap the other cannot. Black-box HTTP probes prove
-// the live `/v1` router rejects unknown paths, wrong methods, and trailing-slash variants with
-// 404 or 405, but cannot guess every path string someone might mount. The source-level guard
-// closes that gap by checking every source file in `crates/fleet-sched/src` so no router mount
-// can bypass the single exhaustive `routes::router()` builder.
+// Black-box HTTP probes for unknown paths, wrong methods, and trailing-slash variants on the
+// live `/v1` router, plus unauthenticated 401 checks so route existence is never disclosed before
+// authentication.
 
 #[tokio::test]
 async fn unlisted_v1_method_path_pairs_never_reach_a_handler() {
@@ -1203,318 +1210,463 @@ async fn unlisted_v1_method_path_pairs_never_reach_a_handler() {
     let http = reqwest::Client::builder().no_proxy().build().unwrap();
     let commit = "0123456789abcdef0123456789abcdef01234567";
 
-    let probes: Vec<(reqwest::Method, String)> = vec![
-        // Unknown paths under /v1.
-        (reqwest::Method::GET, "/v1/unknown".to_owned()),
-        (reqwest::Method::POST, "/v1/unknown".to_owned()),
-        (reqwest::Method::GET, "/v1/health".to_owned()),
-        (reqwest::Method::GET, "/v1/admin".to_owned()),
-        // Paths under /v1 that would only exist if someone mounted an unlisted endpoint.
-        (reqwest::Method::GET, "/v1/x".to_owned()),
-        (reqwest::Method::GET, "/v1/extra".to_owned()),
-        (reqwest::Method::GET, "/v1/debug".to_owned()),
-        (reqwest::Method::GET, "/v1/metrics".to_owned()),
-        // Known paths with unlisted HTTP methods.
-        (reqwest::Method::DELETE, "/v1/jobs".to_owned()),
-        (reqwest::Method::PUT, "/v1/jobs".to_owned()),
-        (reqwest::Method::PATCH, "/v1/jobs".to_owned()),
-        (reqwest::Method::POST, "/v1/capacity".to_owned()),
-        (reqwest::Method::PUT, "/v1/capacity".to_owned()),
-        (reqwest::Method::POST, "/v1/classes".to_owned()),
-        (reqwest::Method::DELETE, "/v1/threads".to_owned()),
-        (reqwest::Method::PUT, "/v1/threads".to_owned()),
-        (reqwest::Method::POST, format!("/v1/bundles/{commit}")),
-        (reqwest::Method::DELETE, format!("/v1/bundles/{commit}")),
-        (reqwest::Method::GET, "/v1/jobs/1/cancel".to_owned()),
-        (reqwest::Method::GET, "/v1/jobs/1/resolve".to_owned()),
-        (reqwest::Method::DELETE, "/v1/jobs/1".to_owned()),
-        (reqwest::Method::POST, "/v1/workers/mac-build-01/settings".to_owned()),
-        (reqwest::Method::GET, "/v1/workers/mac-build-01/observe".to_owned()),
-        (reqwest::Method::GET, "/v1/attempts/1.1/started".to_owned()),
-        // Trailing-slash variants of known paths.
-        (reqwest::Method::GET, "/v1/jobs/".to_owned()),
-        (reqwest::Method::POST, "/v1/jobs/".to_owned()),
-        (reqwest::Method::GET, "/v1/capacity/".to_owned()),
-        (reqwest::Method::GET, "/v1/classes/".to_owned()),
-        (reqwest::Method::GET, "/v1/threads/".to_owned()),
-        (reqwest::Method::POST, "/v1/threads/".to_owned()),
+    let probes: Vec<(reqwest::Method, String, StatusCode)> = vec![
+        // Unknown paths under /v1 -> 404.
+        (reqwest::Method::GET, "/v1/unknown".to_owned(), StatusCode::NOT_FOUND),
+        (reqwest::Method::POST, "/v1/unknown".to_owned(), StatusCode::NOT_FOUND),
+        (reqwest::Method::GET, "/v1/health".to_owned(), StatusCode::NOT_FOUND),
+        (reqwest::Method::GET, "/v1/admin".to_owned(), StatusCode::NOT_FOUND),
+        // Paths under /v1 that would only exist if someone mounted an unlisted endpoint -> 404.
+        (reqwest::Method::GET, "/v1/x".to_owned(), StatusCode::NOT_FOUND),
+        (reqwest::Method::GET, "/v1/extra".to_owned(), StatusCode::NOT_FOUND),
+        (reqwest::Method::GET, "/v1/debug".to_owned(), StatusCode::NOT_FOUND),
+        (reqwest::Method::GET, "/v1/metrics".to_owned(), StatusCode::NOT_FOUND),
+        // Known paths with unlisted HTTP methods -> 405.
+        (
+            reqwest::Method::DELETE,
+            "/v1/jobs".to_owned(),
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
+        (
+            reqwest::Method::PUT,
+            "/v1/jobs".to_owned(),
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
+        (
+            reqwest::Method::PATCH,
+            "/v1/jobs".to_owned(),
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
+        (
+            reqwest::Method::POST,
+            "/v1/capacity".to_owned(),
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
+        (
+            reqwest::Method::PUT,
+            "/v1/capacity".to_owned(),
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
+        (
+            reqwest::Method::POST,
+            "/v1/classes".to_owned(),
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
+        (
+            reqwest::Method::DELETE,
+            "/v1/threads".to_owned(),
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
+        (
+            reqwest::Method::PUT,
+            "/v1/threads".to_owned(),
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
+        (
+            reqwest::Method::POST,
+            format!("/v1/bundles/{commit}"),
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
+        (
+            reqwest::Method::DELETE,
+            format!("/v1/bundles/{commit}"),
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
+        (
+            reqwest::Method::GET,
+            "/v1/jobs/1/cancel".to_owned(),
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
+        (
+            reqwest::Method::GET,
+            "/v1/jobs/1/resolve".to_owned(),
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
+        (
+            reqwest::Method::DELETE,
+            "/v1/jobs/1".to_owned(),
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
+        (
+            reqwest::Method::POST,
+            "/v1/workers/mac-build-01/settings".to_owned(),
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
+        (
+            reqwest::Method::GET,
+            "/v1/workers/mac-build-01/observe".to_owned(),
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
+        (
+            reqwest::Method::GET,
+            "/v1/attempts/1.1/started".to_owned(),
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
+        // Trailing-slash variants of known paths -> 404.
+        (reqwest::Method::GET, "/v1/jobs/".to_owned(), StatusCode::NOT_FOUND),
+        (reqwest::Method::POST, "/v1/jobs/".to_owned(), StatusCode::NOT_FOUND),
+        (reqwest::Method::GET, "/v1/capacity/".to_owned(), StatusCode::NOT_FOUND),
+        (reqwest::Method::GET, "/v1/classes/".to_owned(), StatusCode::NOT_FOUND),
+        (reqwest::Method::GET, "/v1/threads/".to_owned(), StatusCode::NOT_FOUND),
+        (reqwest::Method::POST, "/v1/threads/".to_owned(), StatusCode::NOT_FOUND),
     ];
 
-    for (method, path) in probes {
+    for (method, path, expected_status) in probes {
+        // Unauthenticated requests to unlisted /v1 paths must get 401 (never 404/405) so the
+        // route inventory is not disclosed before authentication.
+        let unauth = http
+            .request(method.clone(), format!("{}{path}", svc.base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            unauth.status(),
+            StatusCode::UNAUTHORIZED,
+            "unauthenticated {method} {path} must return 401, got {}",
+            unauth.status()
+        );
+
         let resp = http
             .request(method.clone(), format!("{}{path}", svc.base))
             .bearer_auth(client_tok)
             .send()
             .await
             .unwrap();
-        assert!(
-            matches!(resp.status(), StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED),
-            "unlisted endpoint {method} {path} must return 404 or 405, got {}",
+        assert_eq!(
+            resp.status(),
+            expected_status,
+            "unlisted endpoint {method} {path} must return {expected_status}, got {}",
             resp.status()
         );
     }
 }
 
-fn collect_rs_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
-    let mut entries: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).collect();
-    entries.sort();
-    for path in entries {
-        if path.is_dir() {
-            collect_rs_files(&path, out);
-        } else if path.extension().and_then(|s| s.to_str()) == Some("rs") {
-            out.push(path);
-        }
-    }
-}
+/// Behavioural proof that the outermost `/v1` middleware is default-deny regardless of how a
+/// handler is attached to the router: `.route`, `.nest` under `/v1`, `.merge`, or `.fallback`.
+#[tokio::test]
+async fn default_deny_blocks_unlisted_v1_handlers_regardless_of_registration() {
+    let client_tok = "tok-client-dd-001";
+    let worker_mac_tok = "tok-worker-mac-dd-002";
+    let worker_linux_tok = "tok-worker-linux-dd-003";
+    let op_alice_tok = "tok-op-alice-dd-004";
+    let op_bob_tok = "tok-op-bob-dd-005";
 
-/// Strips `//` and nested `/* ... */` comments outside string literals while preserving newlines.
-fn strip_rust_comments(src: &str) -> String {
-    let bytes = src.as_bytes();
-    let mut out = String::with_capacity(src.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        // Line comment.
-        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-            i += 2;
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        // Nested block comment.
-        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-            let mut depth = 1usize;
-            i += 2;
-            while i < bytes.len() && depth > 0 {
-                if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-                    depth += 1;
-                    i += 2;
-                } else if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-                    depth -= 1;
-                    i += 2;
-                } else {
-                    if bytes[i] == b'\n' {
-                        out.push('\n');
-                    }
-                    i += 1;
-                }
-            }
-            continue;
-        }
-        // Raw string literal: r"...", r#"..."#, br"...", br#"..."#
-        let raw_start = if bytes[i] == b'r' {
-            Some(i + 1)
-        } else if bytes[i] == b'b' && i + 1 < bytes.len() && bytes[i + 1] == b'r' {
-            Some(i + 2)
-        } else {
-            None
-        };
-        if let Some(mut j) = raw_start {
-            let mut hashes = 0usize;
-            while j < bytes.len() && bytes[j] == b'#' {
-                hashes += 1;
-                j += 1;
-            }
-            if j < bytes.len() && bytes[j] == b'"' {
-                out.push_str(&src[i..=j]);
-                i = j + 1;
-                while i < bytes.len() {
-                    let ch = src[i..].chars().next().unwrap();
-                    out.push(ch);
-                    i += ch.len_utf8();
-                    if ch == '"' && bytes[i..].starts_with(&vec![b'#'; hashes]) {
-                        for _ in 0..hashes {
-                            out.push('#');
+    let route_hits = Arc::new(AtomicUsize::new(0));
+    let nest_direct_hits = Arc::new(AtomicUsize::new(0));
+    let nest_sub_hits = Arc::new(AtomicUsize::new(0));
+    let merge_hits = Arc::new(AtomicUsize::new(0));
+    let fallback_hits = Arc::new(AtomicUsize::new(0));
+
+    let svc = start_real_service_with_router(
+        &format!("{STANDARD_POLICY}\n{ROLE_CREDENTIALS}\n{DEFAULT_MACHINES}"),
+        &[
+            ("client.token", client_tok),
+            ("worker-mac.token", worker_mac_tok),
+            ("worker-linux.token", worker_linux_tok),
+            ("operator-alice.token", op_alice_tok),
+            ("operator-bob.token", op_bob_tok),
+        ],
+        {
+            let route_hits = Arc::clone(&route_hits);
+            let nest_direct_hits = Arc::clone(&nest_direct_hits);
+            let nest_sub_hits = Arc::clone(&nest_sub_hits);
+            let merge_hits = Arc::clone(&merge_hits);
+            let fallback_hits = Arc::clone(&fallback_hits);
+            move |router| {
+                router
+                    .route(
+                        "/v1/extra",
+                        get(move || {
+                            let route_hits = Arc::clone(&route_hits);
+                            async move {
+                                route_hits.fetch_add(1, Ordering::SeqCst);
+                                "reached-route"
+                            }
+                        }),
+                    )
+                    .nest(
+                        "/v1",
+                        Router::new().route(
+                            "/nested-direct",
+                            get(move || {
+                                let nest_direct_hits = Arc::clone(&nest_direct_hits);
+                                async move {
+                                    nest_direct_hits.fetch_add(1, Ordering::SeqCst);
+                                    "reached-nest-direct"
+                                }
+                            }),
+                        ),
+                    )
+                    .nest(
+                        "/v1/nested",
+                        Router::new().route(
+                            "/extra",
+                            get(move || {
+                                let nest_sub_hits = Arc::clone(&nest_sub_hits);
+                                async move {
+                                    nest_sub_hits.fetch_add(1, Ordering::SeqCst);
+                                    "reached-nest-sub"
+                                }
+                            }),
+                        ),
+                    )
+                    .merge(Router::new().route(
+                        "/v1/merged",
+                        get(move || {
+                            let merge_hits = Arc::clone(&merge_hits);
+                            async move {
+                                merge_hits.fetch_add(1, Ordering::SeqCst);
+                                "reached-merge"
+                            }
+                        }),
+                    ))
+                    .fallback(move || {
+                        let fallback_hits = Arc::clone(&fallback_hits);
+                        async move {
+                            fallback_hits.fetch_add(1, Ordering::SeqCst);
+                            "reached-fallback"
                         }
-                        i += hashes;
-                        break;
-                    }
-                }
-                continue;
+                    })
             }
-        }
-        // Normal string literal.
-        if bytes[i] == b'"' {
-            out.push('"');
-            i += 1;
-            while i < bytes.len() {
-                let ch = src[i..].chars().next().unwrap();
-                out.push(ch);
-                i += ch.len_utf8();
-                if ch == '\\' && i < bytes.len() {
-                    let escaped = src[i..].chars().next().unwrap();
-                    out.push(escaped);
-                    i += escaped.len_utf8();
-                } else if ch == '"' {
-                    break;
-                }
-            }
-            continue;
-        }
-        let ch = src[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
+        },
+    )
+    .await;
 
-/// Finds every Axum router mount call (`.route(`, `.nest(`, `.merge(`, `.route_service(`,
-/// `.nest_service(`, `.fallback(`, `.fallback_service(`) in comment-stripped Rust code.
-fn find_router_mount_calls(code: &str) -> Vec<(usize, &'static str, String)> {
-    const METHODS: &[&str] = &[
-        "route_service",
-        "nest_service",
-        "fallback_service",
-        "route",
-        "nest",
-        "merge",
-        "fallback",
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let credentials = [
+        ("client", client_tok),
+        ("operator", op_alice_tok),
+        ("worker", worker_mac_tok),
     ];
-    let bytes = code.as_bytes();
-    let mut hits = Vec::new();
-    let mut line = 1usize;
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\n' {
-            line += 1;
-            i += 1;
-            continue;
+    let unlisted_targets: [(&str, &str, &Arc<AtomicUsize>); 6] = [
+        ("/v1/extra", ".route(/v1/extra)", &route_hits),
+        ("/v1/nested-direct", ".nest(/v1, /nested-direct)", &nest_direct_hits),
+        ("/v1/nested/extra", ".nest(/v1/nested, /extra)", &nest_sub_hits),
+        ("/v1/merged", ".merge(/v1/merged)", &merge_hits),
+        (
+            "/v1/fallback-probe",
+            ".fallback() on /v1/fallback-probe",
+            &fallback_hits,
+        ),
+        ("/v1", ".fallback() on /v1", &fallback_hits),
+    ];
+
+    for (path, label, counter) in unlisted_targets {
+        // Authentication runs before route lookup so unlisted /v1 paths return 401 without a
+        // credential rather than disclosing route inventory with 404.
+        let unauth = http.get(format!("{}{path}", svc.base)).send().await.unwrap();
+        assert_eq!(
+            counter.load(Ordering::SeqCst),
+            0,
+            "{label} was reached on unauthenticated request (status {})",
+            unauth.status()
+        );
+        assert_eq!(
+            unauth.status(),
+            StatusCode::UNAUTHORIZED,
+            "unauthenticated GET {path} must return 401"
+        );
+
+        let mut statuses = Vec::new();
+        for (role_label, token) in credentials {
+            let resp = http
+                .get(format!("{}{path}", svc.base))
+                .bearer_auth(token)
+                .send()
+                .await
+                .unwrap();
+            statuses.push((role_label, resp.status()));
         }
-        if bytes[i] == b'.' {
-            let mut j = i + 1;
-            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            for &method in METHODS {
-                if code[j..].starts_with(method) {
-                    let after = j + method.len();
-                    let mut k = after;
-                    while k < bytes.len() && bytes[k].is_ascii_whitespace() {
-                        k += 1;
-                    }
-                    if k < bytes.len() && bytes[k] == b'(' {
-                        let snippet: String = code[k..].chars().take(80).collect();
-                        hits.push((line, method, snippet.replace('\n', " ")));
-                        break;
-                    }
-                }
-            }
+        assert_eq!(
+            counter.load(Ordering::SeqCst),
+            0,
+            "{label} was reached on authenticated requests (statuses: {statuses:?})"
+        );
+        for (role_label, status) in statuses {
+            assert_eq!(
+                status,
+                StatusCode::NOT_FOUND,
+                "authenticated {role_label} GET {path} must be denied with 404"
+            );
         }
-        let ch = code[i..].chars().next().unwrap();
-        i += ch.len_utf8();
     }
-    hits
+
+    // Positive controls on the same extended service: /health stays open and listed /v1 routes work.
+    assert_eq!(
+        http.get(format!("{}/health", svc.base)).send().await.unwrap().status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        http.get(format!("{}/v1/capacity", svc.base))
+            .bearer_auth(client_tok)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
 }
 
-/// Extracts the byte span `(start, end)` of `fn router()` in `routes.rs` by brace matching.
-fn router_fn_span(code: &str) -> (usize, usize) {
-    let start = code
-        .find("pub(super) fn router()")
-        .expect("routes.rs must define pub(super) fn router()");
-    let open = code[start..].find('{').expect("router() must have a body") + start;
-    let mut depth = 0usize;
-    let mut i = open;
-    let bytes = code.as_bytes();
-    while i < bytes.len() {
-        match bytes[i] {
-            b'{' => depth += 1,
-            b'}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return (start, i + 1);
-                }
-            }
-            _ => {}
+/// Every 401 and 403 body is generic and identical in shape regardless of credential or refusal
+/// reason, and never includes configured credential names or secret tokens.
+#[tokio::test]
+async fn auth_error_bodies_are_generic_and_hide_credential_names() {
+    let client_tok = "tok-client-err-001";
+    let worker_mac_tok = "tok-worker-mac-err-002";
+    let worker_linux_tok = "tok-worker-linux-err-003";
+    let op_alice_tok = "tok-op-alice-err-004";
+    let op_bob_tok = "tok-op-bob-err-005";
+    let svc = start_real_service(
+        &format!("{STANDARD_POLICY}\n{ROLE_CREDENTIALS}"),
+        &[
+            ("client.token", client_tok),
+            ("worker-mac.token", worker_mac_tok),
+            ("worker-linux.token", worker_linux_tok),
+            ("operator-alice.token", op_alice_tok),
+            ("operator-bob.token", op_bob_tok),
+        ],
+    )
+    .await;
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // Seed an attempt on mac-build-01 so we can trigger a wrong-machine 403 on an attempt route.
+    assert_eq!(
+        http.post(format!("{}/v1/workers/mac-build-01/observe", svc.base))
+            .bearer_auth(worker_mac_tok)
+            .json(&healthy_observation())
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        http.post(format!("{}/v1/jobs", svc.base))
+            .bearer_auth(client_tok)
+            .json(&sample_job("generic-403-job", RetryClass::Idempotent))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    let forbidden_strings = [
+        "client-ci",
+        "worker-mac",
+        "worker-linux",
+        "operator-alice",
+        "operator-bob",
+        "mac-build-01",
+        "linux-build-01",
+        client_tok,
+        worker_mac_tok,
+        worker_linux_tok,
+        op_alice_tok,
+        op_bob_tok,
+    ];
+
+    let unauth_responses = [
+        http.get(format!("{}/v1/capacity", svc.base)).send().await.unwrap(),
+        http.get(format!("{}/v1/capacity", svc.base))
+            .header("Authorization", "Bearer ")
+            .send()
+            .await
+            .unwrap(),
+        http.get(format!("{}/v1/capacity", svc.base))
+            .header("Authorization", "Basic dXNlcjpwYXNz")
+            .send()
+            .await
+            .unwrap(),
+        http.get(format!("{}/v1/capacity", svc.base))
+            .bearer_auth("tok-unknown-999")
+            .send()
+            .await
+            .unwrap(),
+        http.get(format!("{}/v1/unlisted", svc.base)).send().await.unwrap(),
+    ];
+    let mut unauth_bodies = Vec::new();
+    for resp in unauth_responses {
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        let text = resp.text().await.unwrap();
+        let parsed: ErrorBody = serde_json::from_str(&text).unwrap();
+        assert!(!parsed.error.is_empty());
+        for forbidden in forbidden_strings {
+            assert!(!text.contains(forbidden), "401 body leaked {forbidden:?}: {text}");
         }
-        i += 1;
+        unauth_bodies.push(text);
     }
-    panic!("unclosed brace in routes::router()");
-}
-
-#[test]
-fn v1_router_has_single_builder_and_no_unlisted_mounts() {
-    let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut files = Vec::new();
-    collect_rs_files(&src_root, &mut files);
-    assert!(!files.is_empty());
-
-    let mut saw_routes_rs = false;
-    let mut saw_service_mod = false;
-
-    for file in files {
-        let rel = file.strip_prefix(&src_root).unwrap().to_str().unwrap();
-        let raw = std::fs::read_to_string(&file).unwrap();
-        let stripped = strip_rust_comments(&raw);
-
-        if rel == "service/routes.rs" {
-            saw_routes_rs = true;
-            let (start, end) = router_fn_span(&stripped);
-            let builder = &stripped[start..end];
-            let outside = format!("{}\n{}", &stripped[..start], &stripped[end..]);
-
-            let outside_calls = find_router_mount_calls(&outside);
-            assert!(
-                outside_calls.is_empty(),
-                "routes.rs must not mount routes outside fn router(): {outside_calls:?}"
-            );
-
-            assert!(
-                builder.contains("for &route in Route::ALL") && builder.contains("require_route_role(route,"),
-                "routes::router() must mount every Route::ALL arm with require_route_role"
-            );
-
-            let inside_calls = find_router_mount_calls(builder);
-            let route_calls: Vec<_> = inside_calls.iter().filter(|(_, m, _)| *m == "route").collect();
-            let merge_calls: Vec<_> = inside_calls.iter().filter(|(_, m, _)| *m == "merge").collect();
-            let other_calls: Vec<_> = inside_calls
-                .iter()
-                .filter(|(_, m, _)| !matches!(*m, "route" | "merge"))
-                .collect();
-            assert_eq!(
-                route_calls.len(),
-                1,
-                "routes::router() must contain only the single loop .route(path, method_router) call, found: {route_calls:?}"
-            );
-            assert!(
-                route_calls[0].2.starts_with("(path, method_router)"),
-                "unexpected .route call inside routes::router(): {:?}",
-                route_calls[0]
-            );
-            assert_eq!(
-                merge_calls.len(),
-                1,
-                "routes::router() must contain only the single shared-path .merge(guarded) call, found: {merge_calls:?}"
-            );
-            assert!(
-                other_calls.is_empty(),
-                "routes::router() must not call .nest/.fallback/*_service: {other_calls:?}"
-            );
-        } else if rel == "service/mod.rs" {
-            saw_service_mod = true;
-            let calls = find_router_mount_calls(&stripped);
-            assert_eq!(
-                calls.len(),
-                2,
-                "service/mod.rs may only nest /v1 -> routes::router() and mount /health, found: {calls:?}"
-            );
-            assert!(
-                calls
-                    .iter()
-                    .any(|(_, m, s)| *m == "nest" && s.contains("\"/v1\"") && s.contains("routes::router()")),
-                "service/mod.rs must nest /v1 onto routes::router(): {calls:?}"
-            );
-            assert!(
-                calls.iter().any(|(_, m, s)| *m == "route" && s.contains("\"/health\"")),
-                "service/mod.rs may only mount /health outside /v1: {calls:?}"
-            );
-        } else {
-            let calls = find_router_mount_calls(&stripped);
-            assert!(
-                calls.is_empty(),
-                "{rel} must not mount routes on the HTTP router: {calls:?}"
-            );
-        }
+    for pair in unauth_bodies.windows(2) {
+        assert_eq!(pair[0], pair[1], "401 bodies must be identical");
     }
 
-    assert!(saw_routes_rs && saw_service_mod);
+    let forbidden_responses = [
+        // Wrong role across all three roles.
+        http.get(format!("{}/v1/workers/mac-build-01/settings", svc.base))
+            .bearer_auth(client_tok)
+            .send()
+            .await
+            .unwrap(),
+        http.post(format!("{}/v1/jobs/1/resolve", svc.base))
+            .bearer_auth(client_tok)
+            .json(&serde_json::json!({ "ran": true }))
+            .send()
+            .await
+            .unwrap(),
+        http.get(format!("{}/v1/capacity", svc.base))
+            .bearer_auth(worker_mac_tok)
+            .send()
+            .await
+            .unwrap(),
+        http.post(format!("{}/v1/jobs/1/resolve", svc.base))
+            .bearer_auth(worker_mac_tok)
+            .json(&serde_json::json!({ "ran": true }))
+            .send()
+            .await
+            .unwrap(),
+        http.get(format!("{}/v1/capacity", svc.base))
+            .bearer_auth(op_alice_tok)
+            .send()
+            .await
+            .unwrap(),
+        http.get(format!("{}/v1/workers/mac-build-01/settings", svc.base))
+            .bearer_auth(op_alice_tok)
+            .send()
+            .await
+            .unwrap(),
+        // Wrong machine on worker routes and attempt routes.
+        http.get(format!("{}/v1/workers/linux-build-01/settings", svc.base))
+            .bearer_auth(worker_mac_tok)
+            .send()
+            .await
+            .unwrap(),
+        http.post(format!("{}/v1/workers/linux-build-01/observe", svc.base))
+            .bearer_auth(worker_mac_tok)
+            .json(&healthy_observation())
+            .send()
+            .await
+            .unwrap(),
+        http.post(format!("{}/v1/attempts/1.1/started", svc.base))
+            .bearer_auth(worker_linux_tok)
+            .send()
+            .await
+            .unwrap(),
+    ];
+    let mut forbidden_bodies = Vec::new();
+    for resp in forbidden_responses {
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let text = resp.text().await.unwrap();
+        let parsed: ErrorBody = serde_json::from_str(&text).unwrap();
+        assert!(!parsed.error.is_empty());
+        for forbidden in forbidden_strings {
+            assert!(!text.contains(forbidden), "403 body leaked {forbidden:?}: {text}");
+        }
+        forbidden_bodies.push(text);
+    }
+    for pair in forbidden_bodies.windows(2) {
+        assert_eq!(
+            pair[0], pair[1],
+            "403 bodies for wrong role and wrong machine must be identical"
+        );
+    }
 }

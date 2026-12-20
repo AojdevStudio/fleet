@@ -6,9 +6,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::{Body, Bytes};
-use axum::extract::{Extension, Path, Query, Request, State};
+use axum::extract::{Extension, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
-use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{MethodFilter, MethodRouter, on};
 use axum::{Json, Router};
@@ -24,7 +23,7 @@ use crate::api::{
     self, ArtifactManifest, ArtifactsView, AssignOrder, AttemptAnswer, ClassList, Explanation, FinishedRequest,
     JobView, MachineCapacity, Orders, SubmitRequest, SubmitResponse, WorkerSettings,
 };
-use crate::core::auth::{self, AuthFailure, Caller, HttpMethod, Route};
+use crate::core::auth::{self, Caller, HttpMethod, Route};
 use crate::core::{
     AttemptId, Effect, Event, ExitStatus, Ignored, JobId, JobState, MachineId, Observation, Scheduler, Timestamp,
 };
@@ -37,11 +36,11 @@ const MAX_WAIT: Duration = Duration::from_secs(600);
 /// The most log bytes one answer carries.
 const LOG_CHUNK: u64 = 1024 * 1024;
 
-/// Builds the entire `/v1` router from [`Route::ALL`].
+/// Builds the `/v1` router exhaustively from [`Route::ALL`].
 ///
-/// Every handler is attached through the exhaustive `match route` below using `route.method()`
-/// and `route.path()`, and wrapped with [`require_route_role`] in this same function. Nothing
-/// else in the crate attaches a route under `/v1`.
+/// Every variant of [`Route`] maps to its handler here using `route.method()` and `route.path()`.
+/// Default-deny authentication and role enforcement live in the outermost middleware applied by
+/// [`super::PreparedService::protect`], not in this builder.
 pub(super) fn router() -> Router<Arc<App>> {
     let mut by_path: BTreeMap<&'static str, MethodRouter<Arc<App>>> = BTreeMap::new();
     for &route in Route::ALL {
@@ -77,16 +76,13 @@ pub(super) fn router() -> Router<Arc<App>> {
             Route::AttemptArtifactsManifest => on(filter, put_manifest),
             Route::AttemptArtifactFile => on(filter, put_artifact),
         };
-        let guarded = endpoint.route_layer(middleware::from_fn(move |request: Request, next: Next| {
-            require_route_role(route, request, next)
-        }));
         let path = route.path();
         match by_path.remove(path) {
             Some(existing) => {
-                by_path.insert(path, existing.merge(guarded));
+                by_path.insert(path, existing.merge(endpoint));
             }
             None => {
-                by_path.insert(path, guarded);
+                by_path.insert(path, endpoint);
             }
         }
     }
@@ -97,14 +93,8 @@ pub(super) fn router() -> Router<Arc<App>> {
     router
 }
 
-async fn require_route_role(route: Route, request: Request, next: Next) -> Response {
-    let Some(caller) = request.extensions().get::<Caller>() else {
-        return ApiError::new(StatusCode::UNAUTHORIZED, AuthFailure::Unauthenticated.to_string()).into_response();
-    };
-    if let Err(denied) = auth::check_role(caller, route) {
-        return ApiError::from(denied).into_response();
-    }
-    next.run(request).await
+fn check_machine_access(caller: &Caller, route: Route, machine: &MachineId) -> Result<()> {
+    auth::check_access(caller, route, Some(machine)).map_err(|denied| ApiError::access_denied(caller, route, &denied))
 }
 
 #[derive(Debug, Deserialize)]
@@ -470,7 +460,7 @@ async fn settings(
     Path(machine): Path<String>,
 ) -> Result<Json<WorkerSettings>> {
     let machine = MachineId(machine);
-    auth::check_access(&caller, Route::WorkerSettings, Some(&machine))?;
+    check_machine_access(&caller, Route::WorkerSettings, &machine)?;
     let lookup = machine.clone();
     let volumes = app
         .owner
@@ -497,7 +487,7 @@ async fn observe(
     Json(observation): Json<Observation>,
 ) -> Result<StatusCode> {
     let machine = MachineId(machine);
-    auth::check_access(&caller, Route::WorkerObserve, Some(&machine))?;
+    check_machine_access(&caller, Route::WorkerObserve, &machine)?;
     let applied = app.owner.apply(Event::Observe(machine, observation)).await?;
     ignored(&applied.effects)?;
     Ok(StatusCode::NO_CONTENT)
@@ -529,7 +519,7 @@ async fn orders(
     Query(query): Query<OrdersQuery>,
 ) -> Result<Json<Orders>> {
     let machine = MachineId(machine);
-    auth::check_access(&caller, Route::WorkerOrders, Some(&machine))?;
+    check_machine_access(&caller, Route::WorkerOrders, &machine)?;
     let have = attempt_list(&query.have)?;
     let stopping = attempt_list(&query.stopping)?;
     let deadline = Instant::now() + Duration::from_millis(query.wait_ms).min(MAX_WAIT);
@@ -662,7 +652,7 @@ async fn require_attempt_owner(app: &App, caller: &Caller, route: Route, attempt
         .read(move |scheduler, _| scheduler.attempt_machine(attempt).cloned())
         .await?
         .ok_or_else(|| ApiError::not_found(format!("There is no attempt {attempt}.")))?;
-    auth::check_access(caller, route, Some(&assigned))?;
+    check_machine_access(caller, route, &assigned)?;
     Ok(())
 }
 
