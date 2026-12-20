@@ -4,7 +4,7 @@ from contextlib import closing
 here = pathlib.Path(__file__).resolve().parent
 repo = here.parents[2]
 t3 = pathlib.Path(os.environ["T3_SOURCE"]).resolve()
-expected_commit = os.environ.get("T3_EXPECTED_COMMIT", "a6b4d7aff30731a096dfa83118d0f753b6d50ca0")
+expected_commit = os.environ.get("T3_EXPECTED_COMMIT", "0df46fead3c762a2f724cbc6c01dbca4775bf78a")
 assert subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=t3, text=True).strip() == expected_commit
 subprocess.run([sys.executable, here / "fixture.py", t3], check=True)
 with tempfile.TemporaryDirectory() as tmp:
