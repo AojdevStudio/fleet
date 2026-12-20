@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use axum::http::StatusCode;
 use axum::response::Redirect;
@@ -18,7 +18,7 @@ use fleet_sched::core::{
     ClassName, CleanupOutcome, IdempotencyKey, JobSpec, LoadPerCore, MachineId, Mib, MilliCores, Observation, Pressure,
     Principal, Priority, RetryClass, Submitter, TrustClass, Usage, Volume,
 };
-use fleet_sched::service::{load_credentials, prepare, serve_on};
+use fleet_sched::service::{RegisteredEndpoint, load_credentials, prepare, serve_on};
 use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
 use tokio::process::Command;
@@ -35,6 +35,11 @@ fn capacity(server: &str) -> Command {
     command
 }
 
+// Test helper serving tiny fake HTTP peer routers (redirects, proxies, bad responses) for CLI client tests.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "integration test helper serves fake peer routers for CLI client safety tests"
+)]
 async fn serve(router: Router) -> String {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -43,6 +48,10 @@ async fn serve(router: Router) -> String {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "fake redirect peer router in CLI client safety test"
+)]
 async fn client_rejects_redirects() {
     let reached = Arc::new(AtomicBool::new(false));
     let destination = Router::new().route(
@@ -83,6 +92,10 @@ async fn client_rejects_redirects() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "fake proxy and peer routers in CLI client safety test"
+)]
 async fn client_ignores_proxy_environment() {
     let reached = Arc::new(AtomicBool::new(false));
     let proxy = serve(Router::new().fallback({
@@ -109,6 +122,10 @@ async fn client_ignores_proxy_environment() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "fake error-response peer router in CLI client safety test"
+)]
 async fn client_hides_untyped_error_body() {
     let server = serve(Router::new().route("/v1/capacity", get(|| async { (StatusCode::BAD_GATEWAY, TOKEN) }))).await;
     let output = capacity(&server).output().await.unwrap();
@@ -121,6 +138,10 @@ async fn client_hides_untyped_error_body() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "fake error-response peer router in CLI client safety test"
+)]
 async fn client_hides_token_in_typed_error() {
     let server = serve(Router::new().route(
         "/v1/capacity",
@@ -179,11 +200,7 @@ speed = 1.0
 link_mib_per_s = 100
 "#;
 
-async fn start_real_service_with_router(
-    body_toml: &str,
-    token_files: &[(&str, &str)],
-    transform: impl FnOnce(Router) -> Router,
-) -> LiveService {
+async fn start_real_service_raw(body_toml: &str, token_files: &[(&str, &str)]) -> LiveService {
     let dir = tempfile::tempdir().unwrap();
     for (name, content) in token_files {
         std::fs::write(dir.path().join(name), format!("{content}\n")).unwrap();
@@ -210,7 +227,7 @@ classes = "classes.toml"
     )
     .unwrap();
     let config = ServiceConfig::load(&toml_path).unwrap();
-    let service = prepare(config).unwrap().map_router(transform).protect();
+    let service = prepare(config).unwrap().protect().unwrap();
     let handle = tokio::spawn(async move {
         let _ = serve_on(listener, service).await;
     });
@@ -219,10 +236,6 @@ classes = "classes.toml"
         base: format!("http://{addr}"),
         handle,
     }
-}
-
-async fn start_real_service_raw(body_toml: &str, token_files: &[(&str, &str)]) -> LiveService {
-    start_real_service_with_router(body_toml, token_files, |router| router).await
 }
 
 async fn start_real_service(extra_toml: &str, token_files: &[(&str, &str)]) -> LiveService {
@@ -512,6 +525,149 @@ fn production_route_table_matches_expected_policy_fixture() {
     assert_eq!(
         actual, expected,
         "production Route::ALL table must equal hand-written EXPECTED_ROUTE_POLICY"
+    );
+}
+
+/// Independent hand-written literal allow-list of non-`/v1` public endpoints on the served router.
+const EXPECTED_PUBLIC_ENDPOINTS: &[(&str, &str)] = &[("GET", "/health")];
+
+#[tokio::test]
+async fn prepared_service_full_inventory_matches_expected_policy_fixture() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("client.token"), "tok-inv-client-001\n").unwrap();
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("classes.toml"),
+        dir.path().join("classes.toml"),
+    )
+    .unwrap();
+    let toml_path = dir.path().join("service.toml");
+    std::fs::write(
+        &toml_path,
+        format!(
+            r#"
+listen = "127.0.0.1:0"
+data = "data"
+classes = "classes.toml"
+token_file = "client.token"
+{STANDARD_POLICY}
+"#
+        ),
+    )
+    .unwrap();
+    let config = ServiceConfig::load(&toml_path).unwrap();
+    let prepared = prepare(config).unwrap();
+
+    let expected_v1: BTreeSet<RegisteredEndpoint> = EXPECTED_ROUTE_POLICY
+        .iter()
+        .map(|entry| RegisteredEndpoint::new(entry.method.to_string(), format!("/v1{}", entry.path)))
+        .collect();
+    assert_eq!(
+        prepared.v1_routes(),
+        expected_v1,
+        "prepared service /v1 router inventory must equal hand-written EXPECTED_ROUTE_POLICY"
+    );
+
+    let mut expected_all = expected_v1;
+    for &(method, path) in EXPECTED_PUBLIC_ENDPOINTS {
+        assert!(
+            expected_all.insert(RegisteredEndpoint::new(method, path)),
+            "duplicate public endpoint {method} {path} in fixture"
+        );
+    }
+    assert_eq!(expected_all.len(), 27, "expected 26 /v1 routes plus GET /health");
+    assert_eq!(
+        prepared.routes(),
+        expected_all,
+        "prepared service entire router inventory must equal hand-written EXPECTED_ROUTE_POLICY + EXPECTED_PUBLIC_ENDPOINTS"
+    );
+    prepared.protect().unwrap();
+}
+
+/// Verifies the actual compiler diagnostic for calling the `#[cfg(test)]`-only `map_router` hook
+/// through the public API: a positive control compiles cleanly, and calling `map_router` fails
+/// specifically with `E0599` naming `map_router` on `PreparedService`.
+///
+/// This supplements the `compile_fail,E0599` doctest on `PreparedService`, because stable rustdoc
+/// can accept an unrelated error code under `compile_fail,E0599`.
+#[test]
+fn prepared_service_does_not_expose_map_router_in_public_api() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let workspace_root = manifest_dir
+        .parent()
+        .and_then(Path::parent)
+        .expect("fleet-sched lives under crates/fleet-sched");
+    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            let bin = Path::new(env!("CARGO_BIN_EXE_fleet"));
+            bin.parent()
+                .and_then(Path::parent)
+                .expect("fleet binary lives under <target>/<profile>/fleet")
+                .to_path_buf()
+        });
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| std::ffi::OsString::from("cargo"));
+
+    let fixture = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(fixture.path().join("src")).unwrap();
+    std::fs::copy(workspace_root.join("Cargo.lock"), fixture.path().join("Cargo.lock")).unwrap();
+    let manifest_path = fixture.path().join("Cargo.toml");
+    let sched_path = manifest_dir.to_str().expect("UTF-8 manifest path");
+    std::fs::write(
+        &manifest_path,
+        format!(
+            r#"[package]
+name = "fleet-sched-public-api-probe"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+fleet-sched = {{ path = {sched_path:?} }}
+"#
+        ),
+    )
+    .unwrap();
+
+    let run_check = |source: &str| {
+        std::fs::write(fixture.path().join("src/lib.rs"), source).unwrap();
+        std::process::Command::new(&cargo)
+            .args(["check", "--offline", "--manifest-path"])
+            .arg(&manifest_path)
+            .env("CARGO_TARGET_DIR", &target_dir)
+            .output()
+            .unwrap()
+    };
+
+    // Positive control: the public API (`routes` and `protect`) compiles cleanly.
+    let ok = run_check(
+        r#"
+pub fn public_api_ok(service: fleet_sched::service::PreparedService) {
+    let _ = service.routes();
+    let _ = service.protect();
+}
+"#,
+    );
+    assert!(
+        ok.status.success(),
+        "positive control fixture must compile cleanly:\n{}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+
+    // Negative check: calling `map_router` fails with E0599 naming `map_router` on `PreparedService`.
+    let bad = run_check(
+        r#"
+pub fn map_router_absent(service: fleet_sched::service::PreparedService) {
+    let _ = service.map_router(|router| router);
+}
+"#,
+    );
+    let stderr = String::from_utf8_lossy(&bad.stderr);
+    assert!(
+        !bad.status.success(),
+        "calling map_router on PreparedService must fail compilation"
+    );
+    assert!(
+        stderr.contains("error[E0599]") && stderr.contains("map_router") && stderr.contains("PreparedService"),
+        "expected E0599 mentioning map_router and PreparedService, got:\n{stderr}"
     );
 }
 
@@ -1352,24 +1508,18 @@ async fn unlisted_v1_method_path_pairs_never_reach_a_handler() {
     }
 }
 
-/// Behavioural proof that the outermost `/v1` middleware is default-deny regardless of how a
-/// handler is attached to the router: `.route`, `.nest` under `/v1`, `.merge`, or `.fallback`.
+/// Method contract for `HEAD` and `OPTIONS` on `/v1`: unauthenticated requests get `401`,
+/// authenticated requests on known paths get `405` (no implicit `HEAD` on `GET` routes and no
+/// CORS preflight), and authenticated requests on unknown `/v1` paths get `404`.
 #[tokio::test]
-async fn default_deny_blocks_unlisted_v1_handlers_regardless_of_registration() {
-    let client_tok = "tok-client-dd-001";
-    let worker_mac_tok = "tok-worker-mac-dd-002";
-    let worker_linux_tok = "tok-worker-linux-dd-003";
-    let op_alice_tok = "tok-op-alice-dd-004";
-    let op_bob_tok = "tok-op-bob-dd-005";
-
-    let route_hits = Arc::new(AtomicUsize::new(0));
-    let nest_direct_hits = Arc::new(AtomicUsize::new(0));
-    let nest_sub_hits = Arc::new(AtomicUsize::new(0));
-    let merge_hits = Arc::new(AtomicUsize::new(0));
-    let fallback_hits = Arc::new(AtomicUsize::new(0));
-
-    let svc = start_real_service_with_router(
-        &format!("{STANDARD_POLICY}\n{ROLE_CREDENTIALS}\n{DEFAULT_MACHINES}"),
+async fn head_and_options_method_contract_on_v1_routes() {
+    let client_tok = "tok-client-method-001";
+    let worker_mac_tok = "tok-worker-mac-method-002";
+    let worker_linux_tok = "tok-worker-linux-method-003";
+    let op_alice_tok = "tok-op-alice-method-004";
+    let op_bob_tok = "tok-op-bob-method-005";
+    let svc = start_real_service(
+        &format!("{STANDARD_POLICY}\n{ROLE_CREDENTIALS}"),
         &[
             ("client.token", client_tok),
             ("worker-mac.token", worker_mac_tok),
@@ -1377,139 +1527,128 @@ async fn default_deny_blocks_unlisted_v1_handlers_regardless_of_registration() {
             ("operator-alice.token", op_alice_tok),
             ("operator-bob.token", op_bob_tok),
         ],
-        {
-            let route_hits = Arc::clone(&route_hits);
-            let nest_direct_hits = Arc::clone(&nest_direct_hits);
-            let nest_sub_hits = Arc::clone(&nest_sub_hits);
-            let merge_hits = Arc::clone(&merge_hits);
-            let fallback_hits = Arc::clone(&fallback_hits);
-            move |router| {
-                router
-                    .route(
-                        "/v1/extra",
-                        get(move || {
-                            let route_hits = Arc::clone(&route_hits);
-                            async move {
-                                route_hits.fetch_add(1, Ordering::SeqCst);
-                                "reached-route"
-                            }
-                        }),
-                    )
-                    .nest(
-                        "/v1",
-                        Router::new().route(
-                            "/nested-direct",
-                            get(move || {
-                                let nest_direct_hits = Arc::clone(&nest_direct_hits);
-                                async move {
-                                    nest_direct_hits.fetch_add(1, Ordering::SeqCst);
-                                    "reached-nest-direct"
-                                }
-                            }),
-                        ),
-                    )
-                    .nest(
-                        "/v1/nested",
-                        Router::new().route(
-                            "/extra",
-                            get(move || {
-                                let nest_sub_hits = Arc::clone(&nest_sub_hits);
-                                async move {
-                                    nest_sub_hits.fetch_add(1, Ordering::SeqCst);
-                                    "reached-nest-sub"
-                                }
-                            }),
-                        ),
-                    )
-                    .merge(Router::new().route(
-                        "/v1/merged",
-                        get(move || {
-                            let merge_hits = Arc::clone(&merge_hits);
-                            async move {
-                                merge_hits.fetch_add(1, Ordering::SeqCst);
-                                "reached-merge"
-                            }
-                        }),
-                    ))
-                    .fallback(move || {
-                        let fallback_hits = Arc::clone(&fallback_hits);
-                        async move {
-                            fallback_hits.fetch_add(1, Ordering::SeqCst);
-                            "reached-fallback"
-                        }
-                    })
-            }
-        },
     )
     .await;
-
     let http = reqwest::Client::builder().no_proxy().build().unwrap();
-    let credentials = [
-        ("client", client_tok),
-        ("operator", op_alice_tok),
-        ("worker", worker_mac_tok),
-    ];
-    let unlisted_targets: [(&str, &str, &Arc<AtomicUsize>); 6] = [
-        ("/v1/extra", ".route(/v1/extra)", &route_hits),
-        ("/v1/nested-direct", ".nest(/v1, /nested-direct)", &nest_direct_hits),
-        ("/v1/nested/extra", ".nest(/v1/nested, /extra)", &nest_sub_hits),
-        ("/v1/merged", ".merge(/v1/merged)", &merge_hits),
-        (
-            "/v1/fallback-probe",
-            ".fallback() on /v1/fallback-probe",
-            &fallback_hits,
-        ),
-        ("/v1", ".fallback() on /v1", &fallback_hits),
-    ];
+    let commit = "0123456789abcdef0123456789abcdef01234567";
+    let concrete_path = |pattern: &str| {
+        format!(
+            "/v1{}",
+            pattern
+                .replace("{id}", "1")
+                .replace("{index}", "0")
+                .replace("{commit}", commit)
+                .replace("{machine}", "mac-build-01")
+                .replace("{attempt}", "1.1")
+        )
+    };
 
-    for (path, label, counter) in unlisted_targets {
-        // Authentication runs before route lookup so unlisted /v1 paths return 401 without a
-        // credential rather than disclosing route inventory with 404.
-        let unauth = http.get(format!("{}{path}", svc.base)).send().await.unwrap();
+    // Every GET route in the hand-written fixture must reject HEAD: 401 unauthenticated, 405 with
+    // the route's own valid credential.
+    let get_routes: Vec<ExpectedRoute> = EXPECTED_ROUTE_POLICY
+        .iter()
+        .copied()
+        .filter(|entry| entry.method == HttpMethod::Get)
+        .collect();
+    assert_eq!(get_routes.len(), 13, "expected 13 GET routes in fixture");
+
+    for entry in get_routes {
+        let path = concrete_path(entry.path);
+        let tok = match entry.role {
+            Role::Client => client_tok,
+            Role::Worker => worker_mac_tok,
+            Role::Operator => op_alice_tok,
+        };
+
+        let unauth_head = http.head(format!("{}{path}", svc.base)).send().await.unwrap();
         assert_eq!(
-            counter.load(Ordering::SeqCst),
-            0,
-            "{label} was reached on unauthenticated request (status {})",
-            unauth.status()
+            unauth_head.status(),
+            StatusCode::UNAUTHORIZED,
+            "unauthenticated HEAD {path} must return 401"
         );
+
+        let auth_head = http
+            .head(format!("{}{path}", svc.base))
+            .bearer_auth(tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            auth_head.status(),
+            StatusCode::METHOD_NOT_ALLOWED,
+            "authenticated HEAD {path} with {} credential must return 405",
+            entry.role
+        );
+    }
+
+    // OPTIONS on every distinct known /v1 path: 401 unauthenticated, 405 authenticated.
+    let known_paths: BTreeSet<&str> = EXPECTED_ROUTE_POLICY.iter().map(|entry| entry.path).collect();
+    assert!(!known_paths.is_empty());
+    for pattern in known_paths {
+        let path = concrete_path(pattern);
+
+        let unauth_opt = http
+            .request(reqwest::Method::OPTIONS, format!("{}{path}", svc.base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            unauth_opt.status(),
+            StatusCode::UNAUTHORIZED,
+            "unauthenticated OPTIONS {path} must return 401"
+        );
+
+        let auth_opt = http
+            .request(reqwest::Method::OPTIONS, format!("{}{path}", svc.base))
+            .bearer_auth(client_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            auth_opt.status(),
+            StatusCode::METHOD_NOT_ALLOWED,
+            "authenticated OPTIONS {path} must return 405"
+        );
+    }
+
+    // Unknown /v1 path: 401 unauthenticated, 404 authenticated for both HEAD and OPTIONS.
+    for method in [reqwest::Method::HEAD, reqwest::Method::OPTIONS] {
+        let unauth = http
+            .request(method.clone(), format!("{}/v1/unknown", svc.base))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(
             unauth.status(),
             StatusCode::UNAUTHORIZED,
-            "unauthenticated GET {path} must return 401"
+            "unauthenticated {method} /v1/unknown must return 401"
         );
-
-        let mut statuses = Vec::new();
-        for (role_label, token) in credentials {
-            let resp = http
-                .get(format!("{}{path}", svc.base))
-                .bearer_auth(token)
-                .send()
-                .await
-                .unwrap();
-            statuses.push((role_label, resp.status()));
-        }
+        let auth = http
+            .request(method.clone(), format!("{}/v1/unknown", svc.base))
+            .bearer_auth(client_tok)
+            .send()
+            .await
+            .unwrap();
         assert_eq!(
-            counter.load(Ordering::SeqCst),
-            0,
-            "{label} was reached on authenticated requests (statuses: {statuses:?})"
+            auth.status(),
+            StatusCode::NOT_FOUND,
+            "authenticated {method} /v1/unknown must return 404"
         );
-        for (role_label, status) in statuses {
-            assert_eq!(
-                status,
-                StatusCode::NOT_FOUND,
-                "authenticated {role_label} GET {path} must be denied with 404"
-            );
-        }
     }
 
-    // Positive controls on the same extended service: /health stays open and listed /v1 routes work.
-    assert_eq!(
-        http.get(format!("{}/health", svc.base)).send().await.unwrap().status(),
-        StatusCode::OK
-    );
+    // Positive controls: GET on known routes with matching credentials still returns 200.
     assert_eq!(
         http.get(format!("{}/v1/capacity", svc.base))
             .bearer_auth(client_tok)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        http.get(format!("{}/v1/workers/mac-build-01/settings", svc.base))
+            .bearer_auth(worker_mac_tok)
             .send()
             .await
             .unwrap()
@@ -1678,6 +1817,133 @@ async fn auth_error_bodies_are_generic_and_hide_credential_names() {
         assert_eq!(
             pair[0], pair[1],
             "403 bodies for wrong role and wrong machine must be identical"
+        );
+    }
+}
+
+/// Sends a raw HTTP/1.1 GET request over TCP with verbatim header lines so no HTTP client library
+/// can normalise duplicate headers, double spaces, or trailing whitespace.
+async fn send_raw_http_get(addr: &str, path: &str, raw_headers: &[&str]) -> (u16, String) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let mut request = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
+    for line in raw_headers {
+        request.push_str(line);
+        request.push_str("\r\n");
+    }
+    request.push_str("\r\n");
+    stream.write_all(request.as_bytes()).await.unwrap();
+
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).await.unwrap();
+    let text = String::from_utf8(response).unwrap();
+    let (head, body) = text
+        .split_once("\r\n\r\n")
+        .unwrap_or_else(|| panic!("malformed HTTP response: {text:?}"));
+    let status_line = head.lines().next().unwrap();
+    let status: u16 = status_line.split_whitespace().nth(1).unwrap().parse().unwrap();
+    (status, body.to_owned())
+}
+
+/// Localhost raw-HTTP defensive contract for `Authorization` headers on `/v1`:
+/// - `Bearer` scheme is matched case-insensitively (RFC 9110).
+/// - Trailing horizontal whitespace (` ` / `\t`) is trimmed by the HTTP/1.1 layer and accepted.
+/// - Missing header, omitted/wrong scheme, double space after scheme, empty token, prefix,
+///   extension, 70 KB token, and duplicate `Authorization` headers (in any order) all return
+///   `401` with the exact generic error body.
+#[tokio::test]
+async fn credential_header_defensive_contract_on_localhost() {
+    let client_tok = "tok-client-hdr-001";
+    let worker_mac_tok = "tok-worker-mac-hdr-002";
+    let worker_linux_tok = "tok-worker-linux-hdr-003";
+    let op_alice_tok = "tok-op-alice-hdr-004";
+    let op_bob_tok = "tok-op-bob-hdr-005";
+    let svc = start_real_service(
+        &format!("{STANDARD_POLICY}\n{ROLE_CREDENTIALS}"),
+        &[
+            ("client.token", client_tok),
+            ("worker-mac.token", worker_mac_tok),
+            ("worker-linux.token", worker_linux_tok),
+            ("operator-alice.token", op_alice_tok),
+            ("operator-bob.token", op_bob_tok),
+        ],
+    )
+    .await;
+    let addr = svc.base.strip_prefix("http://").unwrap();
+    let generic_401_body = r#"{"error":"The request has no valid bearer token. Check the token file."}"#;
+
+    // Positive controls: accepted scheme spellings and HTTP-layer-trimmed trailing whitespace.
+    let accepted_cases: [(&str, &[&str]); 6] = [
+        ("Bearer title case", &["Authorization: Bearer tok-client-hdr-001"]),
+        ("bearer lowercase", &["Authorization: bearer tok-client-hdr-001"]),
+        ("BEARER uppercase", &["Authorization: BEARER tok-client-hdr-001"]),
+        ("BeArEr mixed case", &["Authorization: BeArEr tok-client-hdr-001"]),
+        ("trailing space", &["Authorization: Bearer tok-client-hdr-001 "]),
+        ("trailing tab", &["Authorization: Bearer tok-client-hdr-001\t"]),
+    ];
+    for (label, headers) in accepted_cases {
+        let (status, body) = send_raw_http_get(addr, "/v1/capacity", headers).await;
+        assert_eq!(
+            status, 200,
+            "accepted case '{label}' returned {status} with body {body:?}"
+        );
+        assert!(
+            body.starts_with('['),
+            "accepted case '{label}' returned unexpected body {body:?}"
+        );
+    }
+
+    // Negative cases: every invalid or ambiguous Authorization header returns 401 + generic body.
+    let huge_header = format!("Authorization: Bearer {}", "a".repeat(70 * 1024));
+    let rejected_cases: Vec<(&str, Vec<&str>)> = vec![
+        ("no header", vec![]),
+        ("scheme omitted", vec!["Authorization: tok-client-hdr-001"]),
+        ("wrong scheme Basic", vec!["Authorization: Basic dXNlcjpwYXNz"]),
+        ("wrong scheme Token", vec!["Authorization: Token tok-client-hdr-001"]),
+        (
+            "two spaces after scheme",
+            vec!["Authorization: Bearer  tok-client-hdr-001"],
+        ),
+        ("empty token with space", vec!["Authorization: Bearer "]),
+        ("empty token without space", vec!["Authorization: Bearer"]),
+        ("prefix of valid token", vec!["Authorization: Bearer tok-client-hdr-00"]),
+        (
+            "extension of valid token",
+            vec!["Authorization: Bearer tok-client-hdr-001x"],
+        ),
+        ("70 KB token", vec![huge_header.as_str()]),
+        (
+            "duplicate headers good-then-bad",
+            vec![
+                "Authorization: Bearer tok-client-hdr-001",
+                "Authorization: Bearer tok-wrong-999",
+            ],
+        ),
+        (
+            "duplicate headers bad-then-good",
+            vec![
+                "Authorization: Bearer tok-wrong-999",
+                "Authorization: Bearer tok-client-hdr-001",
+            ],
+        ),
+        (
+            "duplicate headers good-then-good",
+            vec![
+                "Authorization: Bearer tok-client-hdr-001",
+                "Authorization: Bearer tok-client-hdr-001",
+            ],
+        ),
+    ];
+    for (label, headers) in rejected_cases {
+        let (status, body) = send_raw_http_get(addr, "/v1/capacity", &headers).await;
+        assert_eq!(
+            status, 401,
+            "rejected case '{label}' must return 401, got {status} with body {body:?}"
+        );
+        assert_eq!(
+            body, generic_401_body,
+            "rejected case '{label}' must return exact generic 401 body"
         );
     }
 }

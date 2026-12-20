@@ -1,0 +1,30 @@
+# Inherits the workspace test-unwrap policy from the root clippy.toml, and enforces a single
+# HTTP router assembly and serving boundary for `fleet-sched`.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+
+disallowed-methods = [
+    { path = "axum::routing::Router::route", reason = "register HTTP routes through service::registry::ServiceRouter::register so protect() validates the full inventory" },
+    { path = "axum::routing::Router::route_service", reason = "register HTTP routes through service::registry::ServiceRouter::register so protect() validates the full inventory" },
+    { path = "axum::routing::Router::nest", reason = "register HTTP routes through service::registry::ServiceRouter::register so protect() validates the full inventory" },
+    { path = "axum::routing::Router::nest_service", reason = "register HTTP routes through service::registry::ServiceRouter::register so protect() validates the full inventory" },
+    { path = "axum::routing::Router::merge", reason = "register HTTP routes through service::registry::ServiceRouter::register so protect() validates the full inventory" },
+    { path = "axum::routing::Router::layer", reason = "apply HTTP router middleware only in service::PreparedService::protect" },
+    { path = "axum::routing::Router::route_layer", reason = "apply HTTP router middleware only in service::PreparedService::protect" },
+    { path = "axum::routing::Router::fallback", reason = "register HTTP routes through service::registry::ServiceRouter::register so protect() validates the full inventory" },
+    { path = "axum::routing::Router::fallback_service", reason = "register HTTP routes through service::registry::ServiceRouter::register so protect() validates the full inventory" },
+    { path = "axum::routing::Router::method_not_allowed_fallback", reason = "register HTTP routes through service::registry::ServiceRouter::register so protect() validates the full inventory" },
+    { path = "axum::routing::Router::into_make_service", reason = "serve the scheduler only through service::serve_on with a GuardedService from PreparedService::protect" },
+    { path = "axum::routing::Router::into_make_service_with_connect_info", reason = "serve the scheduler only through service::serve_on with a GuardedService from PreparedService::protect" },
+    { path = "axum::routing::Router::as_service", reason = "serve the scheduler only through service::serve_on with a GuardedService from PreparedService::protect" },
+    { path = "axum::routing::Router::into_service", reason = "serve the scheduler only through service::serve_on with a GuardedService from PreparedService::protect" },
+    { path = "axum::serve::serve", reason = "serve the scheduler only through service::serve_on with a GuardedService from PreparedService::protect" },
+    { path = "axum::routing::MethodRouter::into_make_service", reason = "serve the scheduler only through service::serve_on with a GuardedService from PreparedService::protect" },
+    { path = "axum::routing::MethodRouter::into_make_service_with_connect_info", reason = "serve the scheduler only through service::serve_on with a GuardedService from PreparedService::protect" },
+    { path = "axum::service_ext::ServiceExt::into_make_service", reason = "serve the scheduler only through service::serve_on with a GuardedService from PreparedService::protect" },
+    { path = "axum::service_ext::ServiceExt::into_make_service_with_connect_info", reason = "serve the scheduler only through service::serve_on with a GuardedService from PreparedService::protect" },
+    { path = "axum::handler::HandlerWithoutStateExt::into_make_service", reason = "serve the scheduler only through service::serve_on with a GuardedService from PreparedService::protect" },
+    { path = "axum::handler::HandlerWithoutStateExt::into_make_service_with_connect_info", reason = "serve the scheduler only through service::serve_on with a GuardedService from PreparedService::protect" },
+    { path = "axum::handler::HandlerService::into_make_service", reason = "serve the scheduler only through service::serve_on with a GuardedService from PreparedService::protect" },
+    { path = "axum::handler::HandlerService::into_make_service_with_connect_info", reason = "serve the scheduler only through service::serve_on with a GuardedService from PreparedService::protect" },
+]

@@ -454,6 +454,21 @@ A legacy configuration that sets only the top-level `token_file` continues servi
 routes (including `/v1/threads`) and is refused (`403`) on every `worker` and `operator` route,
 so no worker can start on a shared client token.
 
+Only the explicit HTTP methods declared in the `/v1` route table (`GET`, `POST`, and `PUT` on
+their listed paths) are accepted. Authenticated `HEAD` and `OPTIONS` requests to known `/v1`
+paths return `405 Method Not Allowed` (the service does not implicitly answer `HEAD` on `GET`
+routes and does not serve CORS preflight), while authenticated requests to unknown `/v1` paths
+return `404 Not Found`. Unauthenticated `HEAD` and `OPTIONS` requests under `/v1` still return
+`401 Unauthorized` before route matching.
+
+Every `/v1` request must carry exactly one `Authorization` header with a `Bearer` scheme
+(matched case-insensitively per RFC 9110, so `Bearer`, `bearer`, and `BEARER` are equivalent),
+a single ASCII space, and the exact token. Missing headers, omitted or wrong schemes, extra
+spaces after the scheme, empty, unknown, prefix, extended, or oversized tokens, and requests
+with more than one `Authorization` header (in any order) are all refused with `401 Unauthorized`
+and the same generic error body. Trailing spaces or tabs at the end of the `Authorization`
+header value are trimmed by the HTTP layer before authentication per HTTP/1.1 whitespace rules.
+
 Two trust assumptions remain in this role design. All `client` credentials share one trust
 domain for reading and cancelling jobs, so one client can read and cancel a job another client
 submitted, and any `worker` credential can fetch any source bundle regardless of machine. Both

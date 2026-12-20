@@ -6,10 +6,14 @@
 
 mod log;
 mod owner;
+mod registry;
 mod routes;
+#[cfg(test)]
+mod tests;
 mod threads;
 mod views;
 
+use std::collections::BTreeSet;
 use std::fs::OpenOptions;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -30,6 +34,8 @@ use crate::core::auth::{self, AccessDenied, Caller, Credential, CredentialSet, H
 
 pub use log::EventLog;
 use owner::Owner;
+use registry::ServiceRouter;
+pub use registry::{PUBLIC_ENDPOINTS, RegisteredEndpoint, RouteInventoryError};
 
 const UNAUTHORIZED_MESSAGE: &str = "The request has no valid bearer token. Check the token file.";
 const FORBIDDEN_MESSAGE: &str = "The credential is not authorized for this request.";
@@ -121,46 +127,132 @@ impl Drop for TickTask {
     }
 }
 
-/// An assembled scheduler application before the outermost `/v1` default-deny middleware is
-/// applied.
+#[cfg(test)]
+struct TestRouterTransform(Box<dyn FnOnce(Router) -> Router + Send>);
+
+#[cfg(test)]
+impl std::fmt::Debug for TestRouterTransform {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TestRouterTransform(<fn>)")
+    }
+}
+
+/// An assembled scheduler application before route-table verification and the outermost `/v1`
+/// default-deny middleware are applied.
 ///
-/// [`serve_on`] does not accept this type directly; call [`PreparedService::protect`] to obtain a
-/// [`GuardedService`]. Callers (including behavioural tests) can inspect or extend the router via
-/// [`PreparedService::map_router`] before [`PreparedService::protect`] wraps the whole router.
+/// [`serve_on`] does not accept this type directly; call [`PreparedService::protect`] to verify
+/// the registered `/v1` route inventory against [`Route::ALL`] and obtain a [`GuardedService`].
+/// There is no public way in default builds to pass an arbitrary [`axum::Router`] or attach extra
+/// handlers after [`prepare`].
+///
+/// # Examples
+///
+/// ```no_run
+/// # async fn run(
+/// #     listener: tokio::net::TcpListener,
+/// #     config: fleet_sched::config::ServiceConfig,
+/// # ) -> anyhow::Result<()> {
+/// let prepared: fleet_sched::service::PreparedService = fleet_sched::service::prepare(config)?;
+/// let guarded = prepared.protect()?;
+/// fleet_sched::service::serve_on(listener, guarded).await
+/// # }
+/// ```
+///
+/// Production builds do not expose any router-mutation hook:
+///
+/// ```compile_fail,E0599
+/// # fn assert_no_map_router(service: fleet_sched::service::PreparedService) {
+/// let _ = service.map_router(|router| router);
+/// # }
+/// ```
 #[derive(Debug)]
 pub struct PreparedService {
     app: Arc<App>,
-    router: Router,
+    router: ServiceRouter,
+    #[cfg(test)]
+    test_router_transform: Option<TestRouterTransform>,
     lock: std::fs::File,
     tick: TickTask,
 }
 
 impl PreparedService {
-    /// Transforms the assembled router before [`PreparedService::protect`] applies the outermost
-    /// `/v1` default-deny middleware.
+    /// Returns the entire endpoint inventory recorded when the service router was built (every
+    /// `/v1` route plus the explicit public allow-list).
     #[must_use]
-    pub fn map_router(mut self, transform: impl FnOnce(Router) -> Router) -> Self {
-        self.router = transform(self.router);
+    pub fn routes(&self) -> BTreeSet<RegisteredEndpoint> {
+        self.router.all_endpoints()
+    }
+
+    /// Returns the `/v1` endpoints recorded when the service router was built.
+    #[must_use]
+    pub fn v1_routes(&self) -> BTreeSet<RegisteredEndpoint> {
+        self.router.v1_endpoints()
+    }
+
+    /// Test-only hook that transforms the materialized [`axum::Router`] before
+    /// [`PreparedService::protect`] layers the outermost `/v1` default-deny middleware.
+    #[cfg(test)]
+    #[must_use]
+    fn map_router(mut self, transform: impl FnOnce(Router) -> Router + Send + 'static) -> Self {
+        self.test_router_transform = Some(TestRouterTransform(Box::new(transform)));
         self
     }
 
-    /// Applies the single `/v1` authentication and default-deny authorization middleware to the
-    /// whole assembled router.
-    ///
-    /// This is the only constructor for [`GuardedService`]. The default-deny guarantee lives in
-    /// this outermost middleware rather than the route builder, so any handler, nested router,
-    /// merged router, or fallback attached under `/v1` without an entry in [`Route::ALL`] is
-    /// rejected before the handler is ever reached.
+    /// Test-only helper that registers one more handler through the single [`ServiceRouter::register`]
+    /// path so tests can prove [`PreparedService::protect`] rejects unlisted or duplicate routes.
+    #[cfg(test)]
     #[must_use]
-    pub fn protect(self) -> GuardedService {
-        let router = self
-            .router
-            .layer(middleware::from_fn_with_state(self.app, authorize_v1));
-        GuardedService {
+    fn register_route<H, T>(mut self, method: Method, path: impl Into<String>, handler: H) -> Self
+    where
+        H: axum::handler::Handler<T, Arc<App>>,
+        T: 'static,
+    {
+        self.router = self.router.register(method, path, handler);
+        self
+    }
+
+    /// Test-only helper that replaces the recorded router so tests can exercise missing-route errors.
+    #[cfg(test)]
+    #[must_use]
+    fn replace_router(mut self, router: ServiceRouter) -> Self {
+        self.router = router;
+        self
+    }
+
+    /// Validates the entire recorded router inventory against [`Route::ALL`] plus
+    /// [`PUBLIC_ENDPOINTS`] and applies the single `/v1` authentication and default-deny
+    /// authorization middleware to the whole router.
+    ///
+    /// This is the only constructor for [`GuardedService`]. Startup fails if any registered
+    /// endpoint (under `/v1` or outside `/v1`) is absent from [`Route::ALL`] and
+    /// [`PUBLIC_ENDPOINTS`], if any expected entry was not registered, or if a route was
+    /// registered twice. The outermost middleware stays on the whole router as a second run-time
+    /// default-deny layer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RouteInventoryError`] when the recorded router inventory does not match
+    /// [`Route::ALL`] plus [`PUBLIC_ENDPOINTS`].
+    pub fn protect(self) -> Result<GuardedService, RouteInventoryError> {
+        self.router.validate_inventory()?;
+        let router = self.router.into_axum_router(Arc::clone(&self.app));
+        #[cfg(test)]
+        let router = match self.test_router_transform {
+            Some(transform) => (transform.0)(router),
+            None => router,
+        };
+        // Sole production middleware layering site; wraps the verified router in the outermost
+        // `/v1` authentication and default-deny authorization layer.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "sole production router layering site in PreparedService::protect"
+        )]
+        let router = router.layer(middleware::from_fn_with_state(self.app, authorize_v1));
+        Ok(GuardedService {
             router,
             lock: self.lock,
             tick: self.tick,
-        }
+        })
     }
 }
 
@@ -226,13 +318,12 @@ pub fn prepare(config: ServiceConfig) -> anyhow::Result<PreparedService> {
         classes: config.classes.clone(),
         files: watch::Sender::new(0),
     });
-    let router = Router::new()
-        .nest("/v1", routes::router())
-        .route("/health", axum::routing::get(|| async { "ok" }))
-        .with_state(Arc::clone(&app));
+    let router = routes::register_all(ServiceRouter::new());
     Ok(PreparedService {
         app,
         router,
+        #[cfg(test)]
+        test_router_transform: None,
         lock,
         tick: TickTask(tick_handle),
     })
@@ -242,13 +333,13 @@ pub fn prepare(config: ServiceConfig) -> anyhow::Result<PreparedService> {
 ///
 /// # Errors
 ///
-/// Fails when the data folder, the credentials or the event log cannot be used, or the address
-/// cannot be bound.
+/// Fails when the data folder, the credentials, the route table, or the event log cannot be used,
+/// or the address cannot be bound.
 pub async fn serve(config: ServiceConfig) -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(config.listen)
         .await
         .with_context(|| format!("Fleet could not listen on {}.", config.listen))?;
-    let service = prepare(config)?.protect();
+    let service = prepare(config)?.protect()?;
     serve_on(listener, service).await
 }
 
@@ -260,6 +351,11 @@ pub async fn serve(config: ServiceConfig) -> anyhow::Result<()> {
 pub async fn serve_on(listener: tokio::net::TcpListener, service: GuardedService) -> anyhow::Result<()> {
     tracing::info!(address = %listener.local_addr()?, "fleet serve is listening");
     let GuardedService { router, lock, tick } = service;
+    // Sole production HTTP serving site; requires a `GuardedService` from `PreparedService::protect`.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "sole production HTTP serving site in service::serve_on"
+    )]
     axum::serve(listener, router).await?;
     // The lock and tick task are held for the life of the service.
     drop(tick);
@@ -313,20 +409,35 @@ fn to_http_method(method: &Method) -> Option<HttpMethod> {
     }
 }
 
+fn extract_bearer_token(headers: &axum::http::HeaderMap) -> Result<&str, &'static str> {
+    let mut values = headers.get_all(header::AUTHORIZATION).iter();
+    let Some(first) = values.next() else {
+        return Err("missing-authorization");
+    };
+    if values.next().is_some() {
+        return Err("multiple-authorization-headers");
+    }
+    let text = first.to_str().map_err(|_| "non-utf8-authorization")?;
+    let Some((scheme, token)) = text.split_once(' ') else {
+        return Err("missing-or-malformed-bearer");
+    };
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return Err("wrong-auth-scheme");
+    }
+    if token.is_empty() {
+        return Err("empty-bearer");
+    }
+    Ok(token)
+}
+
 async fn authorize_v1(State(app): State<Arc<App>>, mut request: Request, next: Next) -> Response {
     if !is_v1_path(request.uri().path()) {
         return next.run(request).await;
     }
 
-    let raw_bearer = request
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "));
-    let (caller, unauth_reason) = match raw_bearer {
-        None => (None, "missing-or-malformed-bearer"),
-        Some("") => (None, "empty-bearer"),
-        Some(token) => match app.credentials.authenticate(token) {
+    let (caller, unauth_reason) = match extract_bearer_token(request.headers()) {
+        Err(reason) => (None, reason),
+        Ok(token) => match app.credentials.authenticate(token) {
             Some(caller) => (Some(caller.clone()), ""),
             None => (None, "unknown-token"),
         },
