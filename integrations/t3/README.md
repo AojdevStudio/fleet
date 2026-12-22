@@ -111,13 +111,47 @@ before launch." A child whose worktree setup fails ends as a failed child, and
 Fleet finishes its slot.
 
 An explicit environment or project, a driver selection, worktree isolation,
-other roles, a linked parent, tool overrides, a dirty or unreadable checkout,
+other roles, a linked parent that does not qualify (see
+[Parents started from another machine](#parents-started-from-another-machine)),
+tool overrides, a dirty or unreadable checkout,
 projects outside the allowlist and a request ID the ordinary path already took
 keep T3's normal path. Composer drafts,
 schedules, native subagents, direct launches and commands run by children
 bypass this integration. The research and review roles indicate intent.
 They do not make a shared checkout immutable or restrict filesystem writes.
 The revision check is a point-in-time check. There is no checkout lock.
+
+## Parents started from another machine
+
+A thread that an agent on another machine launched here over a link is a linked
+parent. Its delegates are placed only when all of these are true:
+
+- The link has full access.
+- The thread is top level here. It is not a subagent, a fork, a workflow step
+  or a task placed here from another machine.
+- A person started the thread that launched it. This machine asks the other
+  environment, over its own link to it, with T3's ordinary `t3_thread_read`.
+  That thread must be top level there too, and no other thread may have
+  delegated it.
+
+This machine needs its own link to the environment that started the thread. Any
+access level works, because the check only reads. The other environment needs no
+patch, so a stock desktop app can be the one that starts the work.
+
+The check asks the environment itself, so the launch request and its agent can't
+claim the answer. When a person did not start that thread, or the read fails or
+takes more than 2 seconds (`ORIGIN_BUDGET_MS`), the delegate stays here and
+nothing is sent to Fleet. The 2 seconds come before the 5 second decision, so a
+linked parent waits at most 7 seconds. A retry finds its placed task before the
+check, so a failed check never starts a second child.
+
+A placed child still never places. It names the parent that delegated it, and an
+agent's thread does not count as a person's. One more limit is on purpose: a
+person's thread that launches a thread here, which launches another one on a third
+machine, stops there. The third machine sees an agent's thread and keeps the work.
+
+A thread that a person opens on this machine from another device is not a linked
+parent. It places as before.
 
 ## What a peer needs
 

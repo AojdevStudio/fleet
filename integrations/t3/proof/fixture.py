@@ -33,6 +33,12 @@ import { closeSync, constants, mkdtempSync, openSync, readFileSync, renameSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+/** Link fields the laptop's parent thread is created with. */
+let parentStamp: object = {};
+/** What the environment that started the parent answers about the thread there. Unset: its real answer. */
+let originThread: object | undefined;
+/** Reads of that thread the laptop sent. */
+let originReads = 0;
 let failReply = false;
 /** The project and workspace strategy of the last launch a peer accepted. */
 let lastLaunch: { readonly projectId: unknown; readonly workspaceStrategy: unknown } | undefined;
@@ -201,6 +207,11 @@ replace('Layer.provideMerge(PeerForwarding.layer),', '''
         ? Effect.fail(new OrchestratorMcpFailure({code:"orchestration_error",message:"Injected peer read failure."}))
         :
       real.call(scope,tool,id,args).pipe(Effect.map(reply => {
+        if (tool.name === "t3_thread_read" && originThread !== undefined) {
+          originReads++;
+          const read = reply as { thread: object };
+          return { ...read, thread: { ...read.thread, ...originThread } } as unknown as typeof reply;
+        }
         if (oldPeer !== id || tool.name !== "t3_fleet_inspect") return reply;
         // Its answer names the commit as the older patch did. An older parent places on it.
         const { fleetCommit, ...rest } = reply as { fleetCommit?: string };
@@ -217,7 +228,9 @@ replace("      remote: Context.get(here, RemoteDelegation.RemoteDelegation),\n",
         "      remote: Context.get(here, RemoteDelegation.RemoteDelegation),\n      forwarding: Context.get(here, PeerForwarding.PeerForwarding),\n")
 replace("Ref.get(thread.runless).pipe(",
         "(lastLaunch = {projectId: input.projectId, workspaceStrategy: input.workspaceStrategy}, Ref.get(thread.runless)).pipe(")
-cases = (root / 'placement.inc').read_text() + (root / 'commit.inc').read_text() + (root / 'decide.inc').read_text()
+replace('      commandId: CommandId.make("command:create:laptop-parent"),\n',
+        '      ...parentStamp,\n      commandId: CommandId.make("command:create:laptop-parent"),\n')
+cases = (root / 'placement.inc').read_text() + (root / 'commit.inc').read_text() + (root / 'linked.inc').read_text() + (root / 'decide.inc').read_text()
 # Planted mutants of the decision, one per condition, which the property must catch.
 launched = 'input.reply?.state === "launch" ? input.reply.target : undefined'
 mutant = {

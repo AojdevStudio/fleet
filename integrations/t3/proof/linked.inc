@@ -1,0 +1,80 @@
+
+// A parent that another linked environment started. Before it places, this machine reads the
+// thread that launched it, over its own real link to that environment.
+const fullAccess = { sessionId: "mcp-session:macbook", label: "MacBook", access: "full-access" as const };
+const starter = { environmentId: EnvironmentId.make("environment-west"), threadId: ThreadId.make("thread:box"), title: "Started there" };
+const byPerson = { createdBy: "user", creationSource: "web", parentThreadId: null, relationshipToParent: null };
+/** The parent's first message as the link recorded it. */
+const seedLinkedMessage = (a: Laptop, linkedSender: typeof starter | undefined) => Effect.gen(function* () {
+  const now = yield* DateTime.now;
+  yield* a.sink.write({
+    commandId: CommandId.make("command:seed-message:laptop-parent"),
+    events: [{
+      id: EventId.make("event:seed-message:laptop-parent"),
+      type: "message.updated",
+      threadId: parentThreadId,
+      occurredAt: now,
+      payload: {
+        id: MessageId.make("message:seed-user:laptop-parent"), threadId: parentThreadId, runId: null, nodeId: null,
+        createdBy: "agent", creationSource: "mcp", role: "user", text: "Review this.", attachments: [],
+        ...(linkedSender === undefined ? {} : { linkedSender }),
+        streaming: false, createdAt: now, updatedAt: now,
+      },
+    }],
+  });
+});
+const linkedParent = (stamp: object, origin: object | undefined, sender: typeof starter | undefined) =>
+  Effect.gen(function* () {
+    peerCpu = 0.1; laptopCpu = 1;
+    parentStamp = stamp; originThread = origin; originReads = 0;
+    yield* Effect.addFinalizer(() => Effect.sync(() => { parentStamp = {}; originThread = undefined; }));
+    const list = yield* peers(["east", "west"]);
+    // The thread that launched the parent exists on west, which is too slow to be placed on.
+    yield* Ref.set(list[1]!.thread.launched, starter.threadId);
+    slowPeers.set("environment-west", 8000);
+    yield* Effect.addFinalizer(() => Effect.sync(() => slowPeers.clear()));
+    const { a, launches } = yield* laptopWith(list);
+    yield* seedLinkedMessage(a, sender);
+    return { a, launches, east: list[0]!.thread };
+  });
+
+it.live("Fleet places a delegate of a thread that a person's thread launched over a full-access link, and frees the slot", () =>
+  Effect.scoped(Effect.gen(function* () {
+    const { a, launches, east } = yield* linkedParent({ linkOrigin: fullAccess }, byPerson, starter);
+    yield* placeOnEast(a, launches, east, crypto.randomUUID());
+    expect(originReads).toBe(1);
+  }).pipe(Effect.provide(NodeHttpServer.layerTest))), 30000,
+);
+
+it.live("Fleet returns the placed task to a retry when the linked parent's origin no longer qualifies", () =>
+  Effect.scoped(Effect.gen(function* () {
+    const { a, launches, east } = yield* linkedParent({ linkOrigin: fullAccess }, byPerson, starter);
+    const key = crypto.randomUUID();
+    const placed = yield* placeOnEast(a, launches, east, key);
+    originThread = { createdBy: "agent" };
+    expect(yield* submit(a, key), "the retry started a second child").toEqual(placed);
+  }).pipe(Effect.provide(NodeHttpServer.layerTest))), 30000,
+);
+
+const child = { ...starter, title: "Its parent" };
+for (const [why, stamp, origin, sender, reads] of [
+  ["an agent's thread launched it there", { linkOrigin: fullAccess }, { ...byPerson, createdBy: "agent", creationSource: "mcp" }, starter, 1],
+  ["a placed child launched it there", { linkOrigin: fullAccess }, { ...byPerson, delegatedFrom: child }, starter, 1],
+  ["a subagent launched it there", { linkOrigin: fullAccess }, { ...byPerson, parentThreadId: "thread:p", relationshipToParent: "subagent" }, starter, 1],
+  ["the answer names another thread", { linkOrigin: fullAccess }, { ...byPerson, threadId: "thread:other" }, starter, 1],
+  ["no thread there is named", { linkOrigin: fullAccess }, byPerson, undefined, 0],
+  ["this machine has no link to that environment", { linkOrigin: fullAccess }, byPerson, { ...starter, environmentId: EnvironmentId.make("environment-gone") }, 0],
+  ["it names this machine as its origin", { linkOrigin: fullAccess }, byPerson, { ...starter, environmentId: laptop.environmentId }, 0],
+  ["its link is below full access", { linkOrigin: { ...fullAccess, access: "auto" } }, byPerson, starter, 0],
+  ["its link recorded no access", { linkOrigin: { sessionId: "s", label: "Old" } }, byPerson, starter, 0],
+  ["it is a placed child itself", { linkOrigin: fullAccess, delegatedFrom: child }, byPerson, starter, 0],
+] as const)
+  it.live(`Fleet keeps a linked parent's delegate here and asks the broker nothing when ${why}`, () =>
+    Effect.scoped(Effect.gen(function* () {
+      const { a } = yield* linkedParent(stamp, origin, sender);
+      const key = crypto.randomUUID();
+      yield* sends(key, 0, "this parent may not place its delegates");
+      yield* expectOrdinary(a, yield* submit(a, key));
+      expect(originReads).toBe(reads);
+    }).pipe(Effect.provide(NodeHttpServer.layerTest))), 30000,
+  );
