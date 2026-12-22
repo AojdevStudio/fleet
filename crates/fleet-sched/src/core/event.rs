@@ -17,6 +17,12 @@ pub enum Event {
     /// happened under. An assignment that has not started and that the scheduler would not make under
     /// this configuration is taken back. A forgotten machine that a changed configuration still lists
     /// is back in the fleet.
+    ///
+    /// What an event does on a replay is part of the log's format. Development builds wrote this one
+    /// as `configured`, when it did not yet take back an unstarted assignment. Replaying such a log
+    /// under today's rule would rewrite its history, so its name changed and the log is refused. A
+    /// later change to a rule that a replay runs needs the same care.
+    #[serde(rename = "configuration")]
     Configured(Box<Config>),
     /// A client submits a job.
     Submit(JobSpec),

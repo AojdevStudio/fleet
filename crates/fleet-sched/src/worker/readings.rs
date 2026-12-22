@@ -66,9 +66,10 @@ pub struct Readings {
     jobs: PathBuf,
     /// The folder that holds one marker file per attempt, with symbolic links resolved.
     tags: PathBuf,
-    /// The processes that Fleet started, as the last scan found them.
+    /// The processes that Fleet started, as the last scan found them, with their start times. A
+    /// number that another process has since got does not count.
     #[cfg(target_os = "macos")]
-    known: Vec<(u32, AttemptId)>,
+    known: Vec<(u32, u64, AttemptId)>,
 }
 
 impl Readings {
@@ -148,7 +149,7 @@ impl Readings {
         let prefix = format!("{TAG}=");
         let mut found: BTreeMap<AttemptId, Tagged> = BTreeMap::new();
         #[cfg(target_os = "macos")]
-        let mut unreadable = Vec::new();
+        let (mut unreadable, mut lost) = (Vec::new(), Vec::new());
         for (pid, process) in self.system.processes() {
             if Some(*pid) == self.own_pid {
                 continue;
@@ -164,7 +165,11 @@ impl Readings {
             {
                 match marker::held(raw, &self.tags) {
                     marker::Held::Attempts(attempts) => marked.extend(attempts),
-                    marker::Held::Unreadable => unreadable.extend(marker::kin(raw)),
+                    marker::Held::Unreadable => match marker::relation(raw) {
+                        marker::Relation::Kin(kin) => unreadable.push(kin),
+                        marker::Relation::Unreadable => lost.push(pid.as_u32()),
+                        marker::Relation::Gone => {}
+                    },
                     marker::Held::Gone => {}
                 }
             }
@@ -186,25 +191,38 @@ impl Readings {
             }
         }
         #[cfg(target_os = "macos")]
-        self.link(&mut found, unreadable);
+        self.link(&mut found, unreadable, &lost);
         Ok(found)
     }
 
-    /// Adds the processes that cannot be read to the attempts that they belong to.
+    /// Adds the processes that cannot be read to the attempts that they belong to. The kernel tells
+    /// nothing at all about the `lost` ones. One of them that an earlier scan knew still counts as
+    /// something left, and is not signalled.
     #[cfg(target_os = "macos")]
-    fn link(&mut self, found: &mut BTreeMap<AttemptId, Tagged>, unreadable: Vec<marker::Kin>) {
+    fn link(&mut self, found: &mut BTreeMap<AttemptId, Tagged>, unreadable: Vec<marker::Kin>, lost: &[u32]) {
+        let started = |system: &System, pid: u32| system.process(Pid::from_u32(pid)).map(sysinfo::Process::start_time);
+        let mut remembered = std::mem::take(&mut self.known);
+        remembered.retain(|(pid, start, _)| started(&self.system, *pid) == Some(*start));
         let mut marked: Vec<(u32, AttemptId)> = found
             .iter()
             .flat_map(|(attempt, tagged)| tagged.marked.iter().map(|pid| (pid.as_u32(), *attempt)))
             .collect();
         let mut known = marker::commands(&self.tags);
-        known.append(&mut self.known);
+        known.extend(remembered.iter().map(|(pid, _, attempt)| (*pid, *attempt)));
         known.extend(&marked);
         for (pid, attempt) in marker::link(unreadable, known) {
             found.entry(attempt).or_default().marked.push(Pid::from_u32(pid));
             marked.push((pid, attempt));
         }
-        self.known = marked;
+        remembered.retain(|(pid, _, _)| lost.contains(pid));
+        for (_, _, attempt) in &remembered {
+            found.entry(*attempt).or_default();
+        }
+        self.known = marked
+            .into_iter()
+            .filter_map(|(pid, attempt)| Some((pid, started(&self.system, pid)?, attempt)))
+            .chain(remembered)
+            .collect();
     }
 }
 
@@ -295,5 +313,83 @@ fn sysctl_number(name: &std::ffi::CStr) -> Option<u64> {
         ]))),
         (0, 8) => Some(u64::from_ne_bytes(buffer)),
         _ => None,
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use std::process::{Command, Stdio};
+
+    use super::*;
+
+    /// A `sleep` that ends with the test, also when the test fails.
+    struct Sleeper(std::process::Child);
+
+    impl Sleeper {
+        fn start(stdin: Stdio) -> Sleeper {
+            let mut sleep = Command::new("sleep");
+            sleep
+                .arg("600")
+                .stdin(stdin)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            Sleeper(sleep.spawn().expect("sleep starts"))
+        }
+    }
+
+    impl Drop for Sleeper {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// The kernel may stop telling anything about a child that an earlier scan knew. The child
+    /// counts as something left, and is not signalled, until it is gone or can be read again.
+    #[test]
+    fn a_known_process_that_nothing_can_be_told_about_still_counts() {
+        let folder = tempfile::tempdir().expect("a folder");
+        let (jobs, tags) = (folder.path().join("jobs"), folder.path().join("tags"));
+        for path in [&jobs, &tags] {
+            std::fs::create_dir(path).expect("a folder");
+        }
+        let marker = std::fs::File::create(tags.join("7.1")).expect("a marker file");
+        let attempt: AttemptId = "7.1".parse().expect("an attempt");
+        let (child, stranger) = (Sleeper::start(marker.into()), Sleeper::start(Stdio::null()));
+
+        let mut readings = Readings::new(BTreeSet::new(), &jobs, &tags).expect("the readings");
+        let marked = |found: &BTreeMap<AttemptId, Tagged>| {
+            found
+                .get(&attempt)
+                .map(|tagged| tagged.marked.iter().map(|pid| pid.as_u32()).collect::<Vec<_>>())
+        };
+        assert_eq!(marked(&readings.scan(0).expect("a scan")), Some(vec![child.0.id()]));
+
+        let id = child.0.id();
+        let lost = [id, stranger.0.id()];
+        for _ in 0..2 {
+            let mut found = BTreeMap::new();
+            readings.link(&mut found, Vec::new(), &lost);
+            assert_eq!(marked(&found), Some(vec![]), "it is left, and it gets no signal");
+            assert_eq!(found.len(), 1, "a stranger belongs to nobody");
+        }
+
+        // Its number now belongs to a process that started at another time.
+        let known = readings.known.clone();
+        for (_, start, _) in &mut readings.known {
+            *start += 1;
+        }
+        let mut found = BTreeMap::new();
+        readings.link(&mut found, Vec::new(), &lost);
+        assert_eq!(marked(&found), None);
+
+        readings.known = known;
+        assert_eq!(
+            marked(&readings.scan(0).expect("a scan")),
+            Some(vec![child.0.id()]),
+            "it can be read again"
+        );
+        drop(child);
+        assert_eq!(marked(&readings.scan(0).expect("a scan")), None);
     }
 }

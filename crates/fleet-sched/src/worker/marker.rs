@@ -127,10 +127,24 @@ pub struct Kin {
     group: u32,
 }
 
-/// The parent and the process group of `pid`, or `None` when it has ended.
-pub fn kin(pid: i32) -> Option<Kin> {
+/// What the kernel tells about a process whose files cannot be read.
+#[derive(Debug)]
+pub enum Relation {
+    /// Its parent and its process group.
+    Kin(Kin),
+    /// The process has ended.
+    Gone,
+    /// The process may be there, and the kernel tells nothing about it.
+    Unreadable,
+}
+
+/// The parent and the process group of `pid`.
+pub fn relation(pid: i32) -> Relation {
     let mut info = std::mem::MaybeUninit::<libc::proc_bsdshortinfo>::zeroed();
-    let size = c_int::try_from(size_of::<libc::proc_bsdshortinfo>()).ok()?;
+    let Ok(size) = c_int::try_from(size_of::<libc::proc_bsdshortinfo>()) else {
+        return Relation::Unreadable;
+    };
+    clear_error();
     // SAFETY: `info` is writable for `size` bytes, and the call writes at most that many.
     let written = unsafe {
         libc::proc_pidinfo(
@@ -141,14 +155,19 @@ pub fn kin(pid: i32) -> Option<Kin> {
             size,
         )
     };
-    (written == size).then(|| {
-        // SAFETY: the kernel filled the whole struct.
-        let info = unsafe { info.assume_init() };
-        Kin {
-            pid: info.pbsi_pid,
-            parent: info.pbsi_ppid,
-            group: info.pbsi_pgid,
-        }
+    if written != size {
+        return if last_error() == libc::ESRCH {
+            Relation::Gone
+        } else {
+            Relation::Unreadable
+        };
+    }
+    // SAFETY: the kernel filled the whole struct.
+    let info = unsafe { info.assume_init() };
+    Relation::Kin(Kin {
+        pid: info.pbsi_pid,
+        parent: info.pbsi_ppid,
+        group: info.pbsi_pgid,
     })
 }
 
@@ -232,6 +251,8 @@ mod tests {
         }
         child.wait().expect("cat ended");
         assert_eq!(held(pid, &tags), Held::Gone);
+        assert!(matches!(relation(pid), Relation::Gone));
+        assert!(matches!(relation(1), Relation::Kin(_)), "anyone may ask about launchd");
 
         let marker = std::fs::File::open(tags.join("7.1")).expect("a marker file");
         for (stdin, attempts) in [(marker.into(), vec![attempt(7)]), (std::process::Stdio::null(), vec![])] {

@@ -281,8 +281,9 @@ It looks in two ways:
    belongs to it, or when a process of the attempt leads its process group. The command leads the
    group that its children start in, and writes its number into the marker file. Such a process
    keeps the reservation and is stopped like the others. If it is still there when the stop gives
-   up, the cleanup failed. Any other process that cannot be read is somebody else's and does not
-   matter.
+   up, the cleanup failed. When macOS tells nothing at all about a process that the last scan found
+   there, it still counts as something left, and Fleet does not signal it. Any other process that
+   cannot be read is somebody else's and does not matter.
 
    A job and a class probe never get the worker's own settings, such as its token. The worker
    removes them from every command it starts.
@@ -383,8 +384,10 @@ a later version of the placement code would choose another machine for that atte
 A service that only ever brokers threads hears no such event and stores no configuration, so an
 older `fleet` can still read its log. An older `fleet` refuses to start on a log that has one. This
 version refuses to start on a workload log from before it: one that holds a job and no
-configuration, or an event without a field that it needs. There is no migration: move
-`events.sqlite3` away and submit the jobs again.
+configuration, a configuration that a development build stored under its earlier name, or an event
+without a field that it needs. It writes nothing to a log that it refuses. There is no migration:
+stop the workers, move `events.sqlite3` away together with any `-wal` and `-shm` file beside it, and
+submit the jobs again. The new log knows no earlier quarantine, so clean those machines first.
 
 ## Source state and artifacts
 
@@ -418,7 +421,9 @@ A job must run on exactly the source the submitter had.
    before it cleans up and reports the result, and it renews the lease all the while, so a slow
    upload does not make the job run twice. Nor does a service that is away for longer than the
    lease meanwhile: the command has ended, so the worker goes on and renews as soon as it can. A
-   cancel ends the upload, and so does a service that has given the attempt up.
+   cancel ends the upload, and so does a service that has given the attempt up. An attempt that a
+   person resolved as ran, after its lease lapsed, keeps its reservation until the worker has
+   finished the upload and reported.
 
 ## Failure handling
 

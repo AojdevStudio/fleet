@@ -229,7 +229,7 @@ fn event_log(fleet: &Fleet) -> rusqlite::Connection {
 
 /// How often the event log stores a configuration.
 fn configurations_logged(fleet: &Fleet) -> u64 {
-    let count = "SELECT count(*) FROM events WHERE event LIKE '{\"configured\"%'";
+    let count = "SELECT count(*) FROM events WHERE event LIKE '{\"configuration\"%'";
     event_log(fleet).query_row(count, [], |row| row.get(0)).unwrap()
 }
 
@@ -276,7 +276,7 @@ fn a_service_logs_its_configuration_before_the_first_workload_event() {
     assert_eq!(configurations_logged(&fleet), 1);
     let first = "SELECT event FROM events WHERE event != '\"restarted\"' ORDER BY seq LIMIT 1";
     let first: String = event_log(&fleet).query_row(first, [], |row| row.get(0)).unwrap();
-    assert!(first.starts_with("{\"configured\""), "{first}");
+    assert!(first.starts_with("{\"configuration\""), "{first}");
     for (config, logged) in [(&broker, 1), (&service, 2), (&service, 2), (&broker, 3)] {
         assert_eq!(restart(&mut fleet, config), logged);
     }
@@ -315,26 +315,50 @@ fn a_job_submitted_before_the_first_machine_keeps_its_class() {
     }
 }
 
-/// A log from before this version holds a job and no configuration. Nobody knows what that job was
-/// accepted under, so the service refuses to start on it. A broker's log has no job.
-#[test]
-fn a_log_with_a_job_and_no_configuration_is_refused() {
-    let mut fleet = start(PATIENT);
-    submit(&fleet);
-    fleet.stop_service();
-    let removed = event_log(&fleet).execute("DELETE FROM events WHERE event LIKE '{\"configured\"%'", []);
-    assert_eq!(removed.unwrap(), 1);
+/// Starts the service on a log that it must refuse, and returns what it said.
+fn refused(fleet: &mut Fleet) -> String {
+    let rows = |fleet: &Fleet| -> Vec<(i64, String)> {
+        let log = event_log(fleet);
+        let mut all = log.prepare("SELECT seq, event FROM events ORDER BY seq").unwrap();
+        let rows = all.query_map([], |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
+        rows.map(Result::unwrap).collect()
+    };
+    let before = rows(fleet);
     let said = fleet.path("refused.log");
-    let refused = Command::new(super::super::FLEET)
+    let service = Command::new(super::super::FLEET)
         .args(["serve", "--config"])
         .arg(fleet.path("service.toml"))
         .stderr(std::fs::File::create(&said).unwrap())
         .spawn();
-    fleet.service = Some(refused.unwrap());
+    fleet.service = Some(service.unwrap());
     wait_until("the service to give up", Duration::from_secs(60), || {
         fleet.service.as_mut().unwrap().try_wait().unwrap().is_some()
     });
-    let said = std::fs::read_to_string(said).unwrap();
+    assert_eq!(rows(fleet), before, "a refusal leaves the log as it was");
+    std::fs::read_to_string(said).unwrap()
+}
+
+/// A log from an earlier build cannot be replayed under today's rules. One build stored no
+/// configuration. A later one stored it under another name, with another meaning.
+#[test]
+fn a_workload_log_of_an_earlier_build_is_refused() {
+    let mut fleet = start(PATIENT);
+    submit(&fleet);
+    fleet.stop_service();
+    let rename = |fleet: &Fleet, from: &str, to: &str| {
+        let sql = "UPDATE events SET event = replace(event, ?1, ?2) WHERE event LIKE ?1 || '%'";
+        assert_eq!(event_log(fleet).execute(sql, [from, to]).unwrap(), 1);
+    };
+    rename(&fleet, "{\"configuration\"", "{\"configured\"");
+    let said = refused(&mut fleet);
+    assert!(said.contains("Another version of fleet wrote"), "{said}");
+    rename(&fleet, "{\"configured\"", "{\"configuration\"");
+    fleet.start_service();
+    fleet.stop_service();
+
+    let removed = event_log(&fleet).execute("DELETE FROM events WHERE event LIKE '{\"configuration\"%'", []);
+    assert_eq!(removed.unwrap(), 1);
+    let said = refused(&mut fleet);
     assert!(said.contains("an earlier version of fleet"), "{said}");
 
     event_log(&fleet)
