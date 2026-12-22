@@ -34,6 +34,7 @@ pub mod machine;
 pub mod machine_diagnostics;
 pub mod model;
 pub mod monitoring;
+pub mod projects;
 pub mod recording;
 pub mod rollout;
 pub mod runner_up;
