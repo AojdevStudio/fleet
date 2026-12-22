@@ -17,10 +17,7 @@ use serde_json::{Value, json};
 use super::{ApiError, App};
 use crate::core::Fence;
 use crate::core::board::{Board, Limit, Stored};
-use crate::core::threads::{
-    Decision, HoldGrant, Holds, IntermediateCandidate, MAX_HOLD_TTL_MS, Record, RecordedPolicyLimits, Reply, Request,
-    ThreadPolicy, Transition, Verdict,
-};
+use crate::core::threads::{Decision, HoldGrant, Holds, Record, Reply, Request, ThreadPolicy, Transition, Verdict};
 
 #[derive(Debug)]
 pub(super) struct Broker {
@@ -100,100 +97,37 @@ pub(super) fn from_sql_opt_u64(value: Option<i64>, col: usize) -> rusqlite::Resu
         .transpose()
 }
 
-pub(super) fn table_columns(tx: &rusqlite::Transaction<'_>, table: &str) -> rusqlite::Result<BTreeSet<String>> {
-    tx.prepare(&format!("PRAGMA table_info({table})"))?
+pub(super) fn table_columns(db: &Connection, table: &str) -> rusqlite::Result<BTreeSet<String>> {
+    db.prepare(&format!("PRAGMA table_info({table})"))?
         .query_map([], |r| r.get::<_, String>(1))?
         .collect()
 }
 
-pub(super) struct ParsedIntermediateEvidence {
-    pub ttl: Result<NonZeroU64, String>,
-    pub held: Option<BTreeMap<String, u32>>,
-    pub limits: Option<RecordedPolicyLimits>,
+/// Refuses a store that an unreleased development build wrote with a hold's grant time and no
+/// deadline. Such a hold may already have lost its slot, and the store can't say. Every path that
+/// opens the store calls this before it reads holds or writes anything.
+pub(super) fn refuse_unreleased_format(db: &Connection, path: &Path) -> Result<(), ApiError> {
+    let columns = table_columns(db, "requests")?;
+    if !columns.contains("granted_ms") {
+        return Ok(());
+    }
+    if !columns.contains("expires_at_ms")
+        || db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM requests WHERE granted_ms IS NOT NULL AND expires_at_ms IS NULL)",
+            [],
+            |r| r.get(0),
+        )?
+    {
+        return Err(unreleased_format(path));
+    }
+    Ok(())
 }
 
-/// Parses an intermediate (`ebd5116`) hold's recorded `evidence` JSON to extract the original
-/// `policy.hold_ttl_ms`, the grant-time `held` counts, and the grant-time policy limits.
-/// Returns `Err` for `ttl` whenever `evidence` is not strict JSON or lacks a valid
-/// integer `policy.hold_ttl_ms` in `1..=MAX_HOLD_TTL_MS`.
-pub(super) fn parse_intermediate_evidence(raw: Option<&str>) -> ParsedIntermediateEvidence {
-    let Some(raw) = raw else {
-        return ParsedIntermediateEvidence {
-            ttl: Err("missing evidence text".to_owned()),
-            held: None,
-            limits: None,
-        };
-    };
-    let parsed: Value = match serde_json::from_str(raw) {
-        Ok(v) => v,
-        Err(e) => {
-            return ParsedIntermediateEvidence {
-                ttl: Err(format!("evidence is not valid JSON: {e}")),
-                held: None,
-                limits: None,
-            };
-        }
-    };
-    let ttl = match parsed.get("policy").and_then(|p| p.get("hold_ttl_ms")) {
-        Some(Value::Number(n)) => match n.as_u64() {
-            Some(v) if (1..=MAX_HOLD_TTL_MS).contains(&v) => {
-                NonZeroU64::new(v).ok_or_else(|| "policy.hold_ttl_ms must be non-zero".to_owned())
-            }
-            Some(v) => Err(format!("policy.hold_ttl_ms {v} is outside 1..={MAX_HOLD_TTL_MS}")),
-            None => Err("policy.hold_ttl_ms is not an unsigned integer".to_owned()),
-        },
-        Some(_) => Err("policy.hold_ttl_ms is not an integer".to_owned()),
-        None => Err("evidence lacks policy.hold_ttl_ms".to_owned()),
-    };
-    let held = parsed
-        .get("held")
-        .and_then(|v| serde_json::from_value::<BTreeMap<String, u32>>(v.clone()).ok());
-    let limits = parsed.get("policy").and_then(parse_recorded_policy_limits);
-    ParsedIntermediateEvidence { ttl, held, limits }
-}
-
-fn parse_recorded_policy_limits(policy: &Value) -> Option<RecordedPolicyLimits> {
-    let obj = policy.as_object()?;
-    let mut limits = RecordedPolicyLimits::default();
-    let mut found_any = false;
-    if let Some(hosts) = obj.get("hosts").and_then(Value::as_object) {
-        for (host_name, host_val) in hosts {
-            let Some(host_obj) = host_val.as_object() else {
-                continue;
-            };
-            let mut env_names = BTreeSet::new();
-            if let Some(envs) = host_obj.get("environments").and_then(Value::as_object) {
-                for (env_name, env_val) in envs {
-                    env_names.insert(env_name.clone());
-                    if let Some(lim) = env_val
-                        .get("limit")
-                        .and_then(Value::as_u64)
-                        .and_then(|v| u32::try_from(v).ok())
-                    {
-                        limits.env_limits.insert(env_name.clone(), lim);
-                        found_any = true;
-                    }
-                }
-            }
-            if let Some(lim) = host_obj
-                .get("limit")
-                .and_then(Value::as_u64)
-                .and_then(|v| u32::try_from(v).ok())
-            {
-                limits.host_limits.insert(host_name.clone(), (lim, env_names));
-                found_any = true;
-            }
-        }
-    }
-    if let Some(providers) = obj.get("providers").and_then(Value::as_object) {
-        for (prov_name, prov_val) in providers {
-            if let Some(lim) = prov_val.as_u64().and_then(|v| u32::try_from(v).ok()) {
-                limits.provider_limits.insert(prov_name.clone(), lim);
-                found_any = true;
-            }
-        }
-    }
-    found_any.then_some(limits)
+fn unreleased_format(path: &Path) -> ApiError {
+    ApiError::conflict(format!(
+        "Fleet can't use the thread store {}. An unreleased development build wrote it, with hold grant times but no deadlines. Fleet left it unchanged. To start an empty store, stop fleet serve and move the file aside. The new store won't know about any slot the old one held.",
+        path.display()
+    ))
 }
 
 /// Ensures the `requests` table has all hold-lease columns and backfills any live hold whose
@@ -202,16 +136,13 @@ fn parse_recorded_policy_limits(policy: &Value) -> Option<RecordedPolicyLimits> 
 /// Safe rule for pre-migration / downgraded holds:
 /// - Shape 1 (pre-lease, `granted_ms IS NULL` and `expires_at_ms IS NULL`): treated as granted at
 ///   `now` with `expires_at_ms = now + hold_ttl_ms`, so it is never expired instantly.
-/// - Shape 2 (intermediate `ebd5116`, `granted_ms IS NOT NULL` and `expires_at_ms IS NULL`):
-///   uses the exact original deadline derived from the row's own recorded `evidence.policy.hold_ttl_ms`
-///   (supplied in `intermediate_deadlines`), never the current `hold_ttl_ms`.
-/// - Shape 3 (current, `expires_at_ms IS NOT NULL`): preserves its stored `expires_at_ms`.
+/// - Shape 2 (current, `expires_at_ms IS NOT NULL`): preserves its stored `expires_at_ms`.
 /// - Any live hold missing `fence` receives a strictly increasing fence in deterministic key order.
 fn migrate_requests(
     tx: &rusqlite::Transaction<'_>,
     now: u64,
     hold_ttl_ms: NonZeroU64,
-    intermediate_deadlines: &BTreeMap<String, u64>,
+    path: &Path,
 ) -> Result<(), ApiError> {
     let columns = table_columns(tx, "requests")?;
     for (col, ddl) in [
@@ -259,15 +190,8 @@ fn migrate_requests(
         let (granted, expires_at) = match (row.granted_ms, row.expires_at_ms) {
             (Some(g), Some(e)) => (g, e),
             (None, Some(e)) => (now, e),
-            (Some(g), None) => {
-                let Some(&resolved) = intermediate_deadlines.get(&row.key) else {
-                    return Err(ApiError::conflict(format!(
-                        "Intermediate hold '{}' lacks a resolved original deadline; run offline reconciliation.",
-                        row.key
-                    )));
-                };
-                (g, resolved)
-            }
+            // `refuse_unreleased_format` ran first in this transaction.
+            (Some(_), None) => return Err(unreleased_format(path)),
             (None, None) => (now, now.saturating_add(hold_ttl_ms.get())),
         };
         let assigned_fence = match row.fence {
@@ -322,6 +246,7 @@ impl Broker {
         let has_withdrawn = tables.contains("withdrawn");
         let has_local = tables.contains("ran_locally");
         let has_clock = tables.contains("broker_clock");
+        refuse_unreleased_format(&tx, path)?;
         let high_water_ms = if has_clock {
             from_sql_opt_u64(
                 tx.query_row("SELECT high_water_ms FROM broker_clock WHERE id=1", [], |r| {
@@ -350,7 +275,6 @@ impl Broker {
 
         let mut holds = Holds::default();
         let mut expired_now: Vec<String> = Vec::new();
-        let mut resolved_intermediate_deadlines: BTreeMap<String, u64> = BTreeMap::new();
         let mut unmigrated_fences: u64 = 0;
         let (record, owner, last_fence) = if has_requests {
             let columns = table_columns(&tx, "requests")?;
@@ -377,7 +301,7 @@ impl Broker {
             } else {
                 "NULL"
             };
-            let mut record = tx
+            let record = tx
                 .query_row(
                     &format!(
                         "SELECT project,model,environment,child,{withdrawn_expr},
@@ -395,7 +319,6 @@ impl Broker {
                             ran_locally: r.get(5)?,
                             granted_ms: from_sql_opt_u64(r.get(6)?, 6)?,
                             expires_at_ms: from_sql_opt_u64(r.get(7)?, 7)?,
-                            intermediate_expires_at_ms: None,
                             fence: from_sql_opt_u64(r.get(8)?, 8)?.map(Fence),
                             expired_ms: from_sql_opt_u64(r.get(9)?, 9)?,
                         })
@@ -410,21 +333,10 @@ impl Broker {
             } else {
                 None
             };
-            let max_known_granted_ms = if has_granted {
-                from_sql_opt_u64(
-                    tx.query_row("SELECT MAX(granted_ms) FROM requests", [], |r| {
-                        r.get::<_, Option<i64>>(0)
-                    })?,
-                    0,
-                )?
-            } else {
-                None
-            };
             let expired_filter = if has_expired { "AND expired_ms IS NULL" } else { "" };
-            let raw_candidates: Vec<(String, Record, Option<String>)> = {
+            let candidates: Vec<(String, Record)> = {
                 let mut query = tx.prepare(&format!(
-                    "SELECT key, project, model, environment, {granted_col}, {expires_at_col}, {fence_col},
-                        CASE WHEN ({granted_col}) IS NOT NULL AND ({expires_at_col}) IS NULL THEN evidence ELSE NULL END
+                    "SELECT key, project, model, environment, {granted_col}, {expires_at_col}, {fence_col}
                      FROM requests
                      WHERE environment IS NOT NULL AND child IS NULL
                        {withdrawn_join}
@@ -442,60 +354,13 @@ impl Broker {
                             ran_locally: None,
                             granted_ms: from_sql_opt_u64(r.get(4)?, 4)?,
                             expires_at_ms: from_sql_opt_u64(r.get(5)?, 5)?,
-                            intermediate_expires_at_ms: None,
                             fence: from_sql_opt_u64(r.get(6)?, 6)?.map(Fence),
                             expired_ms: None,
                         },
-                        r.get::<_, Option<String>>(7)?,
                     ))
                 })?;
                 rows.collect::<rusqlite::Result<_>>()?
             };
-            let mut audit_candidates = Vec::with_capacity(raw_candidates.len());
-            let mut candidates = Vec::with_capacity(raw_candidates.len());
-            for (cand_key, mut candidate, raw_evidence) in raw_candidates {
-                let env = candidate.environment.clone().unwrap_or_default();
-                let (evidence_ttl, recorded_held, recorded_limits) =
-                    if let (Some(g), None) = (candidate.granted_ms, candidate.expires_at_ms) {
-                        let parsed = parse_intermediate_evidence(raw_evidence.as_deref());
-                        if let Ok(ttl) = &parsed.ttl {
-                            let resolved = g.saturating_add(ttl.get());
-                            candidate.intermediate_expires_at_ms = Some(resolved);
-                            resolved_intermediate_deadlines.insert(cand_key.clone(), resolved);
-                        }
-                        (Some(parsed.ttl), parsed.held, parsed.limits)
-                    } else {
-                        (None, None, None)
-                    };
-                audit_candidates.push(IntermediateCandidate {
-                    key: cand_key.clone(),
-                    environment: env,
-                    model: candidate.model.clone(),
-                    granted_ms: candidate.granted_ms,
-                    expires_at_ms: candidate.expires_at_ms,
-                    fence: candidate.fence,
-                    evidence_ttl,
-                    recorded_held,
-                    recorded_limits,
-                });
-                candidates.push((cand_key, candidate));
-            }
-            let audit = self
-                .policy
-                .audit_intermediate_holds(&audit_candidates, now, max_known_granted_ms);
-            if audit.has_conflicts() {
-                return Err(ApiError::conflict(audit.format_error()));
-            }
-            if let Some(ref mut rec) = record
-                && rec.environment.is_some()
-                && rec.child.is_none()
-                && !rec.withdrawn
-                && rec.expired_ms.is_none()
-                && rec.granted_ms.is_some()
-                && rec.expires_at_ms.is_none()
-            {
-                rec.intermediate_expires_at_ms = resolved_intermediate_deadlines.get(key).copied();
-            }
             for (cand_key, candidate) in candidates {
                 if candidate.fence.is_none() {
                     unmigrated_fences = unmigrated_fences.saturating_add(1);
@@ -570,7 +435,7 @@ impl Broker {
                     high_water_ms INTEGER NOT NULL
                 );",
             )?;
-            migrate_requests(&tx, now, self.policy.hold_ttl_ms, &resolved_intermediate_deadlines)?;
+            migrate_requests(&tx, now, self.policy.hold_ttl_ms, path)?;
             let now_sql = to_sql_u64(now)?;
             for expired_key in &expired_now {
                 tx.execute(
@@ -744,7 +609,6 @@ impl Broker {
             wall_now_ms,
             high_water_ms,
             clock_skew_ms,
-            max_known_granted_ms,
             rows,
         } = snapshot(path, &mut clock)?;
         if self.policy.clock_skew_exceeded(clock_skew_ms) {
@@ -756,36 +620,8 @@ impl Broker {
                 "broker clock high-water mark exceeds wall clock beyond max_clock_skew_ms; run `fleet thread-store reset-clock` offline to inspect and recover"
             );
         }
-        let mut audit_candidates = Vec::new();
         let mut stored = Vec::with_capacity(rows.len());
-        for (key, mut record, decided_ms, verdicts, intermediate_evidence) in rows {
-            if record.environment.is_some()
-                && record.child.is_none()
-                && !record.withdrawn
-                && record.expired_ms.is_none()
-            {
-                let (evidence_ttl, recorded_held, recorded_limits) =
-                    if let (Some(g), None) = (record.granted_ms, record.expires_at_ms) {
-                        let parsed = parse_intermediate_evidence(intermediate_evidence.as_deref());
-                        if let Ok(ttl) = &parsed.ttl {
-                            record.intermediate_expires_at_ms = Some(g.saturating_add(ttl.get()));
-                        }
-                        (Some(parsed.ttl), parsed.held, parsed.limits)
-                    } else {
-                        (None, None, None)
-                    };
-                audit_candidates.push(IntermediateCandidate {
-                    key: key.clone(),
-                    environment: record.environment.clone().unwrap_or_default(),
-                    model: record.model.clone(),
-                    granted_ms: record.granted_ms,
-                    expires_at_ms: record.expires_at_ms,
-                    fence: record.fence,
-                    evidence_ttl,
-                    recorded_held,
-                    recorded_limits,
-                });
-            }
+        for (key, record, decided_ms, verdicts) in rows {
             // Each value is JSON text with its type intact, so only a JSON unsigned integer is
             // a time and only an object of known verdicts is a verdict map.
             let read = || -> anyhow::Result<(u64, BTreeMap<String, Verdict>)> {
@@ -803,27 +639,19 @@ impl Broker {
                 verdicts,
             });
         }
-        let audit = self
-            .policy
-            .audit_intermediate_holds(&audit_candidates, now_ms, max_known_granted_ms);
-        if audit.has_conflicts() {
-            return Err(ApiError::conflict(audit.format_error()));
-        }
         Ok(Board::build(self.policy.clone(), now_ms, clock_skew_ms, stored, limit))
     }
 }
 
-/// One stored request as copied from the store: its key, its record, its decision time and
-/// verdict map as JSON text (each `None` when the evidence is not strict JSON or lacks it), and
-/// the full evidence text ONLY for unmigrated intermediate (`ebd5116`) live holds.
-type RawRow = (String, Record, Option<String>, Option<String>, Option<String>);
+/// One stored request as copied from the store: its key, its record, and its decision time and
+/// verdict map as JSON text, each `None` when the evidence is not strict JSON or lacks it.
+type RawRow = (String, Record, Option<String>, Option<String>);
 
 struct SnapshotData {
     now_ms: u64,
     wall_now_ms: u64,
     high_water_ms: u64,
     clock_skew_ms: u64,
-    max_known_granted_ms: Option<u64>,
     rows: Vec<RawRow>,
 }
 
@@ -875,10 +703,14 @@ fn snapshot(path: &Path, clock: impl FnOnce() -> Result<u64, ApiError>) -> Resul
     } else {
         0
     };
-    let (max_known_granted_ms, rows) = if tables.contains("requests") {
+    let rows = if tables.contains("requests") {
+        refuse_unreleased_format(&tx, path)?;
         let columns = table_columns(&tx, "requests")?;
-        let has_granted = columns.contains("granted_ms");
-        let granted_col = if has_granted { "granted_ms" } else { "NULL" };
+        let granted_col = if columns.contains("granted_ms") {
+            "granted_ms"
+        } else {
+            "NULL"
+        };
         let expires_at_col = if columns.contains("expires_at_ms") {
             "expires_at_ms"
         } else {
@@ -890,26 +722,12 @@ fn snapshot(path: &Path, clock: impl FnOnce() -> Result<u64, ApiError>) -> Resul
         } else {
             "NULL"
         };
-        let max_g = if has_granted {
-            from_sql_opt_u64(
-                tx.query_row("SELECT MAX(granted_ms) FROM requests", [], |r| {
-                    r.get::<_, Option<i64>>(0)
-                })?,
-                0,
-            )?
-        } else {
-            None
-        };
         let rows = tx
             .prepare(&format!(
                 "SELECT key,project,model,environment,child,{withdrawn},
                     iif(json_valid(evidence),evidence->'$.now',NULL),
                     iif(json_valid(evidence),evidence->'$.decision.verdicts',NULL),{ran_locally},
-                    {granted_col},{expires_at_col},{fence_col},{expired_col},
-                    CASE WHEN environment IS NOT NULL AND child IS NULL AND NOT ({withdrawn})
-                              AND ({granted_col}) IS NOT NULL AND ({expires_at_col}) IS NULL
-                              AND ({expired_col}) IS NULL
-                         THEN evidence ELSE NULL END
+                    {granted_col},{expires_at_col},{fence_col},{expired_col}
                  FROM requests"
             ))?
             .query_map([], |r| {
@@ -924,19 +742,17 @@ fn snapshot(path: &Path, clock: impl FnOnce() -> Result<u64, ApiError>) -> Resul
                         ran_locally: r.get(8)?,
                         granted_ms: from_sql_opt_u64(r.get(9)?, 9)?,
                         expires_at_ms: from_sql_opt_u64(r.get(10)?, 10)?,
-                        intermediate_expires_at_ms: None,
                         fence: from_sql_opt_u64(r.get(11)?, 11)?.map(Fence),
                         expired_ms: from_sql_opt_u64(r.get(12)?, 12)?,
                     },
                     r.get(6)?,
                     r.get(7)?,
-                    r.get(13)?,
                 ))
             })?
             .collect::<rusqlite::Result<Vec<RawRow>>>()?;
-        (max_g, rows)
+        rows
     } else if tables.is_empty() {
-        (None, Vec::new())
+        Vec::new()
     } else {
         return Err(anyhow::anyhow!(
             "The thread store {} has no requests table. Fleet did not write it.",
@@ -950,7 +766,6 @@ fn snapshot(path: &Path, clock: impl FnOnce() -> Result<u64, ApiError>) -> Resul
         wall_now_ms,
         high_water_ms,
         clock_skew_ms: high_water_ms.saturating_sub(wall_now_ms),
-        max_known_granted_ms,
         rows,
     })
 }

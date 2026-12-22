@@ -226,20 +226,6 @@ enum Command {
 
 #[derive(Debug, Subcommand)]
 enum ThreadStoreAction {
-    /// Inspect or reconcile unmigrated intermediate holds. Dry run unless --apply is passed.
-    Reconcile {
-        /// Apply the reconciliation changes to threads.sqlite3 (dry run when omitted).
-        #[arg(long)]
-        apply: bool,
-        /// Mark the named hold key expired (repeatable).
-        #[arg(long = "expire")]
-        expire: Vec<String>,
-        /// Leave the named hold key live (repeatable).
-        #[arg(long = "keep-live")]
-        keep_live: Vec<String>,
-        #[command(flatten)]
-        output: Output,
-    },
     /// Record stamped expired holds as withdrawn before downgrading to a pre-lease broker. Dry run unless --apply is passed.
     PrepareDowngrade {
         /// Record stamped expired holds in the `withdrawn` table (dry run when omitted).
@@ -303,32 +289,6 @@ async fn dispatch(cli: Cli) -> anyhow::Result<i32> {
                 .ok_or_else(|| anyhow::anyhow!("Thread routing is not configured in {}.", config.display()))?;
             let wall_now = fleet_sched::service::threads_admin::current_wall_ms()?;
             match action {
-                ThreadStoreAction::Reconcile {
-                    apply,
-                    expire,
-                    keep_live,
-                    output,
-                } => {
-                    let report = fleet_sched::service::threads_admin::reconcile_store(
-                        &cfg.data,
-                        policy,
-                        &fleet_sched::service::threads_admin::ReconcileOptions {
-                            apply,
-                            expire: expire.into_iter().collect(),
-                            keep_live: keep_live.into_iter().collect(),
-                        },
-                        wall_now,
-                    )?;
-                    if output.json {
-                        println!("{}", serde_json::to_string_pretty(&report)?);
-                    } else {
-                        print!(
-                            "{}",
-                            fleet_sched::service::threads_admin::format_reconcile_report(&report)
-                        );
-                    }
-                    Ok(0)
-                }
                 ThreadStoreAction::PrepareDowngrade { apply, output } => {
                     let report = fleet_sched::service::threads_admin::prepare_downgrade(&cfg.data, apply)?;
                     if output.json {

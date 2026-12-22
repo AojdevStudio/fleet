@@ -111,7 +111,6 @@ fn record() -> impl Strategy<Value = Record> {
                 ran_locally,
                 granted_ms: None,
                 expires_at_ms: None,
-                intermediate_expires_at_ms: None,
                 fence: fence.map(Fence),
                 expired_ms,
             },

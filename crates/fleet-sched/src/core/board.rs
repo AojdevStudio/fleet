@@ -140,10 +140,9 @@ impl Board {
                     bump(&mut totals.future_dated);
                 }
                 // One match gives each stored state its board state, its count, its environment and
-                // any hold. Uses read_state_at(now_ms): durable state for current/pre-lease rows,
-                // and original evidence deadline for unmigrated intermediate (`ebd5116`) rows.
+                // any hold. It reads durable state alone, so a hold that no write has expired stays held.
                 let granted = s.record.environment.clone();
-                let (state, environment) = match s.record.read_state_at(now_ms) {
+                let (state, environment) = match s.record.durable_state() {
                     StoredState::Waiting => {
                         bump(&mut totals.waiting);
                         (RequestState::Waiting, granted)

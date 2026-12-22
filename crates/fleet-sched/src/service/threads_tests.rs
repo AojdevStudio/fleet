@@ -210,7 +210,7 @@ fn evidence_that_is_only_json5_fails_the_read() {
 /// The bytes of text a snapshot hands back for its rows.
 fn returned_bytes(rows: &[RawRow]) -> usize {
     rows.iter()
-        .map(|(key, record, decided_ms, verdicts, intermediate_evidence)| {
+        .map(|(key, record, decided_ms, verdicts)| {
             [
                 Some(key),
                 Some(&record.project),
@@ -220,7 +220,6 @@ fn returned_bytes(rows: &[RawRow]) -> usize {
                 record.ran_locally.as_ref(),
                 decided_ms.as_ref(),
                 verdicts.as_ref(),
-                intermediate_evidence.as_ref(),
             ]
             .into_iter()
             .flatten()
@@ -1479,57 +1478,6 @@ fn finding4_downgrade_null_rows_are_backfilled_on_reupgrade() {
 /// Migrating an intermediate `ebd5116`-shaped database (has `granted_ms` and `fence`, lacks
 /// `expires_at_ms` and `expired_ms`) preserves each hold's original `granted_ms + evidence.policy.hold_ttl_ms`
 /// deadline and expires overdue holds cleanly. Schema and evidence shape taken from commit `ebd5116`.
-#[test]
-fn intermediate_ebd5116_schema_migrates_safely() {
-    let folder = tempfile::tempdir().unwrap();
-    let path = folder.path().join("threads.sqlite3");
-    let ev_overdue = ebd5116_evidence("overdue", "east", 10_000, 1_000, serde_json::json!({}), 2);
-    let ev_live = ebd5116_evidence("still-live", "west", 10_800, 1_000, serde_json::json!({"east": 1}), 2);
-    let db = Connection::open(&path).unwrap();
-    db.execute_batch(EBD5116_DDL).unwrap();
-    db.execute(
-        "INSERT INTO requests VALUES ('overdue', 'example/repo', 'codex/example', 'east', NULL, ?1, 10000, 1)",
-        [ev_overdue],
-    )
-    .unwrap();
-    db.execute(
-        "INSERT INTO requests VALUES ('still-live', 'example/repo', 'codex/example', 'west', NULL, ?1, 10800, 2)",
-        [ev_live],
-    )
-    .unwrap();
-    drop(db);
-
-    let broker = short_ttl_broker(1_000, true);
-    // At 11_100: `overdue` (deadline 11_000) is reclaimed for `next` (fence 3); `still-live` (deadline 11_800) stays held.
-    let g = serde_json::to_value(
-        broker
-            .apply_at(&path, &reserve_req("next", 11_100, true), 11_100)
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(g["state"], "launch");
-    assert_eq!(g["target"]["environmentId"], "east");
-    assert_eq!(g["fence"], 3);
-
-    let db = Connection::open(&path).unwrap();
-    let overdue_row: (Option<i64>, Option<i64>, Option<i64>) = db
-        .query_row(
-            "SELECT expires_at_ms, fence, expired_ms FROM requests WHERE key='overdue'",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .unwrap();
-    assert_eq!(overdue_row, (Some(11_000), Some(1), Some(11_100)));
-    let live_row: (Option<i64>, Option<i64>, Option<i64>) = db
-        .query_row(
-            "SELECT expires_at_ms, fence, expired_ms FROM requests WHERE key='still-live'",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .unwrap();
-    assert_eq!(live_row, (Some(11_800), Some(2), None));
-}
-
 /// Exact DDL written by intermediate commit `ebd5116` (`git show ebd5116:crates/fleet-sched/src/service/threads.rs`).
 const EBD5116_DDL: &str = r#"
 CREATE TABLE requests (
@@ -1540,472 +1488,145 @@ CREATE TABLE requests (
 CREATE TABLE withdrawn (key TEXT PRIMARY KEY REFERENCES requests(key));
 "#;
 
-/// Builds a grant evidence JSON matching what commit `ebd5116` writes in `evidence_of`.
-fn ebd5116_evidence(
-    key: &str,
-    env: &str,
-    now: u64,
-    hold_ttl_ms: u64,
-    held: serde_json::Value,
-    host_limit: u32,
-) -> String {
-    let mut envs = serde_json::Map::new();
-    envs.insert(
-        "east".into(),
-        serde_json::json!({
-            "limit": 1, "protect_cores": 0, "protect_mb": 0, "projects": ["example/repo"]
-        }),
-    );
-    if host_limit > 1 {
-        envs.insert(
-            "west".into(),
-            serde_json::json!({
-                "limit": 1, "protect_cores": 0, "protect_mb": 0, "projects": ["example/repo"]
-            }),
-        );
-    }
+/// The evidence commit `ebd5116` stored with a grant. The lifetime was only recorded here.
+fn ebd5116_evidence(now: u64, hold_ttl_ms: u64) -> String {
     serde_json::json!({
-        "request": {
-            "op": "reserve", "key": key, "project": "example/repo", "model": "codex/example",
-            "samples": {}
-        },
-        "policy": {
-            "cores_per_thread": 1,
-            "mb_per_thread": 1000,
-            "hold_ttl_ms": hold_ttl_ms,
-            "providers": { "codex": host_limit },
-            "hosts": { "rack": { "limit": host_limit, "environments": envs } }
-        },
-        "held": held,
-        "provider_held": held,
+        "policy": { "hold_ttl_ms": hold_ttl_ms },
+        "held": {},
         "now": now,
-        "stale_ms": 1000,
-        "decision": {
-            "target": {
-                "environmentId": env,
-                "projectId": "remote",
-                "providerInstanceId": "codex",
-                "model": "example"
-            },
-            "verdicts": { env: { "free": 1 } }
-        }
+        "decision": { "target": null, "verdicts": { "east": { "free": 1 } } }
     })
     .to_string()
 }
 
-/// Item 1 regression (reviewer's `migration.py` & `firstreport.py`):
-/// Intermediate `ebd5116` store has `a` granted under 200 ms TTL, expired and reclaimed for `b`.
-/// Upgrading with a 60_000 ms TTL must NEVER revive `a`:
-/// - Board before any write shows only `b` held (`a` is `expired`), and writes nothing.
-/// - First-operation `finish("a")` is refused ("This hold has expired.") and leaves DB bytes unchanged.
-/// - First write backfills `a` with its original 200 ms deadline (`granted_ms + 200`) and stamps `expired_ms`.
-/// - Opening/migrating a second time is idempotent.
+fn reset_at(
+    data: &Path,
+    policy: &ThreadPolicy,
+    apply: bool,
+    now: u64,
+) -> anyhow::Result<super::super::threads_admin::ResetClockReport> {
+    super::super::threads_admin::reset_clock(data, policy, apply, now)
+}
+
+/// Stores that record a hold's grant time and no deadline, as the unreleased `ebd5116` build did.
+/// Such a hold may already have lost its slot, and nothing in the store says so.
+fn unreleased_format_stores() -> Vec<(&'static str, Vec<u8>)> {
+    // `a` was granted for 60 s, lost its slot to `b` after a restart with a 200 ms lifetime, and
+    // `b` then finished.
+    let replaced_and_finished = format!(
+        "{EBD5116_DDL}
+         INSERT INTO requests VALUES ('a', 'example/repo', 'codex/example', 'east', NULL, '{}', 10000, 1);
+         INSERT INTO requests VALUES ('b', 'example/repo', 'codex/example', 'east', 'child-b', '{}', 10300, 2);",
+        ebd5116_evidence(10_000, 60_000),
+        ebd5116_evidence(10_300, 200),
+    );
+    let empty = EBD5116_DDL.to_owned();
+    // Every lease column is there, but one row has a grant time and no deadline.
+    let one_row = format!(
+        "{STORE}
+         INSERT INTO requests VALUES ('a', 'example/repo', 'codex/example', 'east', 'child-a', '{}',
+             10000, NULL, 2, NULL);",
+        ebd5116_evidence(10_000, 60_000),
+    );
+    [
+        ("replaced and finished", replaced_and_finished),
+        ("empty requests table", empty),
+        ("one row without a deadline", one_row),
+    ]
+    .into_iter()
+    .map(|(name, sql)| {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("threads.sqlite3");
+        Connection::open(&path).unwrap().execute_batch(&sql).unwrap();
+        (name, std::fs::read(&path).unwrap())
+    })
+    .collect()
+}
+
 #[test]
-fn item1_intermediate_upgrade_with_longer_ttl_never_revives_reclaimed_hold() {
-    let folder = tempfile::tempdir().unwrap();
-    let path = folder.path().join("threads.sqlite3");
-    {
-        let db = Connection::open(&path).unwrap();
-        db.execute_batch(EBD5116_DDL).unwrap();
-        // Shape from commit `ebd5116`: `a` granted at 10_000 with TTL 200 (deadline 10_200),
-        // expired and reclaimed by `b` at 10_320 with TTL 200 (deadline 10_520, held={}).
-        db.execute(
-            "INSERT INTO requests VALUES ('a', 'example/repo', 'codex/example', 'east', NULL, ?1, 10000, 1)",
-            [ebd5116_evidence("a", "east", 10_000, 200, serde_json::json!({}), 1)],
-        )
-        .unwrap();
-        db.execute(
-            "INSERT INTO requests VALUES ('b', 'example/repo', 'codex/example', 'east', NULL, ?1, 10320, 2)",
-            [ebd5116_evidence("b", "east", 10_320, 200, serde_json::json!({}), 1)],
-        )
-        .unwrap();
+fn an_unreleased_format_store_is_refused_on_every_path_and_left_unchanged() {
+    use super::super::threads_admin::prepare_downgrade;
+
+    type Open = fn(&Broker, &Path, &Path) -> Result<(), String>;
+    fn send(broker: &Broker, path: &Path, request: Request) -> Result<(), String> {
+        broker.apply_at(path, &request, 10_700).map(drop).map_err(|e| e.message)
     }
-
-    let upgraded = short_ttl_broker(60_000, false);
-    let before_bytes = std::fs::read(&path).unwrap();
-
-    // 1. Read-only board BEFORE any write at t=10_400 shows ONLY `b` held (`a` is expired).
-    let board = upgraded.board(&path, Limit::default(), || Ok(10_400)).unwrap();
-    assert_eq!(board.holds, BTreeMap::from([("b".into(), "east".into())]));
-    assert_eq!(board.totals.held, 1);
-    assert_eq!(board.totals.expired, 1);
-    assert_eq!(std::fs::read(&path).unwrap(), before_bytes, "board read mutated store");
-
-    // Status on `a` before any write also reports expired (or withdrawn for legacy callers) without writing.
-    let status_legacy = serde_json::to_value(
-        upgraded
-            .apply_at(
-                &path,
-                &Request::Status {
+    let paths: [(&str, Open); 9] = [
+        ("reserve", |b, path, _| send(b, path, reserve_req("c", 10_700, true))),
+        ("finish", |b, path, _| {
+            send(
+                b,
+                path,
+                Request::Finish {
                     key: "a".into(),
-                    allow_expired: None,
+                    child: "late".into(),
+                    fence: Some(Fence(1)),
                 },
-                10_400,
             )
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(status_legacy["state"], "withdrawn");
-    let status_opt_in = serde_json::to_value(
-        upgraded
-            .apply_at(
-                &path,
-                &Request::Status {
+        }),
+        ("not_started", |b, path, _| {
+            send(
+                b,
+                path,
+                Request::NotStarted {
+                    key: "a".into(),
+                    environment: "east".into(),
+                    fence: Some(Fence(1)),
+                },
+            )
+        }),
+        ("status", |b, path, _| {
+            send(
+                b,
+                path,
+                Request::Status {
                     key: "a".into(),
                     allow_expired: Some(true),
                 },
-                10_400,
             )
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(status_opt_in["state"], "expired");
-    assert_eq!(std::fs::read(&path).unwrap(), before_bytes, "status mutated store");
-
-    // 2. First-operation late `finish("a")` is REFUSED and writes nothing.
-    let first_err = upgraded
-        .apply_at(
-            &path,
-            &Request::Finish {
-                key: "a".into(),
-                child: "child-a".into(),
-                fence: Some(Fence(1)),
-            },
-            10_400,
-        )
-        .unwrap_err();
-    assert!(first_err.message.contains("expired"), "{}", first_err.message);
-    assert_eq!(
-        std::fs::read(&path).unwrap(),
-        before_bytes,
-        "refused first-op finish mutated store"
-    );
-
-    // 3. First write (`reserve("c")`) waits because `b` still holds east, backfills `a` and `b`
-    // with their ORIGINAL 200 ms deadlines (NOT 60_000 ms), and durably stamps `a` expired.
-    let c = serde_json::to_value(
-        upgraded
-            .apply_at(&path, &reserve_req("c", 10_400, false), 10_400)
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(c["state"], "waiting");
-
-    {
-        let db = Connection::open(&path).unwrap();
-        let a_row: (i64, i64, Option<i64>) = db
-            .query_row(
-                "SELECT expires_at_ms - granted_ms, fence, expired_ms FROM requests WHERE key='a'",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .unwrap();
-        assert_eq!(a_row, (200, 1, Some(10_400)));
-        let b_row: (i64, i64, Option<i64>) = db
-            .query_row(
-                "SELECT expires_at_ms - granted_ms, fence, expired_ms FROM requests WHERE key='b'",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .unwrap();
-        assert_eq!(b_row, (200, 2, None));
-    }
-
-    // Late finish for `a` after migration is still refused and leaves bytes untouched.
-    let after_write_bytes = std::fs::read(&path).unwrap();
-    let late_err = upgraded
-        .apply_at(
-            &path,
-            &Request::Finish {
-                key: "a".into(),
-                child: "child-a".into(),
-                fence: Some(Fence(1)),
-            },
-            10_400,
-        )
-        .unwrap_err();
-    assert!(late_err.message.contains("expired"), "{}", late_err.message);
-    assert_eq!(std::fs::read(&path).unwrap(), after_write_bytes);
-
-    // 4. Idempotence: reopening the migrated database changes nothing.
-    let reopened = short_ttl_broker(60_000, false);
-    let board2 = reopened.board(&path, Limit::default(), || Ok(10_400)).unwrap();
-    assert_eq!(board2.holds, BTreeMap::from([("b".into(), "east".into())]));
-    assert_eq!(board2.totals.expired, 1);
-    assert_eq!(std::fs::read(&path).unwrap(), after_write_bytes);
-}
-
-/// Item 1 regression (reviewer's `shorten.py`):
-/// Intermediate `ebd5116` store has `a` granted under 60_000 ms TTL. Upgrading with a shorter
-/// 200 ms TTL must preserve `a`'s original 60_000 ms deadline so `a` is NOT evicted early and
-/// its timely `finish` succeeds.
-#[test]
-fn item1_intermediate_upgrade_with_shorter_ttl_keeps_original_deadline() {
-    let folder = tempfile::tempdir().unwrap();
-    let path = folder.path().join("threads.sqlite3");
-    {
-        let db = Connection::open(&path).unwrap();
-        db.execute_batch(EBD5116_DDL).unwrap();
-        db.execute(
-            "INSERT INTO requests VALUES ('a', 'example/repo', 'codex/example', 'east', NULL, ?1, 10000, 1)",
-            [ebd5116_evidence("a", "east", 10_000, 60_000, serde_json::json!({}), 1)],
-        )
-        .unwrap();
-    }
-
-    let shorter = short_ttl_broker(200, false);
-    // At t=10_320 (> 10_200 under new TTL, but << 70_000 under original TTL):
-    let board_before = shorter.board(&path, Limit::default(), || Ok(10_320)).unwrap();
-    assert_eq!(board_before.holds, BTreeMap::from([("a".into(), "east".into())]));
-
-    // `reserve("b")` must NOT evict `a`; it answers `waiting` and backfills `a` with 60_000 ms TTL.
-    let b = serde_json::to_value(
-        shorter
-            .apply_at(&path, &reserve_req("b", 10_320, false), 10_320)
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(b["state"], "waiting");
-    {
-        let db = Connection::open(&path).unwrap();
-        let a_row: (i64, Option<i64>) = db
-            .query_row(
-                "SELECT expires_at_ms - granted_ms, expired_ms FROM requests WHERE key='a'",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap();
-        assert_eq!(a_row, (60_000, None));
-    }
-
-    // Timely `finish("a")` succeeds.
-    let done = serde_json::to_value(
-        shorter
-            .apply_at(
-                &path,
-                &Request::Finish {
-                    key: "a".into(),
-                    child: "child-a".into(),
-                    fence: Some(Fence(1)),
-                },
-                10_400,
-            )
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(done["state"], "finished");
-    assert_eq!(done["child"], "child-a");
-}
-
-/// Item 1 regression: an intermediate database whose hold has unusable evidence (missing or invalid
-/// `policy.hold_ttl_ms`) must fail closed on every read and write, naming the affected key and
-/// offline reconciliation command, leaving database bytes completely unchanged.
-#[test]
-fn item1_intermediate_unusable_evidence_fails_closed_without_writing() {
-    let folder = tempfile::tempdir().unwrap();
-    let path = folder.path().join("threads.sqlite3");
-    {
-        let db = Connection::open(&path).unwrap();
-        db.execute_batch(EBD5116_DDL).unwrap();
-        // Missing `policy.hold_ttl_ms` (e.g., a pre-lease row backfilled by `ebd5116` without policy TTL).
-        db.execute(
-            "INSERT INTO requests VALUES ('mystery', 'example/repo', 'codex/example', 'east', NULL,
-             '{\"now\": 10000, \"decision\": {\"target\": null, \"verdicts\": {\"east\": {\"free\": 1}}}}',
-             10000, 1)",
-            [],
-        )
-        .unwrap();
-    }
-    let before = std::fs::read(&path).unwrap();
+        }),
+        ("board", |b, path, _| {
+            b.board(path, Limit::default(), || Ok(10_700))
+                .map(drop)
+                .map_err(|e| e.message)
+        }),
+        ("prepare-downgrade", |_, _, data| {
+            prepare_downgrade(data, false).map(drop).map_err(|e| e.to_string())
+        }),
+        ("prepare-downgrade --apply", |_, _, data| {
+            prepare_downgrade(data, true).map(drop).map_err(|e| e.to_string())
+        }),
+        ("reset-clock", |b, _, data| {
+            reset_at(data, &b.policy, false, 10_700)
+                .map(drop)
+                .map_err(|e| e.to_string())
+        }),
+        ("reset-clock --apply", |b, _, data| {
+            reset_at(data, &b.policy, true, 10_700)
+                .map(drop)
+                .map_err(|e| e.to_string())
+        }),
+    ];
     let broker = short_ttl_broker(60_000, false);
-
-    let board_err = broker.board(&path, Limit::default(), || Ok(10_500)).unwrap_err();
-    assert_eq!(board_err.status, axum::http::StatusCode::CONFLICT);
-    assert!(board_err.message.contains("mystery"), "{}", board_err.message);
-    assert!(
-        board_err.message.contains("thread-store reconcile"),
-        "{}",
-        board_err.message
-    );
-
-    for req in [
-        reserve_req("next", 10_500, false),
-        Request::Status {
-            key: "mystery".into(),
-            allow_expired: Some(true),
-        },
-        Request::Finish {
-            key: "mystery".into(),
-            child: "child-m".into(),
-            fence: Some(Fence(1)),
-        },
-    ] {
-        let err = broker.apply_at(&path, &req, 10_500).unwrap_err();
-        assert_eq!(err.status, axum::http::StatusCode::CONFLICT);
-        assert!(err.message.contains("mystery"), "{}", err.message);
-        assert!(err.message.contains("thread-store reconcile"), "{}", err.message);
+    let mut wrong = Vec::new();
+    for (store, bytes) in unreleased_format_stores() {
+        for (name, open) in paths {
+            let folder = tempfile::tempdir().unwrap();
+            let path = folder.path().join("threads.sqlite3");
+            std::fs::write(&path, &bytes).unwrap();
+            match open(&broker, &path, folder.path()) {
+                Err(message)
+                    if message.contains("An unreleased development build wrote it")
+                        && message.contains("Fleet left it unchanged.") => {}
+                Err(message) => wrong.push(format!("{store}, {name}: another error: {message}")),
+                Ok(()) => wrong.push(format!("{store}, {name}: accepted")),
+            }
+            if std::fs::read(&path).unwrap() != bytes {
+                wrong.push(format!("{store}, {name}: the store changed"));
+            }
+        }
     }
-    assert_eq!(
-        std::fs::read(&path).unwrap(),
-        before,
-        "fail-closed refusal mutated database bytes"
-    );
-}
-
-/// Item 1 regression: an intermediate database with ambiguous over-capacity holds (e.g., `a`
-/// granted with 60_000 ms TTL, then reclaimed under a shorter TTL for `b`, so both look live on
-/// a 1-slot environment) fails closed without writing, and `reconcile_store` dry-run + `--apply`
-/// resolves it cleanly and idempotently.
-#[test]
-fn item1_intermediate_ambiguous_holds_fail_closed_and_reconcile_offline() {
-    use super::super::threads_admin::{ReconcileOptions, reconcile_store};
-
-    let folder = tempfile::tempdir().unwrap();
-    let path = folder.path().join("threads.sqlite3");
-    {
-        let db = Connection::open(&path).unwrap();
-        db.execute_batch(EBD5116_DDL).unwrap();
-        // `a` recorded 60_000 ms TTL, then `ebd5116` restarted with 200 ms TTL and reclaimed east
-        // for `b` at 10_320 (held={}). At t=10_400 both look live on 1-slot `east`.
-        db.execute(
-            "INSERT INTO requests VALUES ('a', 'example/repo', 'codex/example', 'east', NULL, ?1, 10000, 1)",
-            [ebd5116_evidence("a", "east", 10_000, 60_000, serde_json::json!({}), 1)],
-        )
-        .unwrap();
-        db.execute(
-            "INSERT INTO requests VALUES ('b', 'example/repo', 'codex/example', 'east', NULL, ?1, 10320, 60000)",
-            [ebd5116_evidence("b", "east", 10_320, 60_000, serde_json::json!({}), 1)],
-        )
-        .unwrap();
-        // Fix `b`'s fence to 2.
-        db.execute("UPDATE requests SET fence=2 WHERE key='b'", []).unwrap();
-    }
-    let before = std::fs::read(&path).unwrap();
-    let broker = short_ttl_broker(60_000, false);
-
-    // Broker fails closed on both read and write, naming both `a` and `b`.
-    let board_err = broker.board(&path, Limit::default(), || Ok(10_400)).unwrap_err();
-    assert_eq!(board_err.status, axum::http::StatusCode::CONFLICT);
-    assert!(board_err.message.contains("a"), "{}", board_err.message);
-    assert!(board_err.message.contains("b"), "{}", board_err.message);
-    let write_err = broker
-        .apply_at(&path, &reserve_req("c", 10_400, false), 10_400)
-        .unwrap_err();
-    assert_eq!(write_err.status, axum::http::StatusCode::CONFLICT);
-    assert_eq!(std::fs::read(&path).unwrap(), before);
-
-    // Offline reconcile refuses while `serve.lock` is held.
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(folder.path().join("serve.lock"))
-        .unwrap();
-    rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive).unwrap();
-    let lock_err = reconcile_store(folder.path(), &broker.policy, &ReconcileOptions::default(), 10_400).unwrap_err();
-    assert!(lock_err.to_string().contains("Stop fleet serve"), "{lock_err}");
-    drop(lock);
-
-    // Dry run lists both ambiguous holds and writes nothing.
-    let dry = reconcile_store(folder.path(), &broker.policy, &ReconcileOptions::default(), 10_400).unwrap();
-    assert!(!dry.applied);
-    assert_eq!(dry.affected_keys, vec!["a".to_owned(), "b".to_owned()]);
-    assert!(!dry.reasons.is_empty());
-    assert_eq!(std::fs::read(&path).unwrap(), before, "dry run mutated store");
-
-    // `--apply` without naming every ambiguous key refuses to guess and writes nothing.
-    let guess_err = reconcile_store(
-        folder.path(),
-        &broker.policy,
-        &ReconcileOptions {
-            apply: true,
-            expire: BTreeSet::from(["a".into()]),
-            keep_live: BTreeSet::new(),
-        },
-        10_400,
-    )
-    .unwrap_err();
-    assert!(guess_err.to_string().contains("Refusing to guess"), "{guess_err}");
-    assert_eq!(std::fs::read(&path).unwrap(), before);
-
-    // `--apply` trying to keep BOTH live on a 1-slot env is also refused.
-    let cap_err = reconcile_store(
-        folder.path(),
-        &broker.policy,
-        &ReconcileOptions {
-            apply: true,
-            expire: BTreeSet::new(),
-            keep_live: BTreeSet::from(["a".into(), "b".into()]),
-        },
-        10_400,
-    )
-    .unwrap_err();
-    assert!(cap_err.to_string().contains("would exceed limit"), "{cap_err}");
-    assert_eq!(std::fs::read(&path).unwrap(), before);
-
-    // Operator explicitly marks `a` expired and keeps `b` live.
-    let applied = reconcile_store(
-        folder.path(),
-        &broker.policy,
-        &ReconcileOptions {
-            apply: true,
-            expire: BTreeSet::from(["a".into()]),
-            keep_live: BTreeSet::from(["b".into()]),
-        },
-        10_400,
-    )
-    .unwrap();
-    assert!(applied.applied);
-    assert_eq!(applied.expired_keys, vec!["a".to_owned()]);
-    assert_eq!(applied.kept_live_keys, vec!["b".to_owned()]);
-
-    // Re-running reconcile --apply is idempotent (no further changes).
-    let after_apply = std::fs::read(&path).unwrap();
-    let second = reconcile_store(
-        folder.path(),
-        &broker.policy,
-        &ReconcileOptions {
-            apply: true,
-            expire: BTreeSet::new(),
-            keep_live: BTreeSet::new(),
-        },
-        10_400,
-    )
-    .unwrap();
-    assert!(!second.applied);
-    assert_eq!(std::fs::read(&path).unwrap(), after_apply);
-
-    // Broker now serves cleanly: `a` is durably expired (finish refused), `b` finishes cleanly.
-    let board = broker.board(&path, Limit::default(), || Ok(10_400)).unwrap();
-    assert_eq!(board.holds, BTreeMap::from([("b".into(), "east".into())]));
-    assert_eq!(board.totals.expired, 1);
-    let err_a = broker
-        .apply_at(
-            &path,
-            &Request::Finish {
-                key: "a".into(),
-                child: "child-a".into(),
-                fence: Some(Fence(1)),
-            },
-            10_400,
-        )
-        .unwrap_err();
-    assert!(err_a.message.contains("expired"), "{}", err_a.message);
-    let ok_b = serde_json::to_value(
-        broker
-            .apply_at(
-                &path,
-                &Request::Finish {
-                    key: "b".into(),
-                    child: "child-b".into(),
-                    fence: Some(Fence(2)),
-                },
-                10_400,
-            )
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(ok_b["state"], "finished");
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// Item 2 regression: `prepare_downgrade` lists stamped expired holds in dry run without writing,
@@ -2280,8 +1901,6 @@ fn item3_clock_skew_beyond_threshold_refuses_new_grants_with_evidence_and_never_
 /// hold STAYS EXPIRED after the reset even when wall clock is earlier than its original deadline.
 #[test]
 fn item3_reset_clock_dry_run_applied_and_stamped_hold_stays_expired() {
-    use super::super::threads_admin::reset_clock;
-
     let folder = tempfile::tempdir().unwrap();
     let path = folder.path().join("threads.sqlite3");
     let broker = skew_broker(1_000, 5_000, true);
@@ -2310,11 +1929,11 @@ fn item3_reset_clock_dry_run_applied_and_stamped_hold_stays_expired() {
         .open(folder.path().join("serve.lock"))
         .unwrap();
     rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive).unwrap();
-    assert!(reset_clock(folder.path(), &broker.policy, false, 10_500).is_err());
+    assert!(reset_at(folder.path(), &broker.policy, false, 10_500).is_err());
     drop(lock);
 
     // Dry run reports mark, wall clock, skew, stamped expired count, and dependent hold `b`, writing nothing.
-    let dry = reset_clock(folder.path(), &broker.policy, false, 10_500).unwrap();
+    let dry = reset_at(folder.path(), &broker.policy, false, 10_500).unwrap();
     assert!(!dry.applied);
     assert_eq!(dry.previous_high_water_ms, Some(100_000));
     assert_eq!(dry.wall_now_ms, 10_500);
@@ -2325,14 +1944,14 @@ fn item3_reset_clock_dry_run_applied_and_stamped_hold_stays_expired() {
     assert_eq!(std::fs::read(&path).unwrap(), before, "dry run modified store");
 
     // Apply resets `high_water_ms` to `10_500`.
-    let applied = reset_clock(folder.path(), &broker.policy, true, 10_500).unwrap();
+    let applied = reset_at(folder.path(), &broker.policy, true, 10_500).unwrap();
     assert!(applied.applied);
     assert_eq!(applied.previous_high_water_ms, Some(100_000));
     assert_eq!(applied.new_high_water_ms, Some(10_500));
 
     // Re-running `--apply` is idempotent and leaves bytes unchanged.
     let after = std::fs::read(&path).unwrap();
-    let again = reset_clock(folder.path(), &broker.policy, true, 10_500).unwrap();
+    let again = reset_at(folder.path(), &broker.policy, true, 10_500).unwrap();
     assert!(!again.applied);
     assert_eq!(std::fs::read(&path).unwrap(), after);
 
@@ -2391,8 +2010,6 @@ fn item3_reset_clock_dry_run_applied_and_stamped_hold_stays_expired() {
 /// expired in the same transaction so lowering the mark cannot revive it.
 #[test]
 fn item3_reset_clock_stamps_past_mark_unstamped_hold_so_it_never_revives() {
-    use super::super::threads_admin::reset_clock;
-
     let folder = tempfile::tempdir().unwrap();
     let path = folder.path().join("threads.sqlite3");
     let broker = skew_broker(1_000, 5_000, false);
@@ -2422,9 +2039,9 @@ fn item3_reset_clock_stamps_past_mark_unstamped_hold_so_it_never_revives() {
     );
 
     // Reset clock at 10_500: dry run flags `a` in `past_mark_unstamped_keys`; apply stamps `a` expired.
-    let dry = reset_clock(folder.path(), &broker.policy, false, 10_500).unwrap();
+    let dry = reset_at(folder.path(), &broker.policy, false, 10_500).unwrap();
     assert_eq!(dry.past_mark_unstamped_keys, vec!["a".to_owned()]);
-    let applied = reset_clock(folder.path(), &broker.policy, true, 10_500).unwrap();
+    let applied = reset_at(folder.path(), &broker.policy, true, 10_500).unwrap();
     assert!(applied.applied);
     assert_eq!(applied.past_mark_unstamped_keys, vec!["a".to_owned()]);
 

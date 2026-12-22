@@ -331,92 +331,11 @@ pub(crate) struct Record {
     /// Unix milliseconds deadline fixed at grant (`granted_ms + hold_ttl_ms` at grant time).
     /// Changing `hold_ttl_ms` later never alters an existing hold's deadline.
     pub expires_at_ms: Option<u64>,
-    /// Deadline derived from a pre-deadline intermediate (`ebd5116`) row's own recorded
-    /// `evidence.policy.hold_ttl_ms`, populated only when `granted_ms` is present and
-    /// `expires_at_ms` is absent in SQLite. Never derived from the current policy setting.
-    pub intermediate_expires_at_ms: Option<u64>,
     /// Monotonic fence minted when the hold was granted. `None` for non-granted rows or unmigrated holds.
     pub fence: Option<Fence>,
     /// Unix milliseconds when a write transaction durably expired this hold.
     /// Once `Some(_)`, the hold is expired forever regardless of clock or policy changes.
     pub expired_ms: Option<u64>,
-}
-
-/// Capacity limits parsed from an intermediate hold's own `evidence.policy`, used to detect
-/// whether capacity could already have been reclaimed before migration.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct RecordedPolicyLimits {
-    pub env_limits: BTreeMap<String, u32>,
-    /// Host name -> (host limit, environments belonging to that host).
-    pub host_limits: BTreeMap<String, (u32, BTreeSet<String>)>,
-    pub provider_limits: BTreeMap<String, u32>,
-}
-
-/// Live-candidate hold inspected before serving an intermediate (`ebd5116`) store.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct IntermediateCandidate {
-    pub key: String,
-    pub environment: String,
-    pub model: String,
-    pub granted_ms: Option<u64>,
-    pub expires_at_ms: Option<u64>,
-    pub fence: Option<Fence>,
-    /// Present iff this row is intermediate (`granted_ms.is_some() && expires_at_ms.is_none()`):
-    /// `Ok(ttl)` from `evidence.policy.hold_ttl_ms`, or `Err(reason)` when evidence is unusable.
-    pub evidence_ttl: Option<Result<NonZeroU64, String>>,
-    /// `evidence.held` map recorded at grant time, when parseable.
-    pub recorded_held: Option<BTreeMap<String, u32>>,
-    /// Policy limits recorded in `evidence.policy` at grant time, when parseable.
-    pub recorded_limits: Option<RecordedPolicyLimits>,
-}
-
-impl IntermediateCandidate {
-    pub(crate) fn is_intermediate(&self) -> bool {
-        self.granted_ms.is_some() && self.expires_at_ms.is_none()
-    }
-
-    pub(crate) fn resolved_deadline(&self) -> Option<u64> {
-        self.expires_at_ms.or_else(|| {
-            let granted = self.granted_ms?;
-            let ttl = self.evidence_ttl.as_ref()?.as_ref().ok()?;
-            Some(granted.saturating_add(ttl.get()))
-        })
-    }
-}
-
-/// Result of auditing live-candidate holds on a store that may contain unmigrated intermediate rows.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct IntermediateAudit {
-    /// Intermediate keys lacking a usable `evidence.policy.hold_ttl_ms`.
-    pub missing_evidence: BTreeMap<String, String>,
-    /// Keys whose live/expired status is ambiguous because capacity limits, prior reclamation
-    /// evidence, or a clock rollback prevent proving them live or expired.
-    pub ambiguous_keys: BTreeSet<String>,
-    /// Human-readable conflict descriptions.
-    pub reasons: Vec<String>,
-}
-
-impl IntermediateAudit {
-    pub(crate) fn has_conflicts(&self) -> bool {
-        !self.missing_evidence.is_empty() || !self.ambiguous_keys.is_empty()
-    }
-
-    pub(crate) fn affected_keys(&self) -> BTreeSet<String> {
-        self.missing_evidence
-            .keys()
-            .cloned()
-            .chain(self.ambiguous_keys.iter().cloned())
-            .collect()
-    }
-
-    pub(crate) fn format_error(&self) -> String {
-        let keys: Vec<String> = self.affected_keys().into_iter().collect();
-        let details = self.reasons.join(" ");
-        format!(
-            "Thread store requires offline reconciliation before serving. Affected keys: [{}]. {details} Stop fleet serve and run `fleet thread-store reconcile --config <service.toml>` to inspect and resolve these holds.",
-            keys.join(", ")
-        )
-    }
 }
 
 /// Metadata minted by the core when a reserve grants a hold.
@@ -485,31 +404,6 @@ impl Record {
         }
     }
 
-    /// Classifies this record for read-only views (`board` and `status`).
-    ///
-    /// Current-shape (`expires_at_ms = Some(_)`) and pre-lease (`granted_ms = None`) holds classify
-    /// solely from durable `expired_ms`, so a hold whose capacity has not been reclaimed stays
-    /// `Held` and can never appear revived. Unmigrated intermediate (`ebd5116`) holds carry their
-    /// original evidence deadline in `intermediate_expires_at_ms` and classify as `Expired` once
-    /// `now` has reached it, because `ebd5116` reclaimed capacity without stamping `expired_ms`.
-    pub(crate) fn read_state_at(&self, now: u64) -> StoredState<'_> {
-        match self.durable_state() {
-            StoredState::Held { environment, fence }
-                if self.intermediate_expires_at_ms.is_some_and(|deadline| now >= deadline) =>
-            {
-                StoredState::Expired { environment, fence }
-            }
-            other => other,
-        }
-    }
-
-    /// Fixed deadline for this hold, either stored in `expires_at_ms` or derived from an
-    /// intermediate row's own recorded `evidence.policy.hold_ttl_ms`. Pre-lease rows with neither
-    /// return `None` so they are never expired before migration. Never uses the current policy TTL.
-    pub(crate) fn deadline(&self) -> Option<u64> {
-        self.expires_at_ms.or(self.intermediate_expires_at_ms)
-    }
-
     /// Classifies this stored record at `now` (Unix ms) inside a transaction.
     ///
     /// A hold with durable `expired_ms` is always `Expired`. Otherwise a hold whose fixed deadline
@@ -517,7 +411,7 @@ impl Record {
     /// write transaction that reclaims or reports its expiry.
     pub(crate) fn state_at(&self, now: u64) -> StoredState<'_> {
         match self.durable_state() {
-            StoredState::Held { environment, fence } if self.deadline().is_some_and(|deadline| now >= deadline) => {
+            StoredState::Held { environment, fence } if self.expires_at_ms.is_some_and(|deadline| now >= deadline) => {
                 StoredState::Expired { environment, fence }
             }
             other => other,
@@ -614,233 +508,6 @@ impl Request {
 }
 
 impl ThreadPolicy {
-    /// Checks whether a set of live-candidate holds contains any unmigrated intermediate
-    /// (`ebd5116`) hold whose original deadline cannot be proven or whose capacity may already
-    /// have been reclaimed. When no intermediate hold is present, returns an empty audit.
-    pub(crate) fn audit_intermediate_holds(
-        &self,
-        candidates: &[IntermediateCandidate],
-        now: u64,
-        max_known_granted_ms: Option<u64>,
-    ) -> IntermediateAudit {
-        let mut audit = IntermediateAudit::default();
-        if !candidates.iter().any(IntermediateCandidate::is_intermediate) {
-            return audit;
-        }
-        for c in candidates {
-            if c.is_intermediate() {
-                match &c.evidence_ttl {
-                    Some(Ok(_)) => {}
-                    Some(Err(reason)) => {
-                        audit.missing_evidence.insert(c.key.clone(), reason.clone());
-                        audit.reasons.push(format!(
-                            "Intermediate hold '{}' has unusable recorded policy evidence ({reason}).",
-                            c.key
-                        ));
-                    }
-                    None => {
-                        let reason = "missing recorded policy.hold_ttl_ms evidence".to_owned();
-                        audit.missing_evidence.insert(c.key.clone(), reason.clone());
-                        audit.reasons.push(format!(
-                            "Intermediate hold '{}' has unusable recorded policy evidence ({reason}).",
-                            c.key
-                        ));
-                    }
-                }
-            }
-        }
-        // Live-looking holds are those not past their resolved deadline (pre-lease rows without a
-        // deadline count as live; missing-evidence intermediate rows are already flagged above).
-        let live: Vec<&IntermediateCandidate> = candidates
-            .iter()
-            .filter(|c| {
-                if c.is_intermediate() {
-                    c.resolved_deadline().is_some_and(|deadline| now < deadline)
-                } else {
-                    c.expires_at_ms.is_none_or(|deadline| now < deadline)
-                }
-            })
-            .collect();
-        if !live.iter().any(|c| c.is_intermediate()) {
-            return audit;
-        }
-        // 1. Detect clock rollback below an intermediate hold's original deadline after a later
-        // grant already ran at or past that deadline.
-        if let Some(max_g) = max_known_granted_ms {
-            for h in &live {
-                if h.is_intermediate()
-                    && let Some(deadline) = h.resolved_deadline()
-                    && max_g >= deadline
-                {
-                    audit.ambiguous_keys.insert(h.key.clone());
-                    audit.reasons.push(format!(
-                        "Intermediate hold '{}' has original deadline {deadline} <= a later grant time {max_g} (possible clock rollback after reclamation).",
-                        h.key
-                    ));
-                }
-            }
-        }
-        let limit_exceeded = |count: u32, limit: u32| (limit > 0 && count > limit) || (limit == 0 && count > 1);
-        let to_u32 = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
-
-        // 2. Per-environment capacity and grant-time `evidence.held` consistency.
-        let mut by_env: BTreeMap<&str, Vec<&IntermediateCandidate>> = BTreeMap::new();
-        for h in &live {
-            by_env.entry(h.environment.as_str()).or_default().push(*h);
-        }
-        for (env, group) in &by_env {
-            if !group.iter().any(|h| h.is_intermediate()) {
-                continue;
-            }
-            let count = to_u32(group.len());
-            if let Some(env_cfg) = self.hosts.values().find_map(|host| host.environments.get(*env))
-                && limit_exceeded(count, env_cfg.limit)
-            {
-                for h in group {
-                    audit.ambiguous_keys.insert(h.key.clone());
-                }
-                audit.reasons.push(format!(
-                    "Environment '{env}' has {count} live-looking holds exceeding limit {}.",
-                    env_cfg.limit
-                ));
-            }
-            if let Some(recorded_min) = group
-                .iter()
-                .filter_map(|h| h.recorded_limits.as_ref()?.env_limits.get(*env).copied())
-                .min()
-                && count > recorded_min
-            {
-                for h in group {
-                    audit.ambiguous_keys.insert(h.key.clone());
-                }
-                audit.reasons.push(format!(
-                    "Environment '{env}' has {count} live-looking holds exceeding recorded grant-time limit {recorded_min}."
-                ));
-            }
-            for b in group {
-                if !b.is_intermediate() {
-                    continue;
-                }
-                let Some(held_map) = &b.recorded_held else {
-                    continue;
-                };
-                let earlier: Vec<&str> = group
-                    .iter()
-                    .filter(|a| {
-                        a.key != b.key
-                            && match (a.fence, b.fence) {
-                                (Some(af), Some(bf)) => af < bf,
-                                _ => a.granted_ms < b.granted_ms,
-                            }
-                    })
-                    .map(|a| a.key.as_str())
-                    .collect();
-                let earlier_count = to_u32(earlier.len());
-                let recorded = held_map.get(*env).copied().unwrap_or(0);
-                if recorded < earlier_count {
-                    audit.ambiguous_keys.insert(b.key.clone());
-                    for k in &earlier {
-                        audit.ambiguous_keys.insert((*k).to_owned());
-                    }
-                    audit.reasons.push(format!(
-                        "Intermediate hold '{}' on '{env}' recorded {recorded} held slot(s) at grant time, fewer than the {earlier_count} earlier live-looking hold(s) [{}].",
-                        b.key,
-                        earlier.join(", ")
-                    ));
-                }
-            }
-        }
-
-        // 3. Per-host capacity (current policy and recorded policy limits).
-        for (host_name, host) in &self.hosts {
-            let group: Vec<&IntermediateCandidate> = live
-                .iter()
-                .copied()
-                .filter(|h| host.environments.contains_key(&h.environment))
-                .collect();
-            if !group.iter().any(|h| h.is_intermediate()) {
-                continue;
-            }
-            let count = to_u32(group.len());
-            if limit_exceeded(count, host.limit) {
-                for h in &group {
-                    audit.ambiguous_keys.insert(h.key.clone());
-                }
-                audit.reasons.push(format!(
-                    "Host '{host_name}' has {count} live-looking holds exceeding limit {}.",
-                    host.limit
-                ));
-            }
-        }
-        let mut recorded_hosts: BTreeMap<String, (u32, BTreeSet<String>)> = BTreeMap::new();
-        for h in &live {
-            if let Some(limits) = &h.recorded_limits {
-                for (host_name, (lim, envs)) in &limits.host_limits {
-                    recorded_hosts
-                        .entry(host_name.clone())
-                        .and_modify(|(cur_lim, cur_envs)| {
-                            *cur_lim = (*cur_lim).min(*lim);
-                            cur_envs.extend(envs.iter().cloned());
-                        })
-                        .or_insert_with(|| (*lim, envs.clone()));
-                }
-            }
-        }
-        for (host_name, (lim, envs)) in &recorded_hosts {
-            let group: Vec<&IntermediateCandidate> =
-                live.iter().copied().filter(|h| envs.contains(&h.environment)).collect();
-            if !group.iter().any(|h| h.is_intermediate()) {
-                continue;
-            }
-            let count = to_u32(group.len());
-            if count > *lim {
-                for h in &group {
-                    audit.ambiguous_keys.insert(h.key.clone());
-                }
-                audit.reasons.push(format!(
-                    "Host '{host_name}' has {count} live-looking holds exceeding recorded grant-time limit {lim}."
-                ));
-            }
-        }
-
-        // 4. Per-provider capacity (current policy and recorded policy limits).
-        let mut by_provider: BTreeMap<&str, Vec<&IntermediateCandidate>> = BTreeMap::new();
-        for h in &live {
-            by_provider.entry(provider_of(&h.model)).or_default().push(*h);
-        }
-        for (provider, group) in &by_provider {
-            if !group.iter().any(|h| h.is_intermediate()) {
-                continue;
-            }
-            let count = to_u32(group.len());
-            if let Some(&lim) = self.providers.get(*provider)
-                && limit_exceeded(count, lim)
-            {
-                for h in group {
-                    audit.ambiguous_keys.insert(h.key.clone());
-                }
-                audit.reasons.push(format!(
-                    "Provider '{provider}' has {count} live-looking holds exceeding limit {lim}."
-                ));
-            }
-            if let Some(recorded_min) = group
-                .iter()
-                .filter_map(|h| h.recorded_limits.as_ref()?.provider_limits.get(*provider).copied())
-                .min()
-                && count > recorded_min
-            {
-                for h in group {
-                    audit.ambiguous_keys.insert(h.key.clone());
-                }
-                audit.reasons.push(format!(
-                    "Provider '{provider}' has {count} live-looking holds exceeding recorded grant-time limit {recorded_min}."
-                ));
-            }
-        }
-
-        audit
-    }
-
     #[expect(
         clippy::too_many_arguments,
         reason = "transition keeps all inputs explicit so the core stays pure and clock-free"
@@ -872,7 +539,7 @@ impl ThreadPolicy {
                 return Err("This key belongs to a different project or model.");
             }
             if let Request::Status { allow_expired, .. } = request {
-                return Ok(Transition::Read(match saved.read_state_at(now) {
+                return Ok(Transition::Read(match saved.durable_state() {
                     StoredState::Withdrawn => Reply::Withdrawn,
                     StoredState::RanLocally { environment } => Reply::RanLocally {
                         environment: environment.to_owned(),
