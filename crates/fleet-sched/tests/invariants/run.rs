@@ -62,6 +62,10 @@ pub enum Action {
         exit: ExitStatus,
         cleanup: CleanupOutcome,
     },
+    /// The failed cleanup of an attempt that has no reservation any more.
+    FailLate {
+        pick: usize,
+    },
     Cancel {
         pick: usize,
     },
@@ -112,7 +116,7 @@ fn exit_status() -> impl Strategy<Value = ExitStatus> {
 
 fn cleanup_outcome() -> impl Strategy<Value = CleanupOutcome> {
     prop_oneof![
-        5 => Just(CleanupOutcome::Clean),
+        2 => Just(CleanupOutcome::Clean),
         1 => Just(CleanupOutcome::Failed {
             reason: "cleanup failed".to_owned(),
         }),
@@ -131,6 +135,7 @@ pub fn action() -> impl Strategy<Value = Action> {
         3 => (pick, aim).prop_map(|(pick, aim)| Action::Heartbeat { pick, aim }),
         6 => (pick, aim, exit_status(), cleanup_outcome())
             .prop_map(|(pick, aim, exit, cleanup)| Action::Finish { pick, aim, exit, cleanup }),
+        3 => pick.prop_map(|pick| Action::FailLate { pick }),
         1 => pick.prop_map(|pick| Action::Cancel { pick }),
         2 => (pick, aim, any::<bool>()).prop_map(|(pick, aim, ran)| Action::Resolve { pick, aim, ran }),
         2 => (pick, aim).prop_map(|(pick, aim)| Action::ClearQuarantine { pick, aim }),
@@ -249,6 +254,21 @@ pub fn event(world: &World, scheduler: &Scheduler, action: &Action) -> Option<Ev
                 machine: machine.unwrap_or_else(|| machine_id(world, *pick).0),
                 exit: *exit,
                 cleanup: cleanup.clone(),
+            }
+        }
+        Action::FailLate { pick } => {
+            let existed = |attempt: &AttemptId| scheduler.attempt_machine(*attempt).is_some();
+            let freed = |attempt: &AttemptId| !scheduler.reservations().any(|held| held.attempt == *attempt);
+            let mut late = attempts(scheduler, false, |_| true);
+            late.retain(|attempt| existed(attempt) && freed(attempt));
+            let attempt = nth(&late, *pick)?;
+            Event::Finished {
+                attempt,
+                machine: scheduler.attempt_machine(attempt)?.clone(),
+                exit: ExitStatus::NotStarted,
+                cleanup: CleanupOutcome::Failed {
+                    reason: "cleanup failed late".to_owned(),
+                },
             }
         }
         Action::Cancel { pick } => Event::Cancel(nth(

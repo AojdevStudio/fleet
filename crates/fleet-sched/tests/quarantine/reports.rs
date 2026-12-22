@@ -96,7 +96,7 @@ fn assert_a_is_free(fleet: &Fleet, attempt: &str) {
     assert!(!held.as_array().unwrap().contains(&json!(attempt)), "{held}");
 }
 
-/// Finding 1. The job is cancelled while the worker prepares its folder.
+/// The job is cancelled while the worker prepares its folder.
 #[test]
 fn a_failed_cleanup_after_a_cancel_during_preparation_holds_the_machine() {
     for cleanup in [failed(), json!("clean")] {
@@ -112,7 +112,7 @@ fn a_failed_cleanup_after_a_cancel_during_preparation_holds_the_machine() {
     }
 }
 
-/// Finding 1. The preparation takes longer than the scheduler waits for a start.
+/// The preparation takes longer than the scheduler waits for a start.
 #[test]
 fn a_failed_cleanup_after_the_start_ran_out_holds_the_machine() {
     let hasty = PATIENT.replace("start_within_ms = 60000", "start_within_ms = 1500");
@@ -133,7 +133,7 @@ fn a_failed_cleanup_after_the_start_ran_out_holds_the_machine() {
     }
 }
 
-/// Finding 1. A report without the running attempt ends its reservation, and then the worker
+/// A report without the running attempt ends its reservation, and then the worker
 /// reports the failed cleanup.
 #[test]
 fn a_failed_cleanup_after_a_report_without_the_attempt_holds_the_machine() {
@@ -152,7 +152,7 @@ fn a_failed_cleanup_after_a_report_without_the_attempt_holds_the_machine() {
     }
 }
 
-/// Finding 2. The operator edits the configuration and restarts the service. The quarantine is
+/// The operator edits the configuration and restarts the service. The quarantine is
 /// the same afterwards, on the same machine, also when the edit is undone.
 #[test]
 fn a_quarantine_stays_on_its_machine_when_the_configuration_changes() {
@@ -169,7 +169,7 @@ fn a_quarantine_stays_on_its_machine_when_the_configuration_changes() {
     let manual = service.replace("id = \"a\"", "id = \"a\"\nplacement = \"manual\"");
     let slow = service.replace("speed = 2", "speed = 0.1");
     let edits = [
-        ("machine a is removed", without_machine_a(&service), classes.clone()),
+        ("machine a is removed", without("a", &service), classes.clone()),
         ("machine a is manual", manual, classes.clone()),
         ("machine a is slower than b", slow, classes.clone()),
         (
@@ -197,7 +197,7 @@ fn a_quarantine_stays_on_its_machine_when_the_configuration_changes() {
 
     // An operator can clear it while the machine is out of the configuration, and it stays closed.
     fleet.stop_service();
-    std::fs::write(fleet.path("service.toml"), without_machine_a(&service)).unwrap();
+    std::fs::write(fleet.path("service.toml"), without("a", &service)).unwrap();
     fleet.start_service();
     let (status, answer) = fleet.clear("a", &attempt);
     assert_eq!(status, 200, "{answer}");
@@ -207,11 +207,12 @@ fn a_quarantine_stays_on_its_machine_when_the_configuration_changes() {
     assert_eq!(fleet.quarantined("a"), [""; 0]);
 }
 
-/// The service configuration without the machine `a` and its worker's credential.
-fn without_machine_a(service: &str) -> String {
+/// The service configuration without one machine and its worker's credential.
+fn without(machine: &str, service: &str) -> String {
+    let names = [format!("id = \"{machine}\""), format!("machine = \"{machine}\"")];
     let parts = service.split("\n[[").enumerate().filter_map(|(index, part)| {
-        let about_a = part.contains("id = \"a\"") || part.contains("machine = \"a\"");
-        (!about_a).then(|| {
+        let about = names.iter().any(|name| part.contains(name));
+        (!about).then(|| {
             if index == 0 {
                 part.to_owned()
             } else {
@@ -222,7 +223,29 @@ fn without_machine_a(service: &str) -> String {
     parts.collect()
 }
 
-/// Finding 2, for an attempt that still runs. The machine leaves placement while it does, and the
+/// How often the event log stores a configuration.
+fn configurations_logged(fleet: &Fleet) -> u64 {
+    let log = rusqlite::Connection::open(fleet.path("service-data").join("events.sqlite3")).unwrap();
+    let count = "SELECT count(*) FROM events WHERE event LIKE '{\"configured\"%'";
+    log.query_row(count, [], |row| row.get(0)).unwrap()
+}
+
+/// A thread broker has no machines, and an older binary cannot read a log with a configuration in
+/// it. So a service stores one from its first machine on, and then only when it changed.
+#[test]
+fn a_service_without_machines_logs_no_configuration() {
+    let mut fleet = configure(PATIENT);
+    let service = std::fs::read_to_string(fleet.path("service.toml")).unwrap();
+    let broker = without("a", &without("b", &service));
+    for (config, logged) in [(&broker, 0), (&broker, 0), (&service, 1), (&service, 1), (&broker, 2)] {
+        std::fs::write(fleet.path("service.toml"), config).unwrap();
+        fleet.start_service();
+        fleet.stop_service();
+        assert_eq!(configurations_logged(&fleet), logged);
+    }
+}
+
+/// The same for an attempt that still runs. The machine leaves placement while it does, and the
 /// failed cleanup is reported after the restart.
 #[test]
 fn a_failed_cleanup_reported_after_a_configuration_change_holds_its_machine() {
@@ -241,7 +264,7 @@ fn a_failed_cleanup_reported_after_a_configuration_change_holds_its_machine() {
     assert_eq!(fleet.quarantined("b"), [""; 0]);
 }
 
-/// Finding 2. The stored report that opens a quarantine names the machine itself.
+/// The stored report that opens a quarantine names the machine itself.
 #[test]
 fn the_stored_report_of_a_failed_cleanup_names_its_machine() {
     let mut fleet = start(PATIENT);
@@ -260,7 +283,7 @@ fn the_stored_report_of_a_failed_cleanup_names_its_machine() {
     assert_eq!(event["finished"]["machine"], "a", "{event}");
 }
 
-/// Finding 6. The clear is committed before the audit line is written, so a full disk or a wrong
+/// The clear is committed before the audit line is written, so a full disk or a wrong
 /// file there must not turn it into an error.
 #[test]
 fn a_committed_clear_succeeds_when_its_audit_line_cannot_be_written() {

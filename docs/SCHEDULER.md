@@ -360,7 +360,9 @@ The log also stores the configuration: the policy, the classes, the machines and
 in the log. A replay therefore runs each event under the configuration it happened under, and an
 edit changes only what comes after it. A finish event names the machine that reported, so a
 quarantine opens there also if a later version of the placement code would choose another machine
-for that attempt.
+for that attempt. A service that never had a machine, such as a thread broker, stores no
+configuration, so an older `fleet` can still read its log. An older `fleet` refuses to start on a
+log that has one.
 
 ## Source state and artifacts
 

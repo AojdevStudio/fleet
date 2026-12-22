@@ -350,7 +350,7 @@ fn held(scheduler: &Scheduler) -> Vec<(&str, u64)> {
         .collect()
 }
 
-/// F2.2: `Forget` removes the machine and leaves its quarantine, with the charge, to an operator.
+/// `Forget` removes the machine and leaves its quarantine, with the charge, to an operator.
 #[test]
 fn forgetting_a_machine_keeps_its_quarantine() {
     let mut scheduler = Scheduler::new(fixture::config());
@@ -363,7 +363,7 @@ fn forgetting_a_machine_keeps_its_quarantine() {
     assert_eq!(held(&scheduler), [("linux", 2_000)]);
 }
 
-/// F2.2: the report names its machine, so even a replay that puts the job on another machine
+/// The report names its machine, so even a replay that puts the job on another machine
 /// opens the quarantine where the cleanup failed, and charges that machine only.
 #[test]
 fn a_replay_that_places_the_job_elsewhere_keeps_the_quarantine_where_it_was() {

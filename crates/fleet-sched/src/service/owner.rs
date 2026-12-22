@@ -64,7 +64,10 @@ impl Owner {
             scheduler.apply(at, event);
         }
         let at = clock.now();
-        if logged.as_ref() != Some(&current) {
+        // A service that never had a machine, such as a thread broker, has no placement to replay. Its
+        // log stays one that a binary from before this event can read.
+        let places = logged.is_some() || !scheduler.config().machines.is_empty();
+        if places && logged.as_ref() != Some(&current) {
             log.append(at, &current)?;
             scheduler.apply(at, current);
         }

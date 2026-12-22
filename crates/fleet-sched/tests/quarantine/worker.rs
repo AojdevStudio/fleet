@@ -9,7 +9,7 @@ const PAST_THE_LEASE: Duration = Duration::from_secs(6);
 /// How long a stop may take on a busy machine: 15 s of signals, 5 s for the class probe, and room.
 const STOP_LIMIT: Duration = Duration::from_secs(60);
 
-/// Finding 3. The service answers the artifact upload slowly.
+/// The service answers the artifact upload slowly.
 #[test]
 fn a_slow_artifact_upload_keeps_the_lease() {
     let mut fleet = configure(QUICK);
@@ -35,7 +35,7 @@ fn a_slow_artifact_upload_keeps_the_lease() {
     assert_eq!(returned, "ok\n");
 }
 
-/// Finding 3. A cancel during a slow upload ends the attempt at once, and cleanly.
+/// A cancel during a slow upload ends the attempt at once, and cleanly.
 #[test]
 fn a_cancel_during_a_slow_upload_does_not_wait_for_it() {
     let mut fleet = configure(QUICK);
@@ -69,7 +69,7 @@ fn a_cancel_during_a_slow_upload_does_not_wait_for_it() {
     assert!(!folder.exists(), "the job folder is still there");
 }
 
-/// Finding 3. Git takes long to remove the worktree.
+/// Git takes long to remove the worktree.
 #[test]
 fn a_slow_cleanup_keeps_the_lease() {
     let mut fleet = configure(QUICK);
@@ -143,7 +143,7 @@ fn probing(policy: &str) -> (Fleet, std::path::PathBuf) {
     (fleet, held)
 }
 
-/// Finding 4. A job is cancelled while its command runs, or after its command ended and only the
+/// A job is cancelled while its command runs, or after its command ended and only the
 /// resource is left. What the class probe still finds after the stop is a failed cleanup.
 #[test]
 fn a_stop_that_leaves_a_resource_behind_holds_the_machine() {
@@ -213,7 +213,7 @@ fn trace_blind_stop() {
     fleet.json(&["cancel", &job.to_string()]);
 }
 
-/// Finding 4, for an attempt that an earlier run of the worker started. The new worker stops its
+/// The same for an attempt that an earlier run of the worker started. The new worker stops its
 /// process, and must still know what the class probe has to look for. When it cannot read that, it
 /// cannot call the stop clean.
 #[test]
@@ -240,7 +240,7 @@ fn a_stop_after_a_worker_restart_checks_the_resource_too() {
     }
 }
 
-/// Finding 4. On macOS a command that closes the marker file and leaves the job folder cannot be
+/// On macOS a command that closes the marker file and leaves the job folder cannot be
 /// found, so the stop never ends it. The worker says so instead of waiting for the command.
 #[cfg(target_os = "macos")]
 #[test]
@@ -270,7 +270,7 @@ fn a_command_that_outlives_its_stop_holds_the_machine() {
     fleet.assert_held("a", &attempt);
 }
 
-/// Finding 6. The bundle of the first job is gone before the worker fetches it, so there is no
+/// The bundle of the first job is gone before the worker fetches it, so there is no
 /// cache, no worktree and no folder to clean up.
 #[test]
 fn a_bundle_that_never_arrives_leaves_nothing_to_quarantine() {

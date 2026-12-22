@@ -245,7 +245,26 @@ fn trace_cancel_abandons() {
 }
 
 /// Not in the model, whose workers keep to the protocol. A worker says that a command ran before
-/// its start was accepted. The machine is held, and the job still gets its retry elsewhere.
+/// its start was accepted. A clear leaves the job its reservation, which its start then counts on.
+#[test]
+fn a_clear_leaves_an_assigned_job_its_reservation() {
+    let mut replay = Replay::new(trusted_first(), j1());
+    assert_eq!(replay.assign(), Some(m1()));
+    replay.finish_dirty(ExitStatus::Code(0));
+    replay.step(Event::ClearQuarantine {
+        machine: m1(),
+        attempt: FIRST,
+        operator: "ops".into(),
+    });
+    replay.assert_charged();
+    let answer = replay.step(Event::Started(FIRST));
+    assert!(
+        matches!(answer.as_slice(), [Effect::StartAccepted { .. }]),
+        "{answer:?}"
+    );
+}
+
+/// The same report. The machine is held, and the job still gets its retry elsewhere.
 #[test]
 fn a_report_that_breaks_the_protocol_holds_the_machine_and_not_the_job() {
     let mut config = trusted_first();
