@@ -904,3 +904,19 @@ fn an_annotated_tag_is_not_the_commit_it_names() {
     assert_eq!(outcome.done, []);
     assert!(outcome.error.is_some() && !home.app().exists());
 }
+
+#[test]
+fn a_damaged_commit_does_not_count_as_held() {
+    let home = Home::new("damaged");
+    let first = home.assess();
+    home.set_up(first);
+    let commit = home.shell("cd projects/app && git commit-tree -m wanted HEAD^{tree}");
+    let commits = BTreeMap::from([(Repository::parse("github.com/acme/app").unwrap(), commit.clone())]);
+    assert!(home.assess_at(&commits).ready);
+    let object = format!("projects/app/.git/objects/{}/{}", &commit[..2], &commit[2..]);
+    home.shell(&format!("chmod u+w {object}"));
+    let whole = std::fs::read(home.0.join(&object)).unwrap();
+    std::fs::write(home.0.join(&object), &whole[..whole.len() - 8]).unwrap();
+    let row = home.assess_at(&commits);
+    assert!(!row.ready, "{row:?}");
+}

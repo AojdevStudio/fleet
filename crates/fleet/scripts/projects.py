@@ -197,8 +197,10 @@ def free_mb(path):
 
 
 def has(path, commit):
-    # A tag that leads to a commit has another ID, so the object itself must be one.
-    return run("git", "-C", path, "cat-file", "-t", commit)[1] == "commit"
+    # A tag that leads to a commit has another ID, so the object itself must be one. Its type comes
+    # from the first bytes alone, so the second read finds a damaged commit.
+    kind = run("git", "-C", path, "cat-file", "-t", commit)[1]
+    return kind == "commit" and run("git", "-C", path, "cat-file", "-e", commit + "^{commit}")[0] == 0
 
 
 def checkout(want):
