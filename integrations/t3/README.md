@@ -133,7 +133,10 @@ parent. Its delegates are placed only when all of these are true:
   environment, over its own link to it, with T3's ordinary `t3_thread_read`.
   That thread must be top level there too, and no other thread may have
   delegated it. A thread launched with no message does not record who launched it,
-  so it does not qualify, whoever writes to it first.
+  so it does not qualify, whoever writes to it later. The one exception is the
+  launching thread itself: when it repeats that launch with the same request ID
+  and adds a message, T3 completes the launch and records it. The request ID
+  belongs to the thread that used it, so no other thread can do this.
 
 This machine needs its own link to the environment that started the thread. Any
 access level works, because the check only reads. The other environment needs no
