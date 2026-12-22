@@ -223,26 +223,124 @@ fn without(machine: &str, service: &str) -> String {
     parts.collect()
 }
 
-/// How often the event log stores a configuration.
-fn configurations_logged(fleet: &Fleet) -> u64 {
-    let log = rusqlite::Connection::open(fleet.path("service-data").join("events.sqlite3")).unwrap();
-    let count = "SELECT count(*) FROM events WHERE event LIKE '{\"configured\"%'";
-    log.query_row(count, [], |row| row.get(0)).unwrap()
+fn event_log(fleet: &Fleet) -> rusqlite::Connection {
+    rusqlite::Connection::open(fleet.path("service-data").join("events.sqlite3")).unwrap()
 }
 
-/// A thread broker has no machines, and an older binary cannot read a log with a configuration in
-/// it. So a service stores one from its first machine on, and then only when it changed.
+/// How often the event log stores a configuration.
+fn configurations_logged(fleet: &Fleet) -> u64 {
+    let count = "SELECT count(*) FROM events WHERE event LIKE '{\"configured\"%'";
+    event_log(fleet).query_row(count, [], |row| row.get(0)).unwrap()
+}
+
+/// The part of a configuration that makes the service a thread broker.
+const THREADS: &str = "
+[threads]
+cores_per_thread = 1
+mb_per_thread = 1000
+[threads.hosts.rack]
+limit = 1
+[threads.hosts.rack.environments.east]
+limit = 1
+protect_cores = 0
+protect_mb = 0
+projects = [\"example/repo\"]
+";
+
+/// A thread broker never hears a workload event, and an older binary cannot read a log with a
+/// configuration in it. So a service stores one before its first workload event, and then only when
+/// it changed.
 #[test]
-fn a_service_without_machines_logs_no_configuration() {
+fn a_service_logs_its_configuration_before_the_first_workload_event() {
     let mut fleet = configure(PATIENT);
     let service = std::fs::read_to_string(fleet.path("service.toml")).unwrap();
-    let broker = without("a", &without("b", &service));
-    for (config, logged) in [(&broker, 0), (&broker, 0), (&service, 1), (&service, 1), (&broker, 2)] {
+    let broker = without("a", &without("b", &service)) + THREADS;
+    let service = service + THREADS;
+    let restart = |fleet: &mut Fleet, config: &str| {
         std::fs::write(fleet.path("service.toml"), config).unwrap();
         fleet.start_service();
+        let hold =
+            json!({ "op": "reserve", "key": "k", "project": "example/repo", "model": "codex/example", "samples": {} });
+        let (status, answer) = fleet.post("/threads", "test-token", &hold);
+        assert_eq!(status, 200, "{answer}");
         fleet.stop_service();
-        assert_eq!(configurations_logged(&fleet), logged);
+        configurations_logged(fleet)
+    };
+    for config in [&broker, &service, &broker] {
+        assert_eq!(restart(&mut fleet, config), 0);
     }
+    fleet.start_service();
+    submit(&fleet);
+    submit(&fleet);
+    fleet.stop_service();
+    assert_eq!(configurations_logged(&fleet), 1);
+    let first = "SELECT event FROM events WHERE event != '\"restarted\"' ORDER BY seq LIMIT 1";
+    let first: String = event_log(&fleet).query_row(first, [], |row| row.get(0)).unwrap();
+    assert!(first.starts_with("{\"configured\""), "{first}");
+    for (config, logged) in [(&broker, 1), (&service, 2), (&service, 2), (&broker, 3)] {
+        assert_eq!(restart(&mut fleet, config), logged);
+    }
+}
+
+/// The job is submitted while the service has no machines, and runs once it has some. Its class is
+/// gone later. The job and its quarantine stay as they were, because the log says which class the
+/// job was accepted under.
+#[test]
+fn a_job_submitted_before_the_first_machine_keeps_its_class() {
+    let mut fleet = configure(PATIENT);
+    let service = std::fs::read_to_string(fleet.path("service.toml")).unwrap();
+    let classes = std::fs::read_to_string(fleet.path("classes.toml")).unwrap();
+    std::fs::write(fleet.path("service.toml"), without("a", &without("b", &service))).unwrap();
+    fleet.start_service();
+    let job = submit(&fleet);
+    assert_eq!(state(&fleet.status(job)), "queued");
+    fleet.stop_service();
+    std::fs::write(fleet.path("service.toml"), service).unwrap();
+    fleet.start_service();
+    observe(&fleet, "a", &[]);
+    let attempt = format!("{job}.1");
+    wait_until("the job to be assigned", Duration::from_secs(60), || {
+        fleet.status(job)["attempt"] == attempt.as_str()
+    });
+    begin(&fleet, "a", &attempt);
+    finish(&fleet, "a", &attempt, &json!({ "code": 0 }), &failed());
+    fleet.assert_held("a", &attempt);
+
+    for classes in [&classes.replace("[work]", "[other]"), &classes] {
+        fleet.stop_service();
+        std::fs::write(fleet.path("classes.toml"), classes).unwrap();
+        fleet.start_service();
+        fleet.assert_held("a", &attempt);
+        assert_eq!(state(&fleet.status(job)), "succeeded");
+    }
+}
+
+/// A log from before this version holds a job and no configuration. Nobody knows what that job was
+/// accepted under, so the service refuses to start on it. A broker's log has no job.
+#[test]
+fn a_log_with_a_job_and_no_configuration_is_refused() {
+    let mut fleet = start(PATIENT);
+    submit(&fleet);
+    fleet.stop_service();
+    let removed = event_log(&fleet).execute("DELETE FROM events WHERE event LIKE '{\"configured\"%'", []);
+    assert_eq!(removed.unwrap(), 1);
+    let said = fleet.path("refused.log");
+    let refused = Command::new(super::super::FLEET)
+        .args(["serve", "--config"])
+        .arg(fleet.path("service.toml"))
+        .stderr(std::fs::File::create(&said).unwrap())
+        .spawn();
+    fleet.service = Some(refused.unwrap());
+    wait_until("the service to give up", Duration::from_secs(60), || {
+        fleet.service.as_mut().unwrap().try_wait().unwrap().is_some()
+    });
+    let said = std::fs::read_to_string(said).unwrap();
+    assert!(said.contains("an earlier version of fleet"), "{said}");
+
+    event_log(&fleet)
+        .execute("DELETE FROM events WHERE event LIKE '{\"submit\"%'", [])
+        .unwrap();
+    fleet.start_service();
 }
 
 /// The same for an attempt that still runs. The machine leaves placement while it does, and the
@@ -304,4 +402,182 @@ fn a_committed_clear_succeeds_when_its_audit_line_cannot_be_written() {
     fleet.stop_service();
     fleet.start_service();
     assert_eq!(fleet.quarantined("a"), [""; 0]);
+}
+
+/// Makes the log refuse every event that starts with `event`, as a full disk would.
+fn refuse(fleet: &Fleet, event: &str) {
+    let trigger = format!(
+        "CREATE TRIGGER refuse BEFORE INSERT ON events WHEN NEW.event LIKE '{event}%'
+         BEGIN SELECT RAISE(FAIL, 'the disk is full'); END"
+    );
+    event_log(fleet).execute_batch(&trigger).unwrap();
+}
+
+fn accept_again(fleet: &Fleet) {
+    event_log(fleet).execute_batch("DROP TRIGGER refuse").unwrap();
+}
+
+/// The class `pinned` runs only on `a`.
+fn submit_pinned(fleet: &Fleet) -> u64 {
+    fleet.submit(&["--no-source", "--class", "pinned", "--", "true"])
+}
+
+/// The clear is committed, and the tick that places the next job on the machine is not. The answer
+/// is about the clear, and the timer's tick places the job later. A clear that is not committed is
+/// an error, and closes nothing.
+#[test]
+fn a_committed_clear_succeeds_when_the_tick_after_it_fails() {
+    let fleet = start(PATIENT);
+    let (_, attempt) = assigned_to_a(&fleet);
+    begin(&fleet, "a", &attempt);
+    finish(&fleet, "a", &attempt, &json!({ "code": 0 }), &failed());
+    let waiting = submit_pinned(&fleet);
+    assert_eq!(state(&fleet.status(waiting)), "queued");
+
+    refuse(&fleet, "{\"clear-quarantine\"");
+    assert_eq!(fleet.clear("a", &attempt).0, 500);
+    fleet.assert_held("a", &attempt);
+    accept_again(&fleet);
+
+    refuse(&fleet, "\"tick\"");
+    let (status, answer) = fleet.clear("a", &attempt);
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer["quarantines"], json!([]), "{answer}");
+    assert_eq!(state(&fleet.status(waiting)), "queued");
+    accept_again(&fleet);
+    wait_until("the timer's tick", Duration::from_secs(60), || {
+        fleet.status(waiting)["machine"] == "a"
+    });
+}
+
+/// The same tick follows a submit, a result, a cancel and a report that ends a reservation. Each
+/// helper here asserts that the service took the event.
+#[test]
+fn every_committed_event_succeeds_when_the_tick_after_it_fails() {
+    let fleet = start(PATIENT);
+    let (first, one) = assigned_to_a(&fleet);
+    let (second, two) = assigned_to_a(&fleet);
+    begin(&fleet, "a", &one);
+    begin(&fleet, "a", &two);
+    refuse(&fleet, "\"tick\"");
+    let third = submit(&fleet);
+    assert_eq!(state(&fleet.status(third)), "queued");
+    finish(&fleet, "a", &one, &json!({ "code": 0 }), &json!("clean"));
+    assert_eq!(state(&fleet.status(first)), "succeeded");
+    fleet.json(&["cancel", &second.to_string()]);
+    assert_eq!(state(&fleet.status(second)), "cancelled");
+    observe(&fleet, "a", &[]);
+    assert_eq!(fleet.capacity("a")["reservations"], json!([]));
+}
+
+/// The same for a person's answer, which also has an audit line. The scheduler has taken the
+/// answer, so asking again is refused.
+#[test]
+fn a_committed_resolve_succeeds_when_its_tick_and_its_audit_line_fail() {
+    let hasty = PATIENT
+        .replace("stale_after_ms = 60000", "stale_after_ms = 5000")
+        .replace("lease_ms = 120000", "lease_ms = 6000");
+    let fleet = start(&hasty);
+    let job = submit_pinned(&fleet);
+    let attempt = format!("{job}.1");
+    begin(&fleet, "a", &attempt);
+    wait_until("the lease to run out", Duration::from_secs(60), || {
+        state(&fleet.status(job)) == "needs-confirmation"
+    });
+    submit_pinned(&fleet);
+    refuse(&fleet, "\"tick\"");
+    std::fs::create_dir(fleet.path("service-data").join("resolutions.jsonl")).unwrap();
+    let resolve = || {
+        fleet.post(
+            &format!("/jobs/{job}/resolve"),
+            "operator-token",
+            &json!({ "ran": true }),
+        )
+    };
+    let (status, answer) = resolve();
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(state(&answer), "ran-no-result", "{answer}");
+    assert_eq!(resolve().0, 409);
+}
+
+/// The configurations that differ from `service` in one fact about machine `a`, and that would not
+/// put a job of the class `work` there any more.
+fn edits_that_forbid_a(service: &str) -> [(&'static str, String); 5] {
+    let a = |old: &str, new: &str| service.replacen(old, new, 1);
+    [
+        ("it is disposable", a("trust = \"trusted\"", "trust = \"disposable\"")),
+        ("it is manual", a("id = \"a\"", "id = \"a\"\nplacement = \"manual\"")),
+        (
+            "it takes no such class",
+            a("id = \"a\"", "id = \"a\"\nclasses = [\"pinned\"]"),
+        ),
+        ("it is too small", a("cores = 1000", "cores = 300")),
+        ("it is gone", without("a", service)),
+    ]
+}
+
+/// The operator edits the configuration while a job is assigned to `a` and has not started. The
+/// job moves to `b`, and the worker on `a` that asks to start it, late, may not.
+#[test]
+fn an_assignment_that_the_configuration_now_forbids_is_taken_back() {
+    for index in 0..5 {
+        let mut fleet = start(PATIENT);
+        let (job, attempt) = assigned_to_a(&fleet);
+        fleet.stop_service();
+        let service = std::fs::read_to_string(fleet.path("service.toml")).unwrap();
+        let (edit, edited) = &edits_that_forbid_a(&service)[index];
+        std::fs::write(fleet.path("service.toml"), edited).unwrap();
+        fleet.start_service();
+        wait_until("the job to move", Duration::from_secs(60), || {
+            fleet.status(job)["machine"] == "b"
+        });
+        if !fleet.capacity("a").is_null() {
+            assert_eq!(fleet.capacity("a")["reservations"], json!([]), "{edit}");
+            let (_, orders) = fleet.get_with_token("/workers/a/orders?wait_ms=0", "worker-a-token");
+            assert_eq!(orders, json!({ "assign": [], "stop": [] }), "{edit}");
+            let (status, answer) = fleet.post(&format!("/attempts/{attempt}/started"), "worker-a-token", &json!(null));
+            assert_eq!(
+                (status, &answer["refused"]["refusal"]),
+                (200, &json!("not-current")),
+                "{edit}: {answer}"
+            );
+        }
+        begin(&fleet, "b", &format!("{job}.2"));
+    }
+}
+
+/// An attempt that runs goes on under any of these edits, and its result counts. An assignment
+/// that the scheduler would still make stays where it is.
+#[test]
+fn a_running_attempt_and_an_allowed_assignment_survive_a_configuration_change() {
+    let mut fleet = start(PATIENT);
+    let (job, attempt) = assigned_to_a(&fleet);
+    begin(&fleet, "a", &attempt);
+    let service = std::fs::read_to_string(fleet.path("service.toml")).unwrap();
+    for (edit, edited) in &edits_that_forbid_a(&service)[..4] {
+        fleet.stop_service();
+        std::fs::write(fleet.path("service.toml"), edited).unwrap();
+        fleet.start_service();
+        assert_eq!(fleet.capacity("a")["reservations"], json!([attempt]), "{edit}");
+        let beat = fleet.post(
+            &format!("/attempts/{attempt}/heartbeat"),
+            "worker-a-token",
+            &json!(null),
+        );
+        assert!(beat.1["renewed"].is_object(), "{edit}: {beat:?}");
+    }
+    finish(&fleet, "a", &attempt, &json!({ "code": 0 }), &json!("clean"));
+    assert_eq!(state(&fleet.status(job)), "succeeded");
+
+    std::fs::write(fleet.path("service.toml"), &service).unwrap();
+    fleet.stop_service();
+    fleet.start_service();
+    observe(&fleet, "a", &[]);
+    let (_, waiting) = assigned_to_a(&fleet);
+    fleet.stop_service();
+    let slower = service.replacen("speed = 2", "speed = 1.5", 1);
+    assert_ne!(slower, service);
+    std::fs::write(fleet.path("service.toml"), slower).unwrap();
+    fleet.start_service();
+    begin(&fleet, "a", &waiting);
 }

@@ -233,13 +233,8 @@ async fn resolve(
     ignored(&applied.effects)?;
     // The statement is a person's word, so the service records the authenticated operator
     // credential name. It records only a statement the scheduler accepted.
-    let mut audit = tokio::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(app.data.join("resolutions.jsonl"))
-        .await?;
     let line = serde_json::json!({ "job": job, "ran": request.ran, "who": caller.name });
-    audit.write_all(format!("{line}\n").as_bytes()).await?;
+    audit(&app, "resolutions.jsonl", &line).await;
     Ok(Json(job_view(&app, job).await?))
 }
 
@@ -259,12 +254,8 @@ async fn clear_quarantine(
         })
         .await?;
     ignored(&applied.effects)?;
-    // The clear is committed, and the event log names the operator. So a failure to repeat it in
-    // the audit file is logged, not answered.
     let line = serde_json::json!({ "machine": machine, "attempt": attempt, "operator": caller.name });
-    if let Err(error) = append_line(&app.data.join("quarantines.jsonl"), &line).await {
-        tracing::error!(%line, %error, "could not add a cleared quarantine to quarantines.jsonl");
-    }
+    audit(&app, "quarantines.jsonl", &line).await;
     let updated = app
         .owner
         .read(move |scheduler, now| {
@@ -277,14 +268,21 @@ async fn clear_quarantine(
     Ok(Json(updated))
 }
 
-async fn append_line(path: &FsPath, line: &serde_json::Value) -> std::io::Result<()> {
-    let mut file = tokio::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .await?;
-    file.write_all(format!("{line}\n").as_bytes()).await?;
-    file.flush().await
+/// Adds what an operator did to an audit file. It is committed by then, and asking again would be
+/// refused, so a line that cannot be written goes to the service's own log and not into the answer.
+async fn audit(app: &App, file: &str, line: &serde_json::Value) {
+    let append = async {
+        let mut audit = tokio::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(app.data.join(file))
+            .await?;
+        audit.write_all(format!("{line}\n").as_bytes()).await?;
+        audit.flush().await
+    };
+    if let Err(error) = append.await {
+        tracing::error!(%line, file, %error, "could not write an audit line");
+    }
 }
 
 /// Turns an `Ignored` effect into an error answer.
