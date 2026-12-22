@@ -31,8 +31,10 @@ import { gzipSync } from "node:zlib";
  * native macOS sidebar Settings, T3 Code readiness, GitHub per-repo scan diagnostics, Checks-off node
  * banner with Enable checks and Fix with agent briefs grew the JS from 495,309 to 509,052 and the CSS
  * from 34,629 to 35,094. Both budgets sit at the next round step above that.
+ * 2026-12-22, Projects page: the page, its text and command helpers (+4.2 KB) and its demo rows (+1.4 KB)
+ * grew the JS from 509,250 to 514,846. No CSS changed. The JS budget sits at the next round step above that.
  */
-export const BUDGET = { js: 511_000, css: 36_000 };
+export const BUDGET = { js: 516_000, css: 36_000 };
 
 /** Raw and gzip bytes of the JS and CSS files in `<dist>/assets`. */
 export function measureBundle(dist) {
