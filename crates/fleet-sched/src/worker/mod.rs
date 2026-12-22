@@ -86,7 +86,7 @@ impl Worker {
         let readings = Arc::clone(&self.readings);
         tokio::task::spawn_blocking(move || lock(&readings).scan(since))
             .await
-            .map_err(|error| format!("The worker could not look for processes: {error}."))
+            .map_err(|error| format!("The worker could not look for processes: {error}."))?
     }
 
     /// Lists `attempt` in `live` without racing an observation in flight.

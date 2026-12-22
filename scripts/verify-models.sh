@@ -30,7 +30,9 @@
 #   FleetQuarantinePlaceQuarantined.cfg  must violate NoAssignToQuarantined (exit 12)
 #   FleetQuarantineIgnoreTrust.cfg       must violate TrustMatches          (exit 12)
 #   FleetQuarantineChooseManual.cfg      must violate ManualNeverChosen     (exit 12)
+#   FleetQuarantineKeepsForbidden.cfg    must violate StartsWherePermitted  (exit 12)
 #   FleetQuarantineCancelAbandons.cfg    must violate NothingAbandoned      (exit 12)
+#   FleetQuarantineObserveKeeps.cfg      must violate SettledIsReleased     (exit 12)
 #   FleetQuarantineBlindStop.cfg         must violate NothingLeftUnseen     (exit 12)
 #   ThreadPlacementRedecide.cfg        must violate TerminalStays          (exit 12)
 #   ThreadPlacementSteal.cfg           must violate LocalNeverLaunched     (exit 12)
@@ -125,7 +127,9 @@ fails FleetQuarantineForgetClears.cfg FleetQuarantine.tla 12 OnlyOperatorCloses
 fails FleetQuarantinePlaceQuarantined.cfg FleetQuarantine.tla 12 NoAssignToQuarantined
 fails FleetQuarantineIgnoreTrust.cfg FleetQuarantine.tla 12 TrustMatches
 fails FleetQuarantineChooseManual.cfg FleetQuarantine.tla 12 ManualNeverChosen
+fails FleetQuarantineKeepsForbidden.cfg FleetQuarantine.tla 12 StartsWherePermitted
 fails FleetQuarantineCancelAbandons.cfg FleetQuarantine.tla 12 NothingAbandoned
+fails FleetQuarantineObserveKeeps.cfg FleetQuarantine.tla 12 SettledIsReleased
 fails FleetQuarantineBlindStop.cfg FleetQuarantine.tla 12 NothingLeftUnseen
 pass ThreadPlacement.cfg ThreadPlacement.tla
 fails ThreadPlacementSplit.cfg ThreadPlacement.tla 12 HostBound

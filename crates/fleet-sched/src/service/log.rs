@@ -5,6 +5,7 @@
 
 use std::path::Path;
 
+use anyhow::Context;
 use rusqlite::{Connection, TransactionBehavior, params};
 
 use crate::core::{Event, Timestamp};
@@ -45,7 +46,10 @@ impl EventLog {
         let rows = statement.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))?;
         rows.map(|row| {
             let (at, text) = row?;
-            Ok((Timestamp(u64::try_from(at)?), serde_json::from_str(&text)?))
+            let event = serde_json::from_str(&text).context(
+                "Another version of fleet wrote an entry of the event log, and this version cannot replay it",
+            )?;
+            Ok((Timestamp(u64::try_from(at)?), event))
         })
         .collect()
     }

@@ -16,7 +16,7 @@ use super::ids::{AttemptId, Fence, HostId, IdempotencyKey, JobId, MachineId, Pri
 use super::job::{CleanupOutcome, ExitStatus, JobSpec, JobState, RequeueCause, RetryClass, WaitReason};
 use super::ledger::{Claim, Quarantine, Reservation, ReservationPhase};
 use super::machine::{HostBudget, MachineSpec, Observation, Stamped};
-use super::place::place;
+use super::place::{admit, place};
 use super::policy::Policy;
 use super::units::Timestamp;
 
@@ -249,7 +249,10 @@ impl Scheduler {
     pub fn apply(&mut self, now: Timestamp, event: Event) -> Vec<Effect> {
         let mut effects = Vec::new();
         match event {
-            Event::Configured(config) => self.config = *config,
+            Event::Configured(config) => {
+                self.config = *config;
+                self.withdraw_unstarted(now, &mut effects);
+            }
             Event::Submit(spec) => self.submit(now, spec, &mut effects),
             Event::Observe(machine, observation) => self.observe(now, machine, observation, &mut effects),
             Event::Tick => {
@@ -363,18 +366,58 @@ impl Scheduler {
             .cloned()
             .collect();
         for reservation in expired {
-            let attempt = reservation.attempt;
-            self.release(attempt, effects);
-            if let Some(record) = self.jobs.get_mut(&attempt.job)
-                && matches!(record.state, JobState::Leased { fence, .. } if fence == attempt.fence)
-            {
-                effects.push(Effect::StopAttempt {
-                    attempt,
-                    machine: reservation.machine,
-                });
-                requeue(record, now, RequeueCause::NeverStarted, effects);
+            self.withdraw(now, reservation, RequeueCause::NeverStarted, effects);
+        }
+    }
+
+    /// Takes back an attempt that has not started, and queues its job again. The fence goes up with
+    /// the next attempt, so a late start of this one is refused.
+    fn withdraw(&mut self, now: Timestamp, reservation: Reservation, cause: RequeueCause, effects: &mut Vec<Effect>) {
+        let attempt = reservation.attempt;
+        self.release(attempt, effects);
+        if let Some(record) = self.jobs.get_mut(&attempt.job)
+            && matches!(record.state, JobState::Leased { fence, .. } if fence == attempt.fence)
+        {
+            effects.push(Effect::StopAttempt {
+                attempt,
+                machine: reservation.machine,
+            });
+            requeue(record, now, cause, effects);
+        }
+    }
+
+    /// Takes back each assignment that the new configuration would not make: the job has not started,
+    /// and its machine would not admit it now. The machine is judged on its newest observation
+    /// whatever the age, because a machine that was not heard from says nothing about the change. An
+    /// attempt that runs goes on.
+    fn withdraw_unstarted(&mut self, now: Timestamp, effects: &mut Vec<Effect>) {
+        let pending: Vec<Reservation> = self
+            .reservations
+            .values()
+            .filter(|held| matches!(held.phase, ReservationPhase::Pending { .. }))
+            .cloned()
+            .collect();
+        for reservation in pending {
+            if !self.would_assign(&reservation) {
+                self.withdraw(now, reservation, RequeueCause::ConfigurationChanged, effects);
             }
         }
+    }
+
+    /// Whether the machine of `reservation` would admit its job, were it not reserved there yet.
+    fn would_assign(&self, reservation: &Reservation) -> bool {
+        let mut view = self.view();
+        let Some(machine) = view.machines.get_mut(&reservation.machine) else {
+            return false;
+        };
+        machine
+            .claims
+            .retain(|claim| !matches!(claim, Claim::Reservation(held) if held.attempt == reservation.attempt));
+        let machine = &view.machines[&reservation.machine];
+        let (Some(record), Some(seen)) = (self.jobs.get(&reservation.attempt.job), &machine.observation) else {
+            return false;
+        };
+        admit(&record.request(), reservation.demand, machine, &view, seen.at).is_ok()
     }
 
     /// Ends running attempts whose lease ran out. An `Idempotent` job is queued again after the
