@@ -595,8 +595,9 @@ at build time or in `service.env` before switching. Those settings are
    The Fleet installer uses the managed policy mirror first, then
    `T3CODE_RELEASE_BASE_URL` in the process environment or in `service.env`.
    The stock installer can fetch stock T3 even when a policy is set.
-   On Linux, an install started inside T3 can move to a separate systemd
-   process. Set the mirror in policy or save the matching URL in `service.env`
+   An install started inside T3 can move to a separate process, through
+   systemd on Linux and launchd on macOS. Set the mirror in policy or save the
+   matching URL in `service.env`
    so that process can find the same feed without inheriting the shell.
 3. Put the literal values in `<T3CODE_HOME>/service.env` before the first
    start. On parents include the three `T3_FLEET_*` settings from

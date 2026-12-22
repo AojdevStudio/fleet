@@ -1,5 +1,5 @@
 diff --git a/apps/server/src/cloud/bootService.test.ts b/apps/server/src/cloud/bootService.test.ts
-index 6f2edfec..f3f5badd 100644
+index 6f2edfec..088fd59b 100644
 --- a/apps/server/src/cloud/bootService.test.ts
 +++ b/apps/server/src/cloud/bootService.test.ts
 @@ -12,9 +12,12 @@ import * as Fiber from "effect/Fiber";
@@ -24,7 +24,7 @@ index 6f2edfec..f3f5badd 100644
      fs,
      home,
      baseDir,
-@@ -857,6 +861,103 @@ it.layer(NodeServices.layer)("boot service install", (it) => {
+@@ -857,6 +861,183 @@ it.layer(NodeServices.layer)("boot service install", (it) => {
      }),
    );
  
@@ -125,14 +125,99 @@ index 6f2edfec..f3f5badd 100644
 +      }),
 +  );
 +
++  it.effect.skipIf(!packageJson.version.includes("-nightly."))(
++    "Fleet nightly CLI hands a macOS install to launchd only when the new process can find the same feed",
++    () =>
++      Effect.gen(function* () {
++        const { baseDir, home, runner, fs, invocations } = yield* makeHarness("darwin");
++        const path = yield* Path.Path;
++        const feedUrl = "https://updates.example.test/mac/";
++        const digest = "a8076d3d28d21e02012b20eaf7dbf75409a6277134439025f282e368e3305abf";
++        const version = packageJson.version;
++        const paths = pinnedRuntimePaths(path, baseDir, version, "darwin");
++        yield* fs.makeDirectory(paths.versionDir, { recursive: true });
++        yield* fs.writeFileString(paths.entryPath, "#!/bin/sh\n");
++        yield* fs.writeFileString(paths.sentinelPath, version);
++        const install = (inside: boolean) =>
++          BootService.make({
++            baseDir,
++            logsDir: path.join(baseDir, "userdata", "logs"),
++            cliVersion: version,
++          }).pipe(
++            Effect.flatMap((service) => service.install()),
++            Effect.provide(
++              Layer.mergeAll(
++                Layer.succeed(HostProcess.Platform, "darwin"),
++                Layer.succeed(HostProcess.Architecture, "arm64"),
++                Layer.succeed(HostProcess.UserId, 501),
++                Layer.succeed(HostProcess.ExecutablePath, "/usr/bin/t3"),
++                Layer.succeed(HostProcess.Environment, { PATH: "/usr/bin" }),
++                Layer.succeed(ProcessRunner.ProcessRunner, runner),
++                ManagedPolicy.layerTest(undefined),
++                ConfigProvider.layer(
++                  ConfigProvider.fromEnv({
++                    env: {
++                      HOME: home,
++                      PATH: "/usr/bin",
++                      T3CODE_DEV_MANAGED_POLICY_PATH: path.join(home, "absent.json"),
++                      T3CODE_RELEASE_BASE_URL: feedUrl,
++                      ...(inside
++                        ? { T3_BOOT_SERVICE_UNIT: "com.t3tools.t3code.service.plist" }
++                        : {}),
++                    },
++                  }),
++                ),
++                Layer.succeed(
++                  HttpClient.HttpClient,
++                  HttpClient.make((request) =>
++                    Effect.succeed(
++                      HttpClientResponse.fromWeb(
++                        request,
++                        request.url.endsWith("/manifest.json")
++                          ? Response.json({
++                              version,
++                              platform: "darwin-arm64",
++                              executableSha256: digest,
++                            })
++                          : new Response(`${digest}  t3-${version}-darwin-arm64.tar.gz\n`),
++                      ),
++                    ),
++                  ),
++                ),
++              ),
++            ),
++          );
++        const handoffs = () =>
++          invocations.filter(
++            ({ args }) => args[0] === "bootstrap" && args[2]?.includes(".handoff-"),
++          );
++        yield* install(false);
++        const refused = yield* install(true).pipe(Effect.flip);
++        expect(String(refused)).toContain("matching nightly feed");
++        expect(handoffs()).toHaveLength(0);
++        yield* fs.writeFileString(
++          path.join(baseDir, SERVICE_ENV_FILE),
++          `T3CODE_RELEASE_BASE_URL=${feedUrl}\n`,
++        );
++        expect(yield* install(true)).toMatchObject({ handedOff: true });
++        expect(handoffs()).toHaveLength(1);
++        expect(yield* fs.readFileString(handoffs()[0]!.args[2]!)).not.toContain(feedUrl);
++      }),
++  );
++
    it.effect("hands the whole install to systemd without changing the running service", () =>
      Effect.gen(function* () {
        const { fs, commands, invocations, control, makeService } = yield* makeHarness();
 diff --git a/apps/server/src/cloud/bootService.ts b/apps/server/src/cloud/bootService.ts
-index af59b6de..04ff1f04 100644
+index af59b6de..9a817321 100644
 --- a/apps/server/src/cloud/bootService.ts
 +++ b/apps/server/src/cloud/bootService.ts
-@@ -10,14 +10,18 @@ import * as FileSystem from "effect/FileSystem";
+@@ -1,3 +1,4 @@
++import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+ import { DESKTOP_UPDATE_RESTART_MARKER_FILE } from "@t3tools/contracts";
+ import * as HostProcess from "@t3tools/shared/HostProcess";
+ import * as Config from "effect/Config";
+@@ -10,14 +11,18 @@ import * as FileSystem from "effect/FileSystem";
  import * as Layer from "effect/Layer";
  import * as Option from "effect/Option";
  import * as Path from "effect/Path";
@@ -152,7 +237,7 @@ index af59b6de..04ff1f04 100644
  import * as ServerConfig from "../config.ts";
  import * as ProcessRunner from "../processRunner.ts";
  import { runStagedServicePreflight } from "./servicePreflight.ts";
-@@ -25,6 +29,7 @@ import { acquireServiceSelectionLock } from "./serviceSelectionLock.ts";
+@@ -25,6 +30,7 @@ import { acquireServiceSelectionLock } from "./serviceSelectionLock.ts";
  import { RESTORE_OOMD_WATCH_SCRIPT } from "./userManagerOom.ts";
  import {
    publishServiceLauncher,
@@ -160,7 +245,7 @@ index af59b6de..04ff1f04 100644
    restoreMarkerPath,
    serviceLauncherDir,
    serviceLauncherIsRunning,
-@@ -925,6 +930,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
+@@ -925,6 +931,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
    ].includes(yield* Config.String(SERVICE_UNIT_ENV).pipe(Config.withDefault("")));
    const fs = yield* FileSystem.FileSystem;
    const path = yield* Path.Path;
@@ -168,18 +253,19 @@ index af59b6de..04ff1f04 100644
    const processRunner = yield* ProcessRunner.ProcessRunner;
    // Without a login session nothing sets this, so `--user` commands cannot find the user bus.
    // The directory only appears once lingering starts the manager, so it need not exist yet.
-@@ -1553,6 +1559,39 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
+@@ -1553,6 +1560,41 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
        }
      }
  
-+    // Only installs need a feed. A new systemd process must resolve it
++    // Only installs need a feed. A handed-off install must resolve it
 +    // independently without putting the private URL on the command line.
 +    let feed = releaseBaseUrl?.trim();
 +    if (cliReleaseChannelOf(input.cliVersion) === "nightly") {
 +      const policy = yield* ManagedPolicy.ManagedPolicy.pipe(
-+        Effect.provide(ManagedPolicy.layer),
++        Effect.provide(ManagedPolicy.layer.pipe(Layer.provide(NodeCrypto.layerSignature))),
 +        Effect.provideService(References.MinimumLogLevel, "Warn"),
 +        Effect.provideService(FileSystem.FileSystem, fs),
++        Effect.provideService(Path.Path, path),
 +        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
 +        Effect.mapError((cause) => new BootServiceInstallError({ cause })),
 +      );
@@ -192,11 +278,12 @@ index af59b6de..04ff1f04 100644
 +          catch: (cause) => new BootServiceInstallError({ cause }),
 +        }))[CLI_RELEASE_BASE_URL_ENV]?.trim();
 +        if (
-+          manager.kind === "systemd" &&
 +          runningInsideService &&
 +          options?.start !== false &&
 +          feed &&
-+          feed !== saved
++          feed !== saved &&
++          (manager.kind === "systemd" ||
++            (manager.kind === "launchd" && (yield* launchdJobState) !== "unloaded"))
 +        ) {
 +          return yield* new BootServiceCommandError({
 +            step: "finding a matching nightly feed in managed policy or service.env for the detached installer",
@@ -208,7 +295,7 @@ index af59b6de..04ff1f04 100644
      yield* ensurePinnedRuntimeInstalled({
        ...(options?.onProgress === undefined ? {} : { onProgress: options.onProgress }),
        baseDir: input.baseDir,
-@@ -1563,7 +1602,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
+@@ -1563,7 +1605,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
        httpClient,
        platform,
        arch,
