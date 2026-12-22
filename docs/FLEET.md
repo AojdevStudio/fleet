@@ -232,6 +232,57 @@ scripts/fleet-parity.sh              # all four commands
 scripts/fleet-parity.sh plan doctor  # selected commands
 ```
 
+## Prepare projects for placed T3 work
+
+T3 can place a research or review task on another machine only when that machine has the
+repository, a T3 project for it, the right commit and a ready model, and when the Fleet service
+allows it. `projects` checks all of that and prepares the parts that are missing.
+
+Copy `inventory/projects.example.toml` to `inventory/projects.toml`, which Git ignores, and list the
+machines, the approved repositories and the folder for each one. Only a listed repository on a
+listed machine is ever cloned or added.
+
+```sh
+cargo run -q -p fleet --example projects -- plan
+cargo run -q -p fleet --example projects -- apply --machine linux --repository github.com/acme/app
+```
+
+`plan` reads every machine at the same time and changes nothing. For each project and machine it
+says ready, the steps that are missing, or each reason in plain words. `apply` needs a machine or a
+repository. It reads again, runs the steps, and reads once more. A repeat does nothing. It fails when
+a step fails or when something needs a person first.
+
+Ready means the machine is prepared and the Fleet service would consider it: the project and the
+machine are allowed, and a place and a provider are free. It is not a promise. The service reads each
+machine's load when T3 asks it to place a task, and it can pick another machine then. Model
+readiness is what T3 last saw, so an expired sign-in shows only after T3 checks that provider again.
+
+| Step | What it does |
+| --- | --- |
+| `clone` | Clones into a path that holds nothing. The clone is built in a new private folder beside it, checked for the commit, and then moved into place. |
+| `fetchCommit` | Fetches the default branch's commit, or the one in `--commit`. It adds objects and moves no branch. |
+| `addToT3` | Runs `t3 project add` on that machine. |
+
+Setup never changes a file, branch or remote in an existing checkout, and changed files don't stop a
+machine from taking work, because each placed child gets its own worktree. It leaves these alone
+and says why: a folder that holds something else, a checkout of another repository, a project that
+T3 already has in another folder, a repository that T3 has more than one project for, and a project
+someone archived in T3. If a setup is killed while it clones, a hidden `.<name>.fleet-*` folder can stay
+beside the path. It is safe to delete.
+
+One gap stays open. `t3 project add` has no way to refuse an archived project. Setup reads T3's list
+just before it runs that command, so only a project archived in that short time comes back. Archive
+it again if that happens.
+
+To undo a step, run `t3 project remove` for a project it added, and delete a folder it cloned. A
+fetched commit needs no undo.
+
+It does not change the Fleet service's own list. When a row says the service does not allow a
+project or does not list the machine, an operator edits `[threads]` there
+([T3-THREADS.md](T3-THREADS.md)). It installs nothing, so a machine whose T3 does not take placed work
+needs the build from [the T3 integration](../integrations/t3/README.md). Nothing here picks a machine:
+the Fleet service still does that for each task.
+
 ## Workflow routing
 
 Normal jobs route by the trusted group and a capability label, never a host:

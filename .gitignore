@@ -10,3 +10,4 @@
 
 # Private fleet configuration; copy fleet.example.toml for a new installation.
 /inventory/fleet.toml
+/inventory/projects.toml

@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc b2e25a8a305c7dace01a0a2f1131b77ba09a09e3b2630d5c13b83d72038209b0 # shrinks to facts = Facts { environment: Some("env-studio"), server: Some(Server { version: "1", places: Some(true) }), providers: Some({"codex": ["gpt-example"]}), projects: Some([T3Project { root: "/work/app", archived: false, canonical: None, origin: None, providers: {} }, T3Project { root: "/work/app", archived: false, canonical: None, origin: Some("git@github.com:Acme/App.git"), providers: {"codex": false} }]), error: Some("locked"), checkouts: {Repository("github.com/acme/app"): Checkout { path: "/work/app", state: Repository, canonical: Some("git@github.com:Acme/App.git"), origin: None, dirty: 0, commit: Some("1111111111111111111111111111111111111111"), has_commit: true, free_mb: 50000, error: None }} }

@@ -1,0 +1,26 @@
+# Fictional approved projects, shared by the documentation and tests.
+# Copy to projects.toml, which Git ignores. Fleet clones or adds only what is listed there.
+
+[broker]
+address = "https://broker.example.ts.net:8443"
+token_file = "~/.config/fleet-sched/token"
+
+[[machines]]
+id = "studio"
+ssh = "studio"
+t3_environment = "env-studio"
+
+[[machines]]
+id = "linux"
+ssh = "builder@linux.example.ts.net"
+ssh_transport = "tailscale"
+t3_environment = "env-linux"
+
+[[projects]]
+repository = "github.com/acme/app"
+# A machine needs at least one of these ready to run.
+models = ["codex/gpt-example"]
+
+[projects.checkouts]
+studio = "~/projects/app"
+linux = "~/app"
