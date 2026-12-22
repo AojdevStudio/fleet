@@ -288,7 +288,10 @@ impl SlowAnswer {
         let armed = Arc::clone(&delay_ms);
         std::thread::spawn(move || {
             for client in listener.incoming().flatten() {
-                let server = TcpStream::connect(("127.0.0.1", service)).unwrap();
+                // A stopped service drops this connection, as it would without the relay.
+                let Ok(server) = TcpStream::connect(("127.0.0.1", service)) else {
+                    continue;
+                };
                 // The delay for the answer to the request just sent on this connection.
                 let hold = Arc::new(AtomicU64::new(0));
                 let (mut from_client, mut to_server) = (client.try_clone().unwrap(), server.try_clone().unwrap());

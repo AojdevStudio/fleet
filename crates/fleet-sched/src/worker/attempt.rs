@@ -9,9 +9,9 @@
 //! 6. Return the named artifacts with a SHA-256 each, and remove the attempt's files.
 //! 7. Report how the command ended and whether anything of the attempt is left.
 //!
-//! [`Lease`] renews the lease from step 4 until the report of step 7 is answered. When the lease
-//! is lost or the service wants the attempt gone, the worker stops it and looks again as in step
-//! 5. What it still finds then is a failed cleanup.
+//! [`Lease`] renews the lease from step 4 until the report of step 7 is answered. The worker stops
+//! an attempt when the service wants it gone, or when the lease runs out while the command runs.
+//! Then it looks again as in step 5. What it still finds is a failed cleanup.
 
 use std::collections::BTreeSet;
 use std::os::unix::fs::PermissionsExt;
@@ -157,14 +157,9 @@ async fn run_attempt(worker: &Arc<Worker>, order: &AssignOrder, stop_order: watc
     log.flush().await;
 
     if stopped.is_none() && !order.spec.artifacts.is_empty() {
-        let mut upload = std::pin::pin!(return_artifacts(worker, order, &folder));
         tokio::select! {
-            () = &mut upload => {}
-            // Nothing of the attempt runs any more, so a lost lease does not end the upload. The
-            // service takes the result if it has not given the attempt up.
-            halt = lease.halted() => if halt == Halt::LeaseLost {
-                upload.await;
-            }
+            () = return_artifacts(worker, order, &folder) => {}
+            () = lease.refused() => {}
         }
     }
     let cleanup = clean_up(worker, attempt, source, stopped.unwrap_or(Ok(()))).await;
@@ -554,7 +549,7 @@ fn spawn(
     Ok((command.spawn()?, marker))
 }
 
-/// Why a started attempt must stop.
+/// Why a running command must stop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Halt {
     /// The job has moved on: the service refused the attempt or ordered the stop.
@@ -564,28 +559,49 @@ enum Halt {
 }
 
 /// Renews an attempt's lease until it is dropped, whatever else the attempt waits for.
+///
+/// Only a running command has to stop when the lease runs out here. Once it has ended, a service
+/// that was away for longer than the lease may still know the attempt, so renewal goes on until the
+/// service refuses it.
 struct Lease {
-    halt: watch::Receiver<Option<Halt>>,
+    /// When the lease runs out here. The task drops the sender when the job has moved on.
+    deadline: watch::Receiver<Instant>,
+    retry: RetryClass,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl Lease {
     fn keep(worker: Arc<Worker>, order: &AssignOrder, deadline: Instant, stop_order: watch::Receiver<bool>) -> Lease {
-        let (sender, halt) = watch::channel(None);
-        let (attempt, retry) = (order.attempt, order.spec.retry);
-        let task = tokio::spawn(async move {
-            let halt = renew(&worker, attempt, retry, deadline, stop_order).await;
-            tracing::info!(%attempt, ?halt, "the attempt must stop");
-            sender.send_replace(Some(halt));
-        });
-        Lease { halt, task }
+        let (sender, deadline) = watch::channel(deadline);
+        let attempt = order.attempt;
+        let task = tokio::spawn(async move { renew(&worker, attempt, &sender, stop_order).await });
+        Lease {
+            deadline,
+            retry: order.spec.retry,
+            task,
+        }
     }
 
-    /// Waits until the attempt must stop.
+    /// Waits until the job has moved on from the attempt.
+    async fn refused(&mut self) {
+        while self.deadline.changed().await.is_ok() {}
+    }
+
+    /// Waits until a running command must stop. An `AtMostOnce` command runs on after its lease ran
+    /// out and reports its result. An attempt that lost its lease is given up, so renewal ends.
     async fn halted(&mut self) -> Halt {
-        let halt = self.halt.wait_for(Option::is_some).await;
-        // Without its task nothing renews the lease.
-        halt.ok().and_then(|halt| *halt).unwrap_or(Halt::LeaseLost)
+        loop {
+            let deadline = *self.deadline.borrow_and_update();
+            tokio::select! {
+                renewed = self.deadline.changed() => if renewed.is_err() {
+                    return Halt::MovedOn;
+                },
+                () = tokio::time::sleep_until(deadline), if self.retry == RetryClass::Idempotent => {
+                    self.task.abort();
+                    return Halt::LeaseLost;
+                }
+            }
+        }
     }
 }
 
@@ -595,16 +611,13 @@ impl Drop for Lease {
     }
 }
 
-/// Renews the lease until the attempt must stop: the service refuses it, a stop order arrives, or
-/// an `Idempotent` attempt's local lease runs out. An `AtMostOnce` attempt runs on after its lease
-/// lapses and reports its result.
+/// Renews the lease until the service refuses it or orders the stop.
 async fn renew(
     worker: &Worker,
     attempt: AttemptId,
-    retry: RetryClass,
-    mut deadline: Instant,
+    deadline: &watch::Sender<Instant>,
     mut stop_order: watch::Receiver<bool>,
-) -> Halt {
+) {
     let every = Duration::from_millis(worker.settings.heartbeat_every.0);
     let mut beat = tokio::time::interval_at(Instant::now() + every, every);
     let mut renewing = true;
@@ -618,17 +631,21 @@ async fn renew(
                     .timeout(every)
                     .json(&());
                 match worker.api.json::<AttemptAnswer>(request).await {
-                    Ok(AttemptAnswer::Renewed { lease_until, now }) => deadline = lease_deadline(sent, lease_until, now),
+                    Ok(AttemptAnswer::Renewed { lease_until, now }) => {
+                        deadline.send_replace(lease_deadline(sent, lease_until, now));
+                    }
                     Ok(AttemptAnswer::Refused { refusal: Refusal::LeaseLapsed }) => renewing = false,
                     Ok(answer) => {
                         tracing::info!(%attempt, ?answer, "the service refused the heartbeat");
-                        return Halt::MovedOn;
+                        return;
                     }
                     Err(error) => tracing::warn!(%attempt, %error, "could not renew the lease"),
                 }
             }
-            () = tokio::time::sleep_until(deadline), if retry == RetryClass::Idempotent => return Halt::LeaseLost,
-            () = ordered(&mut stop_order) => return Halt::MovedOn,
+            () = ordered(&mut stop_order) => {
+                tracing::info!(%attempt, "the service ordered the stop");
+                return;
+            }
         }
     }
 }
@@ -642,8 +659,8 @@ async fn ordered(stop_order: &mut watch::Receiver<bool>) {
 
 /// Waits until the command has ended and nothing of the attempt is left, or stops the attempt when
 /// its lease says so. Returns how the command ended and, after a stop, whether that left nothing.
-/// An attempt stopped for its lease reports `LeaseLost`, because how the command ended then is not
-/// the job's result.
+/// A command stopped for its lease reports `LeaseLost`, because how it ended then is not the job's
+/// result. Once it has ended by itself its result stands, however long the service is away.
 async fn supervise(
     worker: &Worker,
     attempt: AttemptId,
@@ -656,34 +673,43 @@ async fn supervise(
         child.stdout.take().map(|out| tokio::spawn(pump(out, log.clone()))),
         child.stderr.take().map(|err| tokio::spawn(pump(err, log.clone()))),
     ];
-    let mut exit = None;
-    let over = async {
-        exit = Some(match child.wait().await {
+    let ended = tokio::select! {
+        status = child.wait() => Ok(match status {
             Ok(status) => exit_status(status),
             Err(error) => {
                 tracing::warn!(%attempt, %error, "could not wait for the command");
                 ExitStatus::Code(-1)
             }
-        });
+        }),
+        halt = lease.halted() => Err(halt),
+    };
+    let drained = async {
         while let Err(reason) = nothing_left(worker, attempt, started, Scan::SinceLive).await {
             tracing::debug!(%attempt, reason, "the attempt is not over");
             tokio::time::sleep(Duration::from_millis(worker.settings.observe_every.0)).await;
         }
     };
-    let halt = tokio::select! {
-        () = over => None,
-        halt = lease.halted() => Some(halt),
+    let must_stop = match ended {
+        Ok(_) => tokio::select! {
+            () = drained => false,
+            () = lease.refused() => true,
+        },
+        Err(halt) => {
+            tracing::info!(%attempt, ?halt, "the command must stop");
+            true
+        }
     };
-    let stopped = match halt {
-        None => None,
-        Some(_) => Some(match stop(worker, attempt, started).await {
+    let stopped = if must_stop {
+        Some(match stop(worker, attempt, started).await {
             // On macOS a command that closed its marker file and left the job folder is found
             // only here.
             Ok(()) if tokio::time::timeout(STOP_GRACE, child.wait()).await.is_err() => {
                 Err("The command was still running after the stop.".to_owned())
             }
             stopped => stopped,
-        }),
+        })
+    } else {
+        None
     };
     // Output that is still in a pipe arrives in moments. What a stop left may keep the pipe open.
     let _ = tokio::time::timeout(Duration::from_millis(500), async {
@@ -692,12 +718,8 @@ async fn supervise(
         }
     })
     .await;
-    let exit = match halt {
-        Some(Halt::LeaseLost) => ExitStatus::LeaseLost,
-        // The job has moved on from a command stopped before it ended, so any status is refused.
-        Some(Halt::MovedOn) | None => exit.unwrap_or(ExitStatus::LeaseLost),
-    };
-    (exit, stopped)
+    // The job has moved on from a command that it stopped, so any status would be refused.
+    (ended.unwrap_or(ExitStatus::LeaseLost), stopped)
 }
 
 fn exit_status(status: std::process::ExitStatus) -> ExitStatus {

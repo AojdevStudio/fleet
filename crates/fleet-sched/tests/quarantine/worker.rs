@@ -74,36 +74,92 @@ fn a_cancel_during_a_slow_upload_does_not_wait_for_it() {
 fn a_slow_cleanup_keeps_the_lease() {
     let mut fleet = configure(QUICK);
     let work = repository(&fleet);
-    let found = Command::new("sh").args(["-c", "command -v git"]).output().unwrap();
-    let real = String::from_utf8(found.stdout).unwrap();
-    let bin = fleet.path("bin");
-    std::fs::create_dir_all(&bin).unwrap();
-    let wait = PAST_THE_LEASE.as_secs();
-    let script = format!(
-        "#!/bin/sh\ncase \"$*\" in *'worktree remove'*) sleep {wait};; esac\nexec {} \"$@\"\n",
-        real.trim()
-    );
-    executable(&bin.join("git"), &script);
     fleet.start_service();
-    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
-    let server = fleet.server();
-    fleet.start_worker_with("a", &server, &[("PATH", &path)]);
-    fleet.wait_ready(&["a"]);
-    let submitted = fleet.fleet(
-        &work,
-        &[
-            "submit", "--json", "--trust", "trusted", "--class", "work", "--", "true",
-        ],
-    );
-    assert!(
-        submitted.status.success(),
-        "{}",
-        String::from_utf8_lossy(&submitted.stderr)
-    );
+    start_with_a_slow_git(&mut fleet, PAST_THE_LEASE);
+    submit_from(&fleet, &work, "true");
     let (code, view) = fleet.wait(1);
     assert_eq!(code, 0, "{view}");
     assert_eq!(view["attempt"], "1.1", "the job ran twice: {view}");
     assert_eq!(fleet.quarantined("a"), [""; 0]);
+}
+
+/// Starts worker `a` with a git that takes `delay` to remove a worktree. It creates the file
+/// `removing` when it begins.
+fn start_with_a_slow_git(fleet: &mut Fleet, delay: Duration) {
+    let found = Command::new("sh").args(["-c", "command -v git"]).output().unwrap();
+    let real = String::from_utf8(found.stdout).unwrap();
+    let bin = fleet.path("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let script = format!(
+        "#!/bin/sh\ncase \"$*\" in *'worktree remove'*) touch {}; sleep {};; esac\nexec {} \"$@\"\n",
+        fleet.path("removing").display(),
+        delay.as_secs(),
+        real.trim()
+    );
+    executable(&bin.join("git"), &script);
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let server = fleet.server();
+    fleet.start_worker_with("a", &server, &[("PATH", &path)]);
+    fleet.wait_ready(&["a"]);
+}
+
+/// Submits a shell command with the source in `work`.
+fn submit_from(fleet: &Fleet, work: &Path, script: &str) {
+    let submit = ["submit", "--json", "--trust", "trusted", "--class", "work", "--"];
+    let submitted = fleet.fleet(work, &[&submit[..], &["sh", "-c", script]].concat());
+    let said = String::from_utf8_lossy(&submitted.stderr);
+    assert!(submitted.status.success(), "{said}");
+}
+
+/// The command has ended, and what follows takes long: the upload of an artifact, the removal of
+/// the worktree, or a child that the command left. The service is away for longer than the lease
+/// meanwhile. It still knows the attempt when it is back, so the job runs once.
+/// `a_job_stopped_for_its_lease_runs_again` is the same outage while the command runs.
+#[test]
+fn an_outage_after_the_command_ended_does_not_run_the_job_again() {
+    // The outage, then the lease and the margin that the restarted service allows, and room.
+    let long = Duration::from_secs(12);
+    for phase in ["upload", "cleanup", "child"] {
+        let mut fleet = configure(QUICK);
+        let work = repository(&fleet);
+        fleet.start_service();
+        let relay = SlowAnswer::start(fleet.port, "/artifacts/0?");
+        let count = format!("echo run >> {}", fleet.path("runs").display());
+        let (no_source, begun) = (["--no-source", "--class", "work"], fleet.path("begun"));
+        let begun = match phase {
+            "upload" => {
+                fleet.start_worker_via("a", &relay.server());
+                fleet.wait_ready(&["a"]);
+                relay.arm(long);
+                let script = format!("{count}; echo ok > answer");
+                fleet.submit(&[&no_source[..], &["--artifact", "answer", "--", "sh", "-c", &script]].concat());
+                fleet.path("service-data").join("artifacts/1.1/0")
+            }
+            "cleanup" => {
+                start_with_a_slow_git(&mut fleet, long);
+                submit_from(&fleet, &work, &count);
+                fleet.path("removing")
+            }
+            _ => {
+                fleet.start_worker("a");
+                fleet.wait_ready(&["a"]);
+                let child = format!("sleep {} > /dev/null 2>&1 &", long.as_secs());
+                let script = format!("{count}; {child} touch {}", begun.display());
+                fleet.submit(&[&no_source[..], &["--", "sh", "-c", &script]].concat());
+                begun
+            }
+        };
+        wait_until(phase, STOP_LIMIT, || begun.exists());
+        std::thread::sleep(Duration::from_millis(500));
+        fleet.stop_service();
+        std::thread::sleep(Duration::from_millis(2500));
+        fleet.start_service();
+        let (code, view) = fleet.wait(1);
+        assert_eq!(code, 0, "{phase}: {view}");
+        assert_eq!(view["attempt"], "1.1", "the job ran twice after its {phase}: {view}");
+        assert_eq!(std::fs::read_to_string(fleet.path("runs")).unwrap(), "run\n", "{phase}");
+        assert_eq!(fleet.quarantined("a"), [""; 0], "{phase}");
+    }
 }
 
 /// A repository with one pushed commit.
