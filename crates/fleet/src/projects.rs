@@ -793,18 +793,24 @@ pub enum ProjectsView {
     NotSetUp { path: String },
     /// Every row comes from one read of the machines that ended at `read_at`.
     Read {
+        /// The approval file the rows come from.
+        path: String,
         read_at: DateTime<Utc>,
         rows: Vec<Readiness>,
     },
 }
 
 /// Reads every approved machine and project. Changes nothing, and can take as long as the slowest
-/// machine's limit.
+/// machine's limit. `board` is asked after the machines answer, so the rows use what the service
+/// allows by then.
 ///
 /// # Errors
 ///
 /// A sentence when the approval file can't be read or breaks a rule.
-pub fn read_view(path: &std::path::Path, board: Result<&FleetBoard, &str>) -> Result<ProjectsView, String> {
+pub fn read_view(
+    path: &std::path::Path,
+    board: impl FnOnce() -> Result<FleetBoard, String>,
+) -> Result<ProjectsView, String> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -822,9 +828,11 @@ pub fn read_view(path: &std::path::Path, board: Result<&FleetBoard, &str>) -> Re
         local: &RemoteClient::local(runner, limit),
     };
     let facts = fleet.read(&approved, &BTreeMap::new());
+    let board = board();
     Ok(ProjectsView::Read {
+        path: path.display().to_string(),
         read_at: Utc::now(),
-        rows: assess_all(&approved, &facts, board),
+        rows: assess_all(&approved, &facts, board.as_ref().map_err(String::as_str)),
     })
 }
 

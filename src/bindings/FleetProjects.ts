@@ -4,4 +4,8 @@ import type { FleetProjectReadiness } from "./FleetProjectReadiness";
 /**
  * What the app's Projects page shows.
  */
-export type FleetProjects = { "state": "notSetUp", path: string, } | { "state": "read", readAt: string, rows: Array<FleetProjectReadiness>, };
+export type FleetProjects = { "state": "notSetUp", path: string, } | { "state": "read", 
+/**
+ * The approval file the rows come from.
+ */
+path: string, readAt: string, rows: Array<FleetProjectReadiness>, };

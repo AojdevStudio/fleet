@@ -1,6 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import type { FleetProjectReadiness } from "../../bindings/FleetProjectReadiness";
 import { STEP_TEXT, projectGroups, readinessLabel, setupCommand } from "../../lib/projects";
+import { useConfig } from "../../hooks";
 import { commands } from "../../lib/tauri";
 import { CopyValue } from "../CopyValue";
 import { Icon } from "../icons";
@@ -10,9 +11,15 @@ import { List, PageHeader } from "./shared";
 /** Which machines can take placed work for each approved project, and why not. A first version: the layout will change. */
 export function ProjectsDetail() {
   // Each read signs in to every machine, so it runs when the page opens or someone asks, never on a timer.
-  const read = useQuery({ queryKey: ["projects"], queryFn: commands.readProjects, staleTime: 5 * 60_000, retry: false, refetchOnWindowFocus: false });
+  // The key names what the read is about, so an answer for demo data, another inventory or another service never shows.
+  const { data: config } = useConfig();
+  const source = config && { demo: config.demoMode, inventory: config.inventoryPath, broker: config.broker };
+  const read = useQuery({
+    queryKey: ["projects", source], queryFn: commands.readProjects, enabled: source !== undefined,
+    staleTime: 5 * 60_000, retry: false, refetchOnWindowFocus: false,
+  });
   const shown = read.data;
-  const checking = read.isFetching;
+  const checking = read.isFetching || source === undefined;
   return (
     <div>
       <PageHeader
@@ -31,7 +38,7 @@ export function ProjectsDetail() {
           {shown?.state === "read" && <> The rows below are from the check before it.</>}
         </Callout>
       )}
-      {shown?.state === "notSetUp" && (
+      {shown?.state === "notSetUp" && !read.error && (
         <Callout tone="warn" title="No projects are approved yet">
           List the projects and machines in <span className="selectable break-all font-mono text-[12px]">{shown.path}</span>. Copy{" "}
           <span className="font-mono text-[12px]">projects.example.toml</span> to start.
@@ -44,7 +51,7 @@ export function ProjectsDetail() {
           title={group.repository.replace(/^github\.com\//, "")}
           action={<span className="text-[12px] text-ink-2">{group.ready} of {group.rows.length} ready</span>}
         >
-          <List>{group.rows.map((row) => <MachineRow key={row.machine} row={row} />)}</List>
+          <List>{group.rows.map((row) => <MachineRow key={row.machine} row={row} path={shown.path} />)}</List>
         </Section>
       ))}
       {shown?.state === "read" && shown.rows.length > 0 && (
@@ -56,8 +63,9 @@ export function ProjectsDetail() {
   );
 }
 
-function MachineRow({ row }: { row: FleetProjectReadiness }) {
+function MachineRow({ row, path }: { row: FleetProjectReadiness; path: string }) {
   const { text, tone } = readinessLabel(row);
+  const command = setupCommand(row, path);
   const facts = [
     row.commit && `commit ${row.commit.slice(0, 8)}`,
     row.dirty > 0 && `${row.dirty} changed ${row.dirty === 1 ? "file" : "files"}, left alone`,
@@ -74,7 +82,7 @@ function MachineRow({ row }: { row: FleetProjectReadiness }) {
       {row.steps.length > 0 && (
         <div className="text-ink-2">
           <p>Missing: {row.steps.map((step) => STEP_TEXT[step]).join(", then ")}.</p>
-          <CopyValue value={setupCommand(row)} label="setup command" className="mt-1"><span className="break-all font-mono text-[12px]">{setupCommand(row)}</span></CopyValue>
+          <CopyValue value={command} label="setup command" className="mt-1"><span className="break-all font-mono text-[12px]">{command}</span></CopyValue>
         </div>
       )}
     </div>

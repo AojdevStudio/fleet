@@ -32,19 +32,33 @@ impl Engine {
     ///
     /// A sentence when the approval file beside the inventory can't be used.
     pub fn read_projects(&self) -> Result<crate::projects::ProjectsView, String> {
-        if self.config().demo_mode {
-            return Ok(crate::demo_projects::view(chrono::Utc::now()));
-        }
-        let path = self.inventory_path().with_file_name("projects.toml");
-        let broker = self.view().broker;
-        // Only a read that worked decides what the service allows now.
-        let board = match &broker {
-            crate::broker::view::BrokerView::Current { read, .. } => Ok(&read.board),
-            crate::broker::view::BrokerView::Failed { error, .. } => Err(error.as_str()),
-            crate::broker::view::BrokerView::Checking { .. } => Err("its first read has not finished."),
-            crate::broker::view::BrokerView::NotConfigured => Err("no address is set. Add it under Load balancing."),
+        // The settings that decide what this read is about.
+        let source = || {
+            let config = self.config();
+            (config.demo_mode, self.inventory_path(), self.broker_setting())
         };
-        crate::projects::read_view(&path, board)
+        let asked = source();
+        let read = if asked.0 {
+            Ok(crate::demo_projects::view(chrono::Utc::now()))
+        } else {
+            crate::projects::read_view(&asked.1.with_file_name("projects.toml"), || self.current_board())
+        };
+        if source() == asked {
+            read
+        } else {
+            Err("The settings changed during the check. Check again.".into())
+        }
+    }
+
+    /// The board, only when the latest read of it worked.
+    fn current_board(&self) -> Result<crate::broker::view::FleetBoard, String> {
+        use crate::broker::view::BrokerView;
+        match self.view().broker {
+            BrokerView::Current { read, .. } => Ok(read.board),
+            BrokerView::Failed { error, .. } => Err(error),
+            BrokerView::Checking { .. } => Err("its first read has not finished.".into()),
+            BrokerView::NotConfigured => Err("no address is set. Add it under Load balancing.".into()),
+        }
     }
 
     /// The saved broker setting.

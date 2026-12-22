@@ -9,11 +9,14 @@ export const STEP_TEXT: Record<FleetProjectStep, string> = {
   addToT3: "add the project to T3",
 };
 
-/** One word for a row, and its color. A reason outranks a missing step, since setup alone won't make it ready. */
+/**
+ * A row's state in a word or two, and its color. A reason outranks a missing step, since setup alone won't make it
+ * ready. "Not ready" says no more than that: the reason can be a full machine or a service that did not answer.
+ */
 export function readinessLabel(row: FleetProjectReadiness): { text: string; tone: Tone } {
   if (row.ready) return { text: "Ready", tone: "ok" };
   if (row.blocked) return { text: "Needs attention", tone: "bad" };
-  if (row.reasons.length > 0) return { text: "Not in use", tone: "warn" };
+  if (row.reasons.length > 0) return { text: "Not ready", tone: "warn" };
   return { text: "Needs setup", tone: "warn" };
 }
 
@@ -35,7 +38,13 @@ export function projectGroups(rows: FleetProjectReadiness[]): ProjectGroup[] {
   return [...groups.values()];
 }
 
-/** The command that runs a row's missing steps. */
-export function setupCommand(row: FleetProjectReadiness): string {
-  return `cargo run -q -p fleet --example projects -- apply --machine ${row.machine} --repository ${row.repository}`;
+/** Quoted for a shell when it holds anything but plain characters. */
+function quoted(text: string): string {
+  return /^[\w@%+=:,./-]+$/.test(text) ? text : `'${text.replaceAll("'", "'\\''")}'`;
+}
+
+/** The command that runs a row's missing steps, from the approval file the row came from. */
+export function setupCommand(row: FleetProjectReadiness, path: string): string {
+  const options = ["--file", path, "--machine", row.machine, "--repository", row.repository];
+  return ["cargo run -q -p fleet --example projects -- apply", ...options.map(quoted)].join(" ");
 }

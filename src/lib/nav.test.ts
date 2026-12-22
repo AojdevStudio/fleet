@@ -14,7 +14,7 @@ describe("navigation search", () => {
   it("keeps matching runners under their parent and keyboard navigation within the results", () => {
     const filtered = filterNavView(view, "  STUDIO-1 ");
     expect(flattenNav(filtered, new Set(), ALL_OPEN).map((i) => selectionId(i.selection))).toEqual([
-      "overview", "queue", "load-balancing", "moving", "retiring", "machine:ts:nStudio", "runner:gh:acme-demo:101",
+      "overview", "queue", "load-balancing", "projects", "moving", "retiring", "machine:ts:nStudio", "runner:gh:acme-demo:101",
     ]);
     expect(flattenNav(filterNavView(view, "spare"), new Set(), closed).map((i) => selectionId(i.selection)).at(-1)).toBe("add-machine");
     expect(view.machines.find((m) => m.id === "ts:nStudio")?.runners).toHaveLength(3);
@@ -47,10 +47,10 @@ describe("navigation search", () => {
 describe("flattenNav", () => {
   it("lists overview, queue, load balancing, rollout views, hosts with their runners, then Add host", () => {
     const ids = flattenNav(view, new Set(), closed).map((i) => selectionId(i.selection));
-    expect(ids.slice(0, 7)).toEqual(["overview", "queue", "load-balancing", "moving", "retiring", "machine:ts:nLinux", "runner:gh:acme-demo:301"]);
+    expect(ids.slice(0, 8)).toEqual(["overview", "queue", "load-balancing", "projects", "moving", "retiring", "machine:ts:nLinux", "runner:gh:acme-demo:301"]);
     // Without a rollout list the two views are left out.
-    expect(flattenNav({ ...view, rollout: [] }, new Set(), closed).map((i) => selectionId(i.selection)).slice(0, 4))
-      .toEqual(["overview", "queue", "load-balancing", "machine:ts:nLinux"]);
+    expect(flattenNav({ ...view, rollout: [] }, new Set(), closed).map((i) => selectionId(i.selection)).slice(0, 5))
+      .toEqual(["overview", "queue", "load-balancing", "projects", "machine:ts:nLinux"]);
     // Runners declared in the inventory appear under their machine even without GitHub.
     expect(ids).toContain("runner:inv:mac-mini-03:mini-03-01");
     expect(ids).not.toContain("runner:gh:acme-demo:501"); // unlinked group is closed
@@ -71,7 +71,7 @@ describe("flattenNav", () => {
   it("skips the rows of a folded group, and keeps Add host", () => {
     const folded: OpenGroups = { rollout: false, machines: false, nodes: false, vps: false, storage: false, runners: false, unlinked: true, pools: true };
     const ids = flattenNav(view, new Set(), folded).map((i) => selectionId(i.selection));
-    expect(ids).toEqual(["overview", "queue", "load-balancing", "add-machine"]);
+    expect(ids).toEqual(["overview", "queue", "load-balancing", "projects", "add-machine"]);
   });
 
   /**

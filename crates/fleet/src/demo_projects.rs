@@ -105,6 +105,7 @@ pub fn view(now: DateTime<Utc>) -> ProjectsView {
         ),
     ]);
     ProjectsView::Read {
+        path: "/Users/you/fleet/inventory/projects.toml".into(),
         read_at: now,
         rows: assess_all(&approved, &read, Ok(&board())),
     }

@@ -932,3 +932,30 @@ fn an_unread_machine_id_is_not_another_machine() {
     home.write(".t3/userdata/environment-id", "env-else");
     assert_eq!(home.assess().reasons, [Reason::OtherMachine]);
 }
+
+#[test]
+fn the_page_never_takes_a_failure_for_an_answer() {
+    let home = Home::new("page");
+    let path = home.0.join("projects.toml");
+    let missing = read_view(&path, || panic!("no file, so no question for the service"));
+    assert!(matches!(missing, Ok(ProjectsView::NotSetUp { .. })));
+    std::fs::write(&path, "broken").unwrap();
+    assert!(read_view(&path, || Ok(OPEN.view())).unwrap_err().contains("line 1"));
+
+    let file = "[[machines]]\nid = \"far\"\nssh = \"far.example.invalid\"\nt3_environment = \"env-studio\"\n\
+                [[projects]]\nrepository = \"github.com/acme/app\"\nmodels = [\"codex/gpt-example\"]\ncheckouts = { far = \"~/app\" }\n";
+    std::fs::write(&path, file).unwrap();
+    let mut asked = false;
+    let view = read_view(&path, || {
+        asked = true;
+        Err("refused".into())
+    });
+    let Ok(ProjectsView::Read { rows, path: named, .. }) = view else {
+        panic!("{view:?}")
+    };
+    assert!(asked && named == path.display().to_string());
+    assert!(matches!(
+        rows[0].reasons[..],
+        [Reason::Unreachable { .. }, Reason::BrokerUnread { .. }]
+    ));
+}

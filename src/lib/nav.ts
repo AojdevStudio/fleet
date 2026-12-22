@@ -111,7 +111,7 @@ export function showsAddMachine(view: FleetView): boolean {
  * runner VMs, then Add host.
  */
 export function flattenNav(view: FleetView, collapsed: ReadonlySet<string>, open: OpenGroups): NavItem[] {
-  const items: NavItem[] = [{ selection: { kind: "overview" } }, { selection: { kind: "queue" } }, { selection: { kind: "load-balancing" } }];
+  const items: NavItem[] = [{ selection: { kind: "overview" } }, { selection: { kind: "queue" } }, { selection: { kind: "load-balancing" } }, { selection: { kind: "projects" } }];
   if (view.rollout.length > 0 && open.rollout) items.push({ selection: { kind: "moving" } }, { selection: { kind: "retiring" } });
   const byKind = hostsByKind(view.machines);
   for (const kind of HOST_KINDS) {
