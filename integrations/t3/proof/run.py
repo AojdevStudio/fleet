@@ -5,6 +5,10 @@ here = pathlib.Path(__file__).resolve().parent
 repo = here.parents[2]
 t3 = pathlib.Path(os.environ["T3_SOURCE"]).resolve()
 expected_commit = os.environ.get("T3_EXPECTED_COMMIT", "b4d7803bd99c8c2dd02486a647f0b4beb6a23d18")
+# T3's tests hide the machine's git config, and Linux git will not commit without an author.
+for role in ("AUTHOR", "COMMITTER"):
+    os.environ[f"GIT_{role}_NAME"] = "Fleet proof"
+    os.environ[f"GIT_{role}_EMAIL"] = "proof@example.test"
 assert subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=t3, text=True).strip() == expected_commit
 subprocess.run([sys.executable, here / "fixture.py", t3], check=True)
 with tempfile.TemporaryDirectory() as tmp:
