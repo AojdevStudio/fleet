@@ -62,13 +62,14 @@ attempt that never started and not that of a running one.
   wrong trust class or on a manual one.
 - **Bounds:** 3 machines with 2 units each (m1 trusted, m2 disposable, m3 trusted and manual), 2 jobs
   of 1 unit (j1 trusted, j2 disposable), 2 attempts per job, and 2 changes of the fleet, each a
-  restart under a configuration with or without m1, or a `Forget`. That is 211,788 states. On
-  2026-12-22 the same properties also held with 3 attempts per job, in 5,014,516 states. The verify
-  loop does not run that one.
+  restart under a configuration that declares m1 trusted, disposable, manual or not at all, or a
+  `Forget`. That is 3,664,019 states. A run with 3 attempts per job and 1 change was stopped
+  unfinished after 14 minutes on 2026-12-22, so nothing is claimed beyond these bounds.
 - **The properties come from the events.** `must` is the set of failed cleanups that no operator has
-  cleared, and `last` is the last assignment or failed cleanup. Each step writes both from the event
-  alone. A planted bug changes only what the scheduler or the worker does, so it cannot tell the
-  property that something went wrong.
+  cleared, `reported` is the set of started attempts that an observation left out, and `last` is the
+  last assignment, start or failed cleanup. Each step writes them from the event alone. A planted bug
+  changes only what the scheduler or the worker does, so it cannot tell the property that something
+  went wrong.
 
 | Config | Result | Replayed by |
 | --- | --- | --- |
@@ -81,7 +82,9 @@ attempt that never started and not that of a running one.
 | `FleetQuarantinePlaceQuarantined.cfg` | fails `NoAssignToQuarantined` | `trace_place_quarantined` |
 | `FleetQuarantineIgnoreTrust.cfg` | fails `TrustMatches` | `trace_ignore_trust` |
 | `FleetQuarantineChooseManual.cfg` | fails `ManualNeverChosen` | `trace_choose_manual` |
+| `FleetQuarantineKeepsForbidden.cfg` | fails `StartsWherePermitted`: a job assigned before a configuration change starts on a machine that is now forbidden | `trace_keeps_forbidden` |
 | `FleetQuarantineCancelAbandons.cfg` | fails `NothingAbandoned`: a cancel leaves a pending reservation | `trace_cancel_abandons` |
+| `FleetQuarantineObserveKeeps.cfg` | fails `SettledIsReleased`: a report without a started attempt leaves its live reservation | `trace_observe_keeps` |
 | `FleetQuarantineBlindStop.cfg` | fails `NothingLeftUnseen`: the worker does not look again after a stop | `trace_blind_stop` |
 
 The replays are in `crates/fleet-sched/tests/invariants/model_traces.rs`. `trace_blind_stop` runs the
@@ -92,8 +95,9 @@ It is a safety check. It does not claim that a quarantine is ever cleared, or th
 quarantined machine finishes. It leaves out freshness, demand sizes other than one unit, VM host
 budgets, `NeedsConfirmation`, a report that arrives twice, and a worker that reports a command it
 was never allowed to start. Generated event sequences in `tests/invariants` cover the last two and
-the sizes. It assumes that the worker's look finds what is left. "Limits of these guarantees" in
-`docs/SCHEDULER.md` says what the look misses.
+the sizes. A configuration that makes a machine too small also takes back what has not started there.
+Only `tests/quarantine/reports.rs` covers that. The model assumes that the worker's look finds what is
+left. "Limits of these guarantees" in `docs/SCHEDULER.md` says what the look misses.
 
 ## Timing assumptions the model relies on
 
@@ -107,8 +111,9 @@ The model has no clock. It assumes the following, and the Rust must make them tr
 
 `Lease` in `crates/fleet-sched/src/worker/attempt.rs` makes the first one true for the whole
 attempt. Its task renews the lease from the accepted start until the finish report is answered, also
-while the worker uploads artifacts or cleans up. `begin` there makes the third one true at the
-start: it never starts the command after its local deadline, and reports `NotStarted` instead.
+while the worker uploads artifacts or cleans up. The worker's own deadline (the third one) stops a
+command that runs. After the command has ended it stops nothing, so an outage in between ends in a
+renewal or a refusal, and not in a second run. `begin` makes the third one true at the start: it never starts the command after its local deadline, and reports `NotStarted` instead.
 `config::check_timing` refuses timing values that break the first two.
 
 ## What the Rust must match
@@ -123,7 +128,7 @@ Mirror every change to these by hand, then rerun the models.
 | `Age` (fits on the machine when empty) | the hold in `place_queue`, placed with `FleetView::without_fleet_work`, which drops the claims and gives back the CPU and memory Fleet's own processes use |
 | `Start` | `start` and `begin` in `src/worker/attempt.rs`, after `Scheduler::start` |
 | `Finish`, fence check | `Scheduler::finish` |
-| `LeaseRunsOut`, `ReportLeaseLost` | `renew` and `supervise` in `src/worker/attempt.rs` (reports `ExitStatus::LeaseLost`) and `Scheduler::finish` |
+| `LeaseRunsOut`, `ReportLeaseLost` | `Lease::halted` and `supervise` in `src/worker/attempt.rs` (reports `ExitStatus::LeaseLost`) and `Scheduler::finish` |
 | `Refused` | the heartbeat answer in `renew` |
 | `Release`, `Reconcile` | `Scheduler::observe`, with `live` from `observe_loop` in `src/worker/mod.rs` |
 | `Expire` | `Scheduler::expire_pending` and `Scheduler::expire_leases` |
@@ -131,7 +136,7 @@ Mirror every change to these by hand, then rerun the models.
 | `Restart` | `Owner::start` in `src/service/owner.rs` and `Scheduler::restart` |
 | FleetQuarantine: `Finish` | `stop`, `nothing_left` and `clean_up` in `src/worker/attempt.rs`, then `Scheduler::open_quarantine` and `Scheduler::finish` |
 | FleetQuarantine: `Omit`, `Clear`, `Forget`, `Cancel`, `Expire` | `Scheduler::observe`, `clear_quarantine`, `forget`, `cancel`, `expire_pending` and `expire_leases`, with `release` |
-| FleetQuarantine: `Restart` | `Event::Configured`, logged by `Owner::start` when the configuration changed |
+| FleetQuarantine: `Restart` | `Event::Configured`, logged by `Owner::start` when the configuration changed, then `Scheduler::withdraw_unstarted` |
 | FleetQuarantine: `Admits` | `permitted` and the quarantine check in `src/core/place.rs` |
 
 ## What it does not cover

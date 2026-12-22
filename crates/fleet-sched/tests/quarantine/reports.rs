@@ -343,7 +343,7 @@ fn a_log_with_a_job_and_no_configuration_is_refused() {
     fleet.start_service();
 }
 
-/// The same for an attempt that still runs. The machine leaves placement while it does, and the
+/// The configuration changes while the attempt still runs. Its machine leaves placement, and the
 /// failed cleanup is reported after the restart.
 #[test]
 fn a_failed_cleanup_reported_after_a_configuration_change_holds_its_machine() {
