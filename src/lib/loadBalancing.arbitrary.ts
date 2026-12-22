@@ -13,7 +13,7 @@ export const ENVIRONMENTS = ["env-a", "env-shared-prefix-0123456789abcdef-1", "e
 type Complete<All, List extends readonly All[]> = [Exclude<All, List[number]>] extends [never] ? true : false;
 type Assert<T extends true> = T;
 
-export const STATES = ["waiting", "held", "finished", "withdrawn", "ranLocally"] as const satisfies readonly FleetRequestState[];
+export const STATES = ["waiting", "held", "expired", "finished", "withdrawn", "ranLocally"] as const satisfies readonly FleetRequestState[];
 export type StatesComplete = Assert<Complete<FleetRequestState, typeof STATES>>;
 
 type PlainKind = Exclude<FleetVerdict["kind"], "free">;
@@ -71,13 +71,22 @@ export const board: fc.Arbitrary<FleetBoard> = fc
     const count = (state: FleetRequestState) => listed.filter((r) => r.state === state).length;
     return {
       nowMs,
-      policy: { coresPerThread: 1, mbPerThread: 1000, providers: {}, hosts },
+      clockSkewMs: 0,
+      policy: {
+        coresPerThread: 1,
+        mbPerThread: 1000,
+        holdTtlMs: 1_800_000,
+        maxClockSkewMs: 60_000,
+        providers: {},
+        hosts,
+      },
       holds,
       providers: [],
       totals: {
         requests: listed.length + futureDated,
         waiting: count("waiting"),
         held: count("held"),
+        expired: count("expired"),
         finished: count("finished"),
         withdrawn: count("withdrawn"),
         ranLocally: count("ranLocally"),
@@ -97,6 +106,7 @@ export const consistentBoard: fc.Arbitrary<FleetBoard> = board.map((b) => {
       requests: b.requests.length,
       waiting: count("waiting"),
       held: count("held"),
+      expired: count("expired"),
       finished: count("finished"),
       withdrawn: count("withdrawn"),
       ranLocally: count("ranLocally"),

@@ -147,24 +147,41 @@ leave ageing off, because a hold only ever removes placements.
 
 ## T3 delegate reservations
 
-ThreadPlacement.tla tracks two distinct keys racing for one host slot in
-`core/threads.rs` and `service/threads.rs`. Grant is the SQLite immediate transaction.
-A repeated key or a refused request stutters. Finish assumes a trusted parent has
-confirmed the terminal child. Restart preserves the ledger. ChangeCapacity includes
-stale reads, loss of a link, and a VM shrinking below its last free slot.
-KeepLocal is a reserve with `local` whose choice is the caller's own machine, or
-no machine. It ends the key in ran_locally, holding nothing, with no capacity
-guard, since Fleet may choose the caller's machine whatever the capacity. A
-reserve with `local` whose choice is the shared host is Grant.
-The model checks HostBound, FreshOnly and OneGrant. The Split, Stale and Lost
-configs break each one respectively. It also checks TerminalStays (an ended key
-stays ended across retries, capacity changes and a restart) and
-LocalNeverLaunched (an ended key never launched, so a held key is never ended).
-The Redecide config lets an ended key be granted again and breaks
-TerminalStays. The Steal config lets KeepLocal end a held key and breaks
-LocalNeverLaunched. Run the same verify-models command above.
-This is a safety check. It assumes no automatic retry and makes no progress claim
-if the parent disappears. Property tests check the numerical admission rule.
+ThreadPlacement.tla tracks two distinct keys (`"a"`, `"b"`) racing for one host slot in
+`core/threads.rs` and `service/threads.rs`. Bounds: 2 keys, 1 shared slot, wall clock
+`0..2` (stepping forward and backward), lifetime setting `{1, 2}` (changeable between steps),
+at most 1 restart, 1 pending lock-contended `Finish` slot, and at most 3 grants per trace.
+`Grant` is the SQLite `BEGIN IMMEDIATE` transaction; it reads the clock after taking the lock,
+advances the persisted `highWater` mark, stamps each hold's fixed `deadline = now + ttl`, and
+durably expires any past-deadline holds in the same write. `Expire` models a repeated reserve
+on a key past its deadline durably marking it expired. `StartFinish` and
+`CompletePendingFinish` model a `Finish` that captures wall clock before the lock and checks
+against the lock's clock (or, under `Bug = "prelock_clock"`, the pre-lock clock). `KeepLocal`
+is a reserve with `local` that ends the key in `ran_locally`, holding nothing, and also
+reclaims any past-deadline holds as a write step.
+
+Every invariant is derived from trace events and never from a flag set by a planted bug:
+`HostBound`, `FreshOnly`, `OneGrant`, `TerminalStays`, `LocalNeverLaunched`,
+`ExpiredNeverRevived` (a hold expired by a write step never returns to live holds under clock
+rollbacks, TTL changes, or restarts), `StaleReportRefused` (any accepted `Finish` or
+`NotStarted` targets a non-expired hold with matching fence before its deadline using the
+post-lock clock), `FenceMonotonic` (every grant's fence in `grantFences` is positive and
+strictly greater than every earlier grant's fence), `CapacityCountedOnce` (broker slot charge
+equals live holds and non-held states never count), and `PastDeadlineReclaimed` (no hold with
+`deadline <= highWater` remains held).
+
+Planted failing configs (all checked by `scripts/verify-models.sh` and replayed as Rust tests
+in `crates/fleet-sched/src/service/threads_tests.rs`): `Split` (`HostBound`), `Stale`
+(`FreshOnly`), `Lost` (`OneGrant`), `Redecide` (`TerminalStays`), `Steal`
+(`LocalNeverLaunched`), `Revive` (`ExpiredNeverRevived`), `StaleReport`
+(`StaleReportRefused`), `NoFence` (`FenceMonotonic`), `RecomputeClock` (`ExpiredNeverRevived`),
+`RecomputeTtl` (`ExpiredNeverRevived`), `PrelockClock` (`StaleReportRefused`),
+`DecreasingFence` (`FenceMonotonic`), and `NoExpiry` (`PastDeadlineReclaimed`). Run the same
+verify-models command above.
+This is a bounded safety check. It does not cover more than two keys, multi-slot hosts,
+multiple providers, SQLite corruption, or whether a remote T3 child still runs after its hold
+expires. Property tests in `crates/fleet-sched/src/core/threads_props.rs` check numerical
+admission and longer random sequences against an independent oracle.
 
 AutomaticDispatch.tla models one request ID in integrations/t3/automatic.patch:
 the first call and a retry, which can run beside it or after a restart. Each

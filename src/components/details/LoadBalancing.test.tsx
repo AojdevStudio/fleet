@@ -72,7 +72,7 @@ describe("the word before a request's machine", () => {
     expect(placeLabel("finished")).toMatch(WENT_TO);
     const lines = readFileSync("crates/fleet-sched/src/core/threads.rs", "utf8").split("\n").map((l) => l.trim());
     expect(lines.filter((l) => l.includes("StoredState::Finished {") && l.includes("=> StoredState::Finished"))).toEqual([FINISHED_RULES.state]);
-    const arm = lines.indexOf("if let Request::Finish { child, .. } = request {");
+    const arm = lines.indexOf("if let Request::Finish { child, fence, .. } = request {");
     expect(arm).toBeGreaterThan(-1);
     const end = lines.indexOf("};", arm);
     expect(lines.slice(arm, end)).toContain(FINISHED_RULES.finish);

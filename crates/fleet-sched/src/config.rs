@@ -182,6 +182,18 @@ fn build(file: ServiceFile, classes: Vec<ClassListing>) -> Result<ServiceConfig,
     if file.threads.as_ref().is_some_and(|t| !t.valid_providers()) {
         return fail("Supply nonempty T3 provider names without surrounding whitespace or slashes.");
     }
+    if file.threads.as_ref().is_some_and(|t| !t.valid_hold_ttl()) {
+        return fail(format!(
+            "The T3 hold_ttl_ms must be between 1 ms and {} ms.",
+            crate::core::threads::MAX_HOLD_TTL_MS
+        ));
+    }
+    if file.threads.as_ref().is_some_and(|t| !t.valid_max_clock_skew()) {
+        return fail(format!(
+            "The T3 max_clock_skew_ms must be between 1 ms and {} ms.",
+            crate::core::threads::MAX_MAX_CLOCK_SKEW_MS
+        ));
+    }
     Ok(ServiceConfig {
         threads: file.threads,
         listen: file.listen,

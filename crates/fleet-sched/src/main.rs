@@ -147,6 +147,14 @@ impl SubmitArgs {
 enum Command {
     /// Reserve, inspect or finish a T3 delegate. Reads a JSON request from stdin.
     Thread,
+    /// Offline maintenance for the thread broker store (requires `fleet serve` to be stopped).
+    ThreadStore {
+        /// The service's configuration file.
+        #[arg(long, short)]
+        config: PathBuf,
+        #[command(subcommand)]
+        action: ThreadStoreAction,
+    },
     /// Run the scheduler service.
     Serve {
         /// The service's configuration file.
@@ -244,6 +252,26 @@ enum Command {
     },
 }
 
+#[derive(Debug, Subcommand)]
+enum ThreadStoreAction {
+    /// Record stamped expired holds as withdrawn before downgrading to a pre-lease broker. Dry run unless --apply is passed.
+    PrepareDowngrade {
+        /// Record stamped expired holds in the `withdrawn` table (dry run when omitted).
+        #[arg(long)]
+        apply: bool,
+        #[command(flatten)]
+        output: Output,
+    },
+    /// Inspect or reset a forward-skewed `broker_clock.high_water_ms` back to wall time. Dry run unless --apply is passed.
+    ResetClock {
+        /// Reset `broker_clock.high_water_ms` to the host wall clock (dry run when omitted).
+        #[arg(long)]
+        apply: bool,
+        #[command(flatten)]
+        output: Output,
+    },
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     // The service and the worker report what they do. The client commands stay quiet.
@@ -280,6 +308,44 @@ async fn dispatch(cli: Cli) -> anyhow::Result<i32> {
             let reply: serde_json::Value = connection.api()?.post("/threads", &request).await?;
             println!("{reply}");
             Ok(0)
+        }
+        Command::ThreadStore { config, action } => {
+            let cfg = ServiceConfig::load(&config)?;
+            let policy = cfg
+                .threads
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("Thread routing is not configured in {}.", config.display()))?;
+            match action {
+                ThreadStoreAction::PrepareDowngrade { apply, output } => {
+                    let report = fleet_sched::service::threads_admin::prepare_downgrade(&cfg.data, apply)?;
+                    if output.json {
+                        println!("{}", serde_json::to_string_pretty(&report)?);
+                    } else {
+                        print!(
+                            "{}",
+                            fleet_sched::service::threads_admin::format_prepare_downgrade_report(&report)
+                        );
+                    }
+                    Ok(0)
+                }
+                ThreadStoreAction::ResetClock { apply, output } => {
+                    let report = fleet_sched::service::threads_admin::reset_clock(
+                        &cfg.data,
+                        policy,
+                        apply,
+                        fleet_sched::service::threads_admin::current_wall_ms,
+                    )?;
+                    if output.json {
+                        println!("{}", serde_json::to_string_pretty(&report)?);
+                    } else {
+                        print!(
+                            "{}",
+                            fleet_sched::service::threads_admin::format_reset_clock_report(&report)
+                        );
+                    }
+                    Ok(0)
+                }
+            }
         }
         Command::Serve { config } => {
             let config = ServiceConfig::load(&config)?;

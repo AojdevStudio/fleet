@@ -136,6 +136,11 @@ memory_mib = 24576
 # [threads]
 # cores_per_thread = 1
 # mb_per_thread = 1500
+# # Unconfirmed holds expire after this many milliseconds (default 1800000 = 30 min, max 7 days).
+# hold_ttl_ms = 1800000
+# # Maximum allowed positive clock skew (stored high-water mark minus wall clock) before
+# # warning and refusing new grants (default 60000 = 60 s, max 7 days).
+# max_clock_skew_ms = 60000
 #
 # # Optional fleet-wide concurrent hold caps per provider prefix (the part before `/` in `model`).
 # # Providers omitted here are governed only by host and environment limits.

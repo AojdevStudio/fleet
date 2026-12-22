@@ -104,6 +104,6 @@ fn a_plain_reserve_stores_what_older_brokers_stored() {
             &fleet,
             &serde_json::json!({"op": "not_started", "key": "old-held", "environment": "east"}),
         );
-        assert_eq!(tables(&store), ["requests", "withdrawn"], "{name}");
+        assert_eq!(tables(&store), ["broker_clock", "requests", "withdrawn"], "{name}");
     }
 }

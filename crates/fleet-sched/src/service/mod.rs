@@ -11,6 +11,7 @@ mod routes;
 #[cfg(test)]
 mod tests;
 mod threads;
+pub mod threads_admin;
 mod views;
 
 use std::collections::BTreeSet;
@@ -74,6 +75,10 @@ impl ApiError {
 
     fn bad_request(message: impl Into<String>) -> ApiError {
         ApiError::new(StatusCode::BAD_REQUEST, message)
+    }
+
+    fn conflict(message: impl Into<String>) -> ApiError {
+        ApiError::new(StatusCode::CONFLICT, message)
     }
 
     fn unauthorized() -> ApiError {
