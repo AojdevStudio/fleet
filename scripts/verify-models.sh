@@ -21,9 +21,17 @@
 #   FleetSchedulerAmoRequeue.cfg       must violate AtMostOnceNeverRepeats (exit 12)
 #   FleetSchedulerStarve.cfg           must violate QueuedEventuallyRuns   (exit 13, liveness)
 #   FleetSchedulerLeaseStop.cfg        must violate LeaseStopIsNoResult    (exit 12)
-#   FleetSchedulerQuarantine.cfg       must pass, safety with quarantine   (exit 0)
-#   FleetSchedulerQuarantinePlace.cfg  must violate NoAssignToQuarantined  (exit 12)
-#   FleetSchedulerQuarantineAutoRelease.cfg must violate QuarantineOnlyOperatorClears (exit 12)
+#   FleetQuarantine.cfg                must pass, safety              (exit 0)
+#   FleetQuarantineNeedsReservation.cfg  must violate EveryFailureOpens     (exit 12)
+#   FleetQuarantineNoCharge.cfg          must violate QuarantineHoldsCharge (exit 12)
+#   FleetQuarantineReportClears.cfg      must violate OnlyOperatorCloses    (exit 12)
+#   FleetQuarantineReplayMoves.cfg       must violate OnlyOperatorCloses    (exit 12)
+#   FleetQuarantineForgetClears.cfg      must violate OnlyOperatorCloses    (exit 12)
+#   FleetQuarantinePlaceQuarantined.cfg  must violate NoAssignToQuarantined (exit 12)
+#   FleetQuarantineIgnoreTrust.cfg       must violate TrustMatches          (exit 12)
+#   FleetQuarantineChooseManual.cfg      must violate ManualNeverChosen     (exit 12)
+#   FleetQuarantineCancelAbandons.cfg    must violate NothingAbandoned      (exit 12)
+#   FleetQuarantineBlindStop.cfg         must violate NothingLeftUnseen     (exit 12)
 #   ThreadPlacementRedecide.cfg        must violate TerminalStays          (exit 12)
 #   ThreadPlacementSteal.cfg           must violate LocalNeverLaunched     (exit 12)
 # Any tool or config error fails the script.
@@ -100,9 +108,17 @@ fails FleetSchedulerNoFence.cfg FleetScheduler.tla 12 OneAcceptedAttempt
 fails FleetSchedulerAmoRequeue.cfg FleetScheduler.tla 12 AtMostOnceNeverRepeats
 fails FleetSchedulerStarve.cfg FleetScheduler.tla 13 QueuedEventuallyRuns
 fails FleetSchedulerLeaseStop.cfg FleetScheduler.tla 12 LeaseStopIsNoResult
-pass FleetSchedulerQuarantine.cfg FleetScheduler.tla
-fails FleetSchedulerQuarantinePlace.cfg FleetScheduler.tla 12 NoAssignToQuarantined
-fails FleetSchedulerQuarantineAutoRelease.cfg FleetScheduler.tla 12 QuarantineOnlyOperatorClears
+pass FleetQuarantine.cfg FleetQuarantine.tla
+fails FleetQuarantineNeedsReservation.cfg FleetQuarantine.tla 12 EveryFailureOpens
+fails FleetQuarantineNoCharge.cfg FleetQuarantine.tla 12 QuarantineHoldsCharge
+fails FleetQuarantineReportClears.cfg FleetQuarantine.tla 12 OnlyOperatorCloses
+fails FleetQuarantineReplayMoves.cfg FleetQuarantine.tla 12 OnlyOperatorCloses
+fails FleetQuarantineForgetClears.cfg FleetQuarantine.tla 12 OnlyOperatorCloses
+fails FleetQuarantinePlaceQuarantined.cfg FleetQuarantine.tla 12 NoAssignToQuarantined
+fails FleetQuarantineIgnoreTrust.cfg FleetQuarantine.tla 12 TrustMatches
+fails FleetQuarantineChooseManual.cfg FleetQuarantine.tla 12 ManualNeverChosen
+fails FleetQuarantineCancelAbandons.cfg FleetQuarantine.tla 12 NothingAbandoned
+fails FleetQuarantineBlindStop.cfg FleetQuarantine.tla 12 NothingLeftUnseen
 pass ThreadPlacement.cfg ThreadPlacement.tla
 fails ThreadPlacementSplit.cfg ThreadPlacement.tla 12 HostBound
 fails ThreadPlacementStale.cfg ThreadPlacement.tla 12 FreshOnly

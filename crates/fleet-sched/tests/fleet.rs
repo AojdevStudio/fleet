@@ -663,7 +663,11 @@ fn the_fleet_schedules_runs_and_recovers() {
     );
     let (code, view) = fleet.wait(job);
     assert_eq!(code, 0);
-    assert_eq!(view["attempt"], attempt.as_str(), "the drained attempt is not the one that counted");
+    assert_eq!(
+        view["attempt"],
+        attempt.as_str(),
+        "the drained attempt is not the one that counted"
+    );
     let saved = fleet.path("late");
     let output = fleet.fleet(
         fleet.root.path(),

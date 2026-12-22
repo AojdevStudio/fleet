@@ -184,6 +184,35 @@ fn a_stop_that_leaves_nothing_behind_frees_the_machine() {
     assert_eq!(fleet.quarantined("a"), [""; 0]);
 }
 
+/// The trace of `FleetQuarantineBlindStop.cfg`: assign, start, expire, finish with something left.
+/// The service is away until the worker stops the attempt for its lease, and gives the attempt up
+/// when it is back. The late report still holds the machine.
+#[test]
+fn trace_blind_stop() {
+    // With almost no margin the service gives up long before the worker is done looking.
+    let (mut fleet, held) = probing(&QUICK.replace("requeue_margin_ms = 3000", "requeue_margin_ms = 100"));
+    fleet.start_service();
+    fleet.start_worker("a");
+    fleet.wait_ready(&["a"]);
+    let script = format!("touch {}; sleep 600", held.display());
+    let job = fleet.submit(&["--no-source", "--class", "probed", "--", "sh", "-c", &script]);
+    let attempt = fleet.running_attempt(job);
+    wait_until("the resource", STOP_LIMIT, || held.exists());
+    fleet.stop_service();
+    std::thread::sleep(Duration::from_millis(2500));
+    fleet.start_service();
+    wait_until("the quarantine", STOP_LIMIT, || {
+        fleet.quarantined("a") == [attempt.as_str()]
+    });
+    let view = fleet.status(job);
+    assert_ne!(
+        view["attempt"],
+        attempt.as_str(),
+        "the attempt was never given up: {view}"
+    );
+    fleet.json(&["cancel", &job.to_string()]);
+}
+
 /// Finding 4, for an attempt that an earlier run of the worker started. The new worker stops its
 /// process, and must still know what the class probe has to look for. When it cannot read that, it
 /// cannot call the stop clean.

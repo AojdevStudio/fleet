@@ -1,6 +1,6 @@
 ---
 name: verify-fleet-scheduler
-description: Model-check the Fleet workload scheduler protocol (docs/SCHEDULER.md) with TLA+ - racing submitters, placement and reservations, stale observations, leases and fences, cut-off workers, AtMostOnce jobs and NeedsConfirmation, scheduler restarts, and the age hold against starvation. Use whenever changing the scheduler design, its invariant table, or crates/fleet-sched's Scheduler::apply, place, lease expiry, Resolve, restart reload or the worker's lease handling.
+description: Model-check the Fleet workload scheduler protocol (docs/SCHEDULER.md) with TLA+ - racing submitters, placement and reservations, stale observations, leases and fences, cut-off workers, AtMostOnce jobs and NeedsConfirmation, scheduler restarts, the age hold against starvation, and quarantine after a failed cleanup with trust classes, manual machines and cancels. Use whenever changing the scheduler design, its invariant table, or crates/fleet-sched's Scheduler::apply, place, lease expiry, Resolve, quarantine, restart reload or the worker's lease, stop and cleanup handling.
 ---
 
 # Verify Fleet Scheduler
@@ -44,15 +44,56 @@ skill, which tells the shortest failing path in plain words.
 | `FleetSchedulerAmoRequeue.cfg` | fails `AtMostOnceNeverRepeats` | Queuing an expired AtMostOnce job again runs it a second time beside the cut-off copy. |
 | `FleetSchedulerStarve.cfg` | fails `QueuedEventuallyRuns` | Without the age hold, small jobs keep one unit busy on each machine and j3 never fits. |
 | `FleetSchedulerLeaseStop.cfg` | fails `LeaseStopIsNoResult` | A scheduler that takes the worker's report of a stop for a lost lease as the job's result ends an Idempotent job that should run again. |
-| `FleetSchedulerQuarantine.cfg` | passes | With failed cleanup enabled alongside cuts and restarts, `NoAssignToQuarantined`, `QuarantineHoldsReservation`, and `QuarantineOnlyOperatorClears` hold with every other safety invariant. |
-| `FleetSchedulerQuarantinePlace.cfg` | fails `NoAssignToQuarantined` | Placement that ignores open quarantines assigns new work to a quarantined machine. |
-| `FleetSchedulerQuarantineAutoRelease.cfg` | fails `QuarantineOnlyOperatorClears` | A worker observation that drops a quarantined reservation closes the quarantine without an operator event. |
 
 The fairness assumption: the scheduler keeps placing and ageing jobs, workers keep receiving,
 starting, finishing and reporting that nothing of an attempt is left, a cut link comes back, a connected worker keeps reporting
 observations, and someone answers NeedsConfirmation. All of it is weak fairness. Submitters,
 cut-offs, crashes and record collection get none. Cut-offs and crashes are bounded, so the
 liveness property says "once failures stop".
+
+## Quarantine, trust and manual machines
+
+`model/FleetQuarantine.tla` models what a failed cleanup holds. It keeps assigned and running jobs
+apart, which FleetScheduler.tla does not, because a cancel or an expiry ends the reservation of an
+attempt that never started and not that of a running one.
+
+- **Harm prevented:** a job sent to a machine where an earlier attempt left something, a
+  quarantine that disappears or moves to another machine, and a job that lands on a machine of the
+  wrong trust class or on a manual one.
+- **Bounds:** 3 machines with 2 units each (m1 trusted, m2 disposable, m3 trusted and manual), 2 jobs
+  of 1 unit (j1 trusted, j2 disposable), 2 attempts per job, and 2 changes of the fleet, each a
+  restart under a configuration with or without m1, or a `Forget`. That is 211,788 states. On
+  2026-12-22 the same properties also held with 3 attempts per job, in 5,014,516 states. The verify
+  loop does not run that one.
+- **The properties come from the events.** `must` is the set of failed cleanups that no operator has
+  cleared, and `last` is the last assignment or failed cleanup. Each step writes both from the event
+  alone. A planted bug changes only what the scheduler or the worker does, so it cannot tell the
+  property that something went wrong.
+
+| Config | Result | Replayed by |
+| --- | --- | --- |
+| `FleetQuarantine.cfg` | passes | |
+| `FleetQuarantineNeedsReservation.cfg` | fails `EveryFailureOpens`: a cancel or an expiry before the report hides a failed cleanup | `trace_needs_reservation` |
+| `FleetQuarantineNoCharge.cfg` | fails `QuarantineHoldsCharge`: a quarantine without its charge | `trace_no_charge` |
+| `FleetQuarantineReportClears.cfg` | fails `OnlyOperatorCloses`: an observation closes a quarantine | `trace_report_clears` |
+| `FleetQuarantineReplayMoves.cfg` | fails `OnlyOperatorCloses`: a restart under another configuration moves a quarantine | `trace_replay_moves` |
+| `FleetQuarantineForgetClears.cfg` | fails `OnlyOperatorCloses`: `Forget` drops a quarantine | `trace_forget_clears` |
+| `FleetQuarantinePlaceQuarantined.cfg` | fails `NoAssignToQuarantined` | `trace_place_quarantined` |
+| `FleetQuarantineIgnoreTrust.cfg` | fails `TrustMatches` | `trace_ignore_trust` |
+| `FleetQuarantineChooseManual.cfg` | fails `ManualNeverChosen` | `trace_choose_manual` |
+| `FleetQuarantineCancelAbandons.cfg` | fails `NothingAbandoned`: a cancel leaves a pending reservation | `trace_cancel_abandons` |
+| `FleetQuarantineBlindStop.cfg` | fails `NothingLeftUnseen`: the worker does not look again after a stop | `trace_blind_stop` |
+
+The replays are in `crates/fleet-sched/tests/invariants/model_traces.rs`. `trace_blind_stop` runs the
+real worker and is in `crates/fleet-sched/tests/quarantine/worker.rs`. When a config's trace
+changes, change its replay.
+
+It is a safety check. It does not claim that a quarantine is ever cleared, or that a job on a
+quarantined machine finishes. It leaves out freshness, demand sizes other than one unit, VM host
+budgets, `NeedsConfirmation`, a report that arrives twice, and a worker that reports a command it
+was never allowed to start. Generated event sequences in `tests/invariants` cover the last two and
+the sizes. It assumes that the worker's look finds what is left. "Limits of these guarantees" in
+`docs/SCHEDULER.md` says what the look misses.
 
 ## Timing assumptions the model relies on
 
@@ -64,13 +105,15 @@ The model has no clock. It assumes the following, and the Rust must make them tr
 - A worker's copy of a lease runs out no later than the scheduler's, so a cut-off worker never
   starts an attempt the scheduler has already expired.
 
-`run_attempt` in `crates/fleet-sched/src/worker/attempt.rs` makes the third one true at the
+`Lease` in `crates/fleet-sched/src/worker/attempt.rs` makes the first one true for the whole
+attempt. Its task renews the lease from the accepted start until the finish report is answered, also
+while the worker uploads artifacts or cleans up. `begin` there makes the third one true at the
 start: it never starts the command after its local deadline, and reports `NotStarted` instead.
 `config::check_timing` refuses timing values that break the first two.
 
 ## What the Rust must match
 
-The model was last synced with `crates/fleet-sched` on the branch `feat/distributed-workload-scheduler`.
+The models were last synced with `crates/fleet-sched` on the branch `feat/m4-trust-quarantine`.
 Mirror every change to these by hand, then rerun the models.
 
 | Model step | Rust |
@@ -78,24 +121,27 @@ Mirror every change to these by hand, then rerun the models.
 | `Submit` | `Scheduler::submit` in `src/core/scheduler.rs` |
 | `Place`, `Admits`, `Assign` | `Scheduler::place_queue` and `place` in `src/core/place.rs` |
 | `Age` (fits on the machine when empty) | the hold in `place_queue`, placed with `FleetView::without_fleet_work`, which drops the claims and gives back the CPU and memory Fleet's own processes use |
-| `Start` | `start` and `run_attempt` in `src/worker/attempt.rs`, after `Scheduler::start` |
+| `Start` | `start` and `begin` in `src/worker/attempt.rs`, after `Scheduler::start` |
 | `Finish`, fence check | `Scheduler::finish` |
-| `FinishCleanupFailed`, `ClearQuarantine` | `Scheduler::finish` (with `CleanupOutcome::Failed`), `Scheduler::clear_quarantine`, and `Scheduler::observe` keeping quarantined reservations |
-| `LeaseRunsOut`, `ReportLeaseLost` | `supervise` in `src/worker/attempt.rs` (reports `ExitStatus::LeaseLost`) and `Scheduler::finish` |
-| `Refused` | the heartbeat answer in `supervise` |
+| `LeaseRunsOut`, `ReportLeaseLost` | `renew` and `supervise` in `src/worker/attempt.rs` (reports `ExitStatus::LeaseLost`) and `Scheduler::finish` |
+| `Refused` | the heartbeat answer in `renew` |
 | `Release`, `Reconcile` | `Scheduler::observe`, with `live` from `observe_loop` in `src/worker/mod.rs` |
 | `Expire` | `Scheduler::expire_pending` and `Scheduler::expire_leases` |
 | `Resolve` | `Scheduler::resolve`, and `Scheduler::finish` with `NotStarted` from the worker |
 | `Restart` | `Owner::start` in `src/service/owner.rs` and `Scheduler::restart` |
+| FleetQuarantine: `Finish` | `stop`, `nothing_left` and `clean_up` in `src/worker/attempt.rs`, then `Scheduler::open_quarantine` and `Scheduler::finish` |
+| FleetQuarantine: `Omit`, `Clear`, `Forget`, `Cancel`, `Expire` | `Scheduler::observe`, `clear_quarantine`, `forget`, `cancel`, `expire_pending` and `expire_leases`, with `release` |
+| FleetQuarantine: `Restart` | `Event::Configured`, logged by `Owner::start` when the configuration changed |
+| FleetQuarantine: `Admits` | `permitted` and the quarantine check in `src/core/place.rs` |
 
 ## What it does not cover
 
 It checks the design and the steps above, not every line of the Rust. Property tests in
-`crates/fleet-sched/tests/invariants` must cover what the model leaves out: compatibility and
-permission (invariant 3), health, foreign load, memory and disk readings, VM host budgets, the
-completion-time estimate, Cancel, priorities other than age, explain replay (invariant 10), and
+`crates/fleet-sched/tests/invariants` must cover what the models leave out: compatibility and the
+allowed classes and projects (invariant 3), health, foreign load, memory and disk readings, VM host
+budgets, the completion-time estimate, priorities other than age, explain replay (invariant 10), and
 source state and artifacts (invariant 9), and stop orders, which `Scheduler::stops` derives
-from the reservations and which `stops_follow_state` checks. The model treats Leased and Running as one state, so it
+from the reservations and which `stops_follow_state` checks. FleetScheduler.tla treats Leased and Running as one state, so it
 leaves out `start_within`, `requeue_margin` and the `POST /started` handshake. Safety configs
 leave ageing off, because a hold only ever removes placements.
 
