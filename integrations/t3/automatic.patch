@@ -1117,7 +1117,7 @@ index 00000000..cbc0d920
 +    ),
 +  );
 diff --git a/apps/server/src/peer/RemoteDelegation.ts b/apps/server/src/peer/RemoteDelegation.ts
-index d01d403e..71731de5 100644
+index d01d403e..a27c81d3 100644
 --- a/apps/server/src/peer/RemoteDelegation.ts
 +++ b/apps/server/src/peer/RemoteDelegation.ts
 @@ -1,3 +1,23 @@
@@ -1144,16 +1144,25 @@ index d01d403e..71731de5 100644
  import {
    canonicalJsonDigest,
    CommandId,
-@@ -6,6 +26,8 @@ import {
+@@ -6,6 +26,10 @@ import {
    NodeId,
    RuntimeRequestId,
    OrchestratorMcpCapabilitiesInput,
 +  OrchestratorMcpThreadListInput,
 +  OrchestratorMcpThreadListResult,
++  OrchestratorMcpThreadReadInput,
++  OrchestratorMcpThreadReadResult,
    OrchestratorMcpCapabilitiesResult,
    OrchestratorMcpFailure,
    type OrchestratorMcpDelegateTaskInput,
-@@ -20,7 +42,7 @@ import {
+@@ -14,13 +38,14 @@ import {
+   type OrchestratorMcpThreadSendInput,
+   type OrchestratorMcpThreadSendResult,
+   type OrchestratorMcpThreadTimelineItem,
++  type OrchestrationV2AppThread,
+   type OrchestrationV2RemoteTaskChild,
+   type OrchestrationV2Subagent,
+   type ProjectId,
    type ProviderInstanceId,
    ProviderDriverKind,
    type RunId,
@@ -1162,7 +1171,7 @@ index d01d403e..71731de5 100644
  } from "@t3tools/contracts";
  import * as Cause from "effect/Cause";
  import * as Context from "effect/Context";
-@@ -28,6 +50,7 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
+@@ -28,6 +53,7 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
  import * as DateTime from "effect/DateTime";
  import * as Duration from "effect/Duration";
  import * as Effect from "effect/Effect";
@@ -1170,7 +1179,7 @@ index d01d403e..71731de5 100644
  import * as Layer from "effect/Layer";
  import * as Option from "effect/Option";
  import * as Schedule from "effect/Schedule";
-@@ -38,6 +61,8 @@ import { withExecutedModelNote } from "@t3tools/provider-core/server/subagentPro
+@@ -38,6 +64,8 @@ import { withExecutedModelNote } from "@t3tools/provider-core/server/subagentPro
  
  import type * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
  import { ProjectToolkit } from "../mcp/toolkits/project/tools.ts";
@@ -1179,7 +1188,7 @@ index d01d403e..71731de5 100644
  import {
    providerOptionDescriptors,
    resolveInteractionMode,
-@@ -46,6 +71,7 @@ import {
+@@ -46,6 +74,7 @@ import {
    withoutAgentModePicks,
  } from "../mcp/delegatedTaskModes.ts";
  import { followUpOwnerRun } from "../orchestration-v2/CommandPolicy.ts";
@@ -1187,7 +1196,7 @@ index d01d403e..71731de5 100644
  import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
  import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
  import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
-@@ -84,6 +110,19 @@ export const FollowRetrySchedule = Context.Reference<Schedule.Schedule<unknown>>
+@@ -84,6 +113,27 @@ export const FollowRetrySchedule = Context.Reference<Schedule.Schedule<unknown>>
  type ThreadScope = McpInvocationContext.McpThreadInvocationScope;
  
  /** `orchestrator_capabilities` there. Its toolkit imports this module, so it is described here. */
@@ -1197,6 +1206,14 @@ index d01d403e..71731de5 100644
 +  failure: OrchestratorMcpFailure,
 +  failureMode: "return",
 +});
++const ThreadReadTool = Tool.make("t3_thread_read", {
++  parameters: OrchestratorMcpThreadReadInput,
++  success: OrchestratorMcpThreadReadResult,
++  failure: OrchestratorMcpFailure,
++  failureMode: "return",
++});
++/** How long a linked parent's origin may take to answer. Placement's own budget starts after it. */
++const ORIGIN_BUDGET_MS = 2_000;
 +const FleetInspectTool = Tool.make("t3_fleet_inspect", {
 +  parameters: OrchestratorMcpCapabilitiesInput,
 +  success: OrchestratorMcpCapabilitiesResult,
@@ -1207,7 +1224,7 @@ index d01d403e..71731de5 100644
  const RemoteCapabilitiesTool = Tool.make("orchestrator_capabilities", {
    parameters: OrchestratorMcpCapabilitiesInput,
    success: OrchestratorMcpCapabilitiesResult,
-@@ -100,6 +139,15 @@ const RemoteCapabilitiesTool = Tool.make("orchestrator_capabilities", {
+@@ -100,6 +150,15 @@ const RemoteCapabilitiesTool = Tool.make("orchestrator_capabilities", {
  export class RemoteDelegation extends Context.Service<
    RemoteDelegation,
    {
@@ -1223,10 +1240,22 @@ index d01d403e..71731de5 100644
      readonly delegate: (
        scope: ThreadScope,
        input: OrchestratorMcpDelegateTaskInput & {
-@@ -149,6 +197,26 @@ export class RemoteDelegation extends Context.Service<
+@@ -149,6 +208,38 @@ export class RemoteDelegation extends Context.Service<
    }
  >()("t3/peer/RemoteDelegation") {}
  
++/**
++ * Whether Fleet may place this thread's delegates. Work a link started qualifies only at full
++ * access and as a top-level thread. A placed child names its parent, so placement never recurses.
++ */
++const mayPlace = (thread: OrchestrationV2AppThread) =>
++  thread.toolOverrides == null &&
++  (thread.linkOrigin == null ||
++    (thread.linkOrigin.access === "full-access" &&
++      thread.delegatedFrom == null &&
++      thread.workflowRun == null &&
++      thread.lineage.parentThreadId === null));
++
 +/** A machine sampled for one placement. */
 +interface Candidate {
 +  readonly id: EnvironmentId;
@@ -1250,7 +1279,7 @@ index d01d403e..71731de5 100644
  /** The other side refused because the thread there runs above this caller's modes. */
  const isModeRefusal = (error: OrchestratorMcpFailure) =>
    error.code === "runtime_mode_escalation_denied" ||
-@@ -164,7 +232,11 @@ const isFinal = (error: OrchestratorMcpFailure) =>
+@@ -164,7 +255,11 @@ const isFinal = (error: OrchestratorMcpFailure) =>
    error.code === "thread_not_found" ||
    error.code === "run_not_found";
  
@@ -1262,7 +1291,7 @@ index d01d403e..71731de5 100644
    const followRetry = yield* FollowRetrySchedule;
    const forwarding = yield* PeerForwarding.PeerForwarding;
    const links = yield* PeerLinks.PeerLinks;
-@@ -179,6 +251,12 @@ const make = Effect.gen(function* () {
+@@ -179,6 +274,12 @@ const make = Effect.gen(function* () {
    );
    // Followers live as long as this service, so shutting down stops them.
    const followers = yield* Scope.Scope;
@@ -1275,7 +1304,7 @@ index d01d403e..71731de5 100644
  
    // One follower runs per open task and holds what it read across a wait of
    // up to FOLLOW_WAIT_MS, so it reads its own task, never the parent's whole
-@@ -195,6 +273,7 @@ const make = Effect.gen(function* () {
+@@ -195,6 +296,7 @@ const make = Effect.gen(function* () {
      environmentId: EnvironmentId,
      parentProjectId: ProjectId,
      requested: ProjectId | undefined,
@@ -1283,7 +1312,7 @@ index d01d403e..71731de5 100644
    ) {
      if (requested !== undefined) return requested;
      const here = yield* projects.getById(parentProjectId).pipe(
-@@ -209,13 +288,14 @@ const make = Effect.gen(function* () {
+@@ -209,13 +311,14 @@ const make = Effect.gen(function* () {
          : (yield* repositoryIdentities
              .resolve(here.workspaceRoot)
              .pipe(Effect.orElseSucceed(() => null)))?.canonicalKey;
@@ -1299,7 +1328,7 @@ index d01d403e..71731de5 100644
      let cursor: number | null = 0;
      while (cursor !== null) {
        const listed: Tool.Success<typeof ProjectToolkit.tools.t3_project_list> =
-@@ -226,8 +306,16 @@ const make = Effect.gen(function* () {
+@@ -226,8 +329,16 @@ const make = Effect.gen(function* () {
        matches.push(
          ...listed.projects.filter((project) => project.repositoryIdentity?.canonicalKey === key),
        );
@@ -1316,7 +1345,7 @@ index d01d403e..71731de5 100644
      if (matches.length === 1) return matches[0]!.id;
      return yield* new OrchestratorMcpFailure({
        code: "invalid_request",
-@@ -277,32 +365,187 @@ const make = Effect.gen(function* () {
+@@ -277,32 +388,229 @@ const make = Effect.gen(function* () {
      return chosen.providerInstanceId;
    });
  
@@ -1359,16 +1388,40 @@ index d01d403e..71731de5 100644
 +    return { parent, parentRun, parentNodeId };
 +  });
 +
-+  const enqueue: RemoteDelegation["Service"]["enqueue"] = Effect.fn("RemoteDelegation.enqueue")(
-+    function* (scope, input, here) {
-+      const { parent, parentRun, parentNodeId } = yield* activeParent(scope);
-+      if (parent.thread.linkOrigin !== undefined || parent.thread.toolOverrides !== undefined)
-+        return;
-+      const failure = (message: string) =>
-+        new OrchestratorMcpFailure({ code: "invalid_request", message });
-+      const local = yield* projects.getById(parent.thread.projectId).pipe(
-+        Effect.map(Option.getOrUndefined),
-+        Effect.mapError(() => failure("Could not read this project.")),
++  /**
++   * Whether a person started the thread that launched this one over a link. This machine asks that
++   * environment over its own link, so neither the launch nor its agent can claim it. An agent's
++   * thread there may itself run inside a placed task, so it does not count. No answer means no.
++   */
++  const startedByPersonThere = (
++    scope: ThreadScope,
++    parent: Effect.Success<ReturnType<typeof activeParent>>["parent"],
++  ) =>
++    Effect.gen(function* () {
++      const asked = yield* monotonicMs;
++      // A launch gives its message the thread's own ID, and the server stamps it as an agent's. A
++      // thread launched with no message has none, and whoever wrote to it first is not who launched
++      // it. A client can pick an ID and a sender for its message, but the server stamps it "user".
++      const { messages } = yield* threads.getThreadRecords(parent.thread.id, ["messages"], {
++        messageIds: [MessageId.make(parent.thread.id)],
++      });
++      const launch = messages[0];
++      if (launch?.createdBy !== "agent" || launch.creationSource !== "mcp") return false;
++      const sender = launch.linkedSender;
++      if (sender === undefined || sender.environmentId === hereId) return false;
++      const { thread } = yield* forwarding.call(scope, ThreadReadTool, sender.environmentId, {
++        threadId: sender.threadId,
++        limit: 1,
++        runLimit: 1,
++        maxCharsPerItem: 1,
++      });
++      // Read off the clock, since a held event loop can deliver a late answer before the timeout.
++      return (
++        (yield* monotonicMs) - asked < ORIGIN_BUDGET_MS &&
++        thread.threadId === sender.threadId &&
++        thread.createdBy === "user" &&
++        thread.parentThreadId === null &&
++        thread.delegatedFrom == null
        );
 -      const parentRun = parent.runs
 -        .filter(ThreadManagement.isActiveRun)
@@ -1382,6 +1435,21 @@ index d01d403e..71731de5 100644
 -          code: "parent_not_active",
 -          message: "Delegated tasks require an active run owned by this MCP provider session.",
 -        });
++    }).pipe(
++      Effect.timeout(ORIGIN_BUDGET_MS),
++      Effect.orElseSucceed(() => false),
++    );
++
++  const enqueue: RemoteDelegation["Service"]["enqueue"] = Effect.fn("RemoteDelegation.enqueue")(
++    function* (scope, input, here) {
++      const { parent, parentRun, parentNodeId } = yield* activeParent(scope);
++      if (!mayPlace(parent.thread)) return;
++      const failure = (message: string) =>
++        new OrchestratorMcpFailure({ code: "invalid_request", message });
++      const local = yield* projects.getById(parent.thread.projectId).pipe(
++        Effect.map(Option.getOrUndefined),
++        Effect.mapError(() => failure("Could not read this project.")),
++      );
 +      if (local === undefined) return;
 +      const cwd = parent.thread.worktreePath ?? local.workspaceRoot;
 +      const project = (yield* repositoryIdentities
@@ -1394,7 +1462,8 @@ index d01d403e..71731de5 100644
 +      const instanceId = target?.providerInstanceId ?? inherited.instanceId;
 +      const model =
 +        target?.model ?? (instanceId === inherited.instanceId ? inherited.model : undefined);
-+      if (!model) return yield* failure("Select a model for this provider.");
++      // T3's ordinary path picks the provider's default model.
++      if (!model) return;
 +      const inheritedOptions =
 +        instanceId === inherited.instanceId && model === inherited.model
 +          ? inherited.options
@@ -1454,6 +1523,8 @@ index d01d403e..71731de5 100644
        }
 -      const parentNodeId = parentRun.rootNodeId;
 +      if (revision === undefined) return;
++      // After the retry lookup, so a retry finds its task even when this read fails.
++      if (parent.thread.linkOrigin != null && !(yield* startedByPersonThere(scope, parent))) return;
 +      const fleet = {
 +        key,
 +        project,
@@ -1528,7 +1599,7 @@ index d01d403e..71731de5 100644
        const { target } = input;
        // The provider and model inherit as they do for a task here. Another
        // provider there has no model to inherit, so the caller names one.
-@@ -785,7 +1028,7 @@ const make = Effect.gen(function* () {
+@@ -785,7 +1093,7 @@ const make = Effect.gen(function* () {
     */
    const finalReason = Effect.fn("RemoteDelegation.finalReason")(
      function* (parentThreadId: ThreadId, taskId: NodeId, error: OrchestratorMcpFailure) {
@@ -1537,7 +1608,7 @@ index d01d403e..71731de5 100644
        if (error.code !== "invalid_request") return undefined;
        const { task } = yield* readTask(parentThreadId, taskId);
        const environmentId = task?.remoteChild?.environmentId;
-@@ -881,7 +1124,14 @@ const make = Effect.gen(function* () {
+@@ -881,7 +1189,14 @@ const make = Effect.gen(function* () {
              // Gone there, or no link to reach it by: nothing left to stop there.
              const { task } = yield* readTask(parentThreadId, taskId);
              const stopCount = task?.remoteChild?.stopCount;
@@ -1553,7 +1624,7 @@ index d01d403e..71731de5 100644
            }),
          }),
          Effect.tapError(() => noDefect),
-@@ -916,6 +1166,238 @@ const make = Effect.gen(function* () {
+@@ -916,6 +1231,238 @@ const make = Effect.gen(function* () {
        );
      });
  
@@ -1792,7 +1863,7 @@ index d01d403e..71731de5 100644
    /**
     * One wait on the task's thread there; true once the task here is done.
     * A task completed here first (cancelled, or its parent stopped) is
-@@ -928,6 +1410,212 @@ const make = Effect.gen(function* () {
+@@ -928,6 +1475,206 @@ const make = Effect.gen(function* () {
    ) {
      const sequence = yield* threads.getThreadEventSequence(parentThreadId);
      const { thread, task } = yield* readTask(parentThreadId, taskId);
@@ -1804,12 +1875,7 @@ index d01d403e..71731de5 100644
 +          code: "invalid_request",
 +          message: "Fleet placement is disabled for this project.",
 +        });
-+      if (
-+        thread.archivedAt !== null ||
-+        thread.deletedAt !== null ||
-+        thread.linkOrigin ||
-+        thread.toolOverrides
-+      )
++      if (thread.archivedAt !== null || thread.deletedAt !== null || !mayPlace(thread))
 +        return yield* new OrchestratorMcpFailure({
 +          code: "invalid_request",
 +          message: "This parent no longer permits automatic delegation.",
@@ -1942,8 +2008,7 @@ index d01d403e..71731de5 100644
 +        current.thread.deletedAt !== null ||
 +        current.thread.runtimeMode !== thread.runtimeMode ||
 +        current.thread.interactionMode !== thread.interactionMode ||
-+        current.thread.toolOverrides ||
-+        current.thread.linkOrigin
++        !mayPlace(current.thread)
 +      ) {
 +        yield* unused;
 +        if (current.task?.result === null)
@@ -2005,7 +2070,7 @@ index d01d403e..71731de5 100644
      if (task?.remoteChild === undefined) return true;
      const remote = task.remoteChild;
      const scope = followScope(
-@@ -938,6 +1626,31 @@ const make = Effect.gen(function* () {
+@@ -938,6 +1685,31 @@ const make = Effect.gen(function* () {
      // machine or before a restart: it still has to be stopped there. So
      // does one its parent here was stopped after, for what followed there.
      if (task.result !== null) {
@@ -2037,7 +2102,7 @@ index d01d403e..71731de5 100644
        if (
          remote.stoppedThere === false ||
          ((task.status === "cancelled" || task.status === "interrupted") &&
-@@ -956,6 +1669,18 @@ const make = Effect.gen(function* () {
+@@ -956,6 +1728,18 @@ const make = Effect.gen(function* () {
              }),
            ),
          );
@@ -2056,7 +2121,7 @@ index d01d403e..71731de5 100644
          yield* complete(
            parentThreadId,
            taskId,
-@@ -1034,6 +1759,12 @@ const make = Effect.gen(function* () {
+@@ -1034,6 +1818,12 @@ const make = Effect.gen(function* () {
      // A task recorded without its run waits on the thread's latest; a
      // thread there with none has nothing left to wait for.
      if (waited.runId === null) {
@@ -2069,7 +2134,7 @@ index d01d403e..71731de5 100644
        const reply = yield* lastReply(scope, remote, null);
        yield* complete(
          parentThreadId,
-@@ -1081,12 +1812,21 @@ const make = Effect.gen(function* () {
+@@ -1081,12 +1871,21 @@ const make = Effect.gen(function* () {
        resultRun.status === "failed",
        resultRun.status === "completed",
      );
@@ -2092,7 +2157,7 @@ index d01d403e..71731de5 100644
        undefined,
        result.executedModel,
      );
-@@ -1141,8 +1881,27 @@ const make = Effect.gen(function* () {
+@@ -1141,8 +1940,27 @@ const make = Effect.gen(function* () {
            },
          }),
          Effect.ensuring(
@@ -2121,7 +2186,7 @@ index d01d403e..71731de5 100644
            }),
          ),
        );
-@@ -1150,6 +1909,25 @@ const make = Effect.gen(function* () {
+@@ -1150,6 +1968,25 @@ const make = Effect.gen(function* () {
  
    const cancel: RemoteDelegation["Service"]["cancel"] = Effect.fn("RemoteDelegation.cancel")(
      function* (scope, task, input) {
@@ -2147,7 +2212,7 @@ index d01d403e..71731de5 100644
        const remote = task.remoteChild;
        if (remote === undefined) {
          return yield* new OrchestratorMcpFailure({
-@@ -1166,15 +1944,19 @@ const make = Effect.gen(function* () {
+@@ -1166,15 +2003,19 @@ const make = Effect.gen(function* () {
        if (task.result !== null) {
          // Best effort: the result stands whether or not the stop gets there.
          yield* stopThere(there, remote, key, reason).pipe(
@@ -2175,7 +2240,7 @@ index d01d403e..71731de5 100644
            ),
            Effect.ignoreCause({ log: true }),
          );
-@@ -1200,7 +1982,7 @@ const make = Effect.gen(function* () {
+@@ -1200,7 +2041,7 @@ const make = Effect.gen(function* () {
          unstopped === undefined
            ? cancelled
            : `${cancelled} It could not be stopped in ${remote.label} and may still run there: ${unstopped}`,
@@ -2184,7 +2249,7 @@ index d01d403e..71731de5 100644
          remote.stopCount,
        ).pipe(
          Effect.tapError((cause) =>
-@@ -1287,7 +2069,7 @@ const make = Effect.gen(function* () {
+@@ -1287,7 +2128,7 @@ const make = Effect.gen(function* () {
        }).pipe(Effect.ignoreCause({ log: true })),
      );
  
