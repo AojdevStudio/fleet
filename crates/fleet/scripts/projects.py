@@ -88,7 +88,10 @@ def providers():
                 continue
             auth = status.get("auth") or {}
             if status.get("status") == "ready" and status.get("enabled") and auth.get("status") != "unauthenticated":
-                found[status["instanceId"]] = [m["slug"] for m in status.get("models", []) if m.get("slug")]
+                slugs = [m["slug"] for m in status.get("models", [])]
+                if not all(isinstance(text, str) for text in [status["instanceId"], *slugs]):
+                    raise TypeError
+                found[status["instanceId"]] = slugs
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             unread.append(name[: -len(".json")])
     return found, unread
@@ -108,25 +111,41 @@ def switches():
     return found
 
 
-def t3_projects():
-    """Each project T3 has not deleted, with the repository T3 sees in its folder."""
+def t3_rows():
+    """The ID, folder and archive time of each project T3 has not deleted."""
     path = os.path.join(T3, "userdata", "statev2.sqlite")
     store = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)
     try:
         columns = [row[1] for row in store.execute("pragma table_info(projection_projects)")]
         archived = "archived_at" if "archived_at" in columns else "null"
-        rows = store.execute(
-            f"select project_id, workspace_root, {archived} from projection_projects where deleted_at is null"
+        return store.execute(
+            f"select project_id, workspace_root, {archived} from projection_projects where deleted_at is null order by 1"
         ).fetchall()
     finally:
         store.close()
+
+
+def exists(path):
+    """Whether anything is at this path. Raises when that can't be told, such as in a closed folder."""
+    try:
+        os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return True
+
+
+def t3_projects(rows):
+    """Those projects, with the repository T3 sees in each folder."""
     turned = switches()
     found = []
     for project, root, gone in rows:
         remotes, error = remotes_of(root)
         # T3 also sees no repository in a folder that is gone or is not a checkout. Any other
         # failure can hide a second project for a repository.
-        unread = bool(error) and os.path.lexists(os.path.join(root, ".git"))
+        try:
+            unread = bool(error) and exists(os.path.join(root, ".git"))
+        except OSError:
+            unread = True
         remotes = remotes or {}
         found.append(
             {
@@ -178,7 +197,8 @@ def free_mb(path):
 
 
 def has(path, commit):
-    return run("git", "-C", path, "cat-file", "-e", commit + "^{commit}")[0] == 0
+    # A tag that leads to a commit has another ID, so the object itself must be one.
+    return run("git", "-C", path, "cat-file", "-t", commit)[1] == "commit"
 
 
 def checkout(want):
@@ -195,7 +215,11 @@ def checkout(want):
         "error": None,
     }
     source = want["clone_url"]
-    if os.path.lexists(path):
+    try:
+        there = exists(path)
+    except OSError as error:
+        return dict(seen, state="unread", error=plain(error.strerror or "it can't be opened"))
+    if there:
         code, top, _ = run("git", "-C", path, "rev-parse", "--show-toplevel")
         if code != 0 or os.path.realpath(top) != os.path.realpath(path):
             return dict(seen, state="other")
@@ -228,7 +252,7 @@ def probe(request):
     except OSError:
         pass
     try:
-        facts["projects"] = t3_projects()
+        facts["projects"] = t3_projects(t3_rows())
     except (sqlite3.Error, OSError, ValueError, KeyError, TypeError, AttributeError) as error:
         facts["error"] = plain(str(error)) or type(error).__name__
     facts["checkouts"] = {want["repository"]: checkout(want) for want in request["projects"]}
@@ -282,8 +306,9 @@ def fetch(path, commit):
 
 
 def key(url):
-    """`owner/name` of a GitHub remote, in lower case."""
-    found = re.search(r"github\.com[:/]([^/\s]+/[^/\s]+?)(?:\.git)?/?$", (url or "").lower())
+    """`owner/name` of a GitHub remote, in lower case, from the same forms the planner reads."""
+    host = r"(?:https://github\.com/|ssh://git@github\.com/|git@github\.com:|github\.com/)"
+    found = re.fullmatch(host + r"([^/\s]+/[^/\s]+?)(?:\.git)?/?", (url or "").strip().lower())
     return found and found[1]
 
 
@@ -296,7 +321,8 @@ def add(want, path):
     remotes, error = remotes_of(path)
     if error or wanted not in (key(canonical(remotes)), key(remotes.get("origin"))):
         return error or "the folder is a checkout of another repository now"
-    for project in t3_projects():
+    rows = t3_rows()
+    for project in t3_projects(rows):
         here = os.path.realpath(project["root"]) == os.path.realpath(path)
         if project["unread"]:
             return f"git could not read {project['root']}, which T3 also has"
@@ -304,6 +330,9 @@ def add(want, path):
             if project["archived"]:
                 return "someone archived this project in T3"
             return None if here else f"T3 has this repository at {project['root']} now"
+    # Reading every folder takes a while, so the answer has to still hold.
+    if t3_rows() != rows:
+        return "T3's projects changed during setup. Run it again"
     code, out, error = run(os.path.join(HOME, ".local", "bin", "t3"), "project", "add", path, limit=60)
     return None if code == 0 else error or plain(out) or "t3 project add failed"
 

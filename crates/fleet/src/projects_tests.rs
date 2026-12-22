@@ -385,7 +385,13 @@ impl CommandRunner for InHome {
         timeout: Duration,
         non_zero: NonZeroExit,
     ) -> Result<CommandResult, CommandError> {
-        let mut inside = vec!["/usr/bin/env".to_string(), format!("HOME={}", self.0.display())];
+        // A test can put its own program first.
+        let path = std::env::var("PATH").unwrap();
+        let mut inside = vec![
+            "/usr/bin/env".to_string(),
+            format!("HOME={}", self.0.display()),
+            format!("PATH={}/bin:{path}", self.0.display()),
+        ];
         inside.extend_from_slice(command);
         SubprocessRunner.run(&inside, input, timeout, non_zero)
     }
@@ -709,6 +715,11 @@ fn a_failed_read_is_a_reason_and_never_an_empty_answer() {
     // Another provider's bad file hides only that provider.
     home.write(".t3/caches/claudeAgent.json", "{");
     assert!(home.assess().ready);
+    home.write(
+        ".t3/caches/claudeAgent.json",
+        r#"{"instanceId": "claudeAgent", "status": "ready", "enabled": true, "models": [{"slug": 7}]}"#,
+    );
+    assert!(home.assess().ready);
     home.write(".t3/caches/codex.json", "{");
     assert_eq!(home.assess().reasons, [Reason::ModelsUnread]);
     home.shell("rm .t3/caches/codex.json");
@@ -818,4 +829,78 @@ fn an_id_that_is_not_a_commit_publishes_nothing() {
     assert_eq!(outcome.done, []);
     assert!(outcome.error.is_some() && !home.app().exists());
     assert_eq!(home.shell("ls -A projects"), "");
+}
+
+#[test]
+fn only_a_github_address_names_the_repository() {
+    let home = Home::new("mirror");
+    let first = home.assess();
+    home.set_up(first);
+    home.store("delete from projection_projects");
+    let plan = home.assess();
+    home.shell("git -C projects/app config remote.origin.url https://mirror.invalid/github.com/acme/app.git");
+    assert!(home.set_up(plan).error.unwrap().contains("another repository"));
+}
+
+#[test]
+fn a_closed_folder_never_hides_a_second_project() {
+    let home = Home::new("closed");
+    let first = home.assess();
+    home.set_up(first);
+    home.store("delete from projection_projects");
+    let plan = home.assess();
+    home.shell("cp -R projects/app projects/second && chmod 000 projects/second");
+    let second = home.0.join("projects/second").display().to_string();
+    home.store(&format!(
+        "insert into projection_projects values ('p2', '{second}', null, null)"
+    ));
+    let (late, row) = (home.set_up(plan), home.assess());
+    home.shell("chmod 700 projects/second");
+    assert!(late.error.unwrap().contains("could not read"));
+    assert!(
+        row.reasons.iter().any(|r| matches!(r, Reason::CheckoutUnread { .. })),
+        "{row:?}"
+    );
+}
+
+#[test]
+fn an_archive_made_while_setup_reads_the_folders_is_kept() {
+    let home = Home::new("during");
+    let first = home.assess();
+    home.set_up(first);
+    home.store("delete from projection_projects");
+    home.shell("mkdir other");
+    let other = home.0.join("other").display().to_string();
+    home.store(&format!(
+        "insert into projection_projects values ('p0', '{other}', null, null)"
+    ));
+    let plan = home.assess();
+    assert_eq!(plan.steps, [Step::AddToT3]);
+    // Git, when it reads the other folder, first archives the project, as a person could then.
+    let git = home.shell("command -v git");
+    let app = home.app().display().to_string();
+    home.shell("mkdir bin");
+    home.write(
+        "bin/git",
+        &format!(
+            "#!/bin/sh\nif [ \"$2\" = '{other}' ]; then python3 -c 'import os, sqlite3; c = sqlite3.connect(os.path.expanduser(\"~/.t3/userdata/statev2.sqlite\")); c.execute(\"insert into projection_projects values (?, ?, null, ?)\", [\"p9\", \"{app}\", \"now\"]); c.commit()'; fi\nexec {git} \"$@\"\n"
+        ),
+    );
+    home.shell("chmod +x bin/git");
+    let late = home.set_up(plan);
+    assert!(late.error.unwrap().contains("changed during setup"));
+    home.shell("rm bin/git");
+    assert_eq!(home.assess().reasons, [Reason::ArchivedInT3]);
+}
+
+#[test]
+fn an_annotated_tag_is_not_the_commit_it_names() {
+    let home = Home::new("tag");
+    let tag = home
+        .shell("cd remote && git config uploadpack.allowAnySHA1InWant true && git tag -a -m v1 v1 && git rev-parse v1");
+    let commits = BTreeMap::from([(Repository::parse("github.com/acme/app").unwrap(), tag)]);
+    let row = home.assess_at(&commits);
+    let outcome = home.set_up(row);
+    assert_eq!(outcome.done, []);
+    assert!(outcome.error.is_some() && !home.app().exists());
 }
