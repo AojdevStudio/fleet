@@ -1019,6 +1019,13 @@ fn an_answer_carries_its_settings_and_a_save_during_the_read_ends_it() {
             .contains("settings changed")
     );
 
+    // A setting that decides nothing here, such as how clear the window is, leaves the answer alone.
+    let before = engine.view().settings_revision;
+    engine
+        .set_see_through(serde_json::from_value(json!(20)).unwrap())
+        .unwrap();
+    assert_eq!(engine.view().settings_revision, before);
+
     engine.set_demo_mode(true).unwrap();
     let demo = engine.read_projects_with(&silent_fleet()).unwrap();
     assert!(demo.settings_revision > read.settings_revision);

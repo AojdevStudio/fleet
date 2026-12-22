@@ -71,7 +71,8 @@ pub enum EngineError {
 pub struct Engine {
     config_path: PathBuf,
     config: RwLock<AppConfig>,
-    /// Goes up with each saved setting, under the config lock.
+    /// Goes up when a save changes where data comes from: demo data, the inventory or the Fleet
+    /// service. Changed only under the config lock.
     settings_revision: AtomicU32,
     obs: RwLock<Observations>,
     secrets: Arc<dyn SecretStore>,
@@ -280,9 +281,12 @@ impl Engine {
         let mut next = config.clone();
         f(&mut next);
         save_json(&self.config_path, &next)?;
+        let read_from = |c: &AppConfig| (c.demo_mode, c.inventory_path.clone(), c.broker.clone());
+        if read_from(&config) != read_from(&next) {
+            // Under the config lock, so no reader pairs these settings with the last number.
+            self.settings_revision.fetch_add(1, Ordering::SeqCst);
+        }
         *config = next;
-        // Under the config lock, so no reader pairs these settings with the last number.
-        self.settings_revision.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 

@@ -533,7 +533,8 @@ pub enum DataSource {
 #[serde(rename_all = "camelCase")]
 pub struct FleetView {
     pub generated_at: DateTime<Utc>,
-    /// Goes up each time a setting is saved. A page that reads on its own, such as Projects, shows
+    /// Goes up when a saved setting changes where data comes from: demo data, the inventory or the
+    /// Fleet service. A page that reads on its own, such as Projects, shows
     /// only an answer that carries this number.
     #[serde(default)]
     pub settings_revision: u32,
