@@ -4,12 +4,11 @@
 //! event log, commits, and only then applies it. Reads run on the same thread, so they never see
 //! a half-applied event. After each change the thread bumps a version that long polls wait on.
 
-use std::collections::BTreeSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::core::{AttemptId, CleanupOutcome, Effect, Event, JobState, Scheduler, Timestamp};
+use crate::core::{Effect, Event, JobState, Scheduler, Timestamp};
 
 use super::log::EventLog;
 
@@ -44,22 +43,33 @@ pub struct Owner {
 impl Owner {
     /// Rebuilds the scheduler from the log, records a restart, and starts the owner thread.
     ///
+    /// The log also holds each configuration the service ran under. History replays under those,
+    /// and the one `scheduler` was made with takes over at the end. So a changed configuration
+    /// cannot rewrite where an attempt ran or which machine is quarantined.
+    ///
     /// # Errors
     ///
     /// Fails when the log cannot be read or the restart cannot be recorded.
     pub fn start(mut scheduler: Scheduler, mut log: EventLog) -> anyhow::Result<Owner> {
         let mut clock = Clock::default();
+        let current = Event::Configured(Box::new(scheduler.config().clone()));
+        let mut logged = None;
         let history = log.read_all()?;
-        validate_history(&history)?;
         let replayed = history.len();
         for (at, event) in history {
             clock.last = clock.last.max(at.0);
-            scheduler.apply_replayed(at, event);
+            if matches!(event, Event::Configured(_)) {
+                logged = Some(event.clone());
+            }
+            scheduler.apply(at, event);
         }
         let at = clock.now();
+        if logged.as_ref() != Some(&current) {
+            log.append(at, &current)?;
+            scheduler.apply(at, current);
+        }
         log.append(at, &Event::Restarted)?;
         scheduler.apply(at, Event::Restarted);
-        scheduler.refresh_waiting(at);
         tracing::info!(replayed, "rebuilt the scheduler from the event log");
 
         let (commands, mut receiver) = mpsc::channel::<Command>(256);
@@ -155,18 +165,9 @@ struct State {
 }
 
 impl State {
-    /// Logs, commits and applies `event`.
-    ///
-    /// Live ticks are recorded as concrete [`Event::Expire`] and [`Event::Assigned`] events rather
-    /// than raw `Event::Tick`, so replay never re-runs placement against a changed configuration.
-    /// A failed-cleanup [`Event::Finished`] that opens a quarantine commits [`Event::OpenQuarantine`]
-    /// in the same SQLite transaction so quarantine identity is durable and config-independent.
+    /// Logs, commits and applies `event`. After a change that can free capacity or add work it
+    /// also logs and applies a tick, so queued jobs do not wait for the timer.
     fn apply(&mut self, event: Event) -> anyhow::Result<Applied> {
-        let at = self.clock.now();
-        if event == Event::Tick {
-            let effects = self.apply_tick(at)?;
-            return Ok(Applied { at, effects });
-        }
         let follow_with_tick = matches!(
             event,
             Event::Submit(_)
@@ -175,52 +176,16 @@ impl State {
                 | Event::Resolve { .. }
                 | Event::ClearQuarantine { .. }
         );
-        let mut batch = vec![(at, event.clone())];
-        if let Event::Finished {
-            attempt,
-            cleanup: CleanupOutcome::Failed { reason },
-            ..
-        } = &event
-            && let Some(assignment) = self.scheduler.assignment(*attempt)
-            && !self
-                .scheduler
-                .is_attempt_quarantined(&assignment.machine, *attempt)
-        {
-            batch.push((
-                at,
-                Event::OpenQuarantine {
-                    machine: assignment.machine.clone(),
-                    attempt: *attempt,
-                    demand: assignment.demand,
-                    reason: reason.clone(),
-                },
-            ));
-        }
-        self.log.append_batch(&batch)?;
-        let mut effects = Vec::new();
-        for (event_at, committed) in batch {
-            effects.extend(self.scheduler.apply(event_at, committed));
-        }
+        let at = self.clock.now();
+        self.log.append(at, &event)?;
+        let mut effects = self.scheduler.apply(at, event);
         let released = effects.iter().any(|effect| matches!(effect, Effect::Released { .. }));
         if (follow_with_tick || released) && self.tick_needed() {
-            let tick_at = self.clock.now();
-            effects.extend(self.apply_tick(tick_at)?);
+            let at = self.clock.now();
+            self.log.append(at, &Event::Tick)?;
+            effects.extend(self.scheduler.apply(at, Event::Tick));
         }
         Ok(Applied { at, effects })
-    }
-
-    fn apply_tick(&mut self, at: Timestamp) -> anyhow::Result<Vec<Effect>> {
-        let planned = self.scheduler.plan_tick(at);
-        let mut effects = Vec::new();
-        if !planned.is_empty() {
-            let batch: Vec<(Timestamp, Event)> = planned.iter().cloned().map(|event| (at, event)).collect();
-            self.log.append_batch(&batch)?;
-            for event in planned {
-                effects.extend(self.scheduler.apply(at, event));
-            }
-        }
-        self.scheduler.refresh_waiting(at);
-        Ok(effects)
     }
 
     /// Whether a tick could change anything: a job waits, is assigned or is running.
@@ -232,86 +197,6 @@ impl State {
             )
         })
     }
-}
-
-/// Rejects at startup any event log whose quarantine events cannot be interpreted cleanly rather
-/// than guessing machine identity from the current configuration.
-pub(crate) fn validate_history(history: &[(Timestamp, Event)]) -> anyhow::Result<()> {
-    let mut opened: BTreeSet<AttemptId> = BTreeSet::new();
-    let mut clean_reconciled: BTreeSet<AttemptId> = BTreeSet::new();
-    for (index, (_, event)) in history.iter().enumerate() {
-        let entry = index + 1;
-        match event {
-            Event::OpenQuarantine {
-                machine,
-                attempt,
-                reason,
-                ..
-            } => {
-                if machine.0.trim().is_empty() {
-                    anyhow::bail!(
-                        "Event log entry {entry} has an open-quarantine event with an empty machine identifier."
-                    );
-                }
-                if attempt.job.0 == 0 || attempt.fence.0 == 0 {
-                    anyhow::bail!(
-                        "Event log entry {entry} has an open-quarantine event with invalid attempt {attempt}."
-                    );
-                }
-                if reason.trim().is_empty() {
-                    anyhow::bail!(
-                        "Event log entry {entry} has an open-quarantine event for ({machine}, {attempt}) with an empty reason."
-                    );
-                }
-                opened.insert(*attempt);
-            }
-            Event::ClearQuarantine {
-                machine,
-                attempt,
-                operator,
-            } => {
-                if machine.0.trim().is_empty() {
-                    anyhow::bail!(
-                        "Event log entry {entry} has a clear-quarantine event with an empty machine identifier."
-                    );
-                }
-                if attempt.job.0 == 0 || attempt.fence.0 == 0 {
-                    anyhow::bail!(
-                        "Event log entry {entry} has a clear-quarantine event with invalid attempt {attempt}."
-                    );
-                }
-                if operator.0.trim().is_empty() {
-                    anyhow::bail!(
-                        "Event log entry {entry} has a clear-quarantine event for ({machine}, {attempt}) with an empty operator credential name."
-                    );
-                }
-            }
-            Event::Finished {
-                attempt,
-                cleanup: CleanupOutcome::Clean,
-                ..
-            } => {
-                clean_reconciled.insert(*attempt);
-            }
-            Event::Finished {
-                attempt,
-                cleanup: CleanupOutcome::Failed { .. },
-                ..
-            } => {
-                let followed_by_open = matches!(
-                    history.get(index + 1),
-                    Some((_, Event::OpenQuarantine { attempt: next_attempt, .. })) if next_attempt == attempt
-                );
-                if !followed_by_open && !opened.contains(attempt) && !clean_reconciled.contains(attempt) {
-                    anyhow::bail!(
-                        "Event log entry {entry} records failed cleanup for attempt {attempt} without an explicit open-quarantine event; refusing to guess quarantine identity from the current configuration."
-                    );
-                }
-            }
-            _ => {}
-        }
-    }
-    Ok(())
 }
 
 /// The scheduler's wall clock in milliseconds. It never goes backwards, so the log stays in time

@@ -271,6 +271,7 @@ impl<'a> Worker<'a> {
                     end,
                     Event::Finished {
                         attempt,
+                        machine: self.machine.spec.id.clone(),
                         exit: ExitStatus::Code(0),
                         cleanup: CleanupOutcome::Clean,
                     },

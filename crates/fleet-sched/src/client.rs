@@ -599,9 +599,7 @@ impl Client {
             println!(
                 "{:<20} {:<10} {:<6} {:<6} {:>12} {:>12} {:>9}  {}",
                 machine.machine.to_string(),
-                machine
-                    .trust
-                    .map_or_else(|| "unknown".to_owned(), |trust| trust.to_string()),
+                machine.trust.map_or_else(|| "-".to_owned(), |trust| trust.to_string()),
                 yes_no(machine.ready),
                 yes_no(machine.fresh),
                 machine.free_cpu.map_or_else(|| "-".to_owned(), |cpu| cpu.to_string()),

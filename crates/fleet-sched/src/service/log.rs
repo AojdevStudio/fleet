@@ -5,7 +5,6 @@
 
 use std::path::Path;
 
-use anyhow::Context;
 use rusqlite::{Connection, TransactionBehavior, params};
 
 use crate::core::{Event, Timestamp};
@@ -42,20 +41,11 @@ impl EventLog {
     ///
     /// Fails when a row cannot be read or an event cannot be parsed.
     pub fn read_all(&self) -> anyhow::Result<Vec<(Timestamp, Event)>> {
-        let mut statement = self
-            .connection
-            .prepare("SELECT seq, at, event FROM events ORDER BY seq")?;
-        let rows = statement.query_map([], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, String>(2)?))
-        })?;
+        let mut statement = self.connection.prepare("SELECT at, event FROM events ORDER BY seq")?;
+        let rows = statement.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))?;
         rows.map(|row| {
-            let (seq, at, text) = row?;
-            let timestamp = Timestamp(
-                u64::try_from(at).with_context(|| format!("Event log row seq {seq} has a negative timestamp {at}."))?,
-            );
-            let event = serde_json::from_str(&text)
-                .with_context(|| format!("Event log row seq {seq} could not be parsed as an event."))?;
-            Ok((timestamp, event))
+            let (at, text) = row?;
+            Ok((Timestamp(u64::try_from(at)?), serde_json::from_str(&text)?))
         })
         .collect()
     }
@@ -66,31 +56,14 @@ impl EventLog {
     ///
     /// Fails when the write or the commit fails. Nothing is stored then.
     pub fn append(&mut self, at: Timestamp, event: &Event) -> anyhow::Result<()> {
-        self.append_batch(&[(at, event.clone())])
-    }
-
-    /// Appends a batch of events in one atomic `BEGIN IMMEDIATE` transaction and commits it.
-    ///
-    /// # Errors
-    ///
-    /// Fails when any write or the commit fails. Nothing in the batch is stored then.
-    pub fn append_batch(&mut self, events: &[(Timestamp, Event)]) -> anyhow::Result<()> {
-        if events.is_empty() {
-            return Ok(());
-        }
-        let encoded: Vec<(i64, String)> = events
-            .iter()
-            .map(|(at, event)| Ok((i64::try_from(at.0)?, serde_json::to_string(event)?)))
-            .collect::<anyhow::Result<_>>()?;
+        let text = serde_json::to_string(event)?;
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        {
-            let mut insert = transaction.prepare("INSERT INTO events (at, event) VALUES (?1, ?2)")?;
-            for (at, text) in &encoded {
-                insert.execute(params![at, text])?;
-            }
-        }
+        transaction.execute(
+            "INSERT INTO events (at, event) VALUES (?1, ?2)",
+            params![i64::try_from(at.0)?, text],
+        )?;
         transaction.commit()?;
         Ok(())
     }

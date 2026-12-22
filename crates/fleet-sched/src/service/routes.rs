@@ -259,51 +259,32 @@ async fn clear_quarantine(
         })
         .await?;
     ignored(&applied.effects)?;
-    // The committed `Event::ClearQuarantine` in the SQLite event log is the authoritative audit
-    // record. The separate `quarantines.jsonl` append is best-effort: log failures instead of
-    // returning an error for an already-committed clear.
-    let audit_path = app.data.join("quarantines.jsonl");
+    // The clear is committed, and the event log names the operator. So a failure to repeat it in
+    // the audit file is logged, not answered.
     let line = serde_json::json!({ "machine": machine, "attempt": attempt, "operator": caller.name });
-    match tokio::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&audit_path)
-        .await
-    {
-        Ok(mut audit) => {
-            if let Err(error) = audit.write_all(format!("{line}\n").as_bytes()).await {
-                tracing::error!(
-                    %machine,
-                    %attempt,
-                    operator = %caller.name,
-                    path = %audit_path.display(),
-                    %error,
-                    "committed quarantine clear could not be appended to quarantines.jsonl"
-                );
-            }
-        }
-        Err(error) => {
-            tracing::error!(
-                %machine,
-                %attempt,
-                operator = %caller.name,
-                path = %audit_path.display(),
-                %error,
-                "committed quarantine clear could not open quarantines.jsonl"
-            );
-        }
+    if let Err(error) = append_line(&app.data.join("quarantines.jsonl"), &line).await {
+        tracing::error!(%line, %error, "could not add a cleared quarantine to quarantines.jsonl");
     }
-    let lookup = machine.clone();
     let updated = app
         .owner
         .read(move |scheduler, now| {
             views::capacity(scheduler, now)
                 .into_iter()
-                .find(|entry| entry.machine == lookup)
-                .unwrap_or_else(|| views::unknown_machine_capacity(&lookup, scheduler))
+                .find(|entry| entry.machine == machine)
+                .unwrap_or_else(|| views::unconfigured(scheduler, machine))
         })
         .await?;
     Ok(Json(updated))
+}
+
+async fn append_line(path: &FsPath, line: &serde_json::Value) -> std::io::Result<()> {
+    let mut file = tokio::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .await?;
+    file.write_all(format!("{line}\n").as_bytes()).await?;
+    file.flush().await
 }
 
 /// Turns an `Ignored` effect into an error answer.
@@ -687,13 +668,14 @@ async fn finished(
     Json(request): Json<FinishedRequest>,
 ) -> Result<Json<AttemptAnswer>> {
     let attempt = parse_attempt(&attempt)?;
-    require_attempt_owner(&app, &caller, Route::AttemptFinished, attempt).await?;
+    let machine = require_attempt_owner(&app, &caller, Route::AttemptFinished, attempt).await?;
     let cleanup = CleanupOutcome::resolve_wire(request.exit, request.cleanup);
     attempt_event(
         &app,
         attempt,
         Event::Finished {
             attempt,
+            machine,
             exit: request.exit,
             cleanup,
         },
@@ -701,15 +683,16 @@ async fn finished(
     .await
 }
 
-/// Checks that the attempt exists and is assigned to the machine bound to `caller`.
-async fn require_attempt_owner(app: &App, caller: &Caller, route: Route, attempt: AttemptId) -> Result<()> {
+/// Checks that the attempt exists and is assigned to the machine bound to `caller`. Returns that
+/// machine.
+async fn require_attempt_owner(app: &App, caller: &Caller, route: Route, attempt: AttemptId) -> Result<MachineId> {
     let assigned = app
         .owner
         .read(move |scheduler, _| scheduler.attempt_machine(attempt).cloned())
         .await?
         .ok_or_else(|| ApiError::not_found(format!("There is no attempt {attempt}.")))?;
     check_machine_access(caller, route, &assigned)?;
-    Ok(())
+    Ok(assigned)
 }
 
 async fn append_log(

@@ -68,12 +68,9 @@ pub struct Explanation {
 pub struct MachineCapacity {
     /// The machine.
     pub machine: MachineId,
-    /// Whether this machine is present in the current configuration.
-    #[serde(default = "default_configured")]
-    pub configured: bool,
-    /// Its trust class, or `None` when the machine is not in the current configuration.
+    /// Its trust class. `None` when the machine has left the service's configuration.
     pub trust: Option<TrustClass>,
-    /// Whether the scheduler may choose this machine automatically, or `None` when unknown.
+    /// Whether the scheduler may choose this machine automatically. `None` as for `trust`.
     pub placement: Option<PlacementMode>,
     /// Open quarantines holding this machine out of placement.
     pub quarantines: Vec<Quarantine>,
@@ -97,10 +94,6 @@ pub struct MachineCapacity {
     pub reservations: Vec<AttemptId>,
     /// The newest observation, if any.
     pub observation: Option<Observation>,
-}
-
-fn default_configured() -> bool {
-    true
 }
 
 /// The answer to `GET /v1/classes`.

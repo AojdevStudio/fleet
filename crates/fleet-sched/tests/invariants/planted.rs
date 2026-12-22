@@ -132,7 +132,7 @@ fn invariant_1_catches_placement_that_forgets_the_ledger() {
                 phase: ReservationPhase::Pending { until: EPOCH },
             }));
     }
-    assert!(check::no_overcommit(&ledger).is_err());
+    assert!(check::no_overcommit(&ledger, &BTreeSet::new()).is_err());
 }
 
 #[test]
@@ -186,7 +186,7 @@ fn invariant_4_catches_a_ledger_that_ignores_the_protected_share() {
                 disk: Mib(0),
             },
         });
-    assert!(check::no_overcommit(&view).is_err());
+    assert!(check::no_overcommit(&view, &BTreeSet::new()).is_err());
 }
 
 /// Applies events to a scheduler and records them.
@@ -272,6 +272,7 @@ fn invariant_6_catches_an_old_result_that_changed_the_job() {
     assert_eq!(before.job(JobId(1)).map(|record| record.last_fence), Some(Fence(2)));
     let late = Event::Finished {
         attempt: attempt(1, 1),
+        machine: MachineId::from("linux"),
         exit: ExitStatus::Code(0),
         cleanup: CleanupOutcome::Clean,
     };
@@ -287,6 +288,7 @@ fn invariant_6_catches_an_old_result_that_changed_the_job() {
         EPOCH,
         Event::Finished {
             attempt: attempt(1, 2),
+            machine: MachineId::from("linux"),
             exit: ExitStatus::Code(0),
             cleanup: CleanupOutcome::Clean,
         },
@@ -301,6 +303,7 @@ fn the_failure_table_catches_a_lease_stop_taken_for_the_result() {
     let (before, _) = running(RetryClass::Idempotent);
     let stopped = Event::Finished {
         attempt: attempt(1, 1),
+        machine: MachineId::from("linux"),
         exit: ExitStatus::LeaseLost,
         cleanup: CleanupOutcome::Clean,
     };
@@ -316,6 +319,7 @@ fn the_failure_table_catches_a_lease_stop_taken_for_the_result() {
         EPOCH,
         Event::Finished {
             attempt: attempt(1, 1),
+            machine: MachineId::from("linux"),
             exit: ExitStatus::Signal(15),
             cleanup: CleanupOutcome::Clean,
         },
@@ -435,7 +439,6 @@ fn b4_catches_a_decision_that_picked_a_quarantined_machine() {
         .push(Quarantine {
             machine: MachineId::from("linux"),
             attempt: attempt(9, 1),
-            demand: Demand::default(),
             reason: "worktree removal failed".to_owned(),
             opened_at: EPOCH,
         });
@@ -446,69 +449,90 @@ fn b4_catches_a_decision_that_picked_a_quarantined_machine() {
     assert!(check::chosen_is_not_quarantined(&decision).is_err());
 }
 
-#[test]
-fn b5_catches_a_quarantine_closed_without_an_operator_event() {
-    let (mut before, _) = running(RetryClass::Idempotent);
-    before.apply(
-        EPOCH,
-        Event::Finished {
-            attempt: attempt(1, 1),
-            exit: ExitStatus::Code(0),
-            cleanup: CleanupOutcome::Failed {
-                reason: "could not remove folder".to_owned(),
-            },
+fn failed_cleanup() -> Event {
+    Event::Finished {
+        attempt: attempt(1, 1),
+        machine: MachineId::from("linux"),
+        exit: ExitStatus::Code(0),
+        cleanup: CleanupOutcome::Failed {
+            reason: "could not remove folder".to_owned(),
         },
-    );
-    assert!(before.is_quarantined(&MachineId::from("linux")));
-    let mut cleared = before.clone();
+    }
+}
+
+/// Follows the run of attempt 1.1 up to its failed cleanup. Returns the rule, the state before
+/// the failed cleanup, its event and the state after it.
+fn quarantined() -> (check::Quarantines, Scheduler, Ran, Scheduler) {
+    let (before, trace) = running(RetryClass::Idempotent);
+    let mut rule = check::Quarantines::default();
+    for ran in &trace {
+        rule.follow(&before, ran, &before).expect("nothing is quarantined yet");
+    }
+    let mut after = before.clone();
+    let failed = drive(&mut after, [(0, failed_cleanup())]).remove(0);
+    (rule, before, failed, after)
+}
+
+fn report() -> Ran {
+    Ran {
+        now: EPOCH,
+        event: observe_linux(0).1,
+        effects: Vec::new(),
+    }
+}
+
+#[test]
+fn b4_catches_a_failed_cleanup_that_opened_no_quarantine() {
+    let (mut rule, before, failed, _) = quarantined();
+    assert!(rule.follow(&before, &failed, &before).is_err());
+}
+
+#[test]
+fn b4_catches_a_job_assigned_to_a_quarantined_machine() {
+    let (mut rule, before, failed, after) = quarantined();
+    rule.follow(&before, &failed, &after)
+        .expect("the real scheduler opens it");
+    let assign = Ran {
+        effects: vec![Effect::Assign {
+            attempt: attempt(2, 1),
+            machine: MachineId::from("linux"),
+            demand: Demand::default(),
+            start_by: EPOCH,
+        }],
+        ..report()
+    };
+    assert!(rule.follow(&after, &assign, &after).is_err());
+}
+
+#[test]
+fn b4_catches_a_quarantined_reservation_released_by_a_report() {
+    let (mut rule, before, failed, mut after) = quarantined();
+    rule.follow(&before, &failed, &after)
+        .expect("the real scheduler opens it");
+    after.apply(EPOCH, report().event);
+    rule.follow(&after, &report(), &after)
+        .expect("the real scheduler keeps it");
+    let mut json = serde_json::to_value(&after).expect("the state serializes");
+    json["reservations"] = serde_json::json!({});
+    let buggy: Scheduler = serde_json::from_value(json).expect("the state parses");
+    assert!(rule.follow(&after, &report(), &buggy).is_err());
+}
+
+#[test]
+fn b5_catches_a_quarantine_closed_without_an_operator() {
+    let (mut rule, before, failed, after) = quarantined();
+    rule.follow(&before, &failed, &after)
+        .expect("the real scheduler opens it");
     let clear = Event::ClearQuarantine {
         machine: MachineId::from("linux"),
         attempt: attempt(1, 1),
         operator: Principal::from("ops-alice"),
     };
-    let ran_clear = Ran {
-        now: EPOCH,
-        event: clear.clone(),
-        effects: cleared.apply(EPOCH, clear),
-    };
-    check::only_operator_closes_quarantine(&before, &ran_clear, &cleared).expect("operator event is allowed");
-    // Pretend an Observe event closed the quarantine instead.
-    let fake_observe = Ran {
-        now: EPOCH,
-        event: observe_linux(0).1,
-        effects: Vec::new(),
-    };
-    assert!(check::only_operator_closes_quarantine(&before, &fake_observe, &cleared).is_err());
-}
-
-#[test]
-fn b4_catches_a_quarantined_reservation_released_on_observe() {
-    let (mut before, _) = running(RetryClass::Idempotent);
-    before.apply(
-        EPOCH,
-        Event::Finished {
-            attempt: attempt(1, 1),
-            exit: ExitStatus::Code(0),
-            cleanup: CleanupOutcome::Failed {
-                reason: "worktree stuck".to_owned(),
-            },
-        },
-    );
-    let obs = observe_linux(0).1;
-    let mut after = before.clone();
-    let ran = Ran {
-        now: EPOCH,
-        event: obs.clone(),
-        effects: after.apply(EPOCH, obs),
-    };
-    check::quarantine_holds_machine_and_reservation(&before, &ran, &after)
-        .expect("real scheduler keeps reservation while quarantined");
-
-    // Plant a bug where the reservation vanished even though the quarantine stayed open.
-    let mut buggy_json: serde_json::Value = serde_json::to_value(&after).expect("serialize");
-    buggy_json["reservations"] = serde_json::json!({});
-    let buggy: Scheduler = serde_json::from_value(buggy_json).expect("deserialize");
-    assert!(check::quarantine_holds_machine_and_reservation(&before, &ran, &buggy).is_err());
+    let mut closed = after.clone();
+    let cleared = drive(&mut closed, [(0, clear)]).remove(0);
+    assert!(rule.follow(&after, &report(), &closed).is_err(), "a report closed it");
+    rule.follow(&after, &cleared, &closed)
+        .expect("an operator may close it");
 }
 
 #[test]

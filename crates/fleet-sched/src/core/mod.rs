@@ -35,7 +35,7 @@ pub use ids::{
 pub use job::{
     CleanupOutcome, ExitStatus, JobSpec, JobState, Priority, RequeueCause, RetryClass, SourceRef, Submitter, WaitReason,
 };
-pub use ledger::{Assignment, Claim, Quarantine, Reservation, ReservationPhase};
+pub use ledger::{Claim, Quarantine, Reservation, ReservationPhase};
 pub use machine::{
     Allowed, Arch, Gpu, GpuKind, HealthLimits, HostBudget, MachineSpec, Observation, Os, PlacementMode, Pressure,
     Scope, Stamped, TrustClass,

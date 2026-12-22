@@ -2,39 +2,26 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::decision::Decision;
 use super::ids::{AttemptId, ClassName, IdempotencyKey, JobId, MachineId, Principal};
 use super::job::{CleanupOutcome, ExitStatus, JobSpec, RequeueCause};
 use super::machine::Observation;
+use super::scheduler::Config;
 use super::units::{Demand, Timestamp};
 
 /// Something that happened. The service stamps each event with the scheduler's time.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Event {
+    /// The configuration in force from here on. The service logs it when it changed since the last
+    /// start, so a replay runs each earlier event under the configuration it happened under. A
+    /// forgotten machine that a changed configuration still lists is back in the fleet.
+    Configured(Box<Config>),
     /// A client submits a job.
     Submit(JobSpec),
     /// A machine's worker reports an observation.
     Observe(MachineId, Observation),
     /// Time passed. Expire what ran out, then place queued jobs.
     Tick,
-    /// Time passed. Expire pending starts and lapsed leases without running placement.
-    Expire,
-    /// A recorded placement of an attempt onto a machine, logged by the service so replay keeps
-    /// historical assignments on their original machine regardless of configuration changes.
-    Assigned {
-        /// The assigned attempt.
-        attempt: AttemptId,
-        /// The machine chosen when the attempt was placed.
-        machine: MachineId,
-        /// The demand reserved for the attempt.
-        demand: Demand,
-        /// The start deadline.
-        start_by: Timestamp,
-        /// The stored placement decision for `explain`, when recorded.
-        #[serde(default)]
-        decision: Option<Box<Decision>>,
-    },
     /// A worker asks to start an assigned attempt. It runs the command only if the answer is
     /// [`Effect::StartAccepted`].
     Started(AttemptId),
@@ -44,22 +31,12 @@ pub enum Event {
     Finished {
         /// The attempt.
         attempt: AttemptId,
+        /// The machine that reports. A failed cleanup opens a quarantine there.
+        machine: MachineId,
         /// How it ended.
         exit: ExitStatus,
         /// Whether cleanup succeeded or failed.
         cleanup: CleanupOutcome,
-    },
-    /// Failed cleanup opened a quarantine on a machine, carrying its full identity and charged
-    /// demand so replay reproduces the exact quarantine regardless of configuration changes.
-    OpenQuarantine {
-        /// The quarantined machine.
-        machine: MachineId,
-        /// The attempt whose cleanup failed.
-        attempt: AttemptId,
-        /// The demand held charged on the machine while the quarantine stays open.
-        demand: Demand,
-        /// Why cleanup failed.
-        reason: String,
     },
     /// Someone cancels a job.
     Cancel(JobId),
@@ -248,8 +225,6 @@ pub enum Effect {
         machine: MachineId,
         /// The attempt whose cleanup failed.
         attempt: AttemptId,
-        /// The demand held charged on the machine while the quarantine stays open.
-        demand: Demand,
         /// Why cleanup failed.
         reason: String,
     },

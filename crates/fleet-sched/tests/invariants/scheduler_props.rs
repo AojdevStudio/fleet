@@ -1,9 +1,9 @@
 //! Invariants 1, 4, 5, 6, 7, 8 and 10 on `Scheduler::apply`, over generated event sequences.
 
 use fleet_sched::core::{
-    ClassName, ClassSpec, ClassTable, CleanupOutcome, Config, Demand, DurationMs, Effect, Event, ExitStatus, Interval,
-    JobId, JobState, MachineId, Mib, MilliCores, Observation, Os, Policy, Principal, Priority, RetryClass, Scheduler,
-    Scope, Timestamp, Usage,
+    AttemptId, ClassName, ClassSpec, ClassTable, CleanupOutcome, Config, Demand, DurationMs, Effect, Event, ExitStatus,
+    Fence, Interval, JobId, JobState, MachineId, Mib, MilliCores, Observation, Os, Policy, Principal, Priority,
+    RetryClass, Scheduler, Scope, Timestamp, Usage,
 };
 use proptest::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -20,11 +20,12 @@ proptest! {
     /// Any generated run keeps every invariant at every step and over the whole run.
     #[test]
     fn every_run_keeps_the_invariants((world, steps) in plan()) {
+        let mut quarantines = check::Quarantines::default();
         let (scheduler, trace) = run(&world, &steps, |before, ran, after| {
-            check::no_overcommit(&after.view())?;
+            quarantines.follow(before, ran, after)?;
+            check::no_overcommit(&after.view(), &quarantines.late)?;
             check::old_result_changes_nothing(before, ran, after)?;
-            check::quarantine_holds_machine_and_reservation(before, ran, after)?;
-            check::only_operator_closes_quarantine(before, ran, after)?;
+            check::an_assigned_job_holds_its_reservation(after)?;
             check::no_abandoned_reservations(after)?;
             check::settled_on_report(ran, after)?;
             check::unfinished_attempt_runs_again(before, ran, after)?;
@@ -39,7 +40,6 @@ proptest! {
         check::at_most_once_never_repeats(&trace, |job| scheduler.job(job).map(|record| record.spec.retry))
             .map_err(TestCaseError::fail)?;
         check::no_job_lost(&trace, &scheduler).map_err(TestCaseError::fail)?;
-        check::quarantine_oracle_matches(&trace, &scheduler).map_err(TestCaseError::fail)?;
         check::replays_to(&world.config, &trace, &scheduler).map_err(TestCaseError::fail)?;
         check::kept_decisions(&scheduler).map_err(TestCaseError::fail)?;
     }
@@ -49,12 +49,7 @@ proptest! {
     /// an open quarantine — never abandoned. Clearing all open quarantines releases the rest.
     #[test]
     fn reservations_after_cancel_failure_or_expiry_release_or_quarantine((world, steps) in plan()) {
-        let (mut scheduler, _trace) = run(&world, &steps, |before, ran, after| {
-            check::quarantine_holds_machine_and_reservation(before, ran, after)?;
-            check::only_operator_closes_quarantine(before, ran, after)?;
-            Ok(())
-        })
-        .map_err(TestCaseError::fail)?;
+        let (mut scheduler, _trace) = run(&world, &steps, |_, _, _| Ok(())).map_err(TestCaseError::fail)?;
 
         // Advance past every pending start and lease expiry, then deliver observations listing
         // only active running/needs-confirmation current attempts (all cancelled, failed, or
@@ -165,7 +160,7 @@ proptest! {
         for tick in 0..3 {
             let now = Timestamp(EPOCH.0 + tick);
             scheduler.apply(now, Event::Tick);
-            check::no_overcommit(&scheduler.view()).map_err(TestCaseError::fail)?;
+            check::no_overcommit(&scheduler.view(), &BTreeSet::new()).map_err(TestCaseError::fail)?;
             check::progress(&scheduler, now).map_err(TestCaseError::fail)?;
         }
     }
@@ -287,6 +282,7 @@ pub fn stream(policy: Policy, big: Demand, small: Demand, run_rounds: u64) -> (S
                 now,
                 Event::Finished {
                     attempt,
+                    machine: MachineId::from("m0"),
                     exit: ExitStatus::Code(0),
                     cleanup: CleanupOutcome::Clean,
                 },
@@ -317,4 +313,101 @@ pub fn stream(policy: Policy, big: Demand, small: Demand, run_rounds: u64) -> (S
         );
     }
     (scheduler, trace)
+}
+
+const FAILED: CleanupOutcome = CleanupOutcome::Failed { reason: String::new() };
+
+/// Job 1 fails its cleanup on the Linux machine, as attempt 1.1.
+fn failed_on_linux() -> Vec<Event> {
+    let attempt = AttemptId {
+        job: JobId(1),
+        fence: Fence(1),
+    };
+    let finished = Event::Finished {
+        attempt,
+        machine: MachineId::from("linux"),
+        exit: ExitStatus::Code(0),
+        cleanup: FAILED,
+    };
+    vec![
+        Event::Observe(MachineId::from("linux"), fixture::idle()),
+        Event::Observe(MachineId::from("mac"), fixture::idle()),
+        Event::Submit(fixture::spec("job", "build", RetryClass::Idempotent)),
+        Event::Tick,
+        Event::Started(attempt),
+        finished,
+    ]
+}
+
+/// The open quarantines and what each machine is charged.
+fn held(scheduler: &Scheduler) -> Vec<(&str, u64)> {
+    let charge = |machine: &MachineId| {
+        let on = scheduler.reservations().filter(|held| &held.machine == machine);
+        on.map(|held| held.demand.cpu.0).sum()
+    };
+    let open = scheduler.quarantines();
+    open.map(|open| (open.machine.0.as_str(), charge(&open.machine)))
+        .collect()
+}
+
+/// F2.2: `Forget` removes the machine and leaves its quarantine, with the charge, to an operator.
+#[test]
+fn forgetting_a_machine_keeps_its_quarantine() {
+    let mut scheduler = Scheduler::new(fixture::config());
+    for event in failed_on_linux() {
+        scheduler.apply(EPOCH, event);
+    }
+    assert_eq!(held(&scheduler), [("linux", 2_000)]);
+    scheduler.apply(EPOCH, Event::Forget(MachineId::from("linux")));
+    assert!(!scheduler.config().machines.contains_key(&MachineId::from("linux")));
+    assert_eq!(held(&scheduler), [("linux", 2_000)]);
+}
+
+/// F2.2: the report names its machine, so even a replay that puts the job on another machine
+/// opens the quarantine where the cleanup failed, and charges that machine only.
+#[test]
+fn a_replay_that_places_the_job_elsewhere_keeps_the_quarantine_where_it_was() {
+    let mut config = fixture::config();
+    config.machines.remove(&MachineId::from("linux"));
+    let mut scheduler = Scheduler::new(config);
+    for event in failed_on_linux() {
+        scheduler.apply(EPOCH, event);
+    }
+    assert_eq!(held(&scheduler), [("linux", 2_000)]);
+    assert_eq!(scheduler.reservations().count(), 1);
+}
+
+/// Found by `every_run_keeps_the_invariants`: the worker listed an attempt whose start it had not
+/// asked for yet, the job was cancelled, and the cleanup failed. The clear must end the pending
+/// reservation, because no later report would.
+#[test]
+fn a_clear_frees_an_attempt_that_was_listed_and_never_started() {
+    let linux = MachineId::from("linux");
+    let attempt = AttemptId {
+        job: JobId(1),
+        fence: Fence(1),
+    };
+    let mut scheduler = Scheduler::new(fixture::config());
+    let listed = Observation {
+        live: [attempt].into_iter().collect(),
+        ..fixture::idle()
+    };
+    let clear = Event::ClearQuarantine {
+        machine: linux.clone(),
+        attempt,
+        operator: Principal::from("ops"),
+    };
+    let failed = Event::Finished {
+        attempt,
+        machine: linux.clone(),
+        exit: ExitStatus::NotStarted,
+        cleanup: FAILED,
+    };
+    let before_the_start = failed_on_linux().into_iter().take(4);
+    let then = [Event::Observe(linux, listed), failed, Event::Cancel(JobId(1)), clear];
+    for event in before_the_start.chain(then) {
+        scheduler.apply(EPOCH, event);
+    }
+    assert_eq!(scheduler.quarantines().count(), 0);
+    assert_eq!(scheduler.reservations().count(), 0);
 }

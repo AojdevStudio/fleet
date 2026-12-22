@@ -2,6 +2,7 @@
 
 use fleet_sched::core::{Claim, Decision, JobId, Reservation, ReservationPhase, place};
 use proptest::prelude::*;
+use std::collections::BTreeSet;
 
 use crate::check;
 use crate::generate::{config, job_request, view};
@@ -41,7 +42,7 @@ proptest! {
                     phase: ReservationPhase::Pending { until: now },
                 }));
             }
-            check::no_overcommit(&view).map_err(TestCaseError::fail)?;
+            check::no_overcommit(&view, &BTreeSet::new()).map_err(TestCaseError::fail)?;
         }
     }
 }

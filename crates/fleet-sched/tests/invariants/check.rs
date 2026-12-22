@@ -16,41 +16,21 @@ use crate::run::Ran;
 
 pub type Checked = Result<(), String>;
 
-fn claimed(machine: &MachineView) -> Demand {
+/// What a machine is charged, without the attempts in `except`.
+fn claimed(machine: &MachineView, except: &BTreeSet<AttemptId>) -> Demand {
     machine
         .claims
         .iter()
+        .filter(|claim| !matches!(claim, Claim::Reservation(held) if except.contains(&held.attempt)))
         .map(Claim::demand)
         .fold(Demand::default(), |sum, demand| sum + demand)
 }
 
-fn non_quarantined_claimed(machine: &MachineView) -> Demand {
-    machine
-        .claims
-        .iter()
-        .filter(|claim| match claim {
-            Claim::Reservation(reservation) => !machine
-                .quarantines
-                .iter()
-                .any(|q| q.attempt == reservation.attempt && q.machine == reservation.machine),
-            Claim::Hold { .. } => true,
-        })
-        .map(Claim::demand)
-        .fold(Demand::default(), |sum, demand| sum + demand)
-}
-
-/// Invariants 1 and 4 on one machine: its non-quarantined claims plus its protected share fit
-/// its capacity (and when the machine has no open quarantines, all claims fit). A late failed
-/// cleanup can recharge a previously released attempt onto a machine that already placed another
-/// job; placement itself is still bounded by `chosen_has_room` against total claims.
-pub fn machine_within_capacity(view: &FleetView, id: &MachineId) -> Checked {
+/// Invariants 1 and 4 on one machine: its claims plus its protected share fit its capacity.
+fn machine_within_capacity(view: &FleetView, id: &MachineId, except: &BTreeSet<AttemptId>) -> Checked {
     let machine = &view.machines[id];
     let spec = &machine.spec;
-    let held = if machine.quarantines.is_empty() {
-        claimed(machine)
-    } else {
-        non_quarantined_claimed(machine)
-    };
+    let held = claimed(machine, except);
     if spec.protected.cpu.0 + held.cpu.0 > spec.cores.0 {
         return Err(format!(
             "{id} is overcommitted on CPU: {} protected plus {} claimed is more than {} cores.",
@@ -68,10 +48,8 @@ pub fn machine_within_capacity(view: &FleetView, id: &MachineId) -> Checked {
     Ok(())
 }
 
-/// Invariant 1 on one physical host: its guests' claims fit its budget (excluding late-recharged
-/// quarantine claims on already-quarantined guests; placement still checks total claims via
-/// `chosen_has_room`).
-pub fn host_within_budget(view: &FleetView, host: &HostId) -> Checked {
+/// Invariant 1 on one physical host: its guests' claims fit its budget.
+fn host_within_budget(view: &FleetView, host: &HostId, except: &BTreeSet<AttemptId>) -> Checked {
     let Some(budget) = view.hosts.get(host) else {
         return Ok(());
     };
@@ -79,13 +57,7 @@ pub fn host_within_budget(view: &FleetView, host: &HostId) -> Checked {
         .machines
         .values()
         .filter(|machine| machine.spec.physical_host.as_ref() == Some(host))
-        .map(|machine| {
-            if machine.quarantines.is_empty() {
-                claimed(machine)
-            } else {
-                non_quarantined_claimed(machine)
-            }
-        })
+        .map(|machine| claimed(machine, except))
         .fold(Demand::default(), |sum, demand| sum + demand);
     if held.cpu > budget.cpu || held.memory > budget.memory {
         return Err(format!(
@@ -96,12 +68,15 @@ pub fn host_within_budget(view: &FleetView, host: &HostId) -> Checked {
 }
 
 /// Invariants 1 and 4 over a whole view: no machine and no physical host is overcommitted.
-pub fn no_overcommit(view: &FleetView) -> Checked {
+/// `late` holds the attempts whose cleanup failed after their reservation had ended. Their
+/// charge comes back when the capacity may have gone to another job, so it is left out here. The
+/// next placement counts it, which [`chosen_has_room`] checks.
+pub fn no_overcommit(view: &FleetView, late: &BTreeSet<AttemptId>) -> Checked {
     for id in view.machines.keys() {
-        machine_within_capacity(view, id)?;
+        machine_within_capacity(view, id, late)?;
     }
     for host in view.hosts.keys() {
-        host_within_budget(view, host)?;
+        host_within_budget(view, host, late)?;
     }
     Ok(())
 }
@@ -118,12 +93,12 @@ pub fn chosen_has_room(decision: &Decision) -> Checked {
         demand: decision.inputs.job.demand(),
     });
     let host = machine.spec.physical_host.clone();
-    machine_within_capacity(&view, chosen)?;
+    machine_within_capacity(&view, chosen, &BTreeSet::new())?;
     if let Some(host) = host {
         if !view.hosts.contains_key(&host) {
             return Err(format!("{chosen} runs on {host}, which has no budget."));
         }
-        host_within_budget(&view, &host)?;
+        host_within_budget(&view, &host, &BTreeSet::new())?;
     }
     Ok(())
 }
@@ -284,10 +259,8 @@ pub fn decision(decision: &Decision) -> Checked {
 }
 
 /// Invariant 6, first half: a worker message about an attempt that is not the job's newest one
-/// never changes any job record. When cleanup failed for an unreconciled old assignment, it opens
-/// that quarantine and holds its recorded charge without altering any job; when cleanup is clean
-/// for an unreconciled old assignment, it only reconciles that assignment record; otherwise it
-/// changes nothing at all.
+/// changes nothing. A failed cleanup of an attempt that did exist opens its quarantine, and
+/// changes nothing on any job.
 pub fn old_result_changes_nothing(before: &Scheduler, ran: &Ran, after: &Scheduler) -> Checked {
     let Event::Finished { attempt, cleanup, .. } = &ran.event else {
         return Ok(());
@@ -298,214 +271,104 @@ pub fn old_result_changes_nothing(before: &Scheduler, ran: &Ran, after: &Schedul
     if attempt.fence == record.last_fence {
         return Ok(());
     }
-    let unreconciled = before.assignment(*attempt).cloned();
-    match (cleanup, unreconciled) {
-        (CleanupOutcome::Failed { .. }, Some(assignment)) => {
-            if before.jobs().collect::<Vec<_>>() != after.jobs().collect::<Vec<_>>() {
-                return Err(format!("A result for old attempt {attempt} changed a job record."));
-            }
-            if !after.is_attempt_quarantined(&assignment.machine, *attempt) {
-                return Err(format!(
-                    "Failed cleanup for old attempt {attempt} did not quarantine {}.",
-                    assignment.machine
-                ));
-            }
-            if !after.reservations().any(|r| {
-                r.machine == assignment.machine && r.attempt == *attempt && r.demand == assignment.demand
-            }) {
-                return Err(format!(
-                    "Failed cleanup for old attempt {attempt} did not hold its recorded demand on {}.",
-                    assignment.machine
-                ));
-            }
-            Ok(())
-        }
-        (CleanupOutcome::Clean, Some(_)) => {
-            if before.jobs().collect::<Vec<_>>() != after.jobs().collect::<Vec<_>>() {
-                return Err(format!("A clean result for old attempt {attempt} changed a job record."));
-            }
-            if before.reservations().collect::<Vec<_>>() != after.reservations().collect::<Vec<_>>() {
-                return Err(format!("A clean result for old attempt {attempt} changed reservations."));
-            }
-            if before.quarantines().collect::<Vec<_>>() != after.quarantines().collect::<Vec<_>>() {
-                return Err(format!("A clean result for old attempt {attempt} changed quarantines."));
-            }
-            Ok(())
-        }
-        _ => {
-            if before != after {
-                return Err(format!("A result for old attempt {attempt} changed the scheduler."));
-            }
-            Ok(())
-        }
+    let existed = attempt.fence < record.last_fence;
+    let unchanged = if existed && *cleanup != CleanupOutcome::Clean {
+        before.jobs().eq(after.jobs())
+    } else {
+        before == after
+    };
+    if unchanged {
+        Ok(())
+    } else {
+        Err(format!("A result for old attempt {attempt} changed the scheduler."))
     }
 }
 
-/// B4 / F2.1: failed cleanup for any unreconciled assignment always opens a quarantine on its
-/// recorded machine and holds its recorded demand charged (even when the reservation was already
-/// dropped by cancel, preparation expiry, or an observation that omitted the attempt). Quarantined
-/// machines receive no new placement, and open quarantines keep their attempt's reservation charged.
-pub fn quarantine_holds_machine_and_reservation(before: &Scheduler, ran: &Ran, after: &Scheduler) -> Checked {
-    for effect in &ran.effects {
-        if let Effect::Assign { machine, attempt, .. } = effect
-            && before.is_quarantined(machine)
-        {
-            return Err(format!(
-                "Attempt {attempt} was assigned to quarantined machine {machine}."
-            ));
-        }
-    }
-    for q in before.quarantines() {
-        if after.is_attempt_quarantined(&q.machine, q.attempt) {
-            let still_has_res = after
-                .reservations()
-                .any(|r| r.machine == q.machine && r.attempt == q.attempt && r.demand == q.demand);
-            if !still_has_res {
-                return Err(format!(
-                    "Quarantined attempt {} on {} lost its charged reservation ({:?}) while quarantine stayed open.",
-                    q.attempt, q.machine, q.demand
-                ));
-            }
-        }
-    }
-    if let Event::Finished {
-        attempt,
-        cleanup: CleanupOutcome::Failed { .. },
-        ..
-    } = &ran.event
-        && let Some(assignment) = before.assignment(*attempt)
-    {
-        if !after.is_attempt_quarantined(&assignment.machine, *attempt) {
-            return Err(format!(
-                "Failed cleanup for attempt {attempt} did not open a quarantine on {}.",
-                assignment.machine
-            ));
-        }
-        if !after
-            .reservations()
-            .any(|r| r.machine == assignment.machine && r.attempt == *attempt && r.demand == assignment.demand)
-        {
-            return Err(format!(
-                "Failed cleanup for attempt {attempt} did not charge {:?} on {}.",
-                assignment.demand, assignment.machine
-            ));
-        }
-    }
-    Ok(())
+/// B4 and B5: the quarantines that must be open, worked out from the events alone. Every report
+/// of a failed cleanup opens one on the machine the attempt was assigned to, and only an
+/// operator's clear closes it. An open one keeps its machine out of placement and its attempt's
+/// demand charged.
+#[derive(Debug, Default)]
+pub struct Quarantines {
+    assigned: BTreeMap<AttemptId, (MachineId, Demand)>,
+    open: BTreeMap<(MachineId, AttemptId), Demand>,
+    /// The attempts that had no reservation left when their quarantine opened.
+    pub late: BTreeSet<AttemptId>,
 }
 
-/// B5 / F2.2: only an operator `ClearQuarantine` event closes an open quarantine, even when the
-/// machine is removed or forgotten from the active configuration.
-pub fn only_operator_closes_quarantine(before: &Scheduler, ran: &Ran, after: &Scheduler) -> Checked {
-    for q in before.quarantines() {
-        if !after.is_attempt_quarantined(&q.machine, q.attempt) {
-            let cleared_by_operator = matches!(
-                &ran.event,
-                Event::ClearQuarantine { machine, attempt, .. }
-                    if machine == &q.machine && *attempt == q.attempt
-            );
-            if !cleared_by_operator {
-                return Err(format!(
-                    "Quarantine ({}, {}) was closed by {:?} instead of an operator ClearQuarantine event.",
-                    q.machine, q.attempt, ran.event
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Independent trace oracle: computes the expected open quarantines and charged demands directly
-/// from the event trace (never from the scheduler's internal quarantine map) and asserts the
-/// scheduler matches exactly.
-pub fn quarantine_oracle_matches(trace: &[Ran], scheduler: &Scheduler) -> Checked {
-    let mut assignments: BTreeMap<AttemptId, (MachineId, Demand)> = BTreeMap::new();
-    let mut leased: BTreeSet<AttemptId> = BTreeSet::new();
-    let mut expected: BTreeMap<(MachineId, AttemptId), Demand> = BTreeMap::new();
-
-    for ran in trace {
-        match &ran.event {
-            Event::Finished { attempt, exit, cleanup } => match cleanup {
-                CleanupOutcome::Failed { .. } => {
-                    if let Some((machine, demand)) = assignments.get(attempt).cloned() {
-                        expected.entry((machine, *attempt)).or_insert(demand);
-                    }
-                }
-                CleanupOutcome::Clean => {
-                    let refused_leased = leased.contains(attempt) && !exit.never_ran();
-                    let is_open = expected.keys().any(|(_, open_attempt)| open_attempt == attempt);
-                    if !refused_leased && !is_open {
-                        assignments.remove(attempt);
-                    }
-                }
-            },
-            Event::OpenQuarantine {
-                machine,
+impl Quarantines {
+    pub fn follow(&mut self, before: &Scheduler, ran: &Ran, after: &Scheduler) -> Checked {
+        for effect in &ran.effects {
+            if let Effect::Assign {
                 attempt,
+                machine,
                 demand,
                 ..
+            } = effect
+            {
+                if self.open.keys().any(|(quarantined, _)| quarantined == machine) {
+                    return Err(format!("{attempt} was assigned to {machine}, which is quarantined."));
+                }
+                self.assigned.insert(*attempt, (machine.clone(), *demand));
+            }
+        }
+        match &ran.event {
+            Event::Finished {
+                attempt,
+                cleanup: CleanupOutcome::Failed { .. },
+                ..
             } => {
-                assignments.entry(*attempt).or_insert((machine.clone(), *demand));
-                expected.entry((machine.clone(), *attempt)).or_insert(*demand);
+                if let Some((machine, demand)) = self.assigned.get(attempt) {
+                    self.open.insert((machine.clone(), *attempt), *demand);
+                    if !before.reservations().any(|held| held.attempt == *attempt) {
+                        self.late.insert(*attempt);
+                    }
+                }
             }
             Event::ClearQuarantine { machine, attempt, .. } => {
-                if expected.remove(&(machine.clone(), *attempt)).is_some() {
-                    assignments.remove(attempt);
-                }
+                self.open.remove(&(machine.clone(), *attempt));
             }
             _ => {}
         }
-        for effect in &ran.effects {
-            match effect {
-                Effect::Assign {
-                    attempt,
-                    machine,
-                    demand,
-                    ..
-                } => {
-                    assignments.insert(*attempt, (machine.clone(), *demand));
-                    leased.insert(*attempt);
-                }
-                Effect::StartAccepted { attempt, .. }
-                | Effect::ResultAccepted { attempt, .. }
-                | Effect::StopAttempt { attempt, .. }
-                | Effect::NeedsConfirmation { attempt, .. } => {
-                    leased.remove(attempt);
-                }
-                Effect::Requeued { job, .. } | Effect::Cancelled { job } => {
-                    leased.retain(|attempt| attempt.job != *job);
-                }
-                _ => {}
+
+        let open: BTreeSet<_> = after
+            .quarantines()
+            .map(|open| (open.machine.clone(), open.attempt))
+            .collect();
+        if !open.iter().eq(self.open.keys()) {
+            return Err(format!(
+                "After {:?} the quarantines {:?} must be open, and {open:?} are.",
+                ran.event,
+                self.open.keys()
+            ));
+        }
+        for ((machine, attempt), demand) in &self.open {
+            let charged = after
+                .reservations()
+                .any(|held| held.attempt == *attempt && held.machine == *machine && held.demand == *demand);
+            if !charged {
+                return Err(format!(
+                    "The quarantine of {attempt} does not hold {demand:?} on {machine}."
+                ));
             }
         }
+        Ok(())
     }
+}
 
-    let actual: BTreeMap<(MachineId, AttemptId), Demand> = scheduler
-        .quarantines()
-        .map(|q| ((q.machine.clone(), q.attempt), q.demand))
-        .collect();
-    if actual != expected {
-        return Err(format!(
-            "Quarantine oracle mismatch: expected {expected:?}, scheduler had {actual:?}."
-        ));
-    }
-    for ((machine, attempt), demand) in &expected {
-        match scheduler
-            .reservations()
-            .find(|r| &r.machine == machine && r.attempt == *attempt)
+/// An assigned job has its reservation until it starts, also when a quarantine opened and closed
+/// on it in the meantime. Without it the start would run on capacity that nothing counts.
+pub fn an_assigned_job_holds_its_reservation(after: &Scheduler) -> Checked {
+    for record in after.jobs() {
+        if let JobState::Leased { machine, fence, .. } = &record.state
+            && !after
+                .reservations()
+                .any(|held| held.attempt.job == record.id && held.attempt.fence == *fence && held.machine == *machine)
         {
-            Some(reservation) if reservation.demand == *demand => {}
-            Some(reservation) => {
-                return Err(format!(
-                    "Quarantine ({machine}, {attempt}) holds reservation {:?}, expected {demand:?}.",
-                    reservation.demand
-                ));
-            }
-            None => {
-                return Err(format!(
-                    "Quarantine ({machine}, {attempt}) is missing its charged reservation ({demand:?})."
-                ));
-            }
+            return Err(format!(
+                "Job {} is assigned to {machine} with no reservation.",
+                record.id
+            ));
         }
     }
     Ok(())
@@ -710,12 +573,15 @@ pub fn no_job_lost(trace: &[Ran], scheduler: &Scheduler) -> Checked {
     Ok(())
 }
 
-/// Invariant 5: the same timestamped events in a fresh scheduler give an equal state and equal
-/// effects, and the state survives a JSON round trip exactly.
+/// Invariant 5: the same timestamped events, read back from JSON as the service's log is, give an
+/// equal state and equal effects in a fresh scheduler, and the state survives a JSON round trip
+/// exactly.
 pub fn replays_to(config: &Config, trace: &[Ran], scheduler: &Scheduler) -> Checked {
     let mut fresh = Scheduler::new(config.clone());
     for ran in trace {
-        if fresh.apply(ran.now, ran.event.clone()) != ran.effects {
+        let json = serde_json::to_string(&ran.event).map_err(|error| format!("An event did not serialize: {error}"))?;
+        let event = serde_json::from_str(&json).map_err(|error| format!("An event did not parse: {error}"))?;
+        if fresh.apply(ran.now, event) != ran.effects {
             return Err(format!(
                 "Replaying {:?} at {:?} gave other effects.",
                 ran.event, ran.now
@@ -724,9 +590,6 @@ pub fn replays_to(config: &Config, trace: &[Ran], scheduler: &Scheduler) -> Chec
     }
     if fresh != *scheduler {
         return Err("Replaying the event list gave a different state.".to_owned());
-    }
-    if fresh.quarantines().collect::<Vec<_>>() != scheduler.quarantines().collect::<Vec<_>>() {
-        return Err("Replaying the event list gave different open quarantines.".to_owned());
     }
     let json = serde_json::to_string(scheduler).map_err(|error| format!("The state did not serialize: {error}"))?;
     let back: Scheduler = serde_json::from_str(&json).map_err(|error| format!("The state did not parse: {error}"))?;

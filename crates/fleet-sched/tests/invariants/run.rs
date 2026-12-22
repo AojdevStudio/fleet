@@ -6,7 +6,7 @@
 
 use fleet_sched::core::{
     AttemptId, CleanupOutcome, Config, Effect, Event, ExitStatus, Fence, JobSpec, JobState, MachineId, Observation,
-    Principal, Scheduler, Timestamp,
+    PlacementMode, Principal, Scheduler, Timestamp, TrustClass,
 };
 use proptest::prelude::*;
 
@@ -77,7 +77,19 @@ pub enum Action {
     Forget {
         machine: usize,
     },
+    Configure {
+        machine: usize,
+        edit: Edit,
+    },
     Restart,
+}
+
+/// What a changed configuration says about one machine. The rest is as the world has it.
+#[derive(Debug, Clone, Copy)]
+pub enum Edit {
+    Nothing,
+    Manual,
+    OtherTrust,
 }
 
 #[derive(Debug, Clone)]
@@ -123,6 +135,8 @@ pub fn action() -> impl Strategy<Value = Action> {
         2 => (pick, aim, any::<bool>()).prop_map(|(pick, aim, ran)| Action::Resolve { pick, aim, ran }),
         2 => (pick, aim).prop_map(|(pick, aim)| Action::ClearQuarantine { pick, aim }),
         1 => (0usize..4).prop_map(|machine| Action::Forget { machine }),
+        1 => (0usize..4, prop_oneof![Just(Edit::Nothing), Just(Edit::Manual), Just(Edit::OtherTrust)])
+            .prop_map(|(machine, edit)| Action::Configure { machine, edit }),
         1 => Just(Action::Restart),
     ]
 }
@@ -218,8 +232,8 @@ pub fn event(world: &World, scheduler: &Scheduler, action: &Action) -> Option<Ev
             aim,
             exit,
             cleanup,
-        } => Event::Finished {
-            attempt: nth(
+        } => {
+            let attempt = nth(
                 &attempts(scheduler, *aim, |state| {
                     matches!(
                         state,
@@ -227,10 +241,16 @@ pub fn event(world: &World, scheduler: &Scheduler, action: &Action) -> Option<Ev
                     )
                 }),
                 *pick,
-            )?,
-            exit: *exit,
-            cleanup: cleanup.clone(),
-        },
+            )?;
+            // The service takes a report only from the machine the attempt is assigned to.
+            let machine = scheduler.attempt_machine(attempt).cloned();
+            Event::Finished {
+                attempt,
+                machine: machine.unwrap_or_else(|| machine_id(world, *pick).0),
+                exit: *exit,
+                cleanup: cleanup.clone(),
+            }
+        }
         Action::Cancel { pick } => Event::Cancel(nth(
             &scheduler.jobs().map(|record| record.id).collect::<Vec<_>>(),
             *pick,
@@ -272,6 +292,21 @@ pub fn event(world: &World, scheduler: &Scheduler, action: &Action) -> Option<Ev
             }
         }
         Action::Forget { machine } => Event::Forget(machine_id(world, *machine).0),
+        Action::Configure { machine, edit } => {
+            let mut config = world.config.clone();
+            let spec = config.machines.get_mut(&machine_id(world, *machine).0)?;
+            match edit {
+                Edit::Nothing => {}
+                Edit::Manual => spec.placement = PlacementMode::Manual,
+                Edit::OtherTrust => {
+                    spec.trust = match spec.trust {
+                        TrustClass::Trusted => TrustClass::Disposable,
+                        TrustClass::Disposable => TrustClass::Trusted,
+                    }
+                }
+            }
+            Event::Configured(Box::new(config))
+        }
         Action::Restart => Event::Restarted,
     })
 }

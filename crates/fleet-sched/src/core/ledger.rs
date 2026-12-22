@@ -34,18 +34,6 @@ pub struct Reservation {
     pub phase: ReservationPhase,
 }
 
-/// Recorded facts of an assigned attempt that survive cancel, lease expiry, and observations
-/// until the attempt's cleanup has been reconciled.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Assignment {
-    /// The assigned attempt.
-    pub attempt: AttemptId,
-    /// The machine the attempt was assigned to.
-    pub machine: MachineId,
-    /// The demand reserved for this attempt at assignment.
-    pub demand: Demand,
-}
-
 /// An open quarantine on a machine, opened by a failed attempt cleanup and closed only by an
 /// operator event.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,8 +42,6 @@ pub struct Quarantine {
     pub machine: MachineId,
     /// The attempt whose cleanup failed.
     pub attempt: AttemptId,
-    /// The demand held charged on the machine while this quarantine is open.
-    pub demand: Demand,
     /// Why cleanup failed.
     pub reason: String,
     /// When the quarantine was opened.
