@@ -209,7 +209,7 @@ index 6f2edfec..088fd59b 100644
      Effect.gen(function* () {
        const { fs, commands, invocations, control, makeService } = yield* makeHarness();
 diff --git a/apps/server/src/cloud/bootService.ts b/apps/server/src/cloud/bootService.ts
-index af59b6de..9a817321 100644
+index af59b6de..4cacdfeb 100644
 --- a/apps/server/src/cloud/bootService.ts
 +++ b/apps/server/src/cloud/bootService.ts
 @@ -1,3 +1,4 @@
@@ -253,13 +253,14 @@ index af59b6de..9a817321 100644
    const processRunner = yield* ProcessRunner.ProcessRunner;
    // Without a login session nothing sets this, so `--user` commands cannot find the user bus.
    // The directory only appears once lingering starts the manager, so it need not exist yet.
-@@ -1553,6 +1560,41 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
+@@ -1553,6 +1560,31 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
        }
      }
  
 +    // Only installs need a feed. A handed-off install must resolve it
 +    // independently without putting the private URL on the command line.
 +    let feed = releaseBaseUrl?.trim();
++    let feedIsUnsaved = false;
 +    if (cliReleaseChannelOf(input.cliVersion) === "nightly") {
 +      const policy = yield* ManagedPolicy.ManagedPolicy.pipe(
 +        Effect.provide(ManagedPolicy.layer.pipe(Layer.provide(NodeCrypto.layerSignature))),
@@ -277,25 +278,14 @@ index af59b6de..9a817321 100644
 +          try: () => readServiceEnvironment(input.baseDir, {}),
 +          catch: (cause) => new BootServiceInstallError({ cause }),
 +        }))[CLI_RELEASE_BASE_URL_ENV]?.trim();
-+        if (
-+          runningInsideService &&
-+          options?.start !== false &&
-+          feed &&
-+          feed !== saved &&
-+          (manager.kind === "systemd" ||
-+            (manager.kind === "launchd" && (yield* launchdJobState) !== "unloaded"))
-+        ) {
-+          return yield* new BootServiceCommandError({
-+            step: "finding a matching nightly feed in managed policy or service.env for the detached installer",
-+          });
-+        }
++        feedIsUnsaved = Boolean(feed) && feed !== saved;
 +        feed ||= saved;
 +      }
 +    }
      yield* ensurePinnedRuntimeInstalled({
        ...(options?.onProgress === undefined ? {} : { onProgress: options.onProgress }),
        baseDir: input.baseDir,
-@@ -1563,7 +1605,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
+@@ -1563,7 +1595,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
        httpClient,
        platform,
        arch,
@@ -304,6 +294,32 @@ index af59b6de..9a817321 100644
        validate: (runtime) =>
          runStagedServicePreflight({
            runner,
+@@ -1589,7 +1621,17 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
+       .pipe(Effect.mapError((cause) => new BootServiceInstallError({ cause })));
+     // Stop outside the selection lock: the launcher may be waiting to acquire it.
+     const start = options?.start !== false;
++    const requireSavedFeed = Effect.suspend(() =>
++      feedIsUnsaved
++        ? Effect.fail(
++            new BootServiceCommandError({
++              step: "finding a matching nightly feed in managed policy or service.env for the detached installer",
++            }),
++          )
++        : Effect.void,
++    );
+     if (installed && start && runningInsideService && manager.kind === "systemd") {
++      yield* requireSavedFeed;
+       // Stopping the unit from inside it kills this process before the start.
+       // A transient unit runs the same install from outside, stop first, so it
+       // still serialises with a remote update the launcher may be starting.
+@@ -1621,6 +1663,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
+       manager.kind === "launchd" &&
+       (yield* launchdJobState) !== "unloaded"
+     ) {
++      yield* requireSavedFeed;
+       yield* handOffToLaunchAgent([
+         runtimePaths.entryPath,
+         "service",
 diff --git a/apps/server/src/cloud/pinnedRuntime.ts b/apps/server/src/cloud/pinnedRuntime.ts
 index 7e7aec77..ab513d11 100644
 --- a/apps/server/src/cloud/pinnedRuntime.ts
