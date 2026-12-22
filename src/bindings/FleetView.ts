@@ -14,7 +14,13 @@ import type { RunnerView } from "./RunnerView";
 import type { TailnetDeviceView } from "./TailnetDeviceView";
 import type { TailnetStatusView } from "./TailnetStatusView";
 
-export type FleetView = { generatedAt: string, source: DataSource, summary: FleetSummary, 
+export type FleetView = { generatedAt: string, 
+/**
+ * Goes up when a saved setting changes where data comes from: demo data, the inventory or the
+ * Fleet service. A page that reads on its own, such as Projects, shows
+ * only an answer that carries this number.
+ */
+settingsRevision: number, source: DataSource, summary: FleetSummary, 
 /**
  * Shared attention findings; summary.attention counts the ones that aren't cleared.
  */

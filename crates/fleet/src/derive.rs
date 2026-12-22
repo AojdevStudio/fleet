@@ -115,6 +115,7 @@ pub(crate) fn derive_without_issues(
         pools,
         rollout,
         broker: crate::broker::view::BrokerView::default(),
+        settings_revision: 0,
     };
     if source == DataSource::Demo {
         crate::monitoring::demo::attach(&mut view, now);

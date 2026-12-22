@@ -9,14 +9,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use fleet_sched::core::threads::provider_of;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::broker::view::FleetBoard;
 use crate::desired::model::SshTransport;
+use crate::desired::process::SubprocessRunner;
 use crate::desired::py::sh_quote;
-use crate::desired::remote::{Connection, RemoteClient};
+use crate::desired::remote::{Connection, Programs, RemoteClient};
 
 const SCRIPT: &str = include_str!("../scripts/projects.py");
 const PROBE_TIMEOUT: Duration = Duration::from_secs(90);
@@ -85,7 +87,8 @@ impl fmt::Display for Repository {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Approved {
-    pub broker: Broker,
+    /// For the command. The app reads the Fleet service from its own setting.
+    pub broker: Option<Broker>,
     pub machines: Vec<Worker>,
     pub projects: Vec<Project>,
 }
@@ -658,20 +661,33 @@ struct SetupReply {
 }
 
 /// Runs the script on the machines. A fake [`RemoteClient`] runner stands in for them in tests.
-#[derive(Debug, Clone, Copy)]
-pub struct Fleet<'a> {
-    pub remote: &'a RemoteClient,
-    pub local: &'a RemoteClient,
+#[derive(Debug)]
+pub struct Fleet {
+    pub remote: RemoteClient,
+    pub local: RemoteClient,
 }
 
-impl Fleet<'_> {
+impl Fleet {
+    /// The real programs on this machine.
+    pub fn installed() -> Self {
+        let (runner, limit) = (std::sync::Arc::new(SubprocessRunner), Duration::from_secs(20));
+        Self {
+            remote: RemoteClient::new(runner.clone(), limit, Programs::installed()),
+            local: RemoteClient::local(runner, limit),
+        }
+    }
+
     fn run<T: serde::de::DeserializeOwned>(
         &self,
         machine: &Worker,
         request: &serde_json::Value,
         timeout: Duration,
     ) -> Result<T, String> {
-        let client = if machine.ssh.is_some() { self.remote } else { self.local };
+        let client = if machine.ssh.is_some() {
+            &self.remote
+        } else {
+            &self.local
+        };
         let connection = Connection {
             id: &machine.id,
             target: machine.ssh.as_deref(),
@@ -779,6 +795,65 @@ pub fn assess_all(
                 })
         })
         .collect()
+}
+
+/// One answer for the app's Projects page, and the settings it was read under.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, rename = "FleetProjectsRead")]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectsRead {
+    /// [`crate::model::FleetView::settings_revision`] at the read.
+    pub settings_revision: u32,
+    pub view: ProjectsView,
+}
+
+/// What the app's Projects page shows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, rename = "FleetProjects")]
+#[serde(tag = "state", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum ProjectsView {
+    /// There is no approval file at `path`.
+    NotSetUp { path: String },
+    /// Every row comes from one read of the machines that ended at `read_at`.
+    Read {
+        /// The approval file the rows come from.
+        path: String,
+        read_at: DateTime<Utc>,
+        rows: Vec<Readiness>,
+    },
+}
+
+/// Reads every approved machine and project. Changes nothing, and can take as long as the slowest
+/// machine's limit. `board` is asked after the machines answer, so the rows use what the service
+/// allows by then.
+///
+/// # Errors
+///
+/// A sentence when the approval file can't be read or breaks a rule.
+pub fn read_view(
+    path: &std::path::Path,
+    fleet: &Fleet,
+    board: impl FnOnce() -> Result<FleetBoard, String>,
+) -> Result<ProjectsView, String> {
+    // The page shows a command that names this file, and it can run from any folder.
+    let path = &std::path::absolute(path).map_err(|e| format!("{} is not a usable path: {e}", path.display()))?;
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ProjectsView::NotSetUp {
+                path: path.display().to_string(),
+            });
+        }
+        Err(error) => return Err(format!("{} could not be read: {error}", path.display())),
+    };
+    let approved = Approved::parse(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    let facts = fleet.read(&approved, &BTreeMap::new());
+    let board = board();
+    Ok(ProjectsView::Read {
+        path: path.display().to_string(),
+        read_at: Utc::now(),
+        rows: assess_all(&approved, &facts, board.as_ref().map_err(String::as_str)),
+    })
 }
 
 #[cfg(test)]

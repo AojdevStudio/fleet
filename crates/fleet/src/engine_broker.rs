@@ -25,6 +25,50 @@ pub struct BrokerTestSummary {
 }
 
 impl Engine {
+    /// Reads the approved projects on every machine, for the Projects page. Blocks until the slowest
+    /// machine answers or its limit ends. Demo data reads nothing. The answer carries the number of
+    /// the settings it was read under.
+    ///
+    /// # Errors
+    ///
+    /// A sentence when the approval file beside the inventory can't be used, or a setting was saved
+    /// during the read.
+    pub fn read_projects(&self) -> Result<crate::projects::ProjectsRead, String> {
+        self.read_projects_with(&crate::projects::Fleet::installed())
+    }
+
+    pub(crate) fn read_projects_with(
+        &self,
+        fleet: &crate::projects::Fleet,
+    ) -> Result<crate::projects::ProjectsRead, String> {
+        let (config, settings_revision) = self.config_and_revision();
+        let view = if config.demo_mode {
+            Ok(crate::demo_projects::view(chrono::Utc::now()))
+        } else {
+            let path = self.inventory_path().with_file_name("projects.toml");
+            crate::projects::read_view(&path, fleet, || self.current_board())
+        };
+        // A number that moved on also shows a setting that was changed and changed back.
+        if self.config_and_revision().1 != settings_revision {
+            return Err("The settings changed during the check. Check again.".into());
+        }
+        Ok(crate::projects::ProjectsRead {
+            settings_revision,
+            view: view?,
+        })
+    }
+
+    /// The board, only when the latest read of it worked.
+    fn current_board(&self) -> Result<crate::broker::view::FleetBoard, String> {
+        use crate::broker::view::BrokerView;
+        match self.view().broker {
+            BrokerView::Current { read, .. } => Ok(read.board),
+            BrokerView::Failed { error, .. } => Err(error),
+            BrokerView::Checking { .. } => Err("its first read has not finished.".into()),
+            BrokerView::NotConfigured => Err("no address is set. Add it under Load balancing.".into()),
+        }
+    }
+
     /// The saved broker setting.
     pub fn broker_setting(&self) -> Option<BrokerSetting> {
         self.config().broker

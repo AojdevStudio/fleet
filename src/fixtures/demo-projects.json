@@ -1,0 +1,93 @@
+{
+  "state": "read",
+  "path": "/Users/you/fleet/inventory/projects.toml",
+  "readAt": "2026-10-03T12:00:00Z",
+  "rows": [
+    {
+      "repository": "github.com/acme/api",
+      "machine": "studio",
+      "ready": true,
+      "blocked": false,
+      "steps": [],
+      "reasons": [],
+      "explanation": [],
+      "commit": "4f0c2b7d9e1a3c5b7d9f1e3a5c7b9d1f3e5a7c9b",
+      "dirty": 3,
+      "models": [
+        "codex/gpt-example"
+      ]
+    },
+    {
+      "repository": "github.com/acme/api",
+      "machine": "mac-mini-02",
+      "ready": false,
+      "blocked": true,
+      "steps": [],
+      "reasons": [
+        {
+          "kind": "unreachable",
+          "error": "no answer within 20 seconds"
+        }
+      ],
+      "explanation": [
+        "This machine did not answer: no answer within 20 seconds"
+      ],
+      "commit": null,
+      "dirty": 0,
+      "models": []
+    },
+    {
+      "repository": "github.com/acme/api",
+      "machine": "dev-box",
+      "ready": false,
+      "blocked": false,
+      "steps": [
+        "clone",
+        "addToT3"
+      ],
+      "reasons": [],
+      "explanation": [],
+      "commit": "4f0c2b7d9e1a3c5b7d9f1e3a5c7b9d1f3e5a7c9b",
+      "dirty": 0,
+      "models": [
+        "codex/gpt-example"
+      ]
+    },
+    {
+      "repository": "github.com/acme/web",
+      "machine": "studio",
+      "ready": false,
+      "blocked": false,
+      "steps": [
+        "fetchCommit"
+      ],
+      "reasons": [],
+      "explanation": [],
+      "commit": "4f0c2b7d9e1a3c5b7d9f1e3a5c7b9d1f3e5a7c9b",
+      "dirty": 0,
+      "models": [
+        "codex/gpt-example"
+      ]
+    },
+    {
+      "repository": "github.com/acme/web",
+      "machine": "dev-box",
+      "ready": false,
+      "blocked": false,
+      "steps": [],
+      "reasons": [
+        {
+          "kind": "notApprovedInBroker"
+        }
+      ],
+      "explanation": [
+        "The Fleet service does not allow this project here."
+      ],
+      "commit": "4f0c2b7d9e1a3c5b7d9f1e3a5c7b9d1f3e5a7c9b",
+      "dirty": 0,
+      "models": [
+        "codex/gpt-example"
+      ]
+    }
+  ]
+}

@@ -533,6 +533,11 @@ pub enum DataSource {
 #[serde(rename_all = "camelCase")]
 pub struct FleetView {
     pub generated_at: DateTime<Utc>,
+    /// Goes up when a saved setting changes where data comes from: demo data, the inventory or the
+    /// Fleet service. A page that reads on its own, such as Projects, shows
+    /// only an answer that carries this number.
+    #[serde(default)]
+    pub settings_revision: u32,
     pub source: DataSource,
     pub summary: FleetSummary,
     /// Shared attention findings; summary.attention counts the ones that aren't cleared.

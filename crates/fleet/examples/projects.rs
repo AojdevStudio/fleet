@@ -7,12 +7,9 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::time::Duration;
 
 use fleet::broker::view::FleetBoard;
 use fleet::broker::{self, BrokerSetting, TokenReader};
-use fleet::desired::process::SubprocessRunner;
-use fleet::desired::remote::{Programs, RemoteClient};
 use fleet::projects::{Approved, Fleet, Readiness, Repository, assess_all};
 
 const USAGE: &str =
@@ -76,14 +73,9 @@ async fn run() -> Result<bool, String> {
         (Some(_), _) => return Err("--commit takes a full commit ID and needs --repository.".into()),
     };
 
-    let setting = BrokerSetting::parse(&approved.broker.address, &approved.broker.token_file)?;
-    let runner = Arc::new(SubprocessRunner);
-    let remote = RemoteClient::new(runner.clone(), Duration::from_secs(20), Programs::installed());
-    let local = RemoteClient::local(runner, Duration::from_secs(20));
-    let fleet = Fleet {
-        remote: &remote,
-        local: &local,
-    };
+    let broker = approved.broker.as_ref().ok_or("the file has no [broker].")?;
+    let setting = BrokerSetting::parse(&broker.address, &broker.token_file)?;
+    let fleet = Fleet::installed();
     let read = async || -> Vec<Readiness> {
         let board = read_board(setting.clone()).await;
         let facts = fleet.read(&approved, &commits);
