@@ -3,32 +3,27 @@ import fc from "fast-check";
 import { execFileSync } from "node:child_process";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import type { AppConfig } from "../../bindings/AppConfig";
 import type { FleetProjectReadiness } from "../../bindings/FleetProjectReadiness";
 import type { FleetProjects } from "../../bindings/FleetProjects";
 import type { FleetProjectStep } from "../../bindings/FleetProjectStep";
-import { previewProjects } from "../../lib/preview";
+import { previewFleet, previewProjects } from "../../lib/preview";
 import { projectGroups, readinessLabel, setupCommand, STEP_TEXT } from "../../lib/projects";
-import { ProjectsDetail } from "./Projects";
+import { ProjectsDetail, readFor } from "./Projects";
 
-const live = { demoMode: false, inventoryPath: null, broker: null } as unknown as AppConfig;
-const sourceOf = (c: AppConfig) => ({ demo: c.demoMode, inventory: c.inventoryPath, broker: c.broker });
 const plain = (html: string) =>
   html.replace(/<[^>]+>/g, " ").replace(/&#x27;/g, "'").replace(/&quot;/g, '"').replace(/&amp;/g, "&").replace(/\s+/g, " ").trim();
 
-/** The page under `now`, after a read that finished under `during`, and then perhaps a failed one. */
-function html(shown?: FleetProjects, options: { now?: AppConfig; during?: AppConfig; failed?: boolean } = {}) {
-  const { now = live, failed = false } = options;
-  const during = options.during ?? now;
+/** The page at settings 7, after a read that finished under settings `during`, and then perhaps a failed one. */
+function html(shown?: FleetProjects, { during = 7, failed = false } = {}) {
   const client = new QueryClient();
-  client.setQueryData(["config"], now);
-  const key = ["projects", sourceOf(during)];
+  const key = ["projects", during];
   if (shown) client.setQueryData(key, shown);
   if (failed) {
     const query = client.getQueryCache().build(client, { queryKey: key });
     query.setState({ status: "error", error: new Error("permission denied"), errorUpdatedAt: Date.now() });
   }
-  return renderToStaticMarkup(<QueryClientProvider client={client}><ProjectsDetail /></QueryClientProvider>);
+  const view = { ...previewFleet(), settingsRevision: 7 };
+  return renderToStaticMarkup(<QueryClientProvider client={client}><ProjectsDetail view={view} /></QueryClientProvider>);
 }
 const page = (...args: Parameters<typeof html>) => plain(html(...args));
 
@@ -78,19 +73,16 @@ describe("Projects page", () => {
     );
   });
 
-  it("never shows an answer for other settings", () => {
-    const others: AppConfig[] = [
-      { ...live, demoMode: true },
-      { ...live, inventoryPath: "/other/fleet.toml" },
-      { ...live, broker: { address: "https://broker.example.test", tokenFile: "/t" } },
-    ];
-    for (const other of others) {
-      for (const [now, during] of [[live, other], [other, live]] as const) {
-        const text = page(previewProjects(), { now, during });
-        expect(text).toContain("Checking every machine");
-        expect(text).not.toContain("acme");
-      }
+  it("never shows an answer for other settings", async () => {
+    for (const during of [6, 8]) {
+      const text = page(previewProjects(), { during });
+      expect(text).toContain("Checking every machine");
+      expect(text).not.toContain("acme");
+      // An answer that arrives late, or for a change the page has not heard of yet, is refused too.
+      const answer = { settingsRevision: during, view: previewProjects() };
+      await expect(readFor(7, () => Promise.resolve(answer))).rejects.toThrow("settings changed");
     }
+    await expect(readFor(7, () => Promise.resolve({ settingsRevision: 7, view: previewProjects() }))).resolves.toMatchObject({ state: "read" });
   });
 
   it("says it is checking before the first read, and never shows an empty list as an answer", () => {

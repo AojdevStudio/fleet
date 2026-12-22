@@ -50,7 +50,7 @@ pub fn switch_demo_mode(app: &AppHandle, engine: &Engine, poller: &Poller, on: b
 
 /// Reads the approved projects on every machine. Changes nothing.
 #[tauri::command]
-pub async fn read_projects(engine: EngineState<'_>) -> Result<fleet::projects::ProjectsView> {
+pub async fn read_projects(engine: EngineState<'_>) -> Result<fleet::projects::ProjectsRead> {
     let engine = Arc::clone(&engine);
     tauri::async_runtime::spawn_blocking(move || engine.read_projects())
         .await

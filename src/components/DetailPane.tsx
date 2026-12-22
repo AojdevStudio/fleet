@@ -48,7 +48,7 @@ export function DetailPane({ view, selection }: { view: FleetView; selection: Se
     case "overview": body = <Overview view={view} />; break;
     case "queue": body = <QueueDetail view={view} />; break;
     case "load-balancing": body = <LoadBalancingDetail view={view} />; break;
-    case "projects": body = <ProjectsDetail />; break;
+    case "projects": body = <ProjectsDetail view={view} />; break;
     case "machine": body = machine ? <MachineDetail machine={machine} view={view} /> : null; break;
     case "runner": body = runner ? <RunnerDetail runner={runner} view={view} /> : null; break;
     case "add-machine": body = <AddMachine view={view} />; break;

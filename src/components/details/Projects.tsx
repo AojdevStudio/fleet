@@ -1,25 +1,33 @@
 import { useQuery } from "@tanstack/react-query";
 import type { FleetProjectReadiness } from "../../bindings/FleetProjectReadiness";
+import type { FleetProjects } from "../../bindings/FleetProjects";
+import type { FleetView } from "../../bindings/FleetView";
 import { STEP_TEXT, projectGroups, readinessLabel, setupCommand } from "../../lib/projects";
-import { useConfig } from "../../hooks";
 import { commands } from "../../lib/tauri";
 import { CopyValue } from "../CopyValue";
 import { Icon } from "../icons";
 import { Button, Callout, EmptyLine, Pill, Section, TimeAgo } from "../ui";
 import { List, PageHeader } from "./shared";
 
+/** One read, refused when the app answers for other settings than the page shows. */
+export async function readFor(revision: number, read = commands.readProjects): Promise<FleetProjects> {
+  const answer = await read();
+  if (answer.settingsRevision !== revision) throw new Error("The settings changed during the check. Check again.");
+  return answer.view;
+}
+
 /** Which machines can take placed work for each approved project, and why not. A first version: the layout will change. */
-export function ProjectsDetail() {
+export function ProjectsDetail({ view }: { view: FleetView }) {
   // Each read signs in to every machine, so it runs when the page opens or someone asks, never on a timer.
-  // The key names what the read is about, so an answer for demo data, another inventory or another service never shows.
-  const { data: config } = useConfig();
-  const source = config && { demo: config.demoMode, inventory: config.inventoryPath, broker: config.broker };
+  // The view's number names the settings on screen, so an answer read under any others never shows. It comes with the
+  // same update as the demo banner.
+  const revision = view.settingsRevision;
   const read = useQuery({
-    queryKey: ["projects", source], queryFn: commands.readProjects, enabled: source !== undefined,
+    queryKey: ["projects", revision], queryFn: () => readFor(revision),
     staleTime: 5 * 60_000, retry: false, refetchOnWindowFocus: false,
   });
   const shown = read.data;
-  const checking = read.isFetching || source === undefined;
+  const checking = read.isFetching;
   return (
     <div>
       <PageHeader

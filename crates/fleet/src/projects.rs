@@ -661,20 +661,33 @@ struct SetupReply {
 }
 
 /// Runs the script on the machines. A fake [`RemoteClient`] runner stands in for them in tests.
-#[derive(Debug, Clone, Copy)]
-pub struct Fleet<'a> {
-    pub remote: &'a RemoteClient,
-    pub local: &'a RemoteClient,
+#[derive(Debug)]
+pub struct Fleet {
+    pub remote: RemoteClient,
+    pub local: RemoteClient,
 }
 
-impl Fleet<'_> {
+impl Fleet {
+    /// The real programs on this machine.
+    pub fn installed() -> Self {
+        let (runner, limit) = (std::sync::Arc::new(SubprocessRunner), Duration::from_secs(20));
+        Self {
+            remote: RemoteClient::new(runner.clone(), limit, Programs::installed()),
+            local: RemoteClient::local(runner, limit),
+        }
+    }
+
     fn run<T: serde::de::DeserializeOwned>(
         &self,
         machine: &Worker,
         request: &serde_json::Value,
         timeout: Duration,
     ) -> Result<T, String> {
-        let client = if machine.ssh.is_some() { self.remote } else { self.local };
+        let client = if machine.ssh.is_some() {
+            &self.remote
+        } else {
+            &self.local
+        };
         let connection = Connection {
             id: &machine.id,
             target: machine.ssh.as_deref(),
@@ -784,6 +797,16 @@ pub fn assess_all(
         .collect()
 }
 
+/// One answer for the app's Projects page, and the settings it was read under.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, rename = "FleetProjectsRead")]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectsRead {
+    /// [`crate::model::FleetView::settings_revision`] at the read.
+    pub settings_revision: u32,
+    pub view: ProjectsView,
+}
+
 /// What the app's Projects page shows.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export, rename = "FleetProjects")]
@@ -809,8 +832,11 @@ pub enum ProjectsView {
 /// A sentence when the approval file can't be read or breaks a rule.
 pub fn read_view(
     path: &std::path::Path,
+    fleet: &Fleet,
     board: impl FnOnce() -> Result<FleetBoard, String>,
 ) -> Result<ProjectsView, String> {
+    // The page shows a command that names this file, and it can run from any folder.
+    let path = &std::path::absolute(path).map_err(|e| format!("{} is not a usable path: {e}", path.display()))?;
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -821,12 +847,6 @@ pub fn read_view(
         Err(error) => return Err(format!("{} could not be read: {error}", path.display())),
     };
     let approved = Approved::parse(&text).map_err(|e| format!("{}: {e}", path.display()))?;
-    let runner = std::sync::Arc::new(SubprocessRunner);
-    let limit = Duration::from_secs(20);
-    let fleet = Fleet {
-        remote: &RemoteClient::new(runner.clone(), limit, Programs::installed()),
-        local: &RemoteClient::local(runner, limit),
-    };
     let facts = fleet.read(&approved, &BTreeMap::new());
     let board = board();
     Ok(ProjectsView::Read {

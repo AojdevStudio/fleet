@@ -12,6 +12,8 @@ use serde_json::json;
 
 use super::*;
 use crate::desired::process::{CommandError, CommandResult, CommandRunner, NonZeroExit, SubprocessRunner};
+use crate::desired::remote::Programs;
+use crate::desired::testing::RecordingRunner;
 
 const FILE: &str = include_str!("../../../inventory/projects.example.toml");
 const COMMIT: &str = "1111111111111111111111111111111111111111";
@@ -509,14 +511,12 @@ c.commit()
         let mut file = approved();
         file.machines.truncate(1);
         file.machines[0].ssh = None;
-        let client = RemoteClient::local(Arc::new(InHome(self.0.clone())), Duration::from_secs(20));
-        act(
-            &Fleet {
-                remote: &client,
-                local: &client,
-            },
-            &file,
-        )
+        let client = || RemoteClient::local(Arc::new(InHome(self.0.clone())), Duration::from_secs(20));
+        let fleet = Fleet {
+            remote: client(),
+            local: client(),
+        };
+        act(&fleet, &file)
     }
 
     fn app(&self) -> PathBuf {
@@ -933,29 +933,94 @@ fn an_unread_machine_id_is_not_another_machine() {
     assert_eq!(home.assess().reasons, [Reason::OtherMachine]);
 }
 
+/// Machines that never answer, with no real SSH.
+fn silent_fleet() -> Fleet {
+    let client = || RemoteClient::new(RecordingRunner::silent(), Duration::from_secs(1), Programs::default());
+    Fleet {
+        remote: client(),
+        local: client(),
+    }
+}
+
+const ONE_MACHINE: &str = r#"
+[[machines]]
+id = "far"
+ssh = "far.example.invalid"
+t3_environment = "env-studio"
+[[projects]]
+repository = "github.com/acme/app"
+models = ["codex/gpt-example"]
+checkouts = { far = "~/app" }
+"#;
+
 #[test]
 fn the_page_never_takes_a_failure_for_an_answer() {
     let home = Home::new("page");
     let path = home.0.join("projects.toml");
-    let missing = read_view(&path, || panic!("no file, so no question for the service"));
+    let missing = read_view(&path, &silent_fleet(), || {
+        panic!("no file, so no question for the service")
+    });
     assert!(matches!(missing, Ok(ProjectsView::NotSetUp { .. })));
     std::fs::write(&path, "broken").unwrap();
-    assert!(read_view(&path, || Ok(OPEN.view())).unwrap_err().contains("line 1"));
+    let broken = read_view(&path, &silent_fleet(), || Ok(OPEN.view()));
+    assert!(broken.unwrap_err().contains("line 1"));
 
-    let file = "[[machines]]\nid = \"far\"\nssh = \"far.example.invalid\"\nt3_environment = \"env-studio\"\n\
-                [[projects]]\nrepository = \"github.com/acme/app\"\nmodels = [\"codex/gpt-example\"]\ncheckouts = { far = \"~/app\" }\n";
-    std::fs::write(&path, file).unwrap();
-    let mut asked = false;
-    let view = read_view(&path, || {
-        asked = true;
-        Err("refused".into())
-    });
-    let Ok(ProjectsView::Read { rows, path: named, .. }) = view else {
+    std::fs::write(&path, ONE_MACHINE).unwrap();
+    let view = read_view(&path, &silent_fleet(), || Err("refused".into())).unwrap();
+    let ProjectsView::Read { rows, path: named, .. } = view else {
         panic!("{view:?}")
     };
-    assert!(asked && named == path.display().to_string());
+    assert_eq!(named, path.display().to_string());
     assert!(matches!(
         rows[0].reasons[..],
         [Reason::Unreachable { .. }, Reason::BrokerUnread { .. }]
     ));
+    // A command on the page can run from any folder, so its file is never relative.
+    let ProjectsView::NotSetUp { path } = read_view(Path::new("no/such.toml"), &silent_fleet(), || panic!()).unwrap()
+    else {
+        panic!("there is no such file")
+    };
+    assert!(Path::new(&path).is_absolute() && path.ends_with("no/such.toml"));
+}
+
+#[test]
+fn an_answer_carries_its_settings_and_a_save_during_the_read_ends_it() {
+    let home = Home::new("settings");
+    let engine = Arc::new(
+        crate::engine::Engine::load(
+            home.0.join("config.json"),
+            Arc::new(crate::engine::MemorySecrets::default()),
+        )
+        .unwrap(),
+    );
+    std::fs::write(home.0.join("projects.toml"), ONE_MACHINE).unwrap();
+    let inventory = home.0.join("fleet.toml").display().to_string();
+    engine.set_inventory_path(Some(inventory.clone())).unwrap();
+    engine.set_demo_mode(false).unwrap();
+    let read = engine.read_projects_with(&silent_fleet()).unwrap();
+    assert_eq!(read.settings_revision, engine.view().settings_revision);
+    assert!(matches!(read.view, ProjectsView::Read { .. }));
+
+    // While a machine is asked, a person turns demo data on and off again.
+    let during = engine.clone();
+    let runner = RecordingRunner::new(move |_| {
+        during.set_demo_mode(true).unwrap();
+        during.set_demo_mode(false).unwrap();
+        String::new()
+    });
+    let fleet = Fleet {
+        remote: RemoteClient::new(runner, Duration::from_secs(1), Programs::default()),
+        ..silent_fleet()
+    };
+    assert!(
+        engine
+            .read_projects_with(&fleet)
+            .unwrap_err()
+            .contains("settings changed")
+    );
+
+    engine.set_demo_mode(true).unwrap();
+    let demo = engine.read_projects_with(&silent_fleet()).unwrap();
+    assert!(demo.settings_revision > read.settings_revision);
+    assert_eq!(demo.settings_revision, engine.view().settings_revision);
 }

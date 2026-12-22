@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use chrono::Utc;
@@ -70,6 +71,8 @@ pub enum EngineError {
 pub struct Engine {
     config_path: PathBuf,
     config: RwLock<AppConfig>,
+    /// Goes up with each saved setting, under the config lock.
+    settings_revision: AtomicU32,
     obs: RwLock<Observations>,
     secrets: Arc<dyn SecretStore>,
     github: Mutex<HashMap<String, Arc<GithubClient>>>,
@@ -146,6 +149,7 @@ impl Engine {
         Ok(Self {
             config_path,
             config: RwLock::new(config),
+            settings_revision: AtomicU32::new(0),
             obs: RwLock::new(Observations {
                 broker,
                 ..Observations::default()
@@ -212,11 +216,18 @@ impl Engine {
         self.view_of(Board::Left)
     }
 
+    /// The settings with their number, read together.
+    pub(crate) fn config_and_revision(&self) -> (AppConfig, u32) {
+        let config = self.config.read_locked();
+        (config.clone(), self.settings_revision.load(Ordering::SeqCst))
+    }
+
     fn view_of(&self, board: Board) -> FleetView {
-        let config = self.config();
+        let (config, revision) = self.config_and_revision();
         let demo = config.demo_mode;
         let mut clears = self.clear_store(&config).locked();
-        let view = self.view_with(config, &clears, board);
+        let mut view = self.view_with(config, &clears, board);
+        view.settings_revision = revision;
         if !demo {
             clears.observe(&view);
         }
@@ -270,6 +281,8 @@ impl Engine {
         f(&mut next);
         save_json(&self.config_path, &next)?;
         *config = next;
+        // Under the config lock, so no reader pairs these settings with the last number.
+        self.settings_revision.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 
