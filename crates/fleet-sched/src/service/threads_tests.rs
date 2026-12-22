@@ -1169,14 +1169,13 @@ fn finding2_real_clock_lock_contention_refuses_late_finish_and_decides_reserve_a
 }
 
 /// Finding 3 (F3.4): Frozen-client contract test.
-/// 1. Asserts both T3 patch files stay byte-identical to base by git blob ID.
-/// 2. Compares the hand-written list of six legacy reply states against the `Reply` decoder in
-///    `integrations/t3/automatic.patch`.
-/// 3. Verifies every broker reply to a non-opted-in request stays in those six states (an expired
+/// 1. Compares the hand-written list of six legacy reply states against the `Reply` decoder in
+///    `integrations/t3/automatic.patch`. A rebase onto a newer T3 may change the rest of it.
+/// 2. Verifies every broker reply to a non-opted-in request stays in those six states (an expired
 ///    hold answers `withdrawn`, never `expired` or `launch`), and opt-in `allow_expired: true`
 ///    answers `expired`.
 #[test]
-fn frozen_legacy_client_contract_and_patch_blob_ids() {
+fn frozen_legacy_client_contract() {
     const LEGACY_STATES: [&str; 6] = ["launch", "held", "finished", "waiting", "withdrawn", "ran_locally"];
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -1184,28 +1183,7 @@ fn frozen_legacy_client_contract_and_patch_blob_ids() {
         .parent()
         .unwrap();
 
-    // 1. Both patch files must remain byte-identical to base.
-    for (rel, expected_blob) in [
-        (
-            "integrations/t3/automatic.patch",
-            "a817e9af732a748d9f09373fc941e5856f3c2ed7",
-        ),
-        (
-            "integrations/t3/nightly.patch",
-            "1399f9aa1dfe26b9e40fdcae6c9f560eea313bf6",
-        ),
-    ] {
-        let out = std::process::Command::new("git")
-            .args(["hash-object", rel])
-            .current_dir(repo_root)
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "git hash-object {rel} failed");
-        let got = String::from_utf8(out.stdout).unwrap().trim().to_owned();
-        assert_eq!(got, expected_blob, "{rel} blob ID drifted");
-    }
-
-    // 2. Compare hand-written LEGACY_STATES against `const Reply = Schema.Union([...]);` in automatic.patch.
+    // 1. Compare hand-written LEGACY_STATES against `const Reply = Schema.Union([...]);` in automatic.patch.
     let patch_text = std::fs::read_to_string(repo_root.join("integrations/t3/automatic.patch")).unwrap();
     let start = patch_text
         .find("+const Reply = Schema.Union([")
@@ -1231,7 +1209,7 @@ fn frozen_legacy_client_contract_and_patch_blob_ids() {
     // Explicit `"allow_expired": null` must be refused at JSON parse time.
     assert!(serde_json::from_value::<Request>(json!({"op": "status", "key": "k", "allow_expired": null})).is_err());
 
-    // 3. Drive every broker reply path without opt-in and verify every answer is in LEGACY_STATES.
+    // 2. Drive every broker reply path without opt-in and verify every answer is in LEGACY_STATES.
     let folder = tempfile::tempdir().unwrap();
     let path = folder.path().join("threads.sqlite3");
     let broker = short_ttl_broker(500, false);
