@@ -6,7 +6,7 @@
 //! service can become a [`super::GuardedService`], so any unlisted `/v1` or non-`/v1` route,
 //! missing route, or duplicate registration fails startup instead of slipping onto the router.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
 
@@ -95,7 +95,8 @@ fn format_endpoints(endpoints: &BTreeSet<RegisteredEndpoint>) -> String {
 /// recording it in the inventory.
 #[derive(Debug, Default)]
 pub(super) struct ServiceRouter {
-    by_path: BTreeMap<String, MethodRouter<Arc<App>>>,
+    /// One entry per registration, each with one method and one handler.
+    endpoints: Vec<(String, MethodRouter<Arc<App>>)>,
     inventory: BTreeSet<RegisteredEndpoint>,
     duplicates: BTreeSet<RegisteredEndpoint>,
 }
@@ -122,15 +123,7 @@ impl ServiceRouter {
             // `validate_inventory` instead of being dropped silently.
             return self;
         };
-        let endpoint = on(filter, handler);
-        match self.by_path.remove(&path) {
-            Some(existing) => {
-                self.by_path.insert(path, existing.merge(endpoint));
-            }
-            None => {
-                self.by_path.insert(path, endpoint);
-            }
-        }
+        self.endpoints.push((path, on(filter, handler)));
         self
     }
 
@@ -180,9 +173,10 @@ impl ServiceRouter {
     /// Materializes the registered routes into an [`axum::Router`] bound to `app`.
     pub(super) fn into_axum_router(self, app: Arc<App>) -> Router {
         let mut router = Router::new();
-        for (path, method_router) in self.by_path {
+        for (path, method_router) in self.endpoints {
             // Sole production route attachment site; every entry was recorded in `self.inventory`
-            // by `ServiceRouter::register` and verified before materialization.
+            // by `ServiceRouter::register` and verified before materialization. axum joins the
+            // methods of one path.
             #[expect(
                 clippy::disallowed_methods,
                 reason = "sole production route assembly site in ServiceRouter::into_axum_router"

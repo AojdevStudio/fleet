@@ -4,15 +4,17 @@
 //! These tests live inside `service` so the test-only hooks (`map_router`, `register_route`,
 //! `replace_router`) remain `#[cfg(test)]` and never compile into production builds or binaries.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum::Router;
-use axum::http::{Method, StatusCode};
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode, header};
 use axum::routing::get;
 use tokio::net::TcpListener;
+use tower::ServiceExt;
 
 use super::registry::{RegisteredEndpoint, ServiceRouter, axum_method};
 use super::{PreparedService, RouteInventoryError, prepare, serve_on};
@@ -111,6 +113,41 @@ async fn protect_accepts_exact_production_inventory() {
     assert!(prepared.routes().contains(&RegisteredEndpoint::new("GET", "/health")));
     let guarded = prepared.protect();
     assert!(guarded.is_ok(), "production inventory must pass protect(): {guarded:?}");
+}
+
+/// Reads the methods that are really attached to each path from axum's own `405` answer, which
+/// lists them in `Allow`, and compares them with the hand-written route table. The inventory
+/// takes no part, so a handler attached behind its back fails here.
+#[tokio::test]
+async fn attached_methods_match_the_route_table() {
+    let mut expected: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let table = Route::ALL
+        .iter()
+        .map(|route| (route.method().to_string(), format!("/v1{}", route.path())));
+    for (method, path) in table.chain([("GET".to_owned(), "/health".to_owned())]) {
+        let methods = expected.entry(path).or_default();
+        if method == "GET" {
+            // axum answers HEAD with the GET handler.
+            methods.insert("HEAD".to_owned());
+        }
+        methods.insert(method);
+    }
+
+    let (_dir, prepared) = prepare_fixture();
+    let router = prepared.router.into_axum_router(Arc::clone(&prepared.app));
+    for (path, methods) in expected {
+        let uri = path.replace(['{', '}'], "");
+        let request = Request::builder()
+            .method("PROBE")
+            .uri(&uri)
+            .body(Body::empty())
+            .unwrap();
+        let response = router.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED, "{path}");
+        let allow = response.headers().get(header::ALLOW).unwrap().to_str().unwrap();
+        let attached: BTreeSet<String> = allow.split(',').map(str::to_owned).collect();
+        assert_eq!(attached, methods, "{path}");
+    }
 }
 
 #[tokio::test]
@@ -452,6 +489,25 @@ fn disallowed_methods_exemptions_match_pinned_allow_list() {
     );
 }
 
+#[test]
+fn a_lint_group_that_holds_the_boundary_lint_counts_as_an_exemption() {
+    for lint in ["clippy::disallowed_methods", "clippy::style", "clippy::all", "warnings"] {
+        for source in [
+            format!("#[allow({lint})]\nfn hidden() {{}}"),
+            format!("#[expect({lint}, reason = \"x\")]\nfn hidden() {{}}"),
+            format!("#[cfg_attr(all(), allow({lint}))]\nfn hidden() {{}}"),
+        ] {
+            assert_eq!(find_disallowed_lint_exemptions(&source), ["hidden"], "{source}");
+        }
+    }
+    for source in [
+        "#[allow(dead_code)]\nfn open() {}",
+        "#[cfg(all(unix, test))]\nfn open() {}",
+    ] {
+        assert!(find_disallowed_lint_exemptions(source).is_empty(), "{source}");
+    }
+}
+
 fn collect_rs_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
     for entry in std::fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
@@ -716,13 +772,16 @@ fn matching_bracket(tokens: &[Tok], open_idx: usize, open: char, close: char) ->
     None
 }
 
+/// The two lints, and every group that holds them (`clippy::style`, `clippy::all`, `warnings`).
+const EXEMPTING_LINTS: [&str; 5] = ["disallowed_methods", "disallowed_types", "style", "all", "warnings"];
+
 fn attr_exempts_disallowed_lint(attr_tokens: &[Tok]) -> bool {
     let has_allow_or_expect = attr_tokens
         .iter()
         .any(|tok| matches!(tok, Tok::Ident(id) if id == "allow" || id == "expect"));
     let has_disallowed = attr_tokens
         .iter()
-        .any(|tok| matches!(tok, Tok::Ident(id) if id == "disallowed_methods" || id == "disallowed_types"));
+        .any(|tok| matches!(tok, Tok::Ident(id) if EXEMPTING_LINTS.contains(&id.as_str())));
     has_allow_or_expect && has_disallowed
 }
 
