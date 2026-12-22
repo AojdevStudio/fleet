@@ -39,6 +39,8 @@ let parentStamp: object = {};
 let originThread: object | undefined;
 /** Reads of that thread the laptop sent. */
 let originReads = 0;
+/** How long the laptop's event loop is held as that read answers. */
+let originHoldMs = 0;
 let failReply = false;
 /** The project and workspace strategy of the last launch a peer accepted. */
 let lastLaunch: { readonly projectId: unknown; readonly workspaceStrategy: unknown } | undefined;
@@ -209,6 +211,8 @@ replace('Layer.provideMerge(PeerForwarding.layer),', '''
       real.call(scope,tool,id,args).pipe(Effect.map(reply => {
         if (tool.name === "t3_thread_read" && originThread !== undefined) {
           originReads++;
+          const until = performance.now() + originHoldMs;
+          while (performance.now() < until);
           const read = reply as { thread: object };
           return { ...read, thread: { ...read.thread, ...originThread } } as unknown as typeof reply;
         }

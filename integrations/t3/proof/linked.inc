@@ -78,3 +78,35 @@ for (const [why, stamp, origin, sender, reads] of [
       expect(originReads).toBe(reads);
     }).pipe(Effect.provide(NodeHttpServer.layerTest))), 30000,
   );
+
+it.live("Fleet keeps a linked parent's delegate here when its origin answers after the bound", () =>
+  Effect.scoped(Effect.gen(function* () {
+    const { a } = yield* linkedParent({ linkOrigin: fullAccess }, byPerson, starter);
+    // The answer lands past 2 seconds while the timeout's own callback is still waiting to run.
+    originHoldMs = 2050;
+    yield* Effect.addFinalizer(() => Effect.sync(() => { originHoldMs = 0; }));
+    const key = crypto.randomUUID();
+    yield* sends(key, 0, "the origin answered too late");
+    yield* expectOrdinary(a, yield* submit(a, key));
+    expect(originReads).toBe(1);
+  }).pipe(Effect.provide(NodeHttpServer.layerTest))), 30000,
+);
+
+for (const [parent, stamp] of [["a linked parent", { linkOrigin: fullAccess }], ["a parent here", {}]] as const)
+  it.live(`Fleet leaves a delegate that names a provider and no model to T3's ordinary path, for ${parent}`, () =>
+    Effect.scoped(Effect.gen(function* () {
+      const { a } = yield* linkedParent(stamp, byPerson, starter);
+      // The implementation role never uses placement, so it shows what T3 itself answers.
+      const ask = (role: "research" | "implementation") => Effect.gen(function* () {
+        const key = crypto.randomUUID();
+        if (role === "research") yield* sends(key, 0, "no model to place");
+        const reply = yield* a.call("delegate_task", {
+          task: "Read the repository.", role, clientRequestId: key, target: { providerInstanceId: "claude-box" },
+        });
+        const { code, message } = JSON.parse((reply.content[0] as { text: string }).text) as { code?: string; message?: string };
+        return { isError: reply.isError, code, message };
+      });
+      expect(yield* ask("research")).toEqual(yield* ask("implementation"));
+      expect(originReads).toBe(0);
+    }).pipe(Effect.provide(NodeHttpServer.layerTest))), 30000,
+  );

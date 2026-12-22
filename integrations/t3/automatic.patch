@@ -1117,7 +1117,7 @@ index 00000000..cbc0d920
 +    ),
 +  );
 diff --git a/apps/server/src/peer/RemoteDelegation.ts b/apps/server/src/peer/RemoteDelegation.ts
-index d01d403e..3e838966 100644
+index d01d403e..50feee85 100644
 --- a/apps/server/src/peer/RemoteDelegation.ts
 +++ b/apps/server/src/peer/RemoteDelegation.ts
 @@ -1,3 +1,23 @@
@@ -1345,7 +1345,7 @@ index d01d403e..3e838966 100644
      if (matches.length === 1) return matches[0]!.id;
      return yield* new OrchestratorMcpFailure({
        code: "invalid_request",
-@@ -277,32 +388,222 @@ const make = Effect.gen(function* () {
+@@ -277,32 +388,226 @@ const make = Effect.gen(function* () {
      return chosen.providerInstanceId;
    });
  
@@ -1398,6 +1398,7 @@ index d01d403e..3e838966 100644
 +    parent: Effect.Success<ReturnType<typeof activeParent>>["parent"],
 +  ) =>
 +    Effect.gen(function* () {
++      const asked = yield* monotonicMs;
 +      const first = parent.runs.toSorted((left, right) => left.ordinal - right.ordinal)[0];
 +      if (first === undefined) return false;
 +      const { messages } = yield* threads.getThreadRecords(parent.thread.id, ["messages"], {
@@ -1411,7 +1412,9 @@ index d01d403e..3e838966 100644
 +        runLimit: 1,
 +        maxCharsPerItem: 1,
 +      });
++      // Read off the clock, since a held event loop can deliver a late answer before the timeout.
 +      return (
++        (yield* monotonicMs) - asked < ORIGIN_BUDGET_MS &&
 +        thread.threadId === sender.threadId &&
 +        thread.createdBy === "user" &&
 +        thread.parentThreadId === null &&
@@ -1456,7 +1459,8 @@ index d01d403e..3e838966 100644
 +      const instanceId = target?.providerInstanceId ?? inherited.instanceId;
 +      const model =
 +        target?.model ?? (instanceId === inherited.instanceId ? inherited.model : undefined);
-+      if (!model) return yield* failure("Select a model for this provider.");
++      // T3's ordinary path picks the provider's default model.
++      if (!model) return;
 +      const inheritedOptions =
 +        instanceId === inherited.instanceId && model === inherited.model
 +          ? inherited.options
@@ -1592,7 +1596,7 @@ index d01d403e..3e838966 100644
        const { target } = input;
        // The provider and model inherit as they do for a task here. Another
        // provider there has no model to inherit, so the caller names one.
-@@ -785,7 +1086,7 @@ const make = Effect.gen(function* () {
+@@ -785,7 +1090,7 @@ const make = Effect.gen(function* () {
     */
    const finalReason = Effect.fn("RemoteDelegation.finalReason")(
      function* (parentThreadId: ThreadId, taskId: NodeId, error: OrchestratorMcpFailure) {
@@ -1601,7 +1605,7 @@ index d01d403e..3e838966 100644
        if (error.code !== "invalid_request") return undefined;
        const { task } = yield* readTask(parentThreadId, taskId);
        const environmentId = task?.remoteChild?.environmentId;
-@@ -881,7 +1182,14 @@ const make = Effect.gen(function* () {
+@@ -881,7 +1186,14 @@ const make = Effect.gen(function* () {
              // Gone there, or no link to reach it by: nothing left to stop there.
              const { task } = yield* readTask(parentThreadId, taskId);
              const stopCount = task?.remoteChild?.stopCount;
@@ -1617,7 +1621,7 @@ index d01d403e..3e838966 100644
            }),
          }),
          Effect.tapError(() => noDefect),
-@@ -916,6 +1224,238 @@ const make = Effect.gen(function* () {
+@@ -916,6 +1228,238 @@ const make = Effect.gen(function* () {
        );
      });
  
@@ -1856,7 +1860,7 @@ index d01d403e..3e838966 100644
    /**
     * One wait on the task's thread there; true once the task here is done.
     * A task completed here first (cancelled, or its parent stopped) is
-@@ -928,6 +1468,210 @@ const make = Effect.gen(function* () {
+@@ -928,6 +1472,206 @@ const make = Effect.gen(function* () {
    ) {
      const sequence = yield* threads.getThreadEventSequence(parentThreadId);
      const { thread, task } = yield* readTask(parentThreadId, taskId);
@@ -1868,11 +1872,7 @@ index d01d403e..3e838966 100644
 +          code: "invalid_request",
 +          message: "Fleet placement is disabled for this project.",
 +        });
-+      if (
-+        thread.archivedAt !== null ||
-+        thread.deletedAt !== null ||
-+        !mayPlace(thread)
-+      )
++      if (thread.archivedAt !== null || thread.deletedAt !== null || !mayPlace(thread))
 +        return yield* new OrchestratorMcpFailure({
 +          code: "invalid_request",
 +          message: "This parent no longer permits automatic delegation.",

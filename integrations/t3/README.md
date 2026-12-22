@@ -141,8 +141,10 @@ patch, so a stock desktop app can be the one that starts the work.
 The check asks the environment itself, so the launch request and its agent can't
 claim the answer. When a person did not start that thread, or the read fails or
 takes more than 2 seconds (`ORIGIN_BUDGET_MS`), the delegate stays here and
-nothing is sent to Fleet. The 2 seconds come before the 5 second decision, so a
-linked parent waits at most 7 seconds. A retry finds its placed task before the
+nothing is sent to Fleet. The 2 seconds come before the 5 second decision, so
+these two budgets add up to 7 seconds for a linked parent. The checkout check, the wait
+for an earlier call with the same request ID, and a database write already under way
+come on top, as they do for any parent. A retry finds its placed task before the
 check, so a failed check never starts a second child.
 
 A placed child still never places. It names the parent that delegated it, and an
