@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
-use axum::routing::get;
+use axum::routing::{get, head};
 use tokio::net::TcpListener;
 use tower::ServiceExt;
 
@@ -147,6 +147,15 @@ async fn attached_methods_match_the_route_table() {
         let allow = response.headers().get(header::ALLOW).unwrap().to_str().unwrap();
         let attached: BTreeSet<String> = allow.split(',').map(str::to_owned).collect();
         assert_eq!(attached, methods, "{path}");
+
+        // `Allow` looks the same for axum's own HEAD answer and for a HEAD handler that someone
+        // attached. axum panics on a second handler for one method, so attaching ours shows that
+        // no other was there.
+        #[expect(clippy::disallowed_methods, reason = "probes the router for a hidden HEAD handler")]
+        let probed = router.clone().route(&path, head(|| async { StatusCode::IM_A_TEAPOT }));
+        let request = Request::builder().method("HEAD").uri(&uri).body(Body::empty()).unwrap();
+        let response = probed.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::IM_A_TEAPOT, "{path}");
     }
 }
 
@@ -443,6 +452,7 @@ fn disallowed_methods_exemptions_match_pinned_allow_list() {
         ("src/service/mod.rs", "PreparedService::protect"),
         ("src/service/mod.rs", "serve_on"),
         ("src/service/registry.rs", "ServiceRouter::into_axum_router"),
+        ("src/service/tests.rs", "attached_methods_match_the_route_table"),
         (
             "src/service/tests.rs",
             "default_deny_blocks_unlisted_v1_handlers_regardless_of_registration",
@@ -772,17 +782,28 @@ fn matching_bracket(tokens: &[Tok], open_idx: usize, open: char, close: char) ->
     None
 }
 
-/// The two lints, and every group that holds them (`clippy::style`, `clippy::all`, `warnings`).
-const EXEMPTING_LINTS: [&str; 5] = ["disallowed_methods", "disallowed_types", "style", "all", "warnings"];
+/// The two lints, and every group that holds them: `warnings`, and Clippy's `style`, `all`, and
+/// `default`.
+const EXEMPTING_LINTS: [&str; 6] = [
+    "disallowed_methods",
+    "disallowed_types",
+    "style",
+    "all",
+    "default",
+    "warnings",
+];
 
+/// Looks only inside the parentheses of an `allow` or `expect`, so a `cfg` predicate such as
+/// `all(unix)` is not taken for a lint group.
 fn attr_exempts_disallowed_lint(attr_tokens: &[Tok]) -> bool {
-    let has_allow_or_expect = attr_tokens
-        .iter()
-        .any(|tok| matches!(tok, Tok::Ident(id) if id == "allow" || id == "expect"));
-    let has_disallowed = attr_tokens
-        .iter()
-        .any(|tok| matches!(tok, Tok::Ident(id) if EXEMPTING_LINTS.contains(&id.as_str())));
-    has_allow_or_expect && has_disallowed
+    attr_tokens.iter().enumerate().any(|(at, tok)| {
+        matches!(tok, Tok::Ident(id) if id == "allow" || id == "expect")
+            && matching_bracket(attr_tokens, at + 1, '(', ')').is_some_and(|end| {
+                attr_tokens[at + 1..end]
+                    .iter()
+                    .any(|tok| matches!(tok, Tok::Ident(id) if EXEMPTING_LINTS.contains(&id.as_str())))
+            })
+    })
 }
 
 fn inside_fn(brace_scopes: &[Option<String>]) -> bool {
