@@ -282,8 +282,9 @@ It looks in two ways:
    group that its children start in, and writes its number into the marker file. Such a process
    keeps the reservation and is stopped like the others. If it is still there when the stop gives
    up, the cleanup failed. When macOS tells nothing at all about a process that the last scan found
-   there, it still counts as something left, and Fleet does not signal it. Any other process that
-   cannot be read is somebody else's and does not matter.
+   there, it still counts as something left, and Fleet does not signal it. Fleet takes any other
+   process that cannot be read for somebody else's. The limits below name the cases where that is
+   wrong.
 
    A job and a class probe never get the worker's own settings, such as its token. The worker
    removes them from every command it starts.
@@ -385,7 +386,8 @@ A service that only ever brokers threads hears no such event and stores no confi
 older `fleet` can still read its log. An older `fleet` refuses to start on a log that has one. This
 version refuses to start on a workload log from before it: one that holds a job and no
 configuration, a configuration that a development build stored under its earlier name, or an event
-without a field that it needs. It writes nothing to a log that it refuses. There is no migration:
+without a field that it needs. It changes no event in a log that it refuses. (SQLite may still fold a
+leftover `-wal` file into the database when it closes it.) There is no migration:
 stop the workers, move `events.sqlite3` away together with any `-wal` and `-shm` file beside it, and
 submit the jobs again. The new log knows no earlier quarantine, so clean those machines first.
 
@@ -599,6 +601,9 @@ Each property test and model has a planted-bug variant that must fail, checked i
     process is the job's command itself, a stop reports that it is still running.
   - On macOS, a process that cannot be read, that has left the command's process group, and that no
     scan saw while its parent was still there.
+  - On macOS, a process that nothing at all can be told about, when no scan of this run of the
+    worker saw it before. A restarted worker does not remember what the earlier run saw, so it can
+    miss such a process also in the command's process group.
   - On Linux, a process whose environment cannot be read, such as one that runs a setuid program.
     Reading `/proc` gives the same empty answer for it as for a process with no tag.
   A job that hands work to a system service is covered only when its class has a probe.
