@@ -95,10 +95,9 @@ fn format_endpoints(endpoints: &BTreeSet<RegisteredEndpoint>) -> String {
 /// recording it in the inventory.
 #[derive(Debug, Default)]
 pub(super) struct ServiceRouter {
-    /// One entry per registration, each with one method and one handler.
-    endpoints: Vec<(String, MethodRouter<Arc<App>>)>,
-    inventory: BTreeSet<RegisteredEndpoint>,
-    duplicates: BTreeSet<RegisteredEndpoint>,
+    /// The only list. The inventory is read from it, and the routes are attached from it, so an
+    /// entry that is attached is also recorded, under the same path.
+    endpoints: Vec<(RegisteredEndpoint, MethodRouter<Arc<App>>)>,
 }
 
 impl ServiceRouter {
@@ -112,33 +111,26 @@ impl ServiceRouter {
         H: Handler<T, Arc<App>>,
         T: 'static,
     {
-        let path = path.into();
-        let entry = RegisteredEndpoint::new(method.as_str(), path.clone());
-        if !self.inventory.insert(entry.clone()) {
-            self.duplicates.insert(entry);
-            return self;
-        }
-        let Ok(filter) = MethodFilter::try_from(method) else {
-            // Extension HTTP methods stay in `inventory` so any unlisted registration still fails
-            // `validate_inventory` instead of being dropped silently.
-            return self;
-        };
-        self.endpoints.push((path, on(filter, handler)));
+        let entry = RegisteredEndpoint::new(method.as_str(), path);
+        // axum has no filter for an extension method. It is recorded with nothing attached, so
+        // `validate_inventory` refuses it as unlisted.
+        let endpoint =
+            MethodFilter::try_from(method).map_or_else(|_| MethodRouter::new(), |filter| on(filter, handler));
+        self.endpoints.push((entry, endpoint));
         self
     }
 
     /// Every endpoint registered on the service router, including both `/v1` routes and public
     /// routes.
     pub(super) fn all_endpoints(&self) -> BTreeSet<RegisteredEndpoint> {
-        self.inventory.clone()
+        self.endpoints.iter().map(|(entry, _)| entry.clone()).collect()
     }
 
     /// Every registered endpoint that falls under `/v1` or could match `/v1` via a root wildcard.
     pub(super) fn v1_endpoints(&self) -> BTreeSet<RegisteredEndpoint> {
-        self.inventory
-            .iter()
+        self.all_endpoints()
+            .into_iter()
             .filter(|entry| is_v1_scope(&entry.path))
-            .cloned()
             .collect()
     }
 
@@ -157,7 +149,13 @@ impl ServiceRouter {
 
         let unlisted: BTreeSet<RegisteredEndpoint> = actual.difference(&expected).cloned().collect();
         let missing: BTreeSet<RegisteredEndpoint> = expected.difference(&actual).cloned().collect();
-        let duplicates = self.duplicates.clone();
+        let mut seen = BTreeSet::new();
+        let duplicates: BTreeSet<RegisteredEndpoint> = self
+            .endpoints
+            .iter()
+            .filter(|(entry, _)| !seen.insert(entry))
+            .map(|(entry, _)| entry.clone())
+            .collect();
 
         if unlisted.is_empty() && missing.is_empty() && duplicates.is_empty() {
             Ok(())
@@ -173,16 +171,15 @@ impl ServiceRouter {
     /// Materializes the registered routes into an [`axum::Router`] bound to `app`.
     pub(super) fn into_axum_router(self, app: Arc<App>) -> Router {
         let mut router = Router::new();
-        for (path, method_router) in self.endpoints {
-            // Sole production route attachment site; every entry was recorded in `self.inventory`
-            // by `ServiceRouter::register` and verified before materialization. axum joins the
-            // methods of one path.
+        for (entry, method_router) in self.endpoints {
+            // Sole production route attachment site; `validate_inventory` checked every entry
+            // before this. axum joins the methods of one path.
             #[expect(
                 clippy::disallowed_methods,
                 reason = "sole production route assembly site in ServiceRouter::into_axum_router"
             )]
             {
-                router = router.route(&path, method_router);
+                router = router.route(&entry.path, method_router);
             }
         }
         router.with_state(app)
