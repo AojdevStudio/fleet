@@ -722,35 +722,33 @@ fn snapshot(path: &Path, clock: impl FnOnce() -> Result<u64, ApiError>) -> Resul
         } else {
             "NULL"
         };
-        let rows = tx
-            .prepare(&format!(
-                "SELECT key,project,model,environment,child,{withdrawn},
+        tx.prepare(&format!(
+            "SELECT key,project,model,environment,child,{withdrawn},
                     iif(json_valid(evidence),evidence->'$.now',NULL),
                     iif(json_valid(evidence),evidence->'$.decision.verdicts',NULL),{ran_locally},
                     {granted_col},{expires_at_col},{fence_col},{expired_col}
                  FROM requests"
-            ))?
-            .query_map([], |r| {
-                Ok((
-                    r.get(0)?,
-                    Record {
-                        project: r.get(1)?,
-                        model: r.get(2)?,
-                        environment: r.get(3)?,
-                        child: r.get(4)?,
-                        withdrawn: r.get(5)?,
-                        ran_locally: r.get(8)?,
-                        granted_ms: from_sql_opt_u64(r.get(9)?, 9)?,
-                        expires_at_ms: from_sql_opt_u64(r.get(10)?, 10)?,
-                        fence: from_sql_opt_u64(r.get(11)?, 11)?.map(Fence),
-                        expired_ms: from_sql_opt_u64(r.get(12)?, 12)?,
-                    },
-                    r.get(6)?,
-                    r.get(7)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<RawRow>>>()?;
-        rows
+        ))?
+        .query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                Record {
+                    project: r.get(1)?,
+                    model: r.get(2)?,
+                    environment: r.get(3)?,
+                    child: r.get(4)?,
+                    withdrawn: r.get(5)?,
+                    ran_locally: r.get(8)?,
+                    granted_ms: from_sql_opt_u64(r.get(9)?, 9)?,
+                    expires_at_ms: from_sql_opt_u64(r.get(10)?, 10)?,
+                    fence: from_sql_opt_u64(r.get(11)?, 11)?.map(Fence),
+                    expired_ms: from_sql_opt_u64(r.get(12)?, 12)?,
+                },
+                r.get(6)?,
+                r.get(7)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<RawRow>>>()?
     } else if tables.is_empty() {
         Vec::new()
     } else {
