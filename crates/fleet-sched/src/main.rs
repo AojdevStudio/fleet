@@ -287,7 +287,6 @@ async fn dispatch(cli: Cli) -> anyhow::Result<i32> {
                 .threads
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("Thread routing is not configured in {}.", config.display()))?;
-            let wall_now = fleet_sched::service::threads_admin::current_wall_ms()?;
             match action {
                 ThreadStoreAction::PrepareDowngrade { apply, output } => {
                     let report = fleet_sched::service::threads_admin::prepare_downgrade(&cfg.data, apply)?;
@@ -302,7 +301,12 @@ async fn dispatch(cli: Cli) -> anyhow::Result<i32> {
                     Ok(0)
                 }
                 ThreadStoreAction::ResetClock { apply, output } => {
-                    let report = fleet_sched::service::threads_admin::reset_clock(&cfg.data, policy, apply, wall_now)?;
+                    let report = fleet_sched::service::threads_admin::reset_clock(
+                        &cfg.data,
+                        policy,
+                        apply,
+                        fleet_sched::service::threads_admin::current_wall_ms,
+                    )?;
                     if output.json {
                         println!("{}", serde_json::to_string_pretty(&report)?);
                     } else {

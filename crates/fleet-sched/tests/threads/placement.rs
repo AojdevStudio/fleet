@@ -375,6 +375,52 @@ fn cli_thread_store_has_no_command_that_revives_an_expired_hold() {
     assert_eq!(std::fs::read(&store).unwrap(), before);
 }
 
+/// `reset-clock --apply` can wait for SQLite's write lock. The time it stores is read after that.
+#[test]
+fn cli_reset_clock_stores_a_time_read_after_it_holds_the_write_lock() {
+    let unix_ms = || {
+        let since = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        i64::try_from(since.as_millis()).unwrap()
+    };
+    let fleet = configure(STEADY);
+    let db = thread_store(&fleet);
+    let ahead = unix_ms() + 3_600_000;
+    db.execute("INSERT INTO broker_clock VALUES (1, ?1)", [ahead]).unwrap();
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+    let child = thread_store_command(&fleet, &["reset-clock", "--apply"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // The command creates serve.lock before it opens the store.
+    let lock = fleet.path("service-data/serve.lock");
+    for _ in 0..6000 {
+        if lock.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(lock.exists(), "reset-clock did not start");
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let released = unix_ms();
+    db.execute_batch("COMMIT").unwrap();
+    let output = child.wait_with_output().unwrap();
+
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let mark: i64 = db
+        .query_row("SELECT high_water_ms FROM broker_clock WHERE id = 1", [], |r| r.get(0))
+        .unwrap();
+    assert!(
+        mark >= released,
+        "stored {mark}, read {} ms before the lock was free",
+        released - mark
+    );
+    assert!(mark < ahead, "the mark was not reset");
+}
+
 #[test]
 fn cli_thread_store_prepare_downgrade_dry_run_and_apply() {
     let mut fleet = configure(STEADY);

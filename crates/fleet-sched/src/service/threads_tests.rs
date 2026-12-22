@@ -1505,7 +1505,7 @@ fn reset_at(
     apply: bool,
     now: u64,
 ) -> anyhow::Result<super::super::threads_admin::ResetClockReport> {
-    super::super::threads_admin::reset_clock(data, policy, apply, now)
+    super::super::threads_admin::reset_clock(data, policy, apply, || Ok(now))
 }
 
 /// Stores that record a hold's grant time and no deadline, as the unreleased `ebd5116` build did.

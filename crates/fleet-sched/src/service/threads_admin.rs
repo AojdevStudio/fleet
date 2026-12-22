@@ -373,11 +373,13 @@ fn scan_clock_tx(
 /// - Refuses if `requests` lacks the durable `expired_ms` column.
 /// - Stamps `expired_ms = previous_high_water_ms` on any unstamped hold whose `expires_at_ms`
 ///   was already reached under `previous_high_water_ms` in the same transaction.
+///
+/// `clock` is read after the write lock is held, so a wait for the lock never stores an old time.
 pub fn reset_clock(
     data_dir: &Path,
     policy: &ThreadPolicy,
     apply: bool,
-    wall_now_ms: u64,
+    clock: impl FnOnce() -> anyhow::Result<u64>,
 ) -> anyhow::Result<ResetClockReport> {
     let _lock = acquire_offline_lock(data_dir)?;
     let path = store_path(data_dir)?;
@@ -386,6 +388,7 @@ pub fn reset_clock(
         let mut db = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         db.busy_timeout(std::time::Duration::from_secs(2))?;
         let tx = db.transaction()?;
+        let wall_now_ms = clock()?;
         let scan = scan_clock_tx(&tx, &path, policy, wall_now_ms)?;
         let clock_skew_ms = scan.high_water_ms.unwrap_or(0).saturating_sub(wall_now_ms);
         return Ok(ResetClockReport {
@@ -404,6 +407,8 @@ pub fn reset_clock(
     let mut db = Connection::open(&path)?;
     db.busy_timeout(std::time::Duration::from_secs(5))?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    // Read the clock only after the immediate write lock is held.
+    let wall_now_ms = clock()?;
     let scan = scan_clock_tx(&tx, &path, policy, wall_now_ms)?;
     if scan.has_requests_table && !scan.has_expired_col {
         anyhow::bail!(
