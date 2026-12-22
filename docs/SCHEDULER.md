@@ -264,7 +264,8 @@ It looks in two ways:
      environment, even from its parent, so on a Mac the worker looks for this file among a
      process's open files.
    - A working folder inside the attempt's job folder. This keeps the reservation, but
-     Fleet signals only a process that carries the variable or holds the marker file.
+     Fleet signals only a process that carries the variable or holds the marker file. So a stop
+     leaves a process that someone else has in that folder, and counts it as something left.
 
    A job and a class probe never get the worker's own settings, such as its token. The worker
    removes them from every command it starts.
@@ -544,6 +545,9 @@ Each property test and model has a planted-bug variant that must fail, checked i
   opens no quarantine. After the crash the reservation of an attempt lasts only while a process of
   it is left, so a resource that only the class probe can see is then missed, unless the worker
   still has a process of that attempt to stop.
+- A class probe does not know which attempt a resource belongs to, unless the class writes it to
+  use `FLEET_PROBE_ATTEMPT`. When two attempts of the `ios-simulator` class share a Mac and one is
+  stopped, a simulator that the other booted after it counts as left, and the Mac is quarantined.
 - The charge of a quarantine on a VM that has left the configuration does not count against its
   physical host's budget, because nothing says any more which host that is. It counts again when
   the VM is back.
