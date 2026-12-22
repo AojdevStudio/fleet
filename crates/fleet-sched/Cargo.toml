@@ -94,6 +94,7 @@ futures = { version = "0.3", optional = true }
 libc = { version = "0.2", optional = true }
 
 [dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
 proptest = "1.12.0"
 # The core's own property tests read policies written as TOML and check JSON round trips, also
 # without the service.
