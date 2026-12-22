@@ -67,7 +67,7 @@ pub struct Readings {
     /// The folder that holds one marker file per attempt, with symbolic links resolved.
     tags: PathBuf,
     /// The processes that Fleet started, as the last scan found them, with their start times. A
-    /// number that another process has since got does not count.
+    /// start time that could not be read is 0.
     #[cfg(target_os = "macos")]
     known: Vec<(u32, u64, AttemptId)>,
 }
@@ -196,25 +196,37 @@ impl Readings {
     }
 
     /// Adds the processes that cannot be read to the attempts that they belong to. The kernel tells
-    /// nothing at all about the `lost` ones. One of them that an earlier scan knew still counts as
-    /// something left, and is not signalled.
+    /// nothing at all about the `lost` ones.
+    ///
+    /// A process that an earlier scan knew is the same one when its start time is. Another start
+    /// time means that another process has its number, which ties it to nothing. When a start time
+    /// cannot be compared, or the process is `lost`, it counts as something left, and is not
+    /// signalled.
     #[cfg(target_os = "macos")]
     fn link(&mut self, found: &mut BTreeMap<AttemptId, Tagged>, unreadable: Vec<marker::Kin>, lost: &[u32]) {
         let started = |system: &System, pid: u32| system.process(Pid::from_u32(pid)).map(sysinfo::Process::start_time);
         let mut remembered = std::mem::take(&mut self.known);
-        remembered.retain(|(pid, start, _)| started(&self.system, *pid) == Some(*start));
+        remembered.retain(|(pid, then, _)| {
+            started(&self.system, *pid).is_some_and(|now| now == *then || now == 0 || *then == 0)
+        });
+        let same = |(pid, then, _): &&(u32, u64, AttemptId)| *then != 0 && started(&self.system, *pid) == Some(*then);
+        let silent: BTreeSet<u32> = unreadable
+            .iter()
+            .map(|kin| kin.pid)
+            .chain(lost.iter().copied())
+            .collect();
         let mut marked: Vec<(u32, AttemptId)> = found
             .iter()
             .flat_map(|(attempt, tagged)| tagged.marked.iter().map(|pid| (pid.as_u32(), *attempt)))
             .collect();
         let mut known = marker::commands(&self.tags);
-        known.extend(remembered.iter().map(|(pid, _, attempt)| (*pid, *attempt)));
+        known.extend(remembered.iter().filter(same).map(|(pid, _, attempt)| (*pid, *attempt)));
         known.extend(&marked);
         for (pid, attempt) in marker::link(unreadable, known) {
             found.entry(attempt).or_default().marked.push(Pid::from_u32(pid));
             marked.push((pid, attempt));
         }
-        remembered.retain(|(pid, _, _)| lost.contains(pid));
+        remembered.retain(|(pid, _, _)| silent.contains(pid) && !marked.iter().any(|(found, _)| found == pid));
         for (_, _, attempt) in &remembered {
             found.entry(*attempt).or_default();
         }
@@ -374,8 +386,28 @@ mod tests {
             assert_eq!(found.len(), 1, "a stranger belongs to nobody");
         }
 
-        // Its number now belongs to a process that started at another time.
+        // The scan that knew the child could not read its start time. That is no other process.
         let known = readings.known.clone();
+        for (_, start, _) in &mut readings.known {
+            *start = 0;
+        }
+        for _ in 0..2 {
+            let mut found = BTreeMap::new();
+            readings.link(&mut found, Vec::new(), &lost);
+            assert_eq!(marked(&found), Some(vec![]));
+        }
+        // Its relations can be read again, and its files cannot. Nothing shows yet that it is the
+        // same process, so it still gets no signal.
+        let raw = i32::try_from(id).expect("a process number");
+        let marker::Relation::Kin(kin) = marker::relation(raw) else {
+            panic!("anyone may ask about their own child");
+        };
+        let mut found = BTreeMap::new();
+        readings.link(&mut found, vec![kin], &[]);
+        assert_eq!(marked(&found), Some(vec![]));
+
+        // Its number now belongs to a process that started at another time.
+        readings.known.clone_from(&known);
         for (_, start, _) in &mut readings.known {
             *start += 1;
         }
