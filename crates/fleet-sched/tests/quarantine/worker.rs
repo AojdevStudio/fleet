@@ -1,6 +1,8 @@
 //! The real worker on machine `a`, with short leases where a lost lease would show.
 
 use super::*;
+#[cfg(target_os = "macos")]
+use std::process::Stdio;
 
 /// Longer than the lease and the requeue margin of `QUICK` together, so an attempt that stops
 /// renewing its lease for this long is given up and the job runs again.
