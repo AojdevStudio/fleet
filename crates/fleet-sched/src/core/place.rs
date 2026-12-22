@@ -1,4 +1,4 @@
-//! Placement: the seven admission checks and the choice rule.
+//! Placement: the eight admission checks and the choice rule.
 //!
 //! [`place`] is a pure function of a job, a [`FleetView`] and the time. Its [`Decision`] stores
 //! those inputs, so replaying `place` on them gives the same decision.
@@ -24,7 +24,7 @@ impl Decision {
     }
 }
 
-/// Decides where `job` runs: applies the seven admission checks to every machine in `view`, in
+/// Decides where `job` runs: applies the eight admission checks to every machine in `view`, in
 /// order, then the choice rule to the machines that pass.
 ///
 /// The choice rule takes the machines whose estimate is within `policy.near_best` of the best,
@@ -110,7 +110,7 @@ fn admit(
 
     let claimed = machine.claimed();
 
-    // Check 5. Outside load is busy CPU minus what Fleet's tagged processes use. The protected
+    // Check 6. Outside load is busy CPU minus what Fleet's tagged processes use. The protected
     // share is a floor for it, so idle services are not counted twice.
     let outside = observation.busy - observation.fleet_usage.cpu;
     let cpu_floor = max(spec.protected.cpu, outside);
@@ -122,7 +122,7 @@ fn admit(
         });
     }
 
-    // Check 6. Memory available now must cover the reserved memory jobs have not taken yet,
+    // Check 7. Memory available now must cover the reserved memory jobs have not taken yet,
     // this job and the protected share. Reservations also never exceed total memory minus the
     // protected share, which keeps that promise when a reading disagrees with the ledger.
     let unused = claimed.memory - observation.fleet_usage.memory;

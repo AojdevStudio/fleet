@@ -269,32 +269,32 @@ pub enum Exclusion {
     },
     /// Check 4 failed: the machine never reported.
     NotObserved,
-    /// Check 3 failed: the newest observation is too old.
+    /// Check 4 failed: the newest observation is too old.
     Stale {
         /// Its age.
         age: DurationMs,
         /// The stale limit.
         limit: DurationMs,
     },
-    /// Check 4 failed.
-    Unhealthy(HealthProblem),
     /// Check 5 failed.
+    Unhealthy(HealthProblem),
+    /// Check 6 failed.
     CpuShort {
         /// The job's CPU.
         needed: MilliCores,
         /// CPU free after outside load, the protected share and reservations.
         free: MilliCores,
     },
-    /// Check 6 failed.
+    /// Check 7 failed.
     MemoryShort {
         /// The job's memory.
         needed: Mib,
         /// Memory free after unused reservations and the protected share.
         free: Mib,
     },
-    /// Check 7 failed: the machine names a physical host with no budget.
+    /// Check 8 failed: the machine names a physical host with no budget.
     UnknownHost(HostId),
-    /// Check 7 failed on CPU.
+    /// Check 8 failed on CPU.
     HostCpuShort {
         /// The physical host.
         host: HostId,
@@ -303,7 +303,7 @@ pub enum Exclusion {
         /// CPU left in the host's budget.
         free: MilliCores,
     },
-    /// Check 7 failed on memory.
+    /// Check 8 failed on memory.
     HostMemoryShort {
         /// The physical host.
         host: HostId,
