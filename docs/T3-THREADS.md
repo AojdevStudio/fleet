@@ -214,9 +214,9 @@ echo '{"op":"finish","key":"parent-42/research-1","child":"child-id","fence":1}'
 Only the parent can attest completion. Every granted hold records its grant
 time (`granted_ms`), its fixed deadline (`expires_at_ms = granted_ms + hold_ttl_ms`
 at the moment of grant), and a strictly increasing `fence` in SQLite. Changing
-`hold_ttl_ms` later never changes the deadline of an existing hold. Every
-transaction reads the clock only after acquiring its SQLite `BEGIN IMMEDIATE`
-lock, and write transactions persist a monotonic clock high-water mark in
+`hold_ttl_ms` later never changes the deadline of an existing hold. A broker
+request reads the clock only after acquiring its SQLite `BEGIN IMMEDIATE` lock
+(the board reads a snapshot and takes no write lock), and write transactions persist a monotonic clock high-water mark in
 `broker_clock` (`effective_now = max(wall_clock, high_water_ms)`). Only
 committed clock readings are monotonic: a read-only call or refused write never
 advances `broker_clock`. On a forward clock jump, holds expire early, which is
@@ -257,8 +257,9 @@ set, the hold is expired forever: no clock rollback, restart, or longer
 `hold_ttl_ms` can make it count as live again or let a late `finish` or
 `not_started` succeed. A `finish` or `not_started` report for an expired hold
 (whether `expired_ms` is already stamped or `effective_now >= expires_at_ms`)
-or carrying a mismatched `fence` is refused without modifying the database
-bytes. Omitting `fence` remains accepted on live holds so unpatched T3 clients
+or carrying a mismatched `fence` is refused without changing any stored data.
+(In a store that someone switched to WAL, SQLite may still fold the `-wal` file
+in when it closes.) Omitting `fence` remains accepted on live holds so unpatched T3 clients
 continue to work until T3 is updated to echo the fence.
 
 Write vs. read paths:
@@ -277,7 +278,9 @@ Because `GET /v1/threads` and `status` classify holds from durable database
 state (`expired_ms`) rather than recomputing from the wall clock, reads can
 never observe a revived hold: a hold that no write transaction has expired has
 not had its capacity reclaimed, so showing it as `held` is accurate, and once a
-write transaction stamps `expired_ms` it stays `expired` on every read forever.
+write transaction stamps `expired_ms` it never becomes live again. Reads show it
+as `expired`. After `prepare-downgrade --apply` they show it as `withdrawn`,
+because that marks it for an older broker, and late reports on it stay refused.
 
 Important limitation: the current T3 client reports only terminal completion
 and does not renew or heartbeat holds while a child runs. A child that

@@ -395,7 +395,8 @@ what it checks and what it leaves out, is described in
   more than 500, so an older grant has no `decided_ms` in the reply. A call
   that stayed here without sending a reserve has no board entry at all.
 - `status` shows one key (answering `expired` when `"allow_expired": true` is
-  passed after a write has expired it, or `withdrawn` for legacy callers).
+  passed after a write has expired it, or `withdrawn` for legacy callers and for
+  an expired hold that `prepare-downgrade` has marked).
 - `not_started` returns a live key's slot before expiry. Fleet takes the
   caller's word that no child runs for it.
 - Neither Fleet nor T3 can tell an operator when a live held key has no

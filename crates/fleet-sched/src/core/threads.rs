@@ -406,7 +406,8 @@ impl Record {
 
     /// Classifies this stored record at `now` (Unix ms) inside a transaction.
     ///
-    /// A hold with durable `expired_ms` is always `Expired`. Otherwise a hold whose fixed deadline
+    /// A hold with durable `expired_ms` is `Expired`, or `Withdrawn` once `prepare-downgrade` has
+    /// marked it for an older broker, and never `Held`. Otherwise a hold whose fixed deadline
     /// has been reached (`now >= deadline`) is `Expired` and must be durably marked in the same
     /// write transaction that reclaims or reports its expiry.
     pub(crate) fn state_at(&self, now: u64) -> StoredState<'_> {
