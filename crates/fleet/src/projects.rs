@@ -253,23 +253,48 @@ pub enum Step {
 #[ts(export, rename = "FleetProjectReason")]
 #[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum Reason {
-    Unreachable { error: String },
+    Unreachable {
+        error: String,
+    },
     OtherMachine,
-    LowDisk { free_mb: u64 },
-    PathTaken { path: String },
-    OtherRepository { path: String },
-    CannotReadRepository { error: String },
-    CheckoutUnread { path: String, error: String },
+    MachineUnread,
+    LowDisk {
+        #[ts(type = "number")]
+        free_mb: u64,
+    },
+    PathTaken {
+        path: String,
+    },
+    OtherRepository {
+        path: String,
+    },
+    CannotReadRepository {
+        error: String,
+    },
+    CheckoutUnread {
+        path: String,
+        error: String,
+    },
     ArchivedInT3,
     SeveralInT3,
-    T3UsesOtherFolder { path: String },
-    T3Unread { error: String },
+    T3UsesOtherFolder {
+        path: String,
+    },
+    T3Unread {
+        error: String,
+    },
     T3NotRunning,
-    T3CannotPlace { version: String },
-    T3BuildUnread { version: String },
+    T3CannotPlace {
+        version: String,
+    },
+    T3BuildUnread {
+        version: String,
+    },
     NoModel,
     ModelsUnread,
-    BrokerUnread { error: String },
+    BrokerUnread {
+        error: String,
+    },
     NotInBroker,
     BrokerLimitZero,
     BrokerClockAhead,
@@ -284,6 +309,7 @@ impl Reason {
         match self {
             Self::Unreachable { .. }
             | Self::OtherMachine
+            | Self::MachineUnread
             | Self::LowDisk { .. }
             | Self::PathTaken { .. }
             | Self::OtherRepository { .. }
@@ -313,6 +339,9 @@ impl fmt::Display for Reason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unreachable { error } => write!(f, "This machine did not answer: {error}"),
+            Self::MachineUnread => {
+                f.write_str("T3's ID on this machine could not be read, so Fleet can't tell which one it is.")
+            }
             Self::OtherMachine => f.write_str("Another T3 machine answered at this address."),
             Self::LowDisk { free_mb } => write!(f, "Only {} GB of disk space is free.", free_mb / 1000),
             Self::PathTaken { path } => write!(f, "{path} holds something that is not this repository."),
@@ -387,6 +416,7 @@ pub fn assess(
     let checkout = facts.ok().and_then(|f| f.checkouts.get(&project.repository));
     match facts {
         Err(error) => reasons.push(Reason::Unreachable { error: error.into() }),
+        Ok(facts) if facts.environment.is_none() => reasons.push(Reason::MachineUnread),
         Ok(facts) if facts.environment.as_deref() != Some(&machine.t3_environment) => {
             reasons.push(Reason::OtherMachine);
         }

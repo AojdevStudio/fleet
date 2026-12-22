@@ -920,3 +920,15 @@ fn a_damaged_commit_does_not_count_as_held() {
     let row = home.assess_at(&commits);
     assert!(!row.ready, "{row:?}");
 }
+
+#[test]
+fn an_unread_machine_id_is_not_another_machine() {
+    let home = Home::new("id");
+    let first = home.assess();
+    home.set_up(first);
+    home.shell("rm .t3/userdata/environment-id");
+    let row = home.assess();
+    assert_eq!((&row.reasons[..], row.steps.len()), (&[Reason::MachineUnread][..], 0));
+    home.write(".t3/userdata/environment-id", "env-else");
+    assert_eq!(home.assess().reasons, [Reason::OtherMachine]);
+}
