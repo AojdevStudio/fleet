@@ -122,6 +122,7 @@ fn facts() -> impl Strategy<Value = Facts> {
     )
         .prop_map(|(root, archived, canonical, origin, codex)| T3Project {
             root: root.into(),
+            unread: false,
             archived,
             canonical,
             origin,
@@ -177,6 +178,7 @@ fn facts() -> impl Strategy<Value = Facts> {
                 places,
             }),
             providers: providers.map(|p| p.into_iter().collect()),
+            providers_unread: vec![],
             projects,
             error: Some("locked".into()),
             checkouts: BTreeMap::from([(Repository::parse("github.com/acme/app").unwrap(), checkout)]),
@@ -193,8 +195,10 @@ fn prepared() -> Facts {
             places: Some(true),
         }),
         providers: Some(BTreeMap::from([("codex".into(), vec!["gpt-example".into()])])),
+        providers_unread: vec![],
         projects: Some(vec![T3Project {
             root: "/work/app".into(),
+            unread: false,
             archived: false,
             canonical: ours.clone(),
             origin: ours.clone(),
@@ -355,7 +359,11 @@ fn the_approval_file_refuses_what_it_cannot_mean() {
         ("env-linux", "env-studio", "listed twice"),
         ("ssh = \"builder@linux", "ssh = \"-oProxyCommand=x", "not a host name"),
         ("models = [\"codex/gpt-example\"]", "models = []", "lists no model"),
-        ("[broker]", "[broker]\nextra = 1", "unknown field"),
+        (
+            "[broker]",
+            "[broker]\nextra = 1",
+            "line 5 is not what this file can hold",
+        ),
     ] {
         assert!(FILE.contains(from), "{from}");
         let error = Approved::parse(&FILE.replacen(from, to, 1)).unwrap_err();
@@ -439,7 +447,7 @@ c.commit()
         let remote = home.0.join("remote").display().to_string();
         home.write(
             ".gitconfig",
-            &format!("[url \"{remote}\"]\n\tinsteadOf = https://github.com/acme/app.git\n[user]\n\tname = t\n\temail = t@example.invalid\n"),
+            &format!("[url \"file://{remote}\"]\n\tinsteadOf = https://github.com/acme/app.git\n[user]\n\tname = t\n\temail = t@example.invalid\n"),
         );
         home
     }
@@ -630,8 +638,16 @@ fn a_failed_clone_removes_only_what_it_made() {
 
     // A link at the target is something of someone's, even when it leads to an empty folder.
     home.shell("mv gone remote && ln -s ../elsewhere projects/app");
-    assert!(home.set_up(row).error.unwrap().contains("already at that path"));
+    assert!(home.set_up(row.clone()).error.unwrap().contains("already at that path"));
     assert_eq!(home.shell("ls -A elsewhere"), "");
+
+    // So is an empty folder, which can be private.
+    home.shell("rm projects/app && mkdir -m 700 projects/app");
+    assert!(home.set_up(row).error.unwrap().contains("already at that path"));
+    assert_eq!(
+        home.shell("ls -A projects/app; ls -ld projects/app | cut -c1-10"),
+        "drwx------"
+    );
 }
 
 #[test]
@@ -690,10 +706,15 @@ fn a_failed_read_is_a_reason_and_never_an_empty_answer() {
     home.set_up(first);
     assert!(home.assess().ready);
 
+    // Another provider's bad file hides only that provider.
+    home.write(".t3/caches/claudeAgent.json", "{");
+    assert!(home.assess().ready);
     home.write(".t3/caches/codex.json", "{");
-    assert!(matches!(home.assess().reasons[..], [Reason::T3Unread { .. }]));
+    assert_eq!(home.assess().reasons, [Reason::ModelsUnread]);
     home.shell("rm .t3/caches/codex.json");
     assert_eq!(home.assess().reasons, [Reason::NoModel]);
+    home.shell("rm -r .t3/caches");
+    assert_eq!(home.assess().reasons, [Reason::ModelsUnread]);
 
     home.shell("echo broken > projects/app/.git/index");
     let row = home.assess();
@@ -707,6 +728,13 @@ fn a_failed_read_is_a_reason_and_never_an_empty_answer() {
 fn no_error_repeats_a_sign_in() {
     let secret = "hunter2-example";
     for bad in [
+        FILE.replacen(
+            "ssh_transport = \"tailscale\"",
+            &format!("ssh_transport = \"{secret}\""),
+            1,
+        ),
+        FILE.replacen("models = [", &format!("{secret} = 1\nmodels = ["), 1),
+        FILE.replacen("models = [\"codex/gpt-example\"]", &format!("models = \"{secret}\""), 1),
         FILE.replacen(
             "github.com/acme/app",
             &format!("https://me:{secret}@example.com/acme/app"),
@@ -722,8 +750,72 @@ fn no_error_repeats_a_sign_in() {
     let first = home.assess();
     home.set_up(first);
     home.shell(&format!(
-        "git -C projects/app config remote.origin.url https://me:{secret}@127.0.0.1:1/acme/app.git"
+        "git -C projects/app config remote.origin.url https://me:p@{secret}@127.0.0.1:1/acme/app.git"
     ));
     let row = home.assess();
     assert!(!row.ready && !format!("{row:?}").contains(secret), "{row:?}");
+}
+
+#[test]
+fn a_late_setup_adds_only_the_approved_repository_once() {
+    let home = Home::new("moved");
+    let first = home.assess();
+    home.set_up(first);
+    home.store("delete from projection_projects");
+    let plan = home.assess();
+    assert_eq!(plan.steps, [Step::AddToT3]);
+    let listed = "python3 -c 'import sqlite3; print(sqlite3.connect(\".t3/userdata/statev2.sqlite\").execute(\"select count(*) from projection_projects\").fetchone()[0])'";
+
+    let url = "git -C projects/app config remote.origin.url https://github.com/acme/";
+    home.shell(&format!("{url}other.git"));
+    assert!(home.set_up(plan.clone()).error.unwrap().contains("another repository"));
+    assert_eq!(home.shell(listed), "0");
+
+    home.shell(&format!("{url}app.git && cp -R projects/app projects/second"));
+    let second = home.0.join("projects/second").display().to_string();
+    home.store(&format!(
+        "insert into projection_projects values ('p2', '{second}', null, null)"
+    ));
+    assert!(home.set_up(plan).error.unwrap().contains("projects/second"));
+    assert_eq!(home.shell(listed), "1");
+}
+
+#[test]
+fn a_checkout_git_cannot_read_never_hides_a_second_project() {
+    let home = Home::new("hidden");
+    let first = home.assess();
+    home.set_up(first);
+    home.shell("cp -R projects/app projects/second && echo '[broken' >> projects/second/.git/config");
+    let second = home.0.join("projects/second").display().to_string();
+    home.store(&format!(
+        "insert into projection_projects values ('p2', '{second}', null, null)"
+    ));
+    assert!(matches!(home.assess().reasons[..], [Reason::CheckoutUnread { .. }]));
+}
+
+#[test]
+fn the_first_of_several_addresses_decides_the_repository() {
+    let home = Home::new("urls");
+    let first = home.assess();
+    home.set_up(first);
+    // Git fetches from the first address. The approved one comes second here.
+    home.shell("cd projects/app && git config remote.origin.url https://github.com/acme/other.git && git config --add remote.origin.url https://github.com/acme/app.git");
+    let row = home.assess();
+    assert!(
+        !row.ready && row.reasons.iter().any(|r| matches!(r, Reason::OtherRepository { .. })),
+        "{row:?}"
+    );
+}
+
+#[test]
+fn an_id_that_is_not_a_commit_publishes_nothing() {
+    let home = Home::new("tree");
+    home.shell("git -C remote config uploadpack.allowAnySHA1InWant true");
+    let tree = home.shell("git -C remote rev-parse HEAD^{tree}");
+    let commits = BTreeMap::from([(Repository::parse("github.com/acme/app").unwrap(), tree)]);
+    let row = home.assess_at(&commits);
+    let outcome = home.set_up(row);
+    assert_eq!(outcome.done, []);
+    assert!(outcome.error.is_some() && !home.app().exists());
+    assert_eq!(home.shell("ls -A projects"), "");
 }

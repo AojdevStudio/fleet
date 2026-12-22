@@ -24,6 +24,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(90);
 const SETUP_TIMEOUT: Duration = Duration::from_secs(960);
 /// A clone needs room for the repository and for the worktree of each placed child.
 const MIN_FREE_MB: u64 = 10_000;
+const NOT_GITHUB: &str = "this is not a GitHub repository. Write github.com/owner/name.";
 
 /// `github.com/owner/name` in lower case, as T3 and the broker name a repository.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, TS)]
@@ -64,7 +65,7 @@ impl TryFrom<String> for Repository {
     type Error = String;
     fn try_from(text: String) -> Result<Self, String> {
         // The text can hold a sign-in, so the error does not repeat it.
-        Self::parse(&text).ok_or_else(|| "this is not a GitHub repository. Write github.com/owner/name.".into())
+        Self::parse(&text).ok_or_else(|| NOT_GITHUB.into())
     }
 }
 
@@ -123,9 +124,12 @@ impl Approved {
     /// The first rule the file breaks, as a sentence.
     pub fn parse(text: &str) -> Result<Self, String> {
         let approved: Self = toml::from_str(text).map_err(|e| {
-            // The full error quotes the file, which can hold a sign-in by mistake.
+            // The parser's own message quotes keys and values, which can hold a sign-in by mistake.
             let line = e.span().map_or(1, |s| 1 + text[..s.start].matches('\n').count());
-            format!("line {line}: {}", e.message())
+            match e.message().trim() {
+                NOT_GITHUB => format!("line {line}: {NOT_GITHUB}"),
+                _ => format!("line {line} is not what this file can hold. Compare it with projects.example.toml."),
+            }
         })?;
         let mut ids = BTreeSet::new();
         let mut environments = BTreeSet::new();
@@ -171,11 +175,13 @@ impl Approved {
 pub struct Facts {
     pub environment: Option<String>,
     pub server: Option<Server>,
-    /// Models by provider, for each provider T3 last saw ready. `None` when that could not be read.
+    /// Models by provider, for each provider T3 last saw ready. `None` when none could be read.
     pub providers: Option<BTreeMap<String, Vec<String>>>,
+    /// Providers whose status could not be read.
+    pub providers_unread: Vec<String>,
     /// `None` when T3's project list could not be read.
     pub projects: Option<Vec<T3Project>>,
-    /// Why `providers` or `projects` is `None`.
+    /// Why `projects` is `None`.
     pub error: Option<String>,
     pub checkouts: BTreeMap<Repository, Checkout>,
 }
@@ -190,6 +196,8 @@ pub struct Server {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct T3Project {
     pub root: String,
+    /// It is a checkout, and Git could not read its remotes.
+    pub unread: bool,
     pub archived: bool,
     /// The remote T3 names the repository by.
     pub canonical: Option<String>,
@@ -260,6 +268,7 @@ pub enum Reason {
     T3CannotPlace { version: String },
     T3BuildUnread { version: String },
     NoModel,
+    ModelsUnread,
     BrokerUnread { error: String },
     NotInBroker,
     BrokerLimitZero,
@@ -288,6 +297,7 @@ impl Reason {
             Self::T3CannotPlace { .. }
             | Self::T3BuildUnread { .. }
             | Self::NoModel
+            | Self::ModelsUnread
             | Self::BrokerUnread { .. }
             | Self::NotInBroker
             | Self::BrokerLimitZero
@@ -325,6 +335,9 @@ impl fmt::Display for Reason {
             Self::T3NotRunning => f.write_str("T3 is not running."),
             Self::T3CannotPlace { version } => write!(f, "T3 {version} does not take placed work."),
             Self::T3BuildUnread { version } => write!(f, "Could not tell if T3 {version} takes placed work."),
+            Self::ModelsUnread => {
+                f.write_str("T3's record of which models are ready could not be read, so none counts as ready.")
+            }
             Self::NoModel => f.write_str("None of the project's models is ready to run here."),
             Self::BrokerUnread { error } => write!(f, "The Fleet service could not be read: {error}"),
             Self::NotInBroker => f.write_str("The Fleet service does not list this machine."),
@@ -381,8 +394,10 @@ pub fn assess(
             check_checkout(project, checkout, &mut steps, &mut reasons);
             check_t3(project, facts, checkout, &mut steps, &mut reasons);
             models = usable_models(project, facts);
-            if models.is_empty() && facts.providers.is_some() {
-                reasons.push(Reason::NoModel);
+            if models.is_empty() {
+                let unread = |m: &String| facts.providers_unread.iter().any(|p| p == provider_of(m));
+                let known = facts.providers.is_some() && !project.models.iter().any(unread);
+                reasons.push(if known { Reason::NoModel } else { Reason::ModelsUnread });
             }
         }
     }
@@ -461,11 +476,18 @@ fn check_t3(
             }),
         },
     }
-    let (Some(projects), Some(_)) = (&facts.projects, &facts.providers) else {
+    let Some(projects) = &facts.projects else {
         return reasons.push(Reason::T3Unread {
             error: facts.error.clone().unwrap_or_else(|| "no answer".into()),
         });
     };
+    // It could be a second project for this repository, and then T3 could not choose one.
+    if let Some(unread) = projects.iter().find(|p| p.unread) {
+        return reasons.push(Reason::CheckoutUnread {
+            path: unread.root.clone(),
+            error: "T3 has a project there, and it could be this repository.".into(),
+        });
+    }
     let live: Vec<_> = projects.iter().filter(|p| !p.archived).collect();
     let path = checkout.map(|c| c.path.as_str());
     let ours = |p: &T3Project| {

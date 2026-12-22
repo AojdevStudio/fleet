@@ -270,6 +270,10 @@ T3 already has in another folder, a repository that T3 has more than one project
 someone archived in T3. If a setup is killed while it clones, a hidden `.<name>.fleet-*` folder can stay
 beside the path. It is safe to delete.
 
+One gap stays open. `t3 project add` has no way to refuse an archived project. Setup reads T3's list
+just before it runs that command, so only a project archived in that short time comes back. Archive
+it again if that happens.
+
 To undo a step, run `t3 project remove` for a project it added, and delete a folder it cloned. A
 fetched commit needs no undo.
 

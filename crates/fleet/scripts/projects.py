@@ -4,6 +4,7 @@
 existing checkout: a clone goes to a path that holds nothing, and a fetch adds objects without
 moving a ref.
 """
+import ctypes
 import json
 import mmap
 import os
@@ -29,7 +30,7 @@ QUIET = dict(
 def plain(text):
     """One line for a person, with no sign-in details from a URL."""
     lines = text.strip().splitlines()
-    return re.sub(r"(\w+://)[^/\s@]*@", r"\1", lines[-1])[:300] if lines else ""
+    return re.sub(r"(\w+://)\S*@", r"\1", lines[-1])[:300] if lines else ""
 
 
 def run(*command, limit=20):
@@ -74,20 +75,23 @@ def server():
 
 
 def providers():
-    """Each provider T3 last saw ready to run, with its models. Raises when the cache can't be read."""
-    found = {}
+    """Each provider T3 last saw ready to run, with its models, and the names of those it can't tell about."""
+    found, unread = {}, []
     folder = os.path.join(T3, "caches")
     for name in sorted(os.listdir(folder)):
         if not name.endswith(".json"):
             continue
-        with open(os.path.join(folder, name)) as file:
-            status = json.load(file)
-        if not isinstance(status, dict) or not status.get("instanceId"):
-            continue
-        auth = status.get("auth") or {}
-        if status.get("status") == "ready" and status.get("enabled") and auth.get("status") != "unauthenticated":
-            found[status["instanceId"]] = [m["slug"] for m in status.get("models", []) if m.get("slug")]
-    return found
+        try:
+            with open(os.path.join(folder, name)) as file:
+                status = json.load(file)
+            if not isinstance(status, dict) or not status.get("instanceId"):
+                continue
+            auth = status.get("auth") or {}
+            if status.get("status") == "ready" and status.get("enabled") and auth.get("status") != "unauthenticated":
+                found[status["instanceId"]] = [m["slug"] for m in status.get("models", []) if m.get("slug")]
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            unread.append(name[: -len(".json")])
+    return found, unread
 
 
 def switches():
@@ -119,11 +123,15 @@ def t3_projects():
     turned = switches()
     found = []
     for project, root, gone in rows:
-        # T3 also sees no repository in a folder that is gone or is not a checkout.
-        remotes = remotes_of(root)[0] or {}
+        remotes, error = remotes_of(root)
+        # T3 also sees no repository in a folder that is gone or is not a checkout. Any other
+        # failure can hide a second project for a repository.
+        unread = bool(error) and os.path.lexists(os.path.join(root, ".git"))
+        remotes = remotes or {}
         found.append(
             {
                 "root": root,
+                "unread": unread,
                 "archived": bool(gone),
                 "canonical": canonical(remotes),
                 "origin": remotes.get("origin"),
@@ -140,8 +148,12 @@ def remotes_of(path):
         return {}, None
     if code != 0:
         return None, error or "git could not read its remotes"
-    pairs = (line.split(" ", 1) for line in out.splitlines() if " " in line)
-    return {key[len("remote.") : -len(".url")]: url for key, url in pairs}, None
+    found = {}
+    for line in out.splitlines():
+        key, _, url = line.partition(" ")
+        # Git fetches from the first address of a remote that has several.
+        found.setdefault(key[len("remote.") : -len(".url")], url)
+    return found, None
 
 
 def canonical(remotes):
@@ -204,19 +216,35 @@ def checkout(want):
 
 
 def probe(request):
-    facts = {"environment": None, "server": server(), "providers": None, "projects": None, "error": None}
+    facts = {"environment": None, "server": server(), "providers": None, "providers_unread": [], "projects": None}
+    facts["error"] = None
     try:
         with open(os.path.join(T3, "userdata", "environment-id")) as file:
             facts["environment"] = file.read().strip() or None
     except OSError:
         pass
     try:
-        facts["providers"] = providers()
+        facts["providers"], facts["providers_unread"] = providers()
+    except OSError:
+        pass
+    try:
         facts["projects"] = t3_projects()
     except (sqlite3.Error, OSError, ValueError, KeyError, TypeError, AttributeError) as error:
         facts["error"] = plain(str(error)) or type(error).__name__
     facts["checkouts"] = {want["repository"]: checkout(want) for want in request["projects"]}
     return facts
+
+
+def publish(built, path):
+    """Moves a folder to a path that holds nothing at all. Fails when anything is there, even an empty folder."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    names = os.fsencode(built), os.fsencode(path)
+    if sys.platform == "darwin":
+        moved = libc.renamex_np(*names, 4)  # RENAME_EXCL
+    else:
+        moved = libc.renameat2(-100, names[0], -100, names[1], 1)  # AT_FDCWD, RENAME_NOREPLACE
+    if moved != 0:
+        raise OSError(ctypes.get_errno(), os.strerror(ctypes.get_errno()))
 
 
 def clone(want, path):
@@ -234,9 +262,8 @@ def clone(want, path):
         error = None if has(built, want["commit"]) else fetch(built, want["commit"])
         if error:
             return error
-        # Fails on a file, a link and a folder with anything in it. It can only replace an empty folder.
-        os.rename(built, path)
-    except OSError:
+        publish(built, path)
+    except FileExistsError:
         return "something is already at that path"
     finally:
         shutil.rmtree(staging, ignore_errors=True)
@@ -249,15 +276,34 @@ def fetch(path, commit):
         return error or "this checkout has no remote"
     flags = ["--quiet", "--no-tags", "--no-write-fetch-head", "--no-auto-maintenance"]
     code, _, error = run("git", "-C", path, "fetch", *flags, primary(remotes), commit, limit=300)
-    return None if code == 0 else error or "git fetch failed"
+    if code != 0:
+        return error or "git fetch failed"
+    return None if has(path, commit) else "the remote has no commit with that ID"
 
 
-def add(path):
-    # Read again: someone may have added it, or added and archived it, since the plan.
-    # `t3 project add` would bring an archived project back.
+def key(url):
+    """`owner/name` of a GitHub remote, in lower case."""
+    found = re.search(r"github\.com[:/]([^/\s]+/[^/\s]+?)(?:\.git)?/?$", (url or "").lower())
+    return found and found[1]
+
+
+def add(want, path):
+    # Read again: since the plan, someone may have pointed the folder elsewhere, or added the
+    # repository from another folder, or added and archived it. `t3 project add` brings an archived
+    # project back, and it has no way to refuse, so only the time between this read and that
+    # command is left open.
+    wanted = key(want["clone_url"])
+    remotes, error = remotes_of(path)
+    if error or wanted not in (key(canonical(remotes)), key(remotes.get("origin"))):
+        return error or "the folder is a checkout of another repository now"
     for project in t3_projects():
-        if os.path.realpath(project["root"]) == os.path.realpath(path):
-            return "someone archived this project in T3" if project["archived"] else None
+        here = os.path.realpath(project["root"]) == os.path.realpath(path)
+        if project["unread"]:
+            return f"git could not read {project['root']}, which T3 also has"
+        if here or wanted in (key(project["canonical"]), key(project["origin"])):
+            if project["archived"]:
+                return "someone archived this project in T3"
+            return None if here else f"T3 has this repository at {project['root']} now"
     code, out, error = run(os.path.join(HOME, ".local", "bin", "t3"), "project", "add", path, limit=60)
     return None if code == 0 else error or plain(out) or "t3 project add failed"
 
@@ -271,7 +317,7 @@ def setup(request):
             elif step == "fetchCommit":
                 error = fetch(path, want["commit"])
             elif step == "addToT3":
-                error = add(path)
+                error = add(want, path)
             else:
                 error = "unknown step"
         except (OSError, sqlite3.Error, ValueError) as failure:
