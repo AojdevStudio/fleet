@@ -430,27 +430,22 @@ fn b2_catches_a_decision_that_picked_a_manual_only_machine() {
 }
 
 #[test]
-fn b1_catches_a_start_where_the_new_configuration_forbids_it() {
-    let mut leased = Scheduler::new(config());
+fn b1_catches_an_assignment_that_the_new_configuration_forbids() {
+    let mut assigned = Scheduler::new(config());
     drive(
-        &mut leased,
+        &mut assigned,
         [
             observe_linux(0),
             (0, Event::Submit(spec("k1", "build", RetryClass::Idempotent))),
             (0, Event::Tick),
         ],
     );
-    let start = |scheduler: Scheduler| {
-        let ran = drive(&mut scheduler.clone(), [(0, Event::Started(attempt(1, 1)))]).remove(0);
-        assert!(matches!(ran.effects[..], [Effect::StartAccepted { .. }]));
-        check::a_start_is_still_permitted(&scheduler, &ran)
-    };
-    start(leased.clone()).expect("the machine is still a trusted one");
-    // A scheduler that only swaps the configuration keeps the assignment, and accepts its start.
-    let mut json = serde_json::to_value(&leased).expect("the state serializes");
+    check::an_assigned_job_is_still_permitted(&assigned).expect("the machine is a trusted one");
+    // A scheduler that only swaps the configuration keeps the assignment.
+    let mut json = serde_json::to_value(&assigned).expect("the state serializes");
     json["config"]["machines"]["linux"]["trust"] = serde_json::json!("disposable");
     let buggy: Scheduler = serde_json::from_value(json).expect("the state parses");
-    assert!(start(buggy).is_err());
+    assert!(check::an_assigned_job_is_still_permitted(&buggy).is_err());
 }
 
 #[test]

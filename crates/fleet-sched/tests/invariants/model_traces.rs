@@ -80,7 +80,7 @@ impl Replay {
         check::no_abandoned_reservations(&self.scheduler).expect("NothingAbandoned");
         check::settled_on_report(&ran, &self.scheduler).expect("SettledIsReleased");
         check::an_assigned_job_holds_its_reservation(&self.scheduler).expect("AssignedHasReservation");
-        check::a_start_is_still_permitted(&before, &ran).expect("StartsWherePermitted");
+        check::an_assigned_job_is_still_permitted(&self.scheduler).expect("StartsWherePermitted");
         effects
     }
 

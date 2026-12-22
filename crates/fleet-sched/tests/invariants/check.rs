@@ -411,14 +411,10 @@ pub fn an_assigned_job_holds_its_reservation(after: &Scheduler) -> Checked {
     Ok(())
 }
 
-/// B1 and B2 when the configuration changes after the assignment: an attempt starts only on a
-/// machine that the configuration in force lets the job run on.
-pub fn a_start_is_still_permitted(before: &Scheduler, ran: &Ran) -> Checked {
-    for effect in &ran.effects {
-        let Effect::StartAccepted { attempt, .. } = effect else {
-            continue;
-        };
-        let record = before.job(attempt.job).ok_or("An unknown job was started.")?;
+/// B1 and B2 when the configuration changes after the assignment: a job that is assigned, and so may
+/// start, is on a machine that the configuration in force lets it run on.
+pub fn an_assigned_job_is_still_permitted(after: &Scheduler) -> Checked {
+    for record in after.jobs() {
         let JobState::Leased { machine, .. } = &record.state else {
             continue;
         };
@@ -429,9 +425,10 @@ pub fn a_start_is_still_permitted(before: &Scheduler, ran: &Ran) -> Checked {
                 && compatible(&job, spec)
                 && permitted(&job, spec)
         };
-        if !before.config().machines.get(machine).is_some_and(allows) {
+        if !after.config().machines.get(machine).is_some_and(allows) {
             return Err(format!(
-                "{attempt} started on {machine}, where the configuration does not allow it."
+                "Job {} is assigned to {machine}, where the configuration does not allow it.",
+                record.id
             ));
         }
     }
