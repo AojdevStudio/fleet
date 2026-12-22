@@ -359,8 +359,11 @@ pub fn probe_script(host: &Host) -> String {
     if host.is_windows() {
         return windows_probe(host);
     }
+    // On a Mac `.service` holds the plist's full path, and `launchctl print gui/UID//path`
+    // prints the whole login domain and exits 0, so only the label can answer.
     let service_check = if host.service_mode == ServiceMode::Launchagent {
         "label=\"$(cat \"$path/.service\" 2>/dev/null || true)\"; \
+label=\"${label##*/}\"; label=\"${label%.plist}\"; \
 if [ -z \"$label\" ]; then service=uninstalled; \
 elif launchctl print \"gui/$(id -u)/$label\" >/dev/null 2>&1; then service=active; \
 else service=inactive; fi"

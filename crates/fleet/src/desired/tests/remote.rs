@@ -171,6 +171,54 @@ fn doctor_and_probe_scripts_are_read_only() {
     }
 }
 
+/// `svc.sh` on a Mac writes the plist's full path to `.service`. `launchctl print
+/// gui/UID//path` prints the login domain and exits 0 whatever the path names.
+#[cfg(unix)]
+#[test]
+fn launchagent_probe_reports_only_loaded_services_active() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = tempfile::tempdir().unwrap();
+    let launchctl = directory.path().join("launchctl");
+    std::fs::write(
+        &launchctl,
+        "#!/bin/sh\ncase \"$2\" in\n  gui/*//*) exit 0 ;;\n  gui/*/actions.runner.demo.loaded) exit 0 ;;\n  *) exit 113 ;;\nesac\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&launchctl, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut host = example_inventory().find_host("studio").unwrap().clone();
+    host.root = directory.path().to_string_lossy().into_owned();
+    host.runners.truncate(1);
+    host.runners[0].replaces = None;
+    let runner = directory.path().join(&host.runners[0].directory);
+    std::fs::create_dir_all(&runner).unwrap();
+    std::fs::write(runner.join(".runner"), "{}").unwrap();
+
+    let path = format!("{}:{}", directory.path().display(), std::env::var("PATH").unwrap());
+    for (service, expected) in [
+        (
+            "/Users/demo/Library/LaunchAgents/actions.runner.demo.loaded.plist\n",
+            "active",
+        ),
+        (
+            "/Users/demo/Library/LaunchAgents/actions.runner.demo.gone.plist\n",
+            "inactive",
+        ),
+        ("actions.runner.demo.loaded", "active"),
+        ("", "uninstalled"),
+    ] {
+        std::fs::write(runner.join(".service"), service).unwrap();
+        let output = std::process::Command::new("/bin/bash")
+            .args(["-c", &probe_script(&host)])
+            .env("PATH", &path)
+            .output()
+            .unwrap();
+        let rows = parse_posix_probe(&String::from_utf8(output.stdout).unwrap()).unwrap();
+        assert_eq!(rows[&host.runners[0].name].service_state, expected, "{service:?}");
+    }
+}
+
 #[test]
 fn windows_doctor_power_checks_parse_as_tagged_rows() {
     let out = "RFD\tpower:ac-display\tpass\tAC display off never happens\nRFD\tpower:connected-standby\twarn\tModern Standby disconnects networking on AC\n";
