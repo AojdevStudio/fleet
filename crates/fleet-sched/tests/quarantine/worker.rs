@@ -326,6 +326,127 @@ fn a_command_that_outlives_its_stop_holds_the_machine() {
     fleet.assert_held("a", &attempt);
 }
 
+/// Ends a process group when the test is over, also when it failed.
+#[cfg(target_os = "macos")]
+struct Group(String);
+
+#[cfg(target_os = "macos")]
+impl Drop for Group {
+    fn drop(&mut self) {
+        let group = format!("-{}", self.0);
+        let _ = Command::new("kill")
+            .args(["-9", "--", &group])
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn alive(pid: &str) -> bool {
+    let asked = Command::new("kill").args(["-0", pid]).stderr(Stdio::null()).status();
+    asked.unwrap().success()
+}
+
+/// `top` belongs to root and runs as root for whoever starts it. The worker may signal it, and may
+/// not look into it.
+#[cfg(target_os = "macos")]
+const TOP: &str = "/usr/bin/top -l 0 -s 60 < /dev/null > /dev/null 2>&1";
+
+/// The kernel does not tell which files `top` holds open. That is not an empty answer: the worker
+/// still knows that the job started it, and a stop ends it. So it does when the command itself is
+/// long over, and when an earlier run of the worker started the job.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_stop_ends_a_child_that_the_worker_cannot_look_into() {
+    for (after, restarted) in [("sleep 600", false), ("exit 0", false), ("exit 0", true)] {
+        let mut fleet = configure(STEADY);
+        fleet.start_service();
+        fleet.start_worker("a");
+        fleet.wait_ready(&["a"]);
+        let note = fleet.path("child");
+        let script = format!("{TOP} & echo $$ $! > {}; {after}", note.display());
+        let job = fleet.submit(&["--no-source", "--class", "work", "--", "sh", "-c", &script]);
+        wait_until("the child", STOP_LIMIT, || {
+            std::fs::read_to_string(&note).is_ok_and(|text| text.ends_with('\n'))
+        });
+        let pids = std::fs::read_to_string(&note).unwrap();
+        let (group, child) = pids.trim().split_once(' ').unwrap();
+        let _group = Group(group.to_owned());
+        std::thread::sleep(Duration::from_secs(1));
+        assert_eq!(
+            state(&fleet.status(job)),
+            "running",
+            "{after}: the child is still there"
+        );
+        if restarted {
+            fleet.kill_worker("a");
+        }
+        fleet.json(&["cancel", &job.to_string()]);
+        if restarted {
+            fleet.start_worker("a");
+        }
+        wait_until("the attempt to be over", STOP_LIMIT, || {
+            let entry = fleet.capacity("a");
+            entry["reservations"] == json!([]) || entry["quarantines"] != json!([])
+        });
+        assert!(!alive(child), "{after}: the stop is over, and the child lives");
+        assert_eq!(fleet.quarantined("a"), [""; 0]);
+    }
+}
+
+/// The same child under a parent that starts it again whenever it ends, and that the worker cannot
+/// find. What cannot be looked into and is there until the stop gives up is a failed cleanup.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_child_that_the_worker_cannot_look_into_and_cannot_end_holds_the_machine() {
+    let mut fleet = configure(STEADY);
+    fleet.start_service();
+    fleet.start_worker("a");
+    fleet.wait_ready(&["a"]);
+    let note = fleet.path("group");
+    let respawn = format!("use POSIX; chdir q{{/}}; POSIX::close($_) for (0..255); while (1) {{ system q{{{TOP}}}; }}");
+    let script = format!("perl -e '{respawn}' & echo $$ > {}; sleep 600", note.display());
+    let job = fleet.submit(&["--no-source", "--class", "work", "--", "sh", "-c", &script]);
+    let attempt = fleet.running_attempt(job);
+    wait_until("the group", STOP_LIMIT, || {
+        std::fs::read_to_string(&note).is_ok_and(|text| text.ends_with('\n'))
+    });
+    let _group = Group(std::fs::read_to_string(&note).unwrap().trim().to_owned());
+    std::thread::sleep(Duration::from_secs(1));
+    fleet.json(&["cancel", &job.to_string()]);
+    wait_until("the attempt to be over", STOP_LIMIT, || {
+        let entry = fleet.capacity("a");
+        entry["reservations"] == json!([]) || entry["quarantines"] != json!([])
+    });
+    fleet.assert_held("a", &attempt);
+}
+
+/// A process that the worker cannot look into and that no attempt started is nobody's leftover.
+/// Every machine has some. Jobs end beside it, and stops are clean.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_foreign_process_that_the_worker_cannot_look_into_does_not_matter() {
+    let mut fleet = configure(STEADY);
+    fleet.start_service();
+    fleet.start_worker("a");
+    fleet.wait_ready(&["a"]);
+    let stopped = fleet.submit(&["--no-source", "--class", "work", "--", "sleep", "600"]);
+    fleet.running_attempt(stopped);
+    let mut stranger = Command::new("sh").args(["-c", &format!("exec {TOP}")]).spawn().unwrap();
+    let ended = fleet.submit(&["--no-source", "--class", "work", "--", "sleep", "1"]);
+    let (code, view) = fleet.wait(ended);
+    fleet.json(&["cancel", &stopped.to_string()]);
+    wait_until("the machine to be free", STOP_LIMIT, || {
+        fleet.capacity("a")["reservations"] == json!([])
+    });
+    let gone = stranger.try_wait().unwrap();
+    stranger.kill().unwrap();
+    stranger.wait().unwrap();
+    assert_eq!(code, 0, "{view}");
+    assert!(gone.is_none(), "the stranger ended: {gone:?}");
+    assert_eq!(fleet.quarantined("a"), [""; 0]);
+}
+
 /// The bundle of the first job is gone before the worker fetches it, so there is no
 /// cache, no worktree and no folder to clean up.
 #[test]

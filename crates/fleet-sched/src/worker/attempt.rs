@@ -534,14 +534,16 @@ fn spawn(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);
-    // SAFETY: the closure runs in the child between fork and exec. It makes one fcntl system
-    // call, which is safe there, on a descriptor that stays open in the parent until the child
-    // has started.
+    // SAFETY: the closure runs in the child between fork and exec. It makes three system calls,
+    // getpid, write and fcntl, which are safe there, on a descriptor that stays open in the parent
+    // until the child has started.
     unsafe {
         command.pre_exec(move || {
             // The marker is opened close-on-exec. Clearing that in the child alone keeps it out
             // of every other attempt's commands.
             let fd = BorrowedFd::borrow_raw(marker_fd);
+            // The command leads its process group, so its number is the number of the group.
+            rustix::io::write(fd, &std::process::id().to_ne_bytes())?;
             rustix::io::fcntl_setfd(fd, rustix::io::FdFlags::empty())?;
             Ok(())
         });
@@ -830,9 +832,9 @@ async fn probe(probe: &ProbeCommand, attempt: AttemptId, folder: &Path) -> anyho
         .collect())
 }
 
-/// Stops every process that carries the attempt's tag or holds its marker file: a polite signal
-/// first, then a forced end after [`STOP_GRACE`]. It touches no other process, not even one whose
-/// working folder is inside the job's folder, because Fleet did not start that one.
+/// Stops every process that the scan shows Fleet started for the attempt: a polite signal first,
+/// then a forced end after [`STOP_GRACE`]. It touches no other process, not even one whose working
+/// folder is inside the job's folder, because Fleet did not start that one.
 ///
 /// Returns `Err` when tagged processes are still running after the forced stop gives up, or when the
 /// worker cannot tell.

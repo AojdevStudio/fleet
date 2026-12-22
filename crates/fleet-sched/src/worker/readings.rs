@@ -7,9 +7,11 @@
 //!
 //! - it carries `FLEET_ATTEMPT=<job>.<fence>` in its environment (readable on Linux),
 //! - it holds the attempt's marker file open (read on macOS, see [`super::marker`]),
+//! - macOS does not say what it holds open, and it was found before, a process of the attempt is its
+//!   parent, or one leads its process group,
 //! - its working folder is inside the attempt's job folder.
 //!
-//! Only the first two show that Fleet started the process. A process found by its working folder
+//! All but the last show that Fleet started the process. A process found by its working folder
 //! alone keeps the attempt's reservation, but Fleet never signals it.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -17,6 +19,8 @@ use std::path::{Path, PathBuf};
 
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
+#[cfg(target_os = "macos")]
+use super::marker;
 use crate::core::{AttemptId, LoadPerCore, Mib, MilliCores, Pressure, Usage, Volume};
 
 /// The variable the worker sets on every job's command. Every process the job starts inherits it.
@@ -46,8 +50,7 @@ pub struct Reading {
 /// The processes that belong to one attempt.
 #[derive(Debug, Clone, Default)]
 pub struct Tagged {
-    /// The ones that carry the tag or hold the marker file, so Fleet started them. Only these
-    /// may be signalled.
+    /// The ones that Fleet started, as the module's documentation says. Only these may be signalled.
     pub marked: Vec<Pid>,
     /// The summed CPU and resident memory of every process that belongs to the attempt.
     pub usage: Usage,
@@ -63,6 +66,9 @@ pub struct Readings {
     jobs: PathBuf,
     /// The folder that holds one marker file per attempt, with symbolic links resolved.
     tags: PathBuf,
+    /// The processes that Fleet started, as the last scan found them.
+    #[cfg(target_os = "macos")]
+    known: Vec<(u32, AttemptId)>,
 }
 
 impl Readings {
@@ -81,6 +87,8 @@ impl Readings {
             own_pid: sysinfo::get_current_pid().ok(),
             jobs: jobs.canonicalize()?,
             tags: tags.canonicalize()?,
+            #[cfg(target_os = "macos")]
+            known: Vec::new(),
         })
     }
 
@@ -112,10 +120,14 @@ impl Readings {
         }
     }
 
-    /// Finds every process this user may read that belongs to an attempt, by attempt. The
-    /// marker check, the costly one, looks only at processes that started at or after `since`
-    /// (seconds since the Unix epoch).
-    pub fn scan(&mut self, since: u64) -> BTreeMap<AttemptId, Tagged> {
+    /// Finds every process that belongs to an attempt, by attempt. The marker check, the costly
+    /// one, looks only at processes that started at or after `since` (seconds since the Unix
+    /// epoch), or whose start time cannot be read.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the processes cannot be listed.
+    pub fn scan(&mut self, since: u64) -> Result<BTreeMap<AttemptId, Tagged>, String> {
         let kind = ProcessRefreshKind::nothing()
             .with_cpu()
             .with_memory()
@@ -126,10 +138,17 @@ impl Readings {
         } else {
             kind.with_environ(UpdateKind::Always)
         };
-        self.system
+        let listed = self
+            .system
             .refresh_processes_specifics(ProcessesToUpdate::All, true, kind);
+        // The worker itself is a process, so none at all means that the list could not be read.
+        if listed == 0 {
+            return Err("The worker could not list the processes.".to_owned());
+        }
         let prefix = format!("{TAG}=");
         let mut found: BTreeMap<AttemptId, Tagged> = BTreeMap::new();
+        #[cfg(target_os = "macos")]
+        let mut unreadable = Vec::new();
         for (pid, process) in self.system.processes() {
             if Some(*pid) == self.own_pid {
                 continue;
@@ -140,10 +159,14 @@ impl Readings {
                 .filter_map(|entry| entry.to_str()?.strip_prefix(&prefix)?.parse().ok())
                 .collect();
             #[cfg(target_os = "macos")]
-            if process.start_time() >= since
+            if (process.start_time() >= since || process.start_time() == 0)
                 && let Ok(raw) = i32::try_from(pid.as_u32())
             {
-                marked.extend(super::marker::held(raw, &self.tags));
+                match marker::held(raw, &self.tags) {
+                    marker::Held::Attempts(attempts) => marked.extend(attempts),
+                    marker::Held::Unreadable => unreadable.extend(marker::kin(raw)),
+                    marker::Held::Gone => {}
+                }
             }
             #[cfg(not(target_os = "macos"))]
             let _ = (since, &self.tags);
@@ -162,7 +185,26 @@ impl Readings {
                 entry.usage.memory = entry.usage.memory + Mib(process.memory() / MIB);
             }
         }
-        found
+        #[cfg(target_os = "macos")]
+        self.link(&mut found, unreadable);
+        Ok(found)
+    }
+
+    /// Adds the processes that cannot be read to the attempts that they belong to.
+    #[cfg(target_os = "macos")]
+    fn link(&mut self, found: &mut BTreeMap<AttemptId, Tagged>, unreadable: Vec<marker::Kin>) {
+        let mut marked: Vec<(u32, AttemptId)> = found
+            .iter()
+            .flat_map(|(attempt, tagged)| tagged.marked.iter().map(|pid| (pid.as_u32(), *attempt)))
+            .collect();
+        let mut known = marker::commands(&self.tags);
+        known.append(&mut self.known);
+        known.extend(&marked);
+        for (pid, attempt) in marker::link(unreadable, known) {
+            found.entry(attempt).or_default().marked.push(Pid::from_u32(pid));
+            marked.push((pid, attempt));
+        }
+        self.known = marked;
     }
 }
 
