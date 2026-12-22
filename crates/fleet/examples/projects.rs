@@ -84,23 +84,23 @@ async fn run() -> Result<bool, String> {
         remote: &remote,
         local: &local,
     };
-    let board = read_board(setting).await;
-    let read = || -> Vec<Readiness> {
+    let read = async || -> Vec<Readiness> {
+        let board = read_board(setting.clone()).await;
         let facts = fleet.read(&approved, &commits);
         assess_all(&approved, &facts, board.as_ref().map_err(String::as_str))
     };
     match command.as_str() {
         "plan" => {
-            let rows = read();
+            let rows = read().await;
             print(&rows);
             Ok(rows.iter().all(|r| r.ready))
         }
         "apply" if machine.is_none() && repository.is_none() => Err("apply needs --machine or --repository.".into()),
         "apply" => {
-            let outcomes = fleet.set_up(&approved, &read());
-            let rows = read();
+            let outcomes = fleet.set_up(&approved, &read().await);
+            let rows = read().await;
             print(&serde_json::json!({"outcomes": outcomes, "after": rows}));
-            Ok(outcomes.iter().all(|o| o.error.is_none()) && rows.iter().all(|r| r.steps.is_empty()))
+            Ok(outcomes.iter().all(|o| o.error.is_none()) && rows.iter().all(|r| r.steps.is_empty() && !r.blocked))
         }
         _ => Err(USAGE.into()),
     }

@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
+use fleet_sched::core::board::{Board, Totals};
+use fleet_sched::core::threads::{Inputs, Sample};
 use proptest::prelude::*;
 use serde_json::json;
 
@@ -14,116 +16,254 @@ use crate::desired::process::{CommandError, CommandResult, CommandRunner, NonZer
 const FILE: &str = include_str!("../../../inventory/projects.example.toml");
 const COMMIT: &str = "1111111111111111111111111111111111111111";
 
+/// 500 cases each. `PROPTEST_CASES` overrides that for a deeper run.
+fn config() -> ProptestConfig {
+    let base = ProptestConfig::default();
+    if std::env::var_os("PROPTEST_CASES").is_some() {
+        base
+    } else {
+        ProptestConfig { cases: 500, ..base }
+    }
+}
+
 fn approved() -> Approved {
     Approved::parse(FILE).unwrap()
 }
 
-fn board(limit: u32, projects: &[&str], holds: u32) -> FleetBoard {
-    let holds: BTreeMap<_, _> = (0..holds).map(|i| (i.to_string(), "env-studio")).collect();
-    serde_json::from_value(json!({
-        "nowMs": 1, "clockSkewMs": 0, "holds": holds, "providers": [], "requests": [],
-        "policy": {
-            "coresPerThread": 1, "mbPerThread": 1000, "holdTtlMs": 1000, "maxClockSkewMs": 1000, "providers": {},
-            "hosts": {"studio": {"limit": limit, "environments": {
-                "env-studio": {"limit": limit, "protectCores": 1, "protectMb": 1000, "projects": projects}
-            }}}
+/// A broker's board. `env-other` shares the studio's host, as two VMs on one computer do.
+#[derive(Debug, Clone)]
+struct Service {
+    host_limit: u32,
+    limit: u32,
+    allowed: bool,
+    holds: u32,
+    other_holds: u32,
+    /// The cap on codex and its holds.
+    codex: Option<(u32, u32)>,
+    clock_skew_ms: u64,
+}
+
+const OPEN: Service = Service {
+    host_limit: 2,
+    limit: 2,
+    allowed: true,
+    holds: 0,
+    other_holds: 0,
+    codex: None,
+    clock_skew_ms: 0,
+};
+
+impl Service {
+    fn board(&self) -> Board {
+        let held = |count: u32, id: &'static str| (0..count).map(move |i| (format!("{id}-{i}"), id));
+        let holds: BTreeMap<_, _> = held(self.holds, "env-studio")
+            .chain(held(self.other_holds, "env-other"))
+            .collect();
+        let projects = if self.allowed {
+            vec!["github.com/acme/app"]
+        } else {
+            vec![]
+        };
+        let environment = |limit| json!({"limit": limit, "protect_cores": 1, "protect_mb": 1000, "projects": projects});
+        let caps: BTreeMap<_, _> = self.codex.iter().map(|(limit, _)| ("codex", limit)).collect();
+        let providers: Vec<_> = self
+            .codex
+            .iter()
+            .map(|(limit, holds)| json!({"provider": "codex", "limit": limit, "holds": holds}))
+            .collect();
+        serde_json::from_value(json!({
+            "now_ms": 1000, "clock_skew_ms": self.clock_skew_ms, "holds": holds, "providers": providers, "requests": [],
+            "policy": {
+                "cores_per_thread": 1, "mb_per_thread": 1000, "max_clock_skew_ms": 1000, "providers": caps,
+                "hosts": {"studio": {"limit": self.host_limit, "environments": {
+                    "env-studio": environment(self.limit), "env-other": environment(9)
+                }}}
+            },
+            "totals": Totals::default(),
+        }))
+        .unwrap()
+    }
+
+    fn view(&self) -> FleetBoard {
+        FleetBoard::from(&self.board())
+    }
+}
+
+fn service() -> impl Strategy<Value = Service> {
+    let cap = prop::option::of((0..3u32, 0..3u32));
+    let skew = prop_oneof![3 => Just(0u64), 1 => Just(1000), 1 => Just(1001)];
+    (0..3u32, 0..3u32, any::<bool>(), 0..3u32, 0..2u32, cap, skew).prop_map(
+        |(host_limit, limit, allowed, holds, other_holds, codex, clock_skew_ms)| Service {
+            host_limit,
+            limit,
+            allowed,
+            holds,
+            other_holds,
+            codex,
+            clock_skew_ms,
         },
-        "totals": {"requests": 0, "waiting": 0, "held": 0, "expired": 0, "finished": 0, "withdrawn": 0,
-                   "ranLocally": 0, "futureDated": 0}
-    }))
-    .unwrap()
+    )
+}
+
+const OURS: &str = "git@github.com:Acme/App.git";
+const THEIRS: &str = "https://github.com/acme/other";
+
+fn remote() -> impl Strategy<Value = Option<String>> {
+    prop_oneof![Just(None), Just(Some(OURS.to_string())), Just(Some(THEIRS.to_string()))]
 }
 
 fn facts() -> impl Strategy<Value = Facts> {
-    let origin = prop_oneof![
-        Just(None),
-        Just(Some("git@github.com:Acme/App.git".to_string())),
-        Just(Some("https://github.com/acme/other".to_string())),
-    ];
-    let project = (any::<bool>(), origin.clone()).prop_map(|(archived, origin)| T3Project {
-        root: "/work/somewhere".into(),
-        archived,
-        origin,
-    });
-    let state = prop_oneof![
-        Just(PathState::Absent),
-        Just(PathState::Repository),
-        Just(PathState::Other)
-    ];
-    let checkout = (state, origin, 0..3u32, any::<bool>(), any::<bool>()).prop_map(
-        |(state, origin, dirty, has_commit, readable)| Checkout {
-            path: "/work/app".into(),
-            state,
+    let project = (
+        prop_oneof![Just("/work/app"), Just("/work/copy")],
+        any::<bool>(),
+        remote(),
+        remote(),
+        prop::option::of(any::<bool>()),
+    )
+        .prop_map(|(root, archived, canonical, origin, codex)| T3Project {
+            root: root.into(),
+            archived,
+            canonical,
             origin,
-            dirty,
-            commit: readable.then(|| COMMIT.into()),
-            has_commit,
-            remote_error: (!readable).then(|| "denied".into()),
-        },
-    );
+            providers: codex.map(|on| ("codex".to_string(), on)).into_iter().collect(),
+        });
+    let state = prop_oneof![
+        1 => Just(PathState::Absent),
+        4 => Just(PathState::Repository),
+        1 => Just(PathState::Other),
+        1 => Just(PathState::Unread)
+    ];
+    let checkout = (
+        state,
+        remote(),
+        remote(),
+        0..3u32,
+        any::<bool>(),
+        prop::bool::weighted(0.8),
+        prop_oneof![1 => Just(5_000u64), 4 => Just(50_000)],
+    )
+        .prop_map(
+            |(state, canonical, origin, dirty, has_commit, readable, free_mb)| Checkout {
+                path: "/work/app".into(),
+                state,
+                canonical,
+                origin,
+                dirty,
+                commit: readable.then(|| COMMIT.into()),
+                has_commit,
+                free_mb,
+                error: (!readable).then(|| "denied".into()),
+            },
+        );
+    let providers = prop_oneof![
+        4 => Just(vec![("codex".to_string(), vec!["gpt-example".to_string()])]),
+        1 => Just(vec![("codex".to_string(), vec!["other".to_string()])]),
+        1 => Just(vec![]),
+    ];
     (
         prop_oneof![4 => Just("env-studio"), 1 => Just("env-else")],
-        prop::option::weighted(0.9, prop::option::of(any::<bool>())),
-        any::<bool>(),
+        prop::option::weighted(
+            0.9,
+            prop_oneof![4 => Just(Some(true)), 1 => Just(Some(false)), 1 => Just(None)],
+        ),
+        prop::option::weighted(0.9, providers),
         prop::option::weighted(0.9, prop::collection::vec(project, 0..3)),
-        prop_oneof![Just(5_000u64), Just(50_000)],
         checkout,
     )
-        .prop_map(|(environment, places, model, projects, free_mb, checkout)| Facts {
+        .prop_map(|(environment, places, providers, projects, checkout)| Facts {
             environment: Some(environment.into()),
             server: places.map(|places| Server {
                 version: "1".into(),
                 places,
             }),
-            models: if model {
-                vec!["codex/gpt-example".into()]
-            } else {
-                vec![]
-            },
+            providers: providers.map(|p| p.into_iter().collect()),
             projects,
-            projects_error: None,
-            free_mb,
+            error: Some("locked".into()),
             checkouts: BTreeMap::from([(Repository::parse("github.com/acme/app").unwrap(), checkout)]),
         })
 }
 
-proptest! {
-    #![proptest_config(ProptestConfig { cases: 400, ..ProptestConfig::default() })]
+/// Facts with nothing left to do or explain.
+fn prepared() -> Facts {
+    let ours = Some(OURS.to_string());
+    Facts {
+        environment: Some("env-studio".into()),
+        server: Some(Server {
+            version: "1".into(),
+            places: Some(true),
+        }),
+        providers: Some(BTreeMap::from([("codex".into(), vec!["gpt-example".into()])])),
+        projects: Some(vec![T3Project {
+            root: "/work/app".into(),
+            archived: false,
+            canonical: ours.clone(),
+            origin: ours.clone(),
+            providers: BTreeMap::new(),
+        }]),
+        error: None,
+        checkouts: BTreeMap::from([(
+            Repository::parse("github.com/acme/app").unwrap(),
+            Checkout {
+                path: "/work/app".into(),
+                state: PathState::Repository,
+                canonical: ours.clone(),
+                origin: ours,
+                dirty: 0,
+                commit: Some(COMMIT.into()),
+                has_commit: true,
+                free_mb: 50_000,
+                error: None,
+            },
+        )]),
+    }
+}
 
-    /// Ready means nothing is left to do or explain, every reason has a sentence, a reason that
-    /// stops setup leaves no step, and changed files never decide anything.
+/// The project T3 would run placed work in, written from the rule in `automatic.patch`.
+fn t3_project(facts: &Facts) -> Option<&T3Project> {
+    let ours = |url: &Option<String>| url.as_deref() == Some(OURS);
+    let live: Vec<_> = facts.projects.iter().flatten().filter(|p| !p.archived).collect();
+    let canonical: Vec<_> = live.iter().filter(|p| ours(&p.canonical)).collect();
+    let origin: Vec<_> = live.iter().filter(|p| ours(&p.origin)).collect();
+    match (canonical.len(), origin.len()) {
+        (1, _) => Some(canonical[0]),
+        (0, 1) => Some(origin[0]),
+        _ => None,
+    }
+}
+
+proptest! {
+    #![proptest_config(config())]
+
+    /// Ready means nothing is left to do or explain, a reason that stops setup leaves no step, and
+    /// changed files never decide anything.
     #[test]
-    fn readiness_follows_the_facts(facts in facts(), limit in 0..3u32, allowed: bool, holds in 0..3u32) {
+    fn readiness_follows_the_facts(facts in facts()) {
         let file = approved();
         let (project, machine) = (&file.projects[0], &file.machines[0]);
-        let board = board(limit, if allowed { &["github.com/acme/app"] } else { &[] }, holds);
+        let board = OPEN.view();
         let row = assess(project, machine, Ok(&facts), Ok(&board));
         prop_assert_eq!(row.ready, row.steps.is_empty() && row.reasons.is_empty());
         prop_assert_eq!(row.reasons.len(), row.explanation.len());
-        prop_assert!(row.explanation.iter().all(|s| s.ends_with('.') || s.contains(':')));
-        if row.reasons.iter().any(Reason::stops_setup) {
-            prop_assert!(row.steps.is_empty());
-        }
+        prop_assert_eq!(row.blocked, row.reasons.iter().any(Reason::stops_setup));
+        prop_assert!(!row.blocked || row.steps.is_empty());
         let checkout = facts.checkouts.values().next().unwrap();
-        let ours = |p: &&T3Project| p.origin.as_deref().and_then(Repository::parse).as_ref() == Some(&project.repository);
-        let registered: Vec<_> = facts.projects.iter().flatten().filter(ours).collect();
-        // The whole meaning of ready, stated from the facts.
+        let listed = facts.projects.iter().flatten();
+        let chosen = t3_project(&facts);
+        let ours = |url: &Option<String>| url.as_deref() == Some(OURS);
         prop_assert_eq!(
             row.ready,
             facts.environment.as_deref() == Some("env-studio")
                 && facts.server.as_ref().is_some_and(|s| s.places == Some(true))
-                && !facts.models.is_empty()
-                && registered.iter().any(|p| !p.archived)
-                && facts.free_mb >= MIN_FREE_MB
+                && facts.providers.as_ref().is_some_and(|p| p.get("codex").is_some_and(|m| m[0] == "gpt-example"))
+                && chosen.is_some_and(|p| p.root == "/work/app" && p.providers.get("codex") != Some(&false))
                 && checkout.state == PathState::Repository
-                && checkout.origin.as_deref().and_then(Repository::parse).as_ref() == Some(&project.repository)
+                && (ours(&checkout.canonical) || ours(&checkout.origin))
                 && checkout.has_commit
-                && checkout.remote_error.is_none()
-                && allowed
-                && holds < limit
+                && checkout.error.is_none()
+                && checkout.free_mb >= MIN_FREE_MB
         );
-        // Setup never adds a project that someone archived.
-        if !registered.is_empty() {
+        // Setup never adds a project that someone archived, or a second one beside another folder's.
+        if listed.clone().any(|p| ours(&p.canonical) || ours(&p.origin)) {
             prop_assert!(!row.steps.contains(&Step::AddToT3));
         }
         let mut edited = facts.clone();
@@ -132,6 +272,37 @@ proptest! {
         }
         let edited = assess(project, machine, Ok(&edited), Ok(&board));
         prop_assert_eq!((edited.ready, edited.steps, edited.reasons), (row.ready, row.steps, row.reasons));
+    }
+
+    /// A prepared machine is ready exactly when the broker's own rule would give an idle one work.
+    #[test]
+    fn readiness_agrees_with_the_brokers_own_decision(service in service()) {
+        let file = approved();
+        let board = service.board();
+        let row = assess(&file.projects[0], &file.machines[0], Ok(&prepared()), Ok(&service.view()));
+        let idle = Sample {
+            at_ms: 1000,
+            active: 0,
+            cpu_count: 16,
+            cpu_used_percent: 0,
+            available_mb: 64_000,
+            healthy: true,
+            projects: BTreeMap::from([("github.com/acme/app".into(), "p".into())]),
+            models: BTreeSet::from(["codex/gpt-example".into()]),
+        };
+        let decision = board.policy.decide(&Inputs {
+            project: "github.com/acme/app",
+            provider: "codex",
+            model: "gpt-example",
+            samples: &BTreeMap::from([("env-studio".into(), idle)]),
+            held: &BTreeMap::from([("env-studio".into(), service.holds), ("env-other".into(), service.other_holds)]),
+            provider_held: &service.codex.iter().map(|(_, holds)| ("codex".to_string(), *holds)).collect(),
+            now: 1000,
+            stale_ms: 15_000,
+        });
+        let gives = decision.target.is_some() && !board.policy.clock_skew_exceeded(board.clock_skew_ms);
+        prop_assert_eq!(row.ready, gives, "{:?} against {:?}", row.reasons, decision.verdicts);
+        prop_assert!(!row.blocked, "the broker's answer stopped setup: {:?}", row.reasons);
     }
 
     /// Every way to write a GitHub remote names the same repository. Nothing else parses.
@@ -245,7 +416,7 @@ impl Home {
                     "models": [{"slug": "gpt-example"}]})
             .to_string(),
         );
-        home.store("create table projection_projects (workspace_root text, deleted_at text, archived_at text)");
+        home.store("create table projection_projects (project_id text, workspace_root text, deleted_at text, archived_at text)");
         // Adds a row as T3 does, and refuses a folder it already has.
         home.write(
             ".local/bin/t3",
@@ -253,9 +424,13 @@ impl Home {
 import os, sqlite3, sys
 c = sqlite3.connect(os.path.expanduser("~/.t3/userdata/statev2.sqlite"))
 root = sys.argv[3]
-if c.execute("select 1 from projection_projects where workspace_root = ?", [root]).fetchone():
+row = c.execute("select archived_at from projection_projects where workspace_root = ?", [root]).fetchone()
+if row and row[0] is None:
     sys.exit("An active project already exists for '" + root + "'.")
-c.execute("insert into projection_projects values (?, null, null)", [root])
+if row:
+    c.execute("update projection_projects set archived_at = null where workspace_root = ?", [root])
+else:
+    c.execute("insert into projection_projects values ('p1', ?, null, null)", [root])
 c.commit()
 "#,
         );
@@ -302,9 +477,13 @@ c.commit()
     }
 
     fn assess(&self) -> Readiness {
+        self.assess_at(&BTreeMap::new())
+    }
+
+    fn assess_at(&self, commits: &BTreeMap<Repository, String>) -> Readiness {
         self.with(|fleet, file| {
-            let facts = fleet.read(file, &BTreeMap::new());
-            assess_all(file, &facts, Ok(&board(2, &["github.com/acme/app"], 0))).remove(0)
+            let facts = fleet.read(file, commits);
+            assess_all(file, &facts, Ok(&OPEN.view())).remove(0)
         })
     }
 
@@ -434,4 +613,117 @@ fn a_repository_that_asks_for_a_sign_in_is_explained_and_never_cloned() {
         row.steps.is_empty() && matches!(row.reasons[..], [Reason::CannotReadRepository { .. }]),
         "{row:?}"
     );
+}
+
+#[test]
+fn a_failed_clone_removes_only_what_it_made() {
+    let home = Home::new("staging");
+    let row = home.assess();
+    // Names an earlier version used, and a folder and a link of someone's beside the target.
+    home.shell("mkdir -p projects elsewhere && for i in $(seq 1 40); do mkdir projects/.app.fleet-$i; echo notes > projects/.app.fleet-$i/notes; done; ln -s ../elsewhere projects/link");
+    let kept = home.shell("find projects elsewhere | sort");
+    home.shell("mv remote gone");
+    let failed = home.set_up(row.clone());
+    assert_eq!(failed.done, []);
+    assert!(failed.error.is_some());
+    assert_eq!(home.shell("find projects elsewhere | sort"), kept);
+
+    // A link at the target is something of someone's, even when it leads to an empty folder.
+    home.shell("mv gone remote && ln -s ../elsewhere projects/app");
+    assert!(home.set_up(row).error.unwrap().contains("already at that path"));
+    assert_eq!(home.shell("ls -A elsewhere"), "");
+}
+
+#[test]
+fn a_late_setup_does_not_bring_back_an_archived_project() {
+    let home = Home::new("late");
+    let first = home.assess();
+    home.set_up(first);
+    home.store("delete from projection_projects");
+    let plan = home.assess();
+    assert_eq!(plan.steps, [Step::AddToT3]);
+    // Someone adds and archives it after the plan was read.
+    let root = home.app().display().to_string();
+    home.store(&format!(
+        "insert into projection_projects values ('p2', '{root}', null, 'now')"
+    ));
+    assert!(home.set_up(plan).error.unwrap().contains("archived"));
+    assert_eq!(home.assess().reasons, [Reason::ArchivedInT3]);
+}
+
+#[test]
+fn a_new_clone_holds_a_commit_that_no_branch_has() {
+    let home = Home::new("pull");
+    let commit = home.shell(
+        "cd remote && git config uploadpack.allowAnySHA1InWant true && git switch -q -c side && git commit -q --allow-empty -m pull \
+         && git update-ref refs/pull/7/head HEAD && git rev-parse HEAD && git switch -q main && git branch -q -D side",
+    );
+    let commits = BTreeMap::from([(Repository::parse("github.com/acme/app").unwrap(), commit.clone())]);
+    let row = home.assess_at(&commits);
+    assert_eq!(row.commit.as_deref(), Some(commit.as_str()));
+    assert_eq!(home.set_up(row).error, None);
+    assert!(home.assess_at(&commits).ready, "one setup was not enough");
+}
+
+#[test]
+fn a_plan_downloads_nothing_into_a_partial_clone() {
+    let home = Home::new("partial");
+    home.shell(
+        "git -C remote config uploadpack.allowFilter true && git -C remote config uploadpack.allowAnySHA1InWant true",
+    );
+    home.shell("mkdir projects && git clone -q --filter=blob:none file://$PWD/remote projects/app && git -C projects/app config remote.origin.url https://github.com/acme/app.git");
+    let commit = home.shell("cd remote && git commit -q --allow-empty -m two && git rev-parse HEAD");
+    let objects = "find projects/app/.git -type f | sort";
+    let before = home.shell(objects);
+    let row = home.assess();
+    assert_eq!(
+        (row.steps, row.commit),
+        (vec![Step::FetchCommit, Step::AddToT3], Some(commit))
+    );
+    assert_eq!(home.shell(objects), before);
+}
+
+#[test]
+fn a_failed_read_is_a_reason_and_never_an_empty_answer() {
+    let home = Home::new("unread");
+    let first = home.assess();
+    home.set_up(first);
+    assert!(home.assess().ready);
+
+    home.write(".t3/caches/codex.json", "{");
+    assert!(matches!(home.assess().reasons[..], [Reason::T3Unread { .. }]));
+    home.shell("rm .t3/caches/codex.json");
+    assert_eq!(home.assess().reasons, [Reason::NoModel]);
+
+    home.shell("echo broken > projects/app/.git/index");
+    let row = home.assess();
+    assert!(
+        row.reasons.iter().any(|r| matches!(r, Reason::CheckoutUnread { .. })),
+        "{row:?}"
+    );
+}
+
+#[test]
+fn no_error_repeats_a_sign_in() {
+    let secret = "hunter2-example";
+    for bad in [
+        FILE.replacen(
+            "github.com/acme/app",
+            &format!("https://me:{secret}@example.com/acme/app"),
+            1,
+        ),
+        FILE.replacen("models = [", &format!("token = \"{secret}\"\nmodels = ["), 1),
+        FILE.replacen("models = [", &format!("models = [{secret}"), 1),
+    ] {
+        let error = Approved::parse(&bad).unwrap_err();
+        assert!(!error.contains(secret), "{error}");
+    }
+    let home = Home::new("secret");
+    let first = home.assess();
+    home.set_up(first);
+    home.shell(&format!(
+        "git -C projects/app config remote.origin.url https://me:{secret}@127.0.0.1:1/acme/app.git"
+    ));
+    let row = home.assess();
+    assert!(!row.ready && !format!("{row:?}").contains(secret), "{row:?}");
 }

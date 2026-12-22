@@ -4,9 +4,15 @@ import type { FleetProjectStep } from "./FleetProjectStep";
 import type { FleetRepository } from "./FleetRepository";
 
 /**
- * One project on one machine. It is ready when there are no steps and no reasons.
+ * One project on one machine. It is ready when there are no steps and no reasons. Ready means the
+ * machine is prepared and the Fleet service would consider it. The service still reads the
+ * machine's load when T3 asks it to place a task, and it can choose another machine then.
  */
 export type FleetProjectReadiness = { repository: FleetRepository, machine: string, ready: boolean, 
+/**
+ * A reason stops setup, so a person has to act first.
+ */
+blocked: boolean, 
 /**
  * What setup would do. Empty when a reason stops setup.
  */

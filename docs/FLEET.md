@@ -249,18 +249,26 @@ cargo run -q -p fleet --example projects -- apply --machine linux --repository g
 
 `plan` reads every machine at the same time and changes nothing. For each project and machine it
 says ready, the steps that are missing, or each reason in plain words. `apply` needs a machine or a
-repository. It reads again, runs the steps, and reads once more. A repeat does nothing.
+repository. It reads again, runs the steps, and reads once more. A repeat does nothing. It fails when
+a step fails or when something needs a person first.
+
+Ready means the machine is prepared and the Fleet service would consider it: the project and the
+machine are allowed, and a place and a provider are free. It is not a promise. The service reads each
+machine's load when T3 asks it to place a task, and it can pick another machine then. Model
+readiness is what T3 last saw, so an expired sign-in shows only after T3 checks that provider again.
 
 | Step | What it does |
 | --- | --- |
-| `clone` | Clones into an empty path. The clone is built beside it and moved into place when it is complete. |
+| `clone` | Clones into a path that holds nothing. The clone is built in a new private folder beside it, checked for the commit, and then moved into place. |
 | `fetchCommit` | Fetches the default branch's commit, or the one in `--commit`. It adds objects and moves no branch. |
 | `addToT3` | Runs `t3 project add` on that machine. |
 
 Setup never changes a file, branch or remote in an existing checkout, and changed files don't stop a
 machine from taking work, because each placed child gets its own worktree. It leaves these alone
 and says why: a folder that holds something else, a checkout of another repository, a project that
-T3 already has in another folder, and a project someone archived in T3.
+T3 already has in another folder, a repository that T3 has more than one project for, and a project
+someone archived in T3. If a setup is killed while it clones, a hidden `.<name>.fleet-*` folder can stay
+beside the path. It is safe to delete.
 
 To undo a step, run `t3 project remove` for a project it added, and delete a folder it cloned. A
 fetched commit needs no undo.

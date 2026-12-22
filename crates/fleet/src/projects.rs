@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::time::Duration;
 
+use fleet_sched::core::threads::provider_of;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
@@ -62,7 +63,8 @@ impl Repository {
 impl TryFrom<String> for Repository {
     type Error = String;
     fn try_from(text: String) -> Result<Self, String> {
-        Self::parse(&text).ok_or_else(|| format!("{text:?} is not a GitHub repository. Write github.com/owner/name."))
+        // The text can hold a sign-in, so the error does not repeat it.
+        Self::parse(&text).ok_or_else(|| "this is not a GitHub repository. Write github.com/owner/name.".into())
     }
 }
 
@@ -120,7 +122,11 @@ impl Approved {
     ///
     /// The first rule the file breaks, as a sentence.
     pub fn parse(text: &str) -> Result<Self, String> {
-        let approved: Self = toml::from_str(text).map_err(|e| e.to_string())?;
+        let approved: Self = toml::from_str(text).map_err(|e| {
+            // The full error quotes the file, which can hold a sign-in by mistake.
+            let line = e.span().map_or(1, |s| 1 + text[..s.start].matches('\n').count());
+            format!("line {line}: {}", e.message())
+        })?;
         let mut ids = BTreeSet::new();
         let mut environments = BTreeSet::new();
         for machine in &approved.machines {
@@ -165,11 +171,12 @@ impl Approved {
 pub struct Facts {
     pub environment: Option<String>,
     pub server: Option<Server>,
-    pub models: Vec<String>,
-    /// `None` when T3's project list could not be read. `projects_error` says why.
+    /// Models by provider, for each provider T3 last saw ready. `None` when that could not be read.
+    pub providers: Option<BTreeMap<String, Vec<String>>>,
+    /// `None` when T3's project list could not be read.
     pub projects: Option<Vec<T3Project>>,
-    pub projects_error: Option<String>,
-    pub free_mb: u64,
+    /// Why `providers` or `projects` is `None`.
+    pub error: Option<String>,
     pub checkouts: BTreeMap<Repository, Checkout>,
 }
 
@@ -184,7 +191,12 @@ pub struct Server {
 pub struct T3Project {
     pub root: String,
     pub archived: bool,
+    /// The remote T3 names the repository by.
+    pub canonical: Option<String>,
     pub origin: Option<String>,
+    /// Providers someone turned on or off for this project.
+    #[serde(default)]
+    pub providers: BTreeMap<String, bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -193,18 +205,30 @@ pub enum PathState {
     Absent,
     Repository,
     Other,
+    Unread,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Checkout {
     pub path: String,
     pub state: PathState,
+    pub canonical: Option<String>,
     pub origin: Option<String>,
     pub dirty: u32,
     /// The commit placed work needs: the one asked for, or the default branch's.
     pub commit: Option<String>,
     pub has_commit: bool,
-    pub remote_error: Option<String>,
+    pub free_mb: u64,
+    /// Why the checkout or its remote could not be read.
+    pub error: Option<String>,
+}
+
+/// Whether these remotes are `repository`: by the name T3 gives it, or by `origin`, as on a fork.
+fn names(repository: &Repository, canonical: Option<&str>, origin: Option<&str>) -> bool {
+    [canonical, origin]
+        .into_iter()
+        .flatten()
+        .any(|url| Repository::parse(url).as_ref() == Some(repository))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, TS)]
@@ -227,9 +251,11 @@ pub enum Reason {
     PathTaken { path: String },
     OtherRepository { path: String },
     CannotReadRepository { error: String },
+    CheckoutUnread { path: String, error: String },
     ArchivedInT3,
+    SeveralInT3,
     T3UsesOtherFolder { path: String },
-    T3ProjectsUnread { error: String },
+    T3Unread { error: String },
     T3NotRunning,
     T3CannotPlace { version: String },
     T3BuildUnread { version: String },
@@ -237,7 +263,9 @@ pub enum Reason {
     BrokerUnread { error: String },
     NotInBroker,
     BrokerLimitZero,
+    BrokerClockAhead,
     NotApprovedInBroker,
+    ProviderOff,
     Busy,
 }
 
@@ -251,9 +279,11 @@ impl Reason {
             | Self::PathTaken { .. }
             | Self::OtherRepository { .. }
             | Self::CannotReadRepository { .. }
+            | Self::CheckoutUnread { .. }
             | Self::ArchivedInT3
+            | Self::SeveralInT3
             | Self::T3UsesOtherFolder { .. }
-            | Self::T3ProjectsUnread { .. }
+            | Self::T3Unread { .. }
             | Self::T3NotRunning => true,
             Self::T3CannotPlace { .. }
             | Self::T3BuildUnread { .. }
@@ -261,6 +291,8 @@ impl Reason {
             | Self::BrokerUnread { .. }
             | Self::NotInBroker
             | Self::BrokerLimitZero
+            | Self::BrokerClockAhead
+            | Self::ProviderOff
             | Self::NotApprovedInBroker
             | Self::Busy => false,
         }
@@ -278,6 +310,10 @@ impl fmt::Display for Reason {
             Self::CannotReadRepository { error } => {
                 write!(f, "This machine can't read the repository without a sign-in: {error}")
             }
+            Self::CheckoutUnread { path, error } => write!(f, "Git could not read {path}: {error}"),
+            Self::SeveralInT3 => {
+                f.write_str("T3 has several projects for this repository here, so it can't choose one.")
+            }
             Self::ArchivedInT3 => f.write_str("The project is archived in T3 here. Unarchive it to use this machine."),
             Self::T3UsesOtherFolder { path } => {
                 write!(
@@ -285,7 +321,7 @@ impl fmt::Display for Reason {
                     "T3 already has this repository at {path}. Approve that folder instead."
                 )
             }
-            Self::T3ProjectsUnread { error } => write!(f, "T3's project list could not be read: {error}"),
+            Self::T3Unread { error } => write!(f, "T3's own records could not be read: {error}"),
             Self::T3NotRunning => f.write_str("T3 is not running."),
             Self::T3CannotPlace { version } => write!(f, "T3 {version} does not take placed work."),
             Self::T3BuildUnread { version } => write!(f, "Could not tell if T3 {version} takes placed work."),
@@ -293,13 +329,17 @@ impl fmt::Display for Reason {
             Self::BrokerUnread { error } => write!(f, "The Fleet service could not be read: {error}"),
             Self::NotInBroker => f.write_str("The Fleet service does not list this machine."),
             Self::BrokerLimitZero => f.write_str("The Fleet service gives this machine no work."),
+            Self::BrokerClockAhead => f.write_str("The Fleet service's clock is wrong, so it gives no work."),
+            Self::ProviderOff => f.write_str("The Fleet service gives no work to the models that are ready here."),
             Self::NotApprovedInBroker => f.write_str("The Fleet service does not allow this project here."),
             Self::Busy => f.write_str("Every place on this machine is in use now."),
         }
     }
 }
 
-/// One project on one machine. It is ready when there are no steps and no reasons.
+/// One project on one machine. It is ready when there are no steps and no reasons. Ready means the
+/// machine is prepared and the Fleet service would consider it. The service still reads the
+/// machine's load when T3 asks it to place a task, and it can choose another machine then.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export, rename = "FleetProjectReadiness")]
 #[serde(rename_all = "camelCase")]
@@ -307,6 +347,8 @@ pub struct Readiness {
     pub repository: Repository,
     pub machine: String,
     pub ready: bool,
+    /// A reason stops setup, so a person has to act first.
+    pub blocked: bool,
     /// What setup would do. Empty when a reason stops setup.
     pub steps: Vec<Step>,
     pub reasons: Vec<Reason>,
@@ -336,27 +378,24 @@ pub fn assess(
             reasons.push(Reason::OtherMachine);
         }
         Ok(facts) => {
-            check_checkout(project, checkout, facts.free_mb, &mut steps, &mut reasons);
+            check_checkout(project, checkout, &mut steps, &mut reasons);
             check_t3(project, facts, checkout, &mut steps, &mut reasons);
-            models = project
-                .models
-                .iter()
-                .filter(|m| facts.models.contains(m))
-                .cloned()
-                .collect();
-            if models.is_empty() {
+            models = usable_models(project, facts);
+            if models.is_empty() && facts.providers.is_some() {
                 reasons.push(Reason::NoModel);
             }
         }
     }
-    check_broker(project, machine, board, &mut reasons);
-    if reasons.iter().any(Reason::stops_setup) {
+    check_broker(project, machine, board, &models, &mut reasons);
+    let blocked = reasons.iter().any(Reason::stops_setup);
+    if blocked {
         steps.clear();
     }
     Readiness {
         repository: project.repository.clone(),
         machine: machine.id.clone(),
         ready: steps.is_empty() && reasons.is_empty(),
+        blocked,
         steps,
         explanation: reasons.iter().map(Reason::to_string).collect(),
         reasons,
@@ -366,13 +405,7 @@ pub fn assess(
     }
 }
 
-fn check_checkout(
-    project: &Project,
-    checkout: Option<&Checkout>,
-    free_mb: u64,
-    steps: &mut Vec<Step>,
-    reasons: &mut Vec<Reason>,
-) {
+fn check_checkout(project: &Project, checkout: Option<&Checkout>, steps: &mut Vec<Step>, reasons: &mut Vec<Reason>) {
     let Some(checkout) = checkout else {
         reasons.push(Reason::Unreachable {
             error: "it did not report this project.".into(),
@@ -382,8 +415,16 @@ fn check_checkout(
     let path = checkout.path.clone();
     match checkout.state {
         PathState::Other => return reasons.push(Reason::PathTaken { path }),
+        PathState::Unread => {
+            let error = checkout.error.clone().unwrap_or_default();
+            return reasons.push(Reason::CheckoutUnread { path, error });
+        }
         PathState::Repository
-            if checkout.origin.as_deref().and_then(Repository::parse).as_ref() != Some(&project.repository) =>
+            if !names(
+                &project.repository,
+                checkout.canonical.as_deref(),
+                checkout.origin.as_deref(),
+            ) =>
         {
             return reasons.push(Reason::OtherRepository { path });
         }
@@ -391,11 +432,13 @@ fn check_checkout(
         PathState::Repository if !checkout.has_commit => steps.push(Step::FetchCommit),
         PathState::Repository => {}
     }
-    if let Some(error) = &checkout.remote_error {
+    if let Some(error) = &checkout.error {
         reasons.push(Reason::CannotReadRepository { error: error.clone() });
     }
-    if free_mb < MIN_FREE_MB {
-        reasons.push(Reason::LowDisk { free_mb });
+    if checkout.free_mb < MIN_FREE_MB {
+        reasons.push(Reason::LowDisk {
+            free_mb: checkout.free_mb,
+        });
     }
 }
 
@@ -418,35 +461,85 @@ fn check_t3(
             }),
         },
     }
-    let Some(projects) = &facts.projects else {
-        return reasons.push(Reason::T3ProjectsUnread {
-            error: facts.projects_error.clone().unwrap_or_else(|| "no answer".into()),
+    let (Some(projects), Some(_)) = (&facts.projects, &facts.providers) else {
+        return reasons.push(Reason::T3Unread {
+            error: facts.error.clone().unwrap_or_else(|| "no answer".into()),
         });
     };
-    // T3 finds a project by its repository, so any folder of this repository counts.
-    let ours: Vec<_> = projects
-        .iter()
-        .filter(|p| {
-            checkout.is_some_and(|c| c.path == p.root)
-                || p.origin.as_deref().and_then(Repository::parse).as_ref() == Some(&project.repository)
-        })
-        .collect();
-    if ours.is_empty() {
-        steps.push(Step::AddToT3);
-    } else if ours.iter().all(|p| p.archived) {
+    let live: Vec<_> = projects.iter().filter(|p| !p.archived).collect();
+    let path = checkout.map(|c| c.path.as_str());
+    let ours = |p: &T3Project| {
+        Some(p.root.as_str()) == path || names(&project.repository, p.canonical.as_deref(), p.origin.as_deref())
+    };
+    match t3_choice(&project.repository, &live) {
+        Choice::Several => reasons.push(Reason::SeveralInT3),
+        Choice::One(chosen) if Some(chosen.root.as_str()) != path => {
+            // Placed work would use that folder, so preparing this one would help nothing.
+            reasons.push(Reason::T3UsesOtherFolder {
+                path: chosen.root.clone(),
+            });
+        }
+        Choice::One(_) => {}
         // `t3 project add` would unarchive it, and archiving was someone's choice.
-        reasons.push(Reason::ArchivedInT3);
-    } else if let Some(live) = ours.iter().find(|p| !p.archived)
-        && checkout.is_some_and(|c| c.state == PathState::Absent)
-    {
-        // A second copy would never be used.
-        reasons.push(Reason::T3UsesOtherFolder {
-            path: live.root.clone(),
-        });
+        Choice::None if projects.iter().any(|p| p.archived && ours(p)) => reasons.push(Reason::ArchivedInT3),
+        Choice::None => steps.push(Step::AddToT3),
     }
 }
 
-fn check_broker(project: &Project, machine: &Worker, board: Result<&FleetBoard, &str>, reasons: &mut Vec<Reason>) {
+enum Choice<'a> {
+    None,
+    One(&'a T3Project),
+    Several,
+}
+
+/// The project a placed task would use, by T3's own rule (`resolveRemoteProject` in
+/// `integrations/t3/automatic.patch`): the only one named by this repository, or, when none is, the
+/// only one whose `origin` is it.
+fn t3_choice<'a>(repository: &Repository, live: &[&'a T3Project]) -> Choice<'a> {
+    let named = |url: fn(&T3Project) -> Option<&str>| -> Vec<&'a T3Project> {
+        live.iter()
+            .copied()
+            .filter(|p| url(p).and_then(Repository::parse).as_ref() == Some(repository))
+            .collect()
+    };
+    let canonical = named(|p| p.canonical.as_deref());
+    if let [one] = canonical[..] {
+        return Choice::One(one);
+    }
+    if !canonical.is_empty() {
+        return Choice::Several;
+    }
+    match named(|p| p.origin.as_deref())[..] {
+        [] => Choice::None,
+        [one] => Choice::One(one),
+        _ => Choice::Several,
+    }
+}
+
+/// The project's models that a ready provider has here and that no one turned off for it.
+fn usable_models(project: &Project, facts: &Facts) -> Vec<String> {
+    let live: Vec<_> = facts.projects.iter().flatten().filter(|p| !p.archived).collect();
+    let turned = match t3_choice(&project.repository, &live) {
+        Choice::One(chosen) => Some(&chosen.providers),
+        Choice::None | Choice::Several => None,
+    };
+    let usable = |model: &&String| {
+        model.split_once('/').is_some_and(|(provider, slug)| {
+            let off = turned.and_then(|t| t.get(provider)) == Some(&false);
+            let ready = facts.providers.as_ref().and_then(|p| p.get(provider));
+            !off && ready.is_some_and(|models| models.iter().any(|m| m == slug))
+        })
+    };
+    project.models.iter().filter(usable).cloned().collect()
+}
+
+fn check_broker(
+    project: &Project,
+    machine: &Worker,
+    board: Result<&FleetBoard, &str>,
+    models: &[String],
+    reasons: &mut Vec<Reason>,
+) {
     let board = match board {
         Ok(board) => board,
         Err(error) => return reasons.push(Reason::BrokerUnread { error: error.into() }),
@@ -459,15 +552,38 @@ fn check_broker(project: &Project, machine: &Worker, board: Result<&FleetBoard, 
     let Some((host, environment)) = listed else {
         return reasons.push(Reason::NotInBroker);
     };
+    if board.clock_skew_ms > board.policy.max_clock_skew_ms {
+        reasons.push(Reason::BrokerClockAhead);
+    }
     if !environment.projects.contains(&project.repository.0) {
         reasons.push(Reason::NotApprovedInBroker);
     }
     let held = |id: &str| board.holds.values().filter(|e| *e == id).count();
     let on_host: usize = host.environments.keys().map(|id| held(id)).sum();
     let full = |limit: u32, holds: usize| holds >= usize::try_from(limit).unwrap_or(usize::MAX);
+    // A provider the service does not cap has no limit on the board.
+    let caps: Vec<_> = models
+        .iter()
+        .map(|model| {
+            let provider = provider_of(model);
+            let entry = board.providers.iter().find(|p| p.provider == provider);
+            entry.and_then(|p| Some((p.limit?, p.holds)))
+        })
+        .collect();
+    let every_model = |stopped: fn(u32, u32) -> bool| {
+        !caps.is_empty()
+            && caps
+                .iter()
+                .all(|cap| cap.is_some_and(|(limit, holds)| stopped(limit, holds)))
+    };
     if environment.limit == 0 || host.limit == 0 {
         reasons.push(Reason::BrokerLimitZero);
-    } else if full(environment.limit, held(&machine.t3_environment)) || full(host.limit, on_host) {
+    } else if every_model(|limit, _| limit == 0) {
+        reasons.push(Reason::ProviderOff);
+    } else if full(environment.limit, held(&machine.t3_environment))
+        || full(host.limit, on_host)
+        || every_model(|limit, holds| holds >= limit)
+    {
         reasons.push(Reason::Busy);
     }
 }
