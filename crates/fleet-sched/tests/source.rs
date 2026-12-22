@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use fleet_sched::core::{AttemptId, Bytes, CommitHash, Fence, JobId, RepoUrl, SourceRef, TreeHash};
-use fleet_sched::source::{BundleKind, CheckoutError, SnapshotError, checkout, snapshot};
+use fleet_sched::source::{BundleKind, CheckoutError, SnapshotError, checkout, remove_worktree, snapshot};
 
 /// Runs Git with a fixed identity and no hooks or signing from the user's own config.
 fn git(folder: &Path, args: &[&str]) -> String {
@@ -597,4 +597,37 @@ fn a_git_lfs_change_the_remote_lacks_is_refused_when_staged_or_committed() {
         message.starts_with("assets/model.bin is a Git LFS file with changes."),
         "committed: {message}"
     );
+}
+
+/// A checkout that never got as far as a cache has nothing to remove. A cache that Git cannot use
+/// is an error, because a worktree of it may be left.
+#[test]
+fn removing_a_worktree_fails_only_when_one_may_be_left() {
+    let folder = tempfile::tempdir().unwrap();
+    let work = repository(folder.path());
+    let snapshot = snapshot(&work, "origin", &[], BundleKind::Complete).unwrap();
+    let source = SourceRef {
+        repo: snapshot.remote.clone(),
+        commit: snapshot.commit.clone(),
+        tree: snapshot.tree.clone(),
+        bundle: Bytes(snapshot.bundle_size),
+    };
+    let caches = folder.path().join("cache");
+    let job = folder.path().join("job");
+    let attempt = AttemptId {
+        job: JobId(1),
+        fence: Fence(1),
+    };
+    remove_worktree(&caches, &source, &job, attempt).unwrap();
+    assert!(!caches.exists());
+
+    std::fs::create_dir_all(&caches).unwrap();
+    checkout(&caches, &source, &snapshot.bundle, &job, attempt).unwrap();
+    remove_worktree(&caches, &source, &job, attempt).unwrap();
+    assert!(!job.exists());
+
+    checkout(&caches, &source, &snapshot.bundle, &job, attempt).unwrap();
+    let cache = std::fs::read_dir(&caches).unwrap().next().unwrap().unwrap().path();
+    std::fs::remove_file(cache.join("HEAD")).unwrap();
+    remove_worktree(&caches, &source, &job, attempt).unwrap_err();
 }

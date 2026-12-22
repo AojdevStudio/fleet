@@ -4,10 +4,14 @@
 //!    disk against the snapshot's tree.
 //! 2. Run the class probe once, so later readings can tell what the attempt started.
 //! 3. List the attempt in `live`, then ask the service to start it. Run only on `Run`.
-//! 4. Start the command in its own process group with the tag, stream its output, heartbeat.
-//! 5. Report how it ended. Keep it in `live` until no tagged process is left and the probe finds
-//!    nothing the attempt started.
-//! 6. Return the named artifacts with a SHA-256 each, and remove the worktree.
+//! 4. Start the command in its own process group with the tag, and stream its output.
+//! 5. Wait until no tagged process is left and the probe finds nothing the attempt started.
+//! 6. Return the named artifacts with a SHA-256 each, and remove the attempt's files.
+//! 7. Report how the command ended and whether anything of the attempt is left.
+//!
+//! [`Lease`] renews the lease from step 4 until the report of step 7 is answered. When the lease
+//! is lost or the service wants the attempt gone, the worker stops it and looks again as in step
+//! 5. What it still finds then is a failed cleanup.
 
 use std::collections::BTreeSet;
 use std::os::unix::fs::PermissionsExt;
@@ -17,6 +21,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use reqwest::Method;
+use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
@@ -32,8 +37,11 @@ const START_PATIENCE: Duration = Duration::from_secs(60);
 /// How long the worker waits before it reports that an attempt never started because the
 /// service could not be reached. It keeps a lost connection from becoming a fast retry loop.
 const NOT_STARTED_PAUSE: Duration = Duration::from_secs(5);
-/// How long the stop waits after the polite signal before it forces the processes to end.
+/// How long a stop waits after the polite signal before it forces the processes to end. What the
+/// class probe finds, and the command itself, get as long again to go after the processes.
 const STOP_GRACE: Duration = Duration::from_secs(5);
+/// How often a stop looks again.
+const STOP_POLL: Duration = Duration::from_millis(500);
 /// Variables that carry the worker's token or its own configuration. No job or probe gets them.
 const WORKER_ONLY: [&str; 6] = [
     "FLEET_TOKEN",
@@ -49,45 +57,144 @@ pub(super) async fn run(worker: Arc<Worker>, order: AssignOrder) {
     let attempt = order.attempt;
     let (signal, stop) = watch::channel(false);
     lock(&worker.running).insert(attempt, signal);
-    let folder = worker.data.join("jobs").join(attempt.to_string());
-    run_attempt(&worker, &order, &folder, stop).await;
+    run_attempt(&worker, &order, stop).await;
     lock(&worker.running).remove(&attempt);
     worker.release(attempt);
 }
 
-/// Stops an orphan attempt (from a stop order for an attempt this worker process did not spawn),
-/// removes its job folder and marker, and reports failed cleanup if anything could not be cleaned.
+/// Stops an attempt that an earlier run of the worker started, and removes its files. Reports only
+/// a failed cleanup: the job has moved on, and the next observation shows that the attempt is gone.
 pub(super) async fn stop_orphan(worker: Arc<Worker>, attempt: AttemptId) {
-    let stop_result = stop_tagged(Arc::clone(&worker), attempt).await;
-    let folder = worker.data.join("jobs").join(attempt.to_string());
-    let file_result = cleanup_files(&worker, None, &folder, attempt).await;
-    let cleanup = combine_cleanup(stop_result, file_result);
-    if matches!(cleanup, CleanupOutcome::Failed { .. }) {
+    let (started, stopped) = match Started::load(&worker, attempt).await {
+        Ok(started) => {
+            let stopped = stop(&worker, attempt, &started).await;
+            (started, stopped)
+        }
+        Err(reason) => (Started::default(), stop_tagged(&worker, attempt).await.and(Err(reason))),
+    };
+    let cleanup = clean_up(&worker, attempt, started.source.as_ref(), stopped).await;
+    if cleanup != CleanupOutcome::Clean {
         report(&worker, attempt, ExitStatus::LeaseLost, cleanup).await;
     }
 }
 
-async fn run_attempt(worker: &Arc<Worker>, order: &AssignOrder, folder: &Path, mut stop: watch::Receiver<bool>) {
-    let attempt = order.attempt;
-    let log = LogSink::start(worker.api.clone(), attempt);
-    if let Err(exit) = prepare(worker, order, folder, &log).await {
-        log.flush().await;
-        let files = cleanup_files(worker, order.spec.source.as_ref(), folder, attempt).await;
-        report(worker, attempt, exit, combine_cleanup(Ok(()), files)).await;
-        return;
+/// What a stop has to know about an attempt. It is on disk from before the start until the
+/// cleanup, so a later run of the worker can still stop the attempt and see what is left of it.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Started {
+    source: Option<SourceRef>,
+    probe: Option<ProbeCommand>,
+    /// What the class probe found before the start.
+    baseline: BTreeSet<String>,
+}
+
+impl Started {
+    async fn save(&self, worker: &Worker, attempt: AttemptId) -> anyhow::Result<()> {
+        Ok(tokio::fs::write(started_path(worker, attempt), serde_json::to_vec(self)?).await?)
     }
-    if *stop.borrow() {
-        let files = cleanup_files(worker, order.spec.source.as_ref(), folder, attempt).await;
-        if let Err(reason) = files {
-            report(
-                worker,
-                attempt,
-                ExitStatus::NotStarted,
-                CleanupOutcome::Failed { reason },
-            )
-            .await;
+
+    /// Reads what an earlier run of the worker saved. No file means that it cleaned up already.
+    async fn load(worker: &Worker, attempt: AttemptId) -> Result<Started, String> {
+        let unreadable = |error: &dyn std::fmt::Display| {
+            format!("The worker cannot tell what the attempt left, because it could not read its record: {error}.")
+        };
+        match tokio::fs::read(started_path(worker, attempt)).await {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| unreadable(&error)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Started::default()),
+            Err(error) => Err(unreadable(&error)),
         }
-        return;
+    }
+}
+
+fn folder(worker: &Worker, attempt: AttemptId) -> PathBuf {
+    worker.data.join("jobs").join(attempt.to_string())
+}
+
+fn marker_path(worker: &Worker, attempt: AttemptId) -> PathBuf {
+    worker.data.join("tags").join(attempt.to_string())
+}
+
+fn started_path(worker: &Worker, attempt: AttemptId) -> PathBuf {
+    worker.data.join("started").join(format!("{attempt}.json"))
+}
+
+fn bundle_copy(worker: &Worker, attempt: AttemptId) -> PathBuf {
+    worker.data.join("bundles").join(format!("{attempt}.bundle"))
+}
+
+async fn run_attempt(worker: &Arc<Worker>, order: &AssignOrder, stop_order: watch::Receiver<bool>) {
+    let attempt = order.attempt;
+    let source = order.spec.source.as_ref();
+    let folder = folder(worker, attempt);
+    let log = LogSink::start(worker.api.clone(), attempt);
+    let (started, deadline) = match begin(worker, order, &log, &stop_order).await {
+        Ok(begun) => begun,
+        Err(unstarted) => {
+            log.flush().await;
+            let cleanup = clean_up(worker, attempt, source, Ok(())).await;
+            match unstarted {
+                Unstarted::Report(exit) => _ = report(worker, attempt, exit, cleanup).await,
+                Unstarted::Known if cleanup == CleanupOutcome::Clean => {}
+                Unstarted::Known => _ = report(worker, attempt, ExitStatus::NotStarted, cleanup).await,
+            }
+            return;
+        }
+    };
+
+    let mut lease = Lease::keep(Arc::clone(worker), order, deadline, stop_order);
+    let (exit, stopped) = match spawn(worker, order, &folder) {
+        Ok((child, marker)) => {
+            let ended = supervise(worker, attempt, &started, child, &mut lease, &log).await;
+            drop(marker);
+            ended
+        }
+        Err(error) => {
+            log.write(format!("Fleet could not start {}: {error}.\n", order.spec.command[0]).into_bytes())
+                .await;
+            (ExitStatus::Code(127), None)
+        }
+    };
+    log.flush().await;
+
+    if stopped.is_none() && !order.spec.artifacts.is_empty() {
+        let mut upload = std::pin::pin!(return_artifacts(worker, order, &folder));
+        tokio::select! {
+            () = &mut upload => {}
+            // Nothing of the attempt runs any more, so a lost lease does not end the upload. The
+            // service takes the result if it has not given the attempt up.
+            halt = lease.halted() => if halt == Halt::LeaseLost {
+                upload.await;
+            }
+        }
+    }
+    let cleanup = clean_up(worker, attempt, source, stopped.unwrap_or(Ok(()))).await;
+    if report(worker, attempt, exit, cleanup).await {
+        tracing::info!(%attempt, ?exit, "attempt finished and its result was accepted");
+    }
+}
+
+/// Why an attempt ends before its command runs.
+enum Unstarted {
+    /// The service has to hear it.
+    Report(ExitStatus),
+    /// The service knows. It hears only of a failed cleanup.
+    Known,
+}
+
+/// Prepares the attempt and asks the service to start it. Returns what a stop has to know, and the
+/// local deadline of the lease.
+async fn begin(
+    worker: &Worker,
+    order: &AssignOrder,
+    log: &LogSink,
+    stop_order: &watch::Receiver<bool>,
+) -> Result<(Started, Instant), Unstarted> {
+    let attempt = order.attempt;
+    prepare(worker, order, &folder(worker, attempt), log)
+        .await
+        .map_err(Unstarted::Report)?;
+    if *stop_order.borrow() {
+        return Err(Unstarted::Known);
     }
     let baseline = match &order.probe {
         Some(probe_command) => probe(probe_command, attempt, &worker.data)
@@ -98,23 +205,23 @@ async fn run_attempt(worker: &Arc<Worker>, order: &AssignOrder, folder: &Path, m
             }),
         None => BTreeSet::new(),
     };
+    let started = Started {
+        source: order.spec.source.clone(),
+        probe: order.probe.clone(),
+        baseline,
+    };
+    if let Err(error) = started.save(worker, attempt).await {
+        log.write(format!("The worker could not record the start: {error}.\n").into_bytes())
+            .await;
+        return Err(Unstarted::Report(ExitStatus::SourceUnavailable));
+    }
 
     worker.hold(attempt).await;
-    let deadline = match start(worker, attempt).await {
-        Start::Run(deadline) if deadline > Instant::now() => deadline,
-        Start::Refused => {
-            let files = cleanup_files(worker, order.spec.source.as_ref(), folder, attempt).await;
-            if let Err(reason) = files {
-                report(
-                    worker,
-                    attempt,
-                    ExitStatus::NotStarted,
-                    CleanupOutcome::Failed { reason },
-                )
-                .await;
-            }
-            return;
-        }
+    match start(worker, attempt).await {
+        // A stop order that arrived while the start request was on its way back wins.
+        Start::Run(deadline) if deadline > Instant::now() && *stop_order.borrow() => Err(Unstarted::Known),
+        Start::Run(deadline) if deadline > Instant::now() => Ok((started, deadline)),
+        Start::Refused => Err(Unstarted::Known),
         // The service may already treat the attempt as started, so it must hear that the
         // command never ran. An `AtMostOnce` job that needs confirmation is then queued again.
         Start::Run(_) => {
@@ -123,156 +230,55 @@ async fn run_attempt(worker: &Arc<Worker>, order: &AssignOrder, folder: &Path, m
                     .to_vec(),
             )
             .await;
-            log.flush().await;
-            let files = cleanup_files(worker, order.spec.source.as_ref(), folder, attempt).await;
-            report(worker, attempt, ExitStatus::NotStarted, combine_cleanup(Ok(()), files)).await;
-            return;
+            Err(Unstarted::Report(ExitStatus::NotStarted))
         }
-        Start::Unreachable => {
-            let files = cleanup_files(worker, order.spec.source.as_ref(), folder, attempt).await;
-            report(worker, attempt, ExitStatus::NotStarted, combine_cleanup(Ok(()), files)).await;
-            return;
-        }
-    };
-    // A stop order that arrived while the start request was on its way back wins.
-    if *stop.borrow() {
-        let files = cleanup_files(worker, order.spec.source.as_ref(), folder, attempt).await;
-        if let Err(reason) = files {
-            report(
-                worker,
-                attempt,
-                ExitStatus::NotStarted,
-                CleanupOutcome::Failed { reason },
-            )
-            .await;
-        }
-        return;
-    }
-
-    let mut supervised = match spawn(worker, order, folder) {
-        Ok((mut child, marker)) => {
-            let pumps = [
-                child.stdout.take().map(|out| tokio::spawn(pump(out, log.clone()))),
-                child.stderr.take().map(|err| tokio::spawn(pump(err, log.clone()))),
-            ];
-            let outcome = supervise(worker, order, &mut child, &mut stop, deadline).await;
-            drop(marker);
-            // Output that is still in a pipe arrives in moments. A detached child that keeps the
-            // pipe open goes on streaming after the command exits.
-            let _ = tokio::time::timeout(Duration::from_millis(500), async {
-                for pump in pumps.into_iter().flatten() {
-                    let _ = pump.await;
-                }
-            })
-            .await;
-            outcome
-        }
-        Err(error) => {
-            log.write(format!("Fleet could not start {}: {error}.\n", order.spec.command[0]).into_bytes())
-                .await;
-            SuperviseOutcome {
-                exit: ExitStatus::Code(127),
-                stop_task: None,
-                deadline,
-                renewing: true,
-                stopped: false,
-            }
-        }
-    };
-    log.flush().await;
-
-    let stop_result = if let Some(handle) = supervised.stop_task.take() {
-        match handle.await {
-            Ok(result) => result,
-            Err(error) => Err(format!("The stop task failed: {error}.")),
-        }
-    } else if !supervised.stopped {
-        drain(
-            worker,
-            order,
-            &baseline,
-            &mut stop,
-            &mut supervised.deadline,
-            supervised.renewing,
-            &mut supervised.exit,
-            &mut supervised.stopped,
-        )
-        .await
-    } else {
-        Ok(())
-    };
-
-    if stop_result.is_ok()
-        && !supervised.stopped
-        && !order.spec.artifacts.is_empty()
-        && matches!(supervised.exit, ExitStatus::Code(_) | ExitStatus::Signal(_))
-    {
-        return_artifacts(worker, order, folder).await;
-    }
-
-    let file_result = cleanup_files(worker, order.spec.source.as_ref(), folder, attempt).await;
-    let cleanup = combine_cleanup(stop_result, file_result);
-    let accepted = report(worker, attempt, supervised.exit, cleanup).await;
-    if accepted {
-        tracing::info!(%attempt, exit = ?supervised.exit, "attempt finished and its result was accepted");
+        Start::Unreachable => Err(Unstarted::Report(ExitStatus::NotStarted)),
     }
 }
 
-/// Removes the attempt's worktree (when sourced), job folder, and marker file. Any failure is
-/// returned as a sentence so the finish report opens a quarantine on this machine.
-async fn cleanup_files(
+/// Removes the attempt's worktree when it has a source, its job folder and its other files.
+/// `stopped` is what the stop before it left, if there was one. Any failure is a sentence in the
+/// outcome, which opens a quarantine on this machine.
+async fn clean_up(
     worker: &Worker,
-    source: Option<&SourceRef>,
-    folder: &Path,
     attempt: AttemptId,
-) -> Result<(), String> {
-    let mut errors = Vec::new();
+    source: Option<&SourceRef>,
+    stopped: Result<(), String>,
+) -> CleanupOutcome {
+    let mut left: Vec<String> = stopped.err().into_iter().collect();
+    let folder = folder(worker, attempt);
     if let Some(source) = source.cloned() {
         let _cache = worker.cache.lock().await;
-        let caches = worker.data.join("cache");
-        let worktree = folder.to_owned();
+        let (caches, worktree) = (worker.data.join("cache"), folder.clone());
         let removed =
             tokio::task::spawn_blocking(move || crate::source::remove_worktree(&caches, &source, &worktree, attempt))
                 .await;
-        match removed {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => {
-                tracing::warn!(%attempt, error = %format!("{error:#}"), "could not remove the worktree");
-                errors.push(format!("Could not remove the worktree: {error:#}."));
-            }
-            Err(error) => {
-                tracing::warn!(%attempt, %error, "worktree removal task failed");
-                errors.push(format!("Could not remove the worktree: {error}."));
-            }
+        if let Err(error) = removed.map_err(anyhow::Error::from).flatten() {
+            left.push(format!("Could not remove the worktree: {error:#}."));
         }
     }
-    if let Err(error) = tokio::fs::remove_dir_all(folder).await
-        && error.kind() != std::io::ErrorKind::NotFound
-    {
-        tracing::warn!(%attempt, %error, "could not remove the job folder");
-        errors.push(format!("Could not remove the job folder: {error}."));
+    let gone = |result: std::io::Result<()>| match result {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    };
+    if let Err(error) = gone(tokio::fs::remove_dir_all(&folder).await) {
+        left.push(format!("Could not remove the job folder: {error}."));
     }
-    if let Err(error) = tokio::fs::remove_file(marker_path(worker, attempt)).await
-        && error.kind() != std::io::ErrorKind::NotFound
-    {
-        tracing::warn!(%attempt, %error, "could not remove the marker file");
-        errors.push(format!("Could not remove the marker file: {error}."));
+    for file in [
+        marker_path(worker, attempt),
+        bundle_copy(worker, attempt),
+        started_path(worker, attempt),
+    ] {
+        if let Err(error) = gone(tokio::fs::remove_file(&file).await) {
+            left.push(format!("Could not remove {}: {error}.", file.display()));
+        }
     }
-    if errors.is_empty() {
-        Ok(())
-    } else {
-        Err(errors.join(" "))
+    if left.is_empty() {
+        return CleanupOutcome::Clean;
     }
-}
-
-fn combine_cleanup(stop: Result<(), String>, files: Result<(), String>) -> CleanupOutcome {
-    match (stop, files) {
-        (Ok(()), Ok(())) => CleanupOutcome::Clean,
-        (Err(reason), Ok(())) | (Ok(()), Err(reason)) => CleanupOutcome::Failed { reason },
-        (Err(stop_reason), Err(file_reason)) => CleanupOutcome::Failed {
-            reason: format!("{stop_reason} {file_reason}"),
-        },
-    }
+    let reason = left.join(" ");
+    tracing::warn!(%attempt, reason, "the cleanup failed");
+    CleanupOutcome::Failed { reason }
 }
 
 /// Prepares the job's folder: an empty folder, or a checkout of the job's source that matches
@@ -308,7 +314,7 @@ async fn prepare(worker: &Worker, order: &AssignOrder, folder: &Path, log: &LogS
         }
     }
     let bundles = worker.data.join("bundles");
-    let bundle = bundles.join(format!("{attempt}.bundle"));
+    let bundle = bundle_copy(worker, attempt);
     let downloaded = match tokio::fs::create_dir_all(&bundles).await {
         Ok(()) => worker
             .api
@@ -502,10 +508,6 @@ fn lease_deadline(sent: Instant, lease_until: Timestamp, now: Timestamp) -> Inst
     sent + Duration::from_millis(lease_until.since(now).0)
 }
 
-fn marker_path(worker: &Worker, attempt: AttemptId) -> std::path::PathBuf {
-    worker.data.join("tags").join(attempt.to_string())
-}
-
 /// Starts the command in the job folder, in its own process group, with the tag in its
 /// environment and the attempt's marker file open. Returns the worker's own handle on the
 /// marker, which it closes when the command exits.
@@ -552,57 +554,62 @@ fn spawn(
     Ok((command.spawn()?, marker))
 }
 
-struct SuperviseOutcome {
-    exit: ExitStatus,
-    stop_task: Option<tokio::task::JoinHandle<Result<(), String>>>,
-    deadline: Instant,
-    renewing: bool,
-    stopped: bool,
+/// Why a started attempt must stop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Halt {
+    /// The job has moved on: the service refused the attempt or ordered the stop.
+    MovedOn,
+    /// The worker could not renew the lease in time.
+    LeaseLost,
 }
 
-/// Waits for the command to exit while renewing the lease. Stops the attempt's tagged
-/// processes when the service refuses the attempt, when a stop order arrives, or when an
-/// `Idempotent` attempt's local lease runs out. An `AtMostOnce` attempt runs on after its lease
-/// lapses and reports its result. An attempt stopped for its lease reports `LeaseLost`, because
-/// how the command ended then is not the job's result.
-async fn supervise(
-    worker: &Arc<Worker>,
-    order: &AssignOrder,
-    child: &mut tokio::process::Child,
-    stop: &mut watch::Receiver<bool>,
+/// Renews an attempt's lease until it is dropped, whatever else the attempt waits for.
+struct Lease {
+    halt: watch::Receiver<Option<Halt>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Lease {
+    fn keep(worker: Arc<Worker>, order: &AssignOrder, deadline: Instant, stop_order: watch::Receiver<bool>) -> Lease {
+        let (sender, halt) = watch::channel(None);
+        let (attempt, retry) = (order.attempt, order.spec.retry);
+        let task = tokio::spawn(async move {
+            let halt = renew(&worker, attempt, retry, deadline, stop_order).await;
+            tracing::info!(%attempt, ?halt, "the attempt must stop");
+            sender.send_replace(Some(halt));
+        });
+        Lease { halt, task }
+    }
+
+    /// Waits until the attempt must stop.
+    async fn halted(&mut self) -> Halt {
+        let halt = self.halt.wait_for(Option::is_some).await;
+        // Without its task nothing renews the lease.
+        halt.ok().and_then(|halt| *halt).unwrap_or(Halt::LeaseLost)
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// Renews the lease until the attempt must stop: the service refuses it, a stop order arrives, or
+/// an `Idempotent` attempt's local lease runs out. An `AtMostOnce` attempt runs on after its lease
+/// lapses and reports its result.
+async fn renew(
+    worker: &Worker,
+    attempt: AttemptId,
+    retry: RetryClass,
     mut deadline: Instant,
-) -> SuperviseOutcome {
-    let attempt = order.attempt;
+    mut stop_order: watch::Receiver<bool>,
+) -> Halt {
     let every = Duration::from_millis(worker.settings.heartbeat_every.0);
     let mut beat = tokio::time::interval_at(Instant::now() + every, every);
     let mut renewing = true;
-    let mut stopping = false;
-    let mut lease_lost = false;
-    let mut listening = true;
-    let mut stop_task: Option<tokio::task::JoinHandle<Result<(), String>>> = None;
-    let mut stop_now = |reason: &str| {
-        tracing::info!(%attempt, reason, "stopping the attempt");
-        stop_task = Some(tokio::spawn(stop_tagged(Arc::clone(worker), attempt)));
-    };
     loop {
         tokio::select! {
-            status = child.wait() => {
-                let exit = match status {
-                    _ if lease_lost => ExitStatus::LeaseLost,
-                    Ok(status) => exit_status(status),
-                    Err(error) => {
-                        tracing::warn!(%attempt, %error, "could not wait for the command");
-                        ExitStatus::Code(-1)
-                    }
-                };
-                return SuperviseOutcome {
-                    exit,
-                    stop_task,
-                    deadline,
-                    renewing,
-                    stopped: stopping,
-                };
-            }
             _ = beat.tick(), if renewing => {
                 let sent = Instant::now();
                 let request = worker
@@ -614,32 +621,83 @@ async fn supervise(
                     Ok(AttemptAnswer::Renewed { lease_until, now }) => deadline = lease_deadline(sent, lease_until, now),
                     Ok(AttemptAnswer::Refused { refusal: Refusal::LeaseLapsed }) => renewing = false,
                     Ok(answer) => {
-                        renewing = false;
-                        if !stopping {
-                            stopping = true;
-                            stop_now(&format!("the service answered the heartbeat with {answer:?}"));
-                        }
+                        tracing::info!(%attempt, ?answer, "the service refused the heartbeat");
+                        return Halt::MovedOn;
                     }
                     Err(error) => tracing::warn!(%attempt, %error, "could not renew the lease"),
                 }
             }
-            () = tokio::time::sleep_until(deadline), if !stopping && order.spec.retry == RetryClass::Idempotent => {
-                stopping = true;
-                renewing = false;
-                lease_lost = true;
-                stop_now("the lease ran out before the worker could renew it");
-            }
-            changed = stop.changed(), if listening && !stopping => {
-                if changed.is_err() {
-                    listening = false;
-                } else if *stop.borrow() {
-                    stopping = true;
-                    renewing = false;
-                    stop_now("the service sent a stop order");
-                }
-            }
+            () = tokio::time::sleep_until(deadline), if retry == RetryClass::Idempotent => return Halt::LeaseLost,
+            () = ordered(&mut stop_order) => return Halt::MovedOn,
         }
     }
+}
+
+/// Waits for a stop order. The order cannot come any more once its sender is gone.
+async fn ordered(stop_order: &mut watch::Receiver<bool>) {
+    if stop_order.wait_for(|ordered| *ordered).await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
+/// Waits until the command has ended and nothing of the attempt is left, or stops the attempt when
+/// its lease says so. Returns how the command ended and, after a stop, whether that left nothing.
+/// An attempt stopped for its lease reports `LeaseLost`, because how the command ended then is not
+/// the job's result.
+async fn supervise(
+    worker: &Worker,
+    attempt: AttemptId,
+    started: &Started,
+    mut child: tokio::process::Child,
+    lease: &mut Lease,
+    log: &LogSink,
+) -> (ExitStatus, Option<Result<(), String>>) {
+    let pumps = [
+        child.stdout.take().map(|out| tokio::spawn(pump(out, log.clone()))),
+        child.stderr.take().map(|err| tokio::spawn(pump(err, log.clone()))),
+    ];
+    let mut exit = None;
+    let over = async {
+        exit = Some(match child.wait().await {
+            Ok(status) => exit_status(status),
+            Err(error) => {
+                tracing::warn!(%attempt, %error, "could not wait for the command");
+                ExitStatus::Code(-1)
+            }
+        });
+        while let Err(reason) = nothing_left(worker, attempt, started, Scan::SinceLive).await {
+            tracing::debug!(%attempt, reason, "the attempt is not over");
+            tokio::time::sleep(Duration::from_millis(worker.settings.observe_every.0)).await;
+        }
+    };
+    let halt = tokio::select! {
+        () = over => None,
+        halt = lease.halted() => Some(halt),
+    };
+    let stopped = match halt {
+        None => None,
+        Some(_) => Some(match stop(worker, attempt, started).await {
+            // On macOS a command that closed its marker file and left the job folder is found
+            // only here.
+            Ok(()) if tokio::time::timeout(STOP_GRACE, child.wait()).await.is_err() => {
+                Err("The command was still running after the stop.".to_owned())
+            }
+            stopped => stopped,
+        }),
+    };
+    // Output that is still in a pipe arrives in moments. What a stop left may keep the pipe open.
+    let _ = tokio::time::timeout(Duration::from_millis(500), async {
+        for pump in pumps.into_iter().flatten() {
+            let _ = pump.await;
+        }
+    })
+    .await;
+    let exit = match halt {
+        Some(Halt::LeaseLost) => ExitStatus::LeaseLost,
+        // The job has moved on from a command stopped before it ended, so any status is refused.
+        Some(Halt::MovedOn) | None => exit.unwrap_or(ExitStatus::LeaseLost),
+    };
+    (exit, stopped)
 }
 
 fn exit_status(status: std::process::ExitStatus) -> ExitStatus {
@@ -683,80 +741,37 @@ async fn report(worker: &Worker, attempt: AttemptId, exit: ExitStatus, cleanup: 
     }
 }
 
-/// Waits until no process carries the attempt's tag and the class probe finds nothing that the
-/// attempt started, continuing to renew the lease while detached children drain.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "shares the supervision lease and stop state with supervise"
-)]
-async fn drain(
-    worker: &Arc<Worker>,
-    order: &AssignOrder,
-    baseline: &BTreeSet<String>,
-    stop: &mut watch::Receiver<bool>,
-    deadline: &mut Instant,
-    mut renewing: bool,
-    exit: &mut ExitStatus,
-    stopped: &mut bool,
-) -> Result<(), String> {
-    let attempt = order.attempt;
-    let poll_every = Duration::from_millis(worker.settings.observe_every.0);
-    let beat_every = Duration::from_millis(worker.settings.heartbeat_every.0);
-    let mut beat = tokio::time::interval_at(Instant::now() + beat_every, beat_every);
-    let mut listening = true;
+/// Looks for what is left of the attempt on this machine: a process, or something that the class
+/// probe did not find before the start. The error says what it is. A look that failed is an error
+/// too, never an empty answer.
+async fn nothing_left(worker: &Worker, attempt: AttemptId, started: &Started, scan: Scan) -> Result<(), String> {
+    if worker.scan(scan).await?.contains_key(&attempt) {
+        return Err("A process of the attempt was still running.".to_owned());
+    }
+    let Some(probe_command) = &started.probe else {
+        return Ok(());
+    };
+    let found = probe(probe_command, attempt, &worker.data)
+        .await
+        .map_err(|error| format!("The class probe failed: {error}"))?;
+    let left: Vec<&str> = found.difference(&started.baseline).map(String::as_str).collect();
+    if left.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("The class probe still found {}.", left.join(", ")))
+    }
+}
+
+/// Stops the attempt's processes, then looks for what is left of it until [`STOP_GRACE`] is over.
+async fn stop(worker: &Worker, attempt: AttemptId, started: &Started) -> Result<(), String> {
+    stop_tagged(worker, attempt).await?;
+    let patience = Instant::now() + STOP_GRACE;
     loop {
-        let tagged = worker.scan(Scan::SinceLive).await.remove(&attempt).is_some();
-        let held = match &order.probe {
-            Some(probe_command) if !tagged => match probe(probe_command, attempt, &worker.data).await {
-                Ok(found) => found.difference(baseline).next().is_some(),
-                Err(error) => {
-                    tracing::warn!(%attempt, %error, "the class probe failed, so the reservation stays");
-                    true
-                }
-            },
-            Some(_) | None => false,
-        };
-        if !tagged && !held {
-            return Ok(());
+        let left = nothing_left(worker, attempt, started, Scan::Full).await;
+        if left.is_ok() || Instant::now() >= patience {
+            return left;
         }
-        let sleep = tokio::time::sleep(poll_every);
-        tokio::pin!(sleep);
-        tokio::select! {
-            () = &mut sleep => {}
-            _ = beat.tick(), if renewing => {
-                let sent = Instant::now();
-                let request = worker
-                    .api
-                    .request(Method::POST, &format!("/attempts/{attempt}/heartbeat"), Duration::ZERO)
-                    .timeout(beat_every)
-                    .json(&());
-                match worker.api.json::<AttemptAnswer>(request).await {
-                    Ok(AttemptAnswer::Renewed { lease_until, now }) => *deadline = lease_deadline(sent, lease_until, now),
-                    Ok(AttemptAnswer::Refused { refusal: Refusal::LeaseLapsed }) => renewing = false,
-                    Ok(answer) => {
-                        *stopped = true;
-                        tracing::info!(%attempt, ?answer, "stopping draining attempt after heartbeat answer");
-                        return stop_tagged(Arc::clone(worker), attempt).await;
-                    }
-                    Err(error) => tracing::warn!(%attempt, %error, "could not renew the lease while draining"),
-                }
-            }
-            () = tokio::time::sleep_until(*deadline), if order.spec.retry == RetryClass::Idempotent => {
-                *stopped = true;
-                *exit = ExitStatus::LeaseLost;
-                tracing::info!(%attempt, "stopping draining attempt because its lease ran out");
-                return stop_tagged(Arc::clone(worker), attempt).await;
-            }
-            changed = stop.changed(), if listening => {
-                if changed.is_err() {
-                    listening = false;
-                } else if *stop.borrow() {
-                    *stopped = true;
-                    tracing::info!(%attempt, "stopping draining attempt on service stop order");
-                    return stop_tagged(Arc::clone(worker), attempt).await;
-                }
-            }
-        }
+        tokio::time::sleep(STOP_POLL).await;
     }
 }
 
@@ -797,22 +812,16 @@ async fn probe(probe: &ProbeCommand, attempt: AttemptId, folder: &Path) -> anyho
 /// first, then a forced end after [`STOP_GRACE`]. It touches no other process, not even one whose
 /// working folder is inside the job's folder, because Fleet did not start that one.
 ///
-/// Returns `Err` when tagged processes are still running after the forced stop gives up.
-pub(super) async fn stop_tagged(worker: Arc<Worker>, attempt: AttemptId) -> Result<(), String> {
+/// Returns `Err` when tagged processes are still running after the forced stop gives up, or when the
+/// worker cannot tell.
+async fn stop_tagged(worker: &Worker, attempt: AttemptId) -> Result<(), String> {
     stop_tagged_loop(
         attempt,
         STOP_GRACE,
-        Duration::from_millis(500),
-        || {
-            let worker = Arc::clone(&worker);
-            async move {
-                worker
-                    .scan(Scan::Full)
-                    .await
-                    .remove(&attempt)
-                    .map(|tagged| tagged.marked)
-                    .unwrap_or_default()
-            }
+        STOP_POLL,
+        || async {
+            let mut found = worker.scan(Scan::Full).await?;
+            Ok(found.remove(&attempt).map(|tagged| tagged.marked).unwrap_or_default())
         },
         |pid, signal| {
             let raw = i32::try_from(pid.as_u32()).ok();
@@ -834,26 +843,29 @@ async fn stop_tagged_loop<ScanFn, ScanFut, KillFn>(
 ) -> Result<(), String>
 where
     ScanFn: FnMut() -> ScanFut,
-    ScanFut: std::future::Future<Output = Vec<sysinfo::Pid>>,
+    ScanFut: std::future::Future<Output = Result<Vec<sysinfo::Pid>, String>>,
     KillFn: FnMut(sysinfo::Pid, rustix::process::Signal),
 {
     let started = Instant::now();
     loop {
-        let marked = scan().await;
-        if marked.is_empty() {
-            return Ok(());
-        }
-        let signal = if started.elapsed() < grace {
-            rustix::process::Signal::TERM
-        } else {
-            rustix::process::Signal::KILL
+        let left = match scan().await {
+            Ok(marked) if marked.is_empty() => return Ok(()),
+            Ok(marked) => {
+                let signal = if started.elapsed() < grace {
+                    rustix::process::Signal::TERM
+                } else {
+                    rustix::process::Signal::KILL
+                };
+                for pid in marked {
+                    kill(pid, signal);
+                }
+                "Tagged processes were still running after the forced stop gave up.".to_owned()
+            }
+            Err(error) => error,
         };
-        for pid in marked {
-            kill(pid, signal);
-        }
         if started.elapsed() >= grace * 3 {
-            tracing::warn!(%attempt, "tagged processes are still running after the forced stop");
-            return Err("Tagged processes were still running after the forced stop gave up.".to_owned());
+            tracing::warn!(%attempt, left, "the forced stop gave up");
+            return Err(left);
         }
         tokio::time::sleep(poll).await;
     }
@@ -879,7 +891,7 @@ mod tests {
             attempt,
             Duration::from_millis(20),
             Duration::from_millis(5),
-            || async { vec![sysinfo::Pid::from_u32(42_424)] },
+            || async { Ok(vec![sysinfo::Pid::from_u32(42_424)]) },
             move |_pid, signal| {
                 recorded.lock().expect("lock signals").push(signal);
             },
@@ -890,10 +902,23 @@ mod tests {
         let sent = signals.lock().expect("lock signals");
         assert!(sent.contains(&rustix::process::Signal::TERM), "{sent:?}");
         assert!(sent.contains(&rustix::process::Signal::KILL), "{sent:?}");
-        assert!(matches!(
-            combine_cleanup(Err(reason), Ok(())),
-            CleanupOutcome::Failed { .. }
-        ));
+    }
+
+    #[tokio::test]
+    async fn stop_tagged_loop_fails_when_it_cannot_see_the_processes() {
+        let attempt = AttemptId {
+            job: JobId(9),
+            fence: Fence(1),
+        };
+        let result = stop_tagged_loop(
+            attempt,
+            Duration::from_millis(20),
+            Duration::from_millis(5),
+            || async { Err("the scan failed".to_owned()) },
+            |_pid, _signal| {},
+        )
+        .await;
+        assert_eq!(result, Err("the scan failed".to_owned()));
     }
 
     #[tokio::test]
@@ -911,18 +936,17 @@ mod tests {
             move || {
                 let n = count.fetch_add(1, Ordering::SeqCst);
                 async move {
-                    if n == 0 {
-                        vec![sysinfo::Pid::from_u32(42_425)]
-                    } else {
-                        Vec::new()
+                    match n {
+                        0 => Ok(vec![sysinfo::Pid::from_u32(42_425)]),
+                        1 => Err("the scan failed once".to_owned()),
+                        _ => Ok(Vec::new()),
                     }
                 }
             },
             |_pid, _signal| {},
         )
         .await;
-        assert!(result.is_ok(), "{result:?}");
-        assert_eq!(combine_cleanup(result, Ok(())), CleanupOutcome::Clean);
+        assert_eq!(result, Ok(()));
     }
 
     #[test]

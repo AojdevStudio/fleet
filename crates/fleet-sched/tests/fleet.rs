@@ -95,6 +95,11 @@ impl Fleet {
 
     /// Starts a worker that reaches the service at `server`.
     fn start_worker_via(&mut self, machine: &'static str, server: &str) {
+        self.start_worker_with(machine, server, &[]);
+    }
+
+    /// Starts a worker that reaches the service at `server`, with more `variables` set.
+    fn start_worker_with(&mut self, machine: &'static str, server: &str, variables: &[(&str, &str)]) {
         let log = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -115,6 +120,7 @@ impl Fleet {
             .env("FLEET_TOKEN_FILE", &token_file)
             .env("FLEET_SERVER", server)
             .env("FLEET_WORKER_DATA", self.path(&format!("worker-{machine}")))
+            .envs(variables.iter().copied())
             .stdout(Stdio::null())
             .stderr(log)
             .spawn()
@@ -268,14 +274,14 @@ impl Fleet {
 }
 
 /// A TCP relay between a worker and the service, as a slow network. Once armed, it holds back
-/// the service's answer to the next start request for the armed time.
-struct SlowStart {
+/// the service's answer to the next request that names `route`, for the armed time.
+struct SlowAnswer {
     port: u16,
     delay_ms: Arc<AtomicU64>,
 }
 
-impl SlowStart {
-    fn start(service: u16) -> SlowStart {
+impl SlowAnswer {
+    fn start(service: u16, route: &'static str) -> SlowAnswer {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let delay_ms = Arc::new(AtomicU64::new(0));
@@ -291,7 +297,7 @@ impl SlowStart {
                     let mut buffer = vec![0_u8; 64 * 1024];
                     while let Ok(read @ 1..) = from_client.read(&mut buffer) {
                         let chunk = &buffer[..read];
-                        let needle = b"/started HTTP/1.1";
+                        let needle = route.as_bytes();
                         if chunk.windows(needle.len()).any(|part| part == needle) {
                             held.store(armed.swap(0, Ordering::SeqCst), Ordering::SeqCst);
                         }
@@ -314,14 +320,14 @@ impl SlowStart {
                 });
             }
         });
-        SlowStart { port, delay_ms }
+        SlowAnswer { port, delay_ms }
     }
 
     fn server(&self) -> String {
         format!("http://127.0.0.1:{}", self.port)
     }
 
-    /// Holds back the answer to the next start request for `delay`.
+    /// Holds back the answer to the next such request for `delay`.
     fn arm(&self, delay: Duration) {
         self.delay_ms
             .store(u64::try_from(delay.as_millis()).unwrap(), Ordering::SeqCst);
@@ -655,8 +661,9 @@ fn the_fleet_schedules_runs_and_recovers() {
         fleet.reservations().values().flatten().any(|held| *held == attempt),
         "the reservation ended while the detached child still ran"
     );
-    let (code, _view) = fleet.wait(job);
+    let (code, view) = fleet.wait(job);
     assert_eq!(code, 0);
+    assert_eq!(view["attempt"], attempt.as_str(), "the drained attempt is not the one that counted");
     let saved = fleet.path("late");
     let output = fleet.fleet(
         fleet.root.path(),
@@ -774,7 +781,7 @@ fn a_job_stopped_for_its_lease_runs_again() {
 fn a_late_start_answer_never_starts_the_command() {
     let mut fleet = configure(QUICK);
     fleet.start_service();
-    let relay = SlowStart::start(fleet.port);
+    let relay = SlowAnswer::start(fleet.port, "/started HTTP/1.1");
     fleet.start_worker_via("a", &relay.server());
     fleet.wait_ready(&["a"]);
     let ran = fleet.path("ran");
@@ -954,7 +961,7 @@ fn a_stop_leaves_processes_fleet_did_not_start() {
 fn a_stop_during_the_start_request_never_starts_the_command() {
     let mut fleet = configure(QUICK);
     fleet.start_service();
-    let relay = SlowStart::start(fleet.port);
+    let relay = SlowAnswer::start(fleet.port, "/started HTTP/1.1");
     fleet.start_worker_via("a", &relay.server());
     fleet.wait_ready(&["a"]);
     let ran = fleet.path("ran");
@@ -1398,5 +1405,7 @@ fn failed_folder_cleanup_quarantines_machine_until_operator_clears_it() {
     assert_eq!(view3["machine"], "a");
 }
 
+#[path = "quarantine/mod.rs"]
+mod quarantine;
 #[path = "threads/mod.rs"]
 mod threads;

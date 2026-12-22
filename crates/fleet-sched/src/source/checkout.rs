@@ -188,13 +188,17 @@ fn parse_listing(bytes: &[u8]) -> Listing {
     listing
 }
 
-/// Removes the attempt's worktree and its ref from the cache. The folder is removed too.
+/// Removes the attempt's worktree and its ref from the cache. The folder is removed too. Without a
+/// cache there was never a worktree, so there is nothing to remove.
 ///
 /// # Errors
 ///
 /// Fails when Git cannot remove the worktree.
 pub fn remove_worktree(caches: &Path, source: &SourceRef, folder: &Path, attempt: AttemptId) -> anyhow::Result<()> {
     let cache = cache_for(caches, &source.repo.0);
+    if !cache.try_exists()? {
+        return Ok(());
+    }
     let in_cache = |args: &[&OsStr]| {
         let mut full: Vec<&OsStr> = vec![OsStr::new("--git-dir"), cache.as_os_str()];
         full.extend_from_slice(args);

@@ -74,8 +74,9 @@ enum Scan {
 }
 
 impl Worker {
-    /// Finds the processes of every attempt on a blocking thread.
-    async fn scan(&self, scope: Scan) -> BTreeMap<AttemptId, Tagged> {
+    /// Finds the processes of every attempt on a blocking thread. A scan that failed is an error,
+    /// so nobody takes it for a machine where nothing of an attempt is left.
+    async fn scan(&self, scope: Scan) -> Result<BTreeMap<AttemptId, Tagged>, String> {
         let oldest = lock(&self.live).values().min().copied();
         let since = match (scope, oldest) {
             // Start times have whole seconds, so allow for rounding.
@@ -85,7 +86,7 @@ impl Worker {
         let readings = Arc::clone(&self.readings);
         tokio::task::spawn_blocking(move || lock(&readings).scan(since))
             .await
-            .unwrap_or_default()
+            .map_err(|error| format!("The worker could not look for processes: {error}."))
     }
 
     /// Lists `attempt` in `live` without racing an observation in flight.
@@ -123,8 +124,9 @@ pub async fn run(options: WorkerOptions) -> anyhow::Result<()> {
     let data = options.data.canonicalize()?;
     let jobs = data.join("jobs");
     let tags = data.join("tags");
-    std::fs::create_dir_all(&jobs)?;
-    std::fs::create_dir_all(&tags)?;
+    for folder in [&jobs, &tags, &data.join("started")] {
+        std::fs::create_dir_all(folder)?;
+    }
     let worker = Arc::new(Worker {
         readings: Arc::new(Mutex::new(Readings::new(settings.volumes.clone(), &jobs, &tags)?)),
         api: options.api,
@@ -161,7 +163,15 @@ async fn observe_loop(worker: Arc<Worker>) {
         } else if !tracked.is_empty() {
             worker.scan(Scan::SinceLive).await
         } else {
-            BTreeMap::new()
+            Ok(BTreeMap::new())
+        };
+        let scanned = match scanned {
+            Ok(scanned) => scanned,
+            // An observation without the attempts it missed would end their reservations.
+            Err(error) => {
+                tracing::warn!(error, "could not make an observation");
+                continue;
+            }
         };
         first = false;
         let readings = Arc::clone(&worker.readings);
