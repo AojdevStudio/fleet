@@ -1,5 +1,5 @@
 diff --git a/apps/server/src/cloud/bootService.test.ts b/apps/server/src/cloud/bootService.test.ts
-index bb7d25c60b..7940d99e08 100644
+index 6f2edfec..f3f5badd 100644
 --- a/apps/server/src/cloud/bootService.test.ts
 +++ b/apps/server/src/cloud/bootService.test.ts
 @@ -12,9 +12,12 @@ import * as Fiber from "effect/Fiber";
@@ -16,7 +16,7 @@ index bb7d25c60b..7940d99e08 100644
  import * as ProcessRunner from "../processRunner.ts";
  import { restoreMarkerPath, serviceLauncherLockPath } from "../serviceLauncher.ts";
  import * as BootService from "./bootService.ts";
-@@ -321,6 +324,7 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
+@@ -326,6 +329,7 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
    return {
      service,
      makeService,
@@ -24,7 +24,7 @@ index bb7d25c60b..7940d99e08 100644
      fs,
      home,
      baseDir,
-@@ -852,6 +856,103 @@ it.layer(NodeServices.layer)("boot service install", (it) => {
+@@ -857,6 +861,103 @@ it.layer(NodeServices.layer)("boot service install", (it) => {
      }),
    );
  
@@ -129,14 +129,15 @@ index bb7d25c60b..7940d99e08 100644
      Effect.gen(function* () {
        const { fs, commands, invocations, control, makeService } = yield* makeHarness();
 diff --git a/apps/server/src/cloud/bootService.ts b/apps/server/src/cloud/bootService.ts
-index d4091aca06..3df876eb70 100644
+index af59b6de..04ff1f04 100644
 --- a/apps/server/src/cloud/bootService.ts
 +++ b/apps/server/src/cloud/bootService.ts
-@@ -10,13 +10,17 @@ import * as FileSystem from "effect/FileSystem";
+@@ -10,14 +10,18 @@ import * as FileSystem from "effect/FileSystem";
  import * as Layer from "effect/Layer";
  import * as Option from "effect/Option";
  import * as Path from "effect/Path";
 +import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+ import * as Random from "effect/Random";
 +import * as References from "effect/References";
  import * as Schedule from "effect/Schedule";
  import { CliError } from "effect/cli";
@@ -151,7 +152,7 @@ index d4091aca06..3df876eb70 100644
  import * as ServerConfig from "../config.ts";
  import * as ProcessRunner from "../processRunner.ts";
  import { runStagedServicePreflight } from "./servicePreflight.ts";
-@@ -24,6 +28,7 @@ import { acquireServiceSelectionLock } from "./serviceSelectionLock.ts";
+@@ -25,6 +29,7 @@ import { acquireServiceSelectionLock } from "./serviceSelectionLock.ts";
  import { RESTORE_OOMD_WATCH_SCRIPT } from "./userManagerOom.ts";
  import {
    publishServiceLauncher,
@@ -159,15 +160,15 @@ index d4091aca06..3df876eb70 100644
    restoreMarkerPath,
    serviceLauncherDir,
    serviceLauncherIsRunning,
-@@ -895,6 +900,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
-   );
+@@ -925,6 +930,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
+   ].includes(yield* Config.String(SERVICE_UNIT_ENV).pipe(Config.withDefault("")));
    const fs = yield* FileSystem.FileSystem;
    const path = yield* Path.Path;
 +  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
    const processRunner = yield* ProcessRunner.ProcessRunner;
    // Without a login session nothing sets this, so `--user` commands cannot find the user bus.
    // The directory only appears once lingering starts the manager, so it need not exist yet.
-@@ -1469,6 +1475,39 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
+@@ -1553,6 +1559,39 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
        }
      }
  
@@ -207,7 +208,7 @@ index d4091aca06..3df876eb70 100644
      yield* ensurePinnedRuntimeInstalled({
        ...(options?.onProgress === undefined ? {} : { onProgress: options.onProgress }),
        baseDir: input.baseDir,
-@@ -1479,7 +1518,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
+@@ -1563,7 +1602,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
        httpClient,
        platform,
        arch,
@@ -217,7 +218,7 @@ index d4091aca06..3df876eb70 100644
          runStagedServicePreflight({
            runner,
 diff --git a/apps/server/src/cloud/pinnedRuntime.ts b/apps/server/src/cloud/pinnedRuntime.ts
-index 264bc73863..963ed21825 100644
+index 7e7aec77..ab513d11 100644
 --- a/apps/server/src/cloud/pinnedRuntime.ts
 +++ b/apps/server/src/cloud/pinnedRuntime.ts
 @@ -19,6 +19,7 @@ import {
@@ -320,18 +321,18 @@ index 264bc73863..963ed21825 100644
  const PINNED_RUNTIME_STAGING_PREFIX = ".staging-";
  const PINNED_RUNTIME_PRUNED_PREFIX = ".pruned-";
 diff --git a/apps/server/src/cloud/selfUpdate.test.ts b/apps/server/src/cloud/selfUpdate.test.ts
-index 9ed32c4f04..adb64340e8 100644
+index 2c7c9f20..0ee6101b 100644
 --- a/apps/server/src/cloud/selfUpdate.test.ts
 +++ b/apps/server/src/cloud/selfUpdate.test.ts
-@@ -2,6 +2,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
- import { expect, it } from "@effect/vitest";
- import type { ManagedPolicyDocument } from "@t3tools/contracts";
+@@ -6,6 +6,7 @@ import {
+   type ManagedPolicyDocument,
+ } from "@t3tools/contracts";
  import * as HostProcess from "@t3tools/shared/HostProcess";
 +import * as ConfigProvider from "effect/ConfigProvider";
  import * as Deferred from "effect/Deferred";
  import * as Duration from "effect/Duration";
  import * as Effect from "effect/Effect";
-@@ -24,6 +25,7 @@ import { SERVICE_LAUNCHER_PROTOCOL } from "./serviceProtocol.ts";
+@@ -31,6 +32,7 @@ import { SERVICE_LAUNCHER_PROTOCOL } from "./serviceProtocol.ts";
  import * as ServerSelfUpdate from "./selfUpdate.ts";
  
  interface HarnessOptions {
@@ -339,7 +340,7 @@ index 9ed32c4f04..adb64340e8 100644
    readonly mode?: "web" | "desktop";
    readonly managed?: boolean;
    readonly launcherProtocol?: 3 | typeof SERVICE_LAUNCHER_PROTOCOL;
-@@ -121,7 +123,11 @@ const makeHarness = Effect.fn("test.make_self_update_harness")(function* (
+@@ -136,7 +138,11 @@ const makeHarness = Effect.fn("test.make_self_update_harness")(function* (
          const result =
            options.preflight === "blocked"
              ? { status: "blocked", version: "1.1.0", reason: "local update required" }
@@ -352,7 +353,7 @@ index 9ed32c4f04..adb64340e8 100644
          return {
            stdout: JSON.stringify(result),
            stderr: "",
-@@ -344,6 +350,108 @@ it.layer(NodeServices.layer)("server self update", (it) => {
+@@ -365,6 +371,108 @@ it.layer(NodeServices.layer)("server self update", (it) => {
      }),
    );
  
@@ -462,10 +463,10 @@ index 9ed32c4f04..adb64340e8 100644
      Effect.gen(function* () {
        const { selfUpdate, order } = yield* makeHarness();
 diff --git a/apps/server/src/cloud/selfUpdate.ts b/apps/server/src/cloud/selfUpdate.ts
-index 7e45985f84..916592c693 100644
+index ddfa4e99..895f0bd4 100644
 --- a/apps/server/src/cloud/selfUpdate.ts
 +++ b/apps/server/src/cloud/selfUpdate.ts
-@@ -40,6 +40,7 @@ import * as ProcessRunner from "../processRunner.ts";
+@@ -41,6 +41,7 @@ import * as ProcessRunner from "../processRunner.ts";
  import { forkParked } from "../serverActivation.ts";
  import {
    ensurePinnedRuntimeInstalled,
@@ -473,7 +474,7 @@ index 7e45985f84..916592c693 100644
    isUnpublishedRelease,
    pinnedRuntimePaths,
    PinnedRuntimePreflightBlockedError,
-@@ -355,6 +356,34 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
+@@ -359,6 +360,34 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
      );
    }
  
