@@ -1117,7 +1117,7 @@ index 00000000..cbc0d920
 +    ),
 +  );
 diff --git a/apps/server/src/peer/RemoteDelegation.ts b/apps/server/src/peer/RemoteDelegation.ts
-index d01d403e..50feee85 100644
+index d01d403e..9d88f346 100644
 --- a/apps/server/src/peer/RemoteDelegation.ts
 +++ b/apps/server/src/peer/RemoteDelegation.ts
 @@ -1,3 +1,23 @@
@@ -1399,10 +1399,10 @@ index d01d403e..50feee85 100644
 +  ) =>
 +    Effect.gen(function* () {
 +      const asked = yield* monotonicMs;
-+      const first = parent.runs.toSorted((left, right) => left.ordinal - right.ordinal)[0];
-+      if (first === undefined) return false;
++      // A launch gives its message the thread's own ID. A thread launched with no message has none,
++      // and whoever wrote to it first is not who launched it.
 +      const { messages } = yield* threads.getThreadRecords(parent.thread.id, ["messages"], {
-+        messageIds: [first.userMessageId],
++        messageIds: [MessageId.make(parent.thread.id)],
 +      });
 +      const sender = messages[0]?.linkedSender;
 +      if (sender === undefined || sender.environmentId === hereId) return false;

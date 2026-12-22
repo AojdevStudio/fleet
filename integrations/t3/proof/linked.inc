@@ -4,8 +4,8 @@
 const fullAccess = { sessionId: "mcp-session:macbook", label: "MacBook", access: "full-access" as const };
 const starter = { environmentId: EnvironmentId.make("environment-west"), threadId: ThreadId.make("thread:box"), title: "Started there" };
 const byPerson = { createdBy: "user", creationSource: "web", parentThreadId: null, relationshipToParent: null };
-/** The parent's first message as the link recorded it. */
-const seedLinkedMessage = (a: Laptop, linkedSender: typeof starter | undefined) => Effect.gen(function* () {
+/** The parent's first message as the link recorded it. A launch gives it the thread's own ID. */
+const seedLinkedMessage = (a: Laptop, linkedSender: typeof starter | undefined, id: string) => Effect.gen(function* () {
   const now = yield* DateTime.now;
   yield* a.sink.write({
     commandId: CommandId.make("command:seed-message:laptop-parent"),
@@ -15,7 +15,7 @@ const seedLinkedMessage = (a: Laptop, linkedSender: typeof starter | undefined) 
       threadId: parentThreadId,
       occurredAt: now,
       payload: {
-        id: MessageId.make("message:seed-user:laptop-parent"), threadId: parentThreadId, runId: null, nodeId: null,
+        id: MessageId.make(id), threadId: parentThreadId, runId: null, nodeId: null,
         createdBy: "agent", creationSource: "mcp", role: "user", text: "Review this.", attachments: [],
         ...(linkedSender === undefined ? {} : { linkedSender }),
         streaming: false, createdAt: now, updatedAt: now,
@@ -23,7 +23,7 @@ const seedLinkedMessage = (a: Laptop, linkedSender: typeof starter | undefined) 
     }],
   });
 });
-const linkedParent = (stamp: object, origin: object | undefined, sender: typeof starter | undefined) =>
+const linkedParent = (stamp: object, origin: object | undefined, sender: typeof starter | undefined, messageId: string = parentThreadId) =>
   Effect.gen(function* () {
     peerCpu = 0.1; laptopCpu = 1;
     parentStamp = stamp; originThread = origin; originReads = 0;
@@ -34,7 +34,7 @@ const linkedParent = (stamp: object, origin: object | undefined, sender: typeof 
     slowPeers.set("environment-west", 8000);
     yield* Effect.addFinalizer(() => Effect.sync(() => slowPeers.clear()));
     const { a, launches } = yield* laptopWith(list);
-    yield* seedLinkedMessage(a, sender);
+    yield* seedLinkedMessage(a, sender, messageId);
     return { a, launches, east: list[0]!.thread };
   });
 
@@ -78,6 +78,17 @@ for (const [why, stamp, origin, sender, reads] of [
       expect(originReads).toBe(reads);
     }).pipe(Effect.provide(NodeHttpServer.layerTest))), 30000,
   );
+
+it.live("Fleet keeps a linked parent's delegate here when it was launched idle and someone else wrote to it first", () =>
+  Effect.scoped(Effect.gen(function* () {
+    // The seeded run's own message, which a person's thread sent after the launch.
+    const { a } = yield* linkedParent({ linkOrigin: fullAccess }, byPerson, starter, "message:seed-user:laptop-parent");
+    const key = crypto.randomUUID();
+    yield* sends(key, 0, "the launcher is unknown");
+    yield* expectOrdinary(a, yield* submit(a, key));
+    expect(originReads).toBe(0);
+  }).pipe(Effect.provide(NodeHttpServer.layerTest))), 30000,
+);
 
 it.live("Fleet keeps a linked parent's delegate here when its origin answers after the bound", () =>
   Effect.scoped(Effect.gen(function* () {

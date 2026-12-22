@@ -132,7 +132,8 @@ parent. Its delegates are placed only when all of these are true:
 - A person started the thread that launched it. This machine asks the other
   environment, over its own link to it, with T3's ordinary `t3_thread_read`.
   That thread must be top level there too, and no other thread may have
-  delegated it.
+  delegated it. A thread launched with no message does not record who launched it,
+  so it does not qualify, whoever writes to it first.
 
 This machine needs its own link to the environment that started the thread. Any
 access level works, because the check only reads. The other environment needs no
