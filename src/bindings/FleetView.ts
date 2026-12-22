@@ -16,7 +16,8 @@ import type { TailnetStatusView } from "./TailnetStatusView";
 
 export type FleetView = { generatedAt: string, 
 /**
- * Goes up each time a setting is saved. A page that reads on its own, such as Projects, shows
+ * Goes up when a saved setting changes where data comes from: demo data, the inventory or the
+ * Fleet service. A page that reads on its own, such as Projects, shows
  * only an answer that carries this number.
  */
 settingsRevision: number, source: DataSource, summary: FleetSummary, 
