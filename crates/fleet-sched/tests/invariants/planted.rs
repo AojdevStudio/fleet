@@ -430,6 +430,30 @@ fn b2_catches_a_decision_that_picked_a_manual_only_machine() {
 }
 
 #[test]
+fn b1_catches_a_start_where_the_new_configuration_forbids_it() {
+    let mut leased = Scheduler::new(config());
+    drive(
+        &mut leased,
+        [
+            observe_linux(0),
+            (0, Event::Submit(spec("k1", "build", RetryClass::Idempotent))),
+            (0, Event::Tick),
+        ],
+    );
+    let start = |scheduler: Scheduler| {
+        let ran = drive(&mut scheduler.clone(), [(0, Event::Started(attempt(1, 1)))]).remove(0);
+        assert!(matches!(ran.effects[..], [Effect::StartAccepted { .. }]));
+        check::a_start_is_still_permitted(&scheduler, &ran)
+    };
+    start(leased.clone()).expect("the machine is still a trusted one");
+    // A scheduler that only swaps the configuration keeps the assignment, and accepts its start.
+    let mut json = serde_json::to_value(&leased).expect("the state serializes");
+    json["config"]["machines"]["linux"]["trust"] = serde_json::json!("disposable");
+    let buggy: Scheduler = serde_json::from_value(json).expect("the state parses");
+    assert!(start(buggy).is_err());
+}
+
+#[test]
 fn b4_catches_a_decision_that_picked_a_quarantined_machine() {
     let mut view = fleet();
     view.machines
@@ -464,7 +488,7 @@ fn failed_cleanup() -> Event {
 /// the failed cleanup, its event and the state after it.
 fn quarantined() -> (check::Quarantines, Scheduler, Ran, Scheduler) {
     let (before, trace) = running(RetryClass::Idempotent);
-    let mut rule = check::Quarantines::default();
+    let mut rule = check::Quarantines::new(&config());
     for ran in &trace {
         rule.follow(&before, ran, &before).expect("nothing is quarantined yet");
     }
@@ -516,6 +540,26 @@ fn b4_catches_a_quarantined_reservation_released_by_a_report() {
     json["reservations"] = serde_json::json!({});
     let buggy: Scheduler = serde_json::from_value(json).expect("the state parses");
     assert!(rule.follow(&after, &report(), &buggy).is_err());
+}
+
+#[test]
+fn b4_catches_a_charge_that_is_not_the_demand_of_the_job() {
+    // A scheduler that works out a demand of zero reserves, charges and assigns it everywhere. The
+    // expected charge must not come from its own answer.
+    let (scheduler, mut trace) = running(RetryClass::Idempotent);
+    let follow = |trace: &[Ran]| {
+        let mut rule = check::Quarantines::new(&config());
+        trace
+            .iter()
+            .try_for_each(|ran| rule.follow(&scheduler, ran, &scheduler))
+    };
+    follow(&trace).expect("the real scheduler reserves what the class says");
+    for effect in trace.iter_mut().flat_map(|ran| &mut ran.effects) {
+        if let Effect::Assign { demand, .. } = effect {
+            *demand = Demand::default();
+        }
+    }
+    assert!(follow(&trace).is_err());
 }
 
 #[test]

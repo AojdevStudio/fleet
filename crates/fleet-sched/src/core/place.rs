@@ -78,7 +78,8 @@ pub fn place(job: &JobRequest, view: &FleetView, now: Timestamp) -> Decision {
     }
 }
 
-fn admit(
+/// Applies the eight admission checks to one machine of `view`.
+pub(super) fn admit(
     job: &JobRequest,
     demand: Demand,
     machine: &MachineView,

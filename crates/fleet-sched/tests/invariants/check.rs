@@ -7,14 +7,19 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use fleet_sched::core::{
-    AttemptId, Claim, CleanupOutcome, Config, Decision, Demand, Effect, Event, ExitStatus, FleetView, HostId, JobId,
-    JobRequest, JobState, MachineId, MachineSpec, MachineView, PlacementMode, ReservationPhase, RetryClass, Scheduler,
-    Scope, Timestamp, Verdict, place,
+    Admission, AttemptId, Claim, ClassSpec, ClassTable, CleanupOutcome, Config, Decision, Demand, Effect, Event,
+    ExitStatus, FleetView, HostId, JobId, JobRequest, JobSpec, JobState, MachineId, MachineSpec, MachineView,
+    PlacementMode, ReservationPhase, RetryClass, Scheduler, Scope, Timestamp, Verdict, place,
 };
 
 use crate::run::Ran;
 
 pub type Checked = Result<(), String>;
+
+/// What a job reserves: its own demand, or the default of its class.
+fn demand_of(job: &JobSpec, class: &ClassSpec) -> Demand {
+    job.demand_override.unwrap_or(class.demand)
+}
 
 /// What a machine is charged, without the attempts in `except`.
 fn claimed(machine: &MachineView, except: &BTreeSet<AttemptId>) -> Demand {
@@ -90,7 +95,7 @@ pub fn chosen_has_room(decision: &Decision) -> Checked {
     let machine = view.machines.get_mut(chosen).ok_or("The choice is not in the view.")?;
     machine.claims.push(Claim::Hold {
         job: decision.inputs.job.id,
-        demand: decision.inputs.job.demand(),
+        demand: demand_of(&decision.inputs.job.spec, &decision.inputs.job.class),
     });
     let host = machine.spec.physical_host.clone();
     machine_within_capacity(&view, chosen, &BTreeSet::new())?;
@@ -287,18 +292,45 @@ pub fn old_result_changes_nothing(before: &Scheduler, ran: &Ran, after: &Schedul
 /// B4 and B5: the quarantines that must be open, worked out from the events alone. Every report
 /// of a failed cleanup opens one on the machine the attempt was assigned to, and only an
 /// operator's clear closes it. An open one keeps its machine out of placement and its attempt's
-/// demand charged.
-#[derive(Debug, Default)]
+/// demand charged. What a job is charged comes from its submission and the class table.
+#[derive(Debug)]
 pub struct Quarantines {
-    assigned: BTreeMap<AttemptId, (MachineId, Demand)>,
-    open: BTreeMap<(MachineId, AttemptId), Demand>,
+    classes: ClassTable,
+    demands: BTreeMap<JobId, Demand>,
+    assigned: BTreeMap<AttemptId, MachineId>,
+    open: BTreeSet<(MachineId, AttemptId)>,
     /// The attempts that had no reservation left when their quarantine opened.
     pub late: BTreeSet<AttemptId>,
 }
 
 impl Quarantines {
+    pub fn new(config: &Config) -> Quarantines {
+        Quarantines {
+            classes: config.classes.clone(),
+            demands: BTreeMap::new(),
+            assigned: BTreeMap::new(),
+            open: BTreeSet::new(),
+            late: BTreeSet::new(),
+        }
+    }
+
     pub fn follow(&mut self, before: &Scheduler, ran: &Ran, after: &Scheduler) -> Checked {
+        if let Event::Configured(config) = &ran.event {
+            self.classes = config.classes.clone();
+        }
         for effect in &ran.effects {
+            if let (
+                Event::Submit(spec),
+                Effect::Accepted {
+                    job,
+                    admission: Admission::New,
+                    ..
+                },
+            ) = (&ran.event, effect)
+            {
+                let class = self.classes.get(&spec.class).ok_or("A job of no class was accepted.")?;
+                self.demands.insert(*job, demand_of(spec, class));
+            }
             if let Effect::Assign {
                 attempt,
                 machine,
@@ -306,10 +338,15 @@ impl Quarantines {
                 ..
             } = effect
             {
-                if self.open.keys().any(|(quarantined, _)| quarantined == machine) {
+                if self.open.iter().any(|(quarantined, _)| quarantined == machine) {
                     return Err(format!("{attempt} was assigned to {machine}, which is quarantined."));
                 }
-                self.assigned.insert(*attempt, (machine.clone(), *demand));
+                if self.demands.get(&attempt.job) != Some(demand) {
+                    return Err(format!(
+                        "{attempt} was assigned with {demand:?}, which is not its job's."
+                    ));
+                }
+                self.assigned.insert(*attempt, machine.clone());
             }
         }
         match &ran.event {
@@ -318,8 +355,8 @@ impl Quarantines {
                 cleanup: CleanupOutcome::Failed { .. },
                 ..
             } => {
-                if let Some((machine, demand)) = self.assigned.get(attempt) {
-                    self.open.insert((machine.clone(), *attempt), *demand);
+                if let Some(machine) = self.assigned.get(attempt) {
+                    self.open.insert((machine.clone(), *attempt));
                     if !before.reservations().any(|held| held.attempt == *attempt) {
                         self.late.insert(*attempt);
                     }
@@ -335,17 +372,17 @@ impl Quarantines {
             .quarantines()
             .map(|open| (open.machine.clone(), open.attempt))
             .collect();
-        if !open.iter().eq(self.open.keys()) {
+        if open != self.open {
             return Err(format!(
                 "After {:?} the quarantines {:?} must be open, and {open:?} are.",
-                ran.event,
-                self.open.keys()
+                ran.event, self.open
             ));
         }
-        for ((machine, attempt), demand) in &self.open {
+        for (machine, attempt) in &self.open {
+            let demand = self.demands.get(&attempt.job);
             let charged = after
                 .reservations()
-                .any(|held| held.attempt == *attempt && held.machine == *machine && held.demand == *demand);
+                .any(|held| held.attempt == *attempt && held.machine == *machine && Some(&held.demand) == demand);
             if !charged {
                 return Err(format!(
                     "The quarantine of {attempt} does not hold {demand:?} on {machine}."
@@ -368,6 +405,33 @@ pub fn an_assigned_job_holds_its_reservation(after: &Scheduler) -> Checked {
             return Err(format!(
                 "Job {} is assigned to {machine} with no reservation.",
                 record.id
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// B1 and B2 when the configuration changes after the assignment: an attempt starts only on a
+/// machine that the configuration in force lets the job run on.
+pub fn a_start_is_still_permitted(before: &Scheduler, ran: &Ran) -> Checked {
+    for effect in &ran.effects {
+        let Effect::StartAccepted { attempt, .. } = effect else {
+            continue;
+        };
+        let record = before.job(attempt.job).ok_or("An unknown job was started.")?;
+        let JobState::Leased { machine, .. } = &record.state else {
+            continue;
+        };
+        let job = record.request();
+        let allows = |spec: &MachineSpec| {
+            spec.trust == job.spec.trust
+                && spec.placement == PlacementMode::Automatic
+                && compatible(&job, spec)
+                && permitted(&job, spec)
+        };
+        if !before.config().machines.get(machine).is_some_and(allows) {
+            return Err(format!(
+                "{attempt} started on {machine}, where the configuration does not allow it."
             ));
         }
     }

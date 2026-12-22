@@ -12,9 +12,11 @@ use super::units::{Demand, Timestamp};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Event {
-    /// The configuration in force from here on. The service logs it when it changed since the last
-    /// start, so a replay runs each earlier event under the configuration it happened under. A
-    /// forgotten machine that a changed configuration still lists is back in the fleet.
+    /// The configuration in force from here on. The service logs it before the first workload event,
+    /// and at each start under a changed one, so a replay runs each event under the configuration it
+    /// happened under. An assignment that has not started and that the scheduler would not make under
+    /// this configuration is taken back. A forgotten machine that a changed configuration still lists
+    /// is back in the fleet.
     Configured(Box<Config>),
     /// A client submits a job.
     Submit(JobSpec),

@@ -148,6 +148,9 @@ pub enum RequeueCause {
     ResolvedNotRun,
     /// The operator removed the machine.
     MachineForgotten,
+    /// The configuration changed before the attempt started, and the job would not go to that
+    /// machine under the new one.
+    ConfigurationChanged,
 }
 
 impl fmt::Display for RequeueCause {
@@ -158,6 +161,7 @@ impl fmt::Display for RequeueCause {
             RequeueCause::LeaseExpired => "The attempt's lease ran out.",
             RequeueCause::ResolvedNotRun => "A person stated that the attempt did not run.",
             RequeueCause::MachineForgotten => "The operator removed the machine.",
+            RequeueCause::ConfigurationChanged => "The changed configuration no longer allows its machine.",
         })
     }
 }

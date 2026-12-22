@@ -20,12 +20,13 @@ proptest! {
     /// Any generated run keeps every invariant at every step and over the whole run.
     #[test]
     fn every_run_keeps_the_invariants((world, steps) in plan()) {
-        let mut quarantines = check::Quarantines::default();
+        let mut quarantines = check::Quarantines::new(&world.config);
         let (scheduler, trace) = run(&world, &steps, |before, ran, after| {
             quarantines.follow(before, ran, after)?;
             check::no_overcommit(&after.view(), &quarantines.late)?;
             check::old_result_changes_nothing(before, ran, after)?;
             check::an_assigned_job_holds_its_reservation(after)?;
+            check::a_start_is_still_permitted(before, ran)?;
             check::no_abandoned_reservations(after)?;
             check::settled_on_report(ran, after)?;
             check::unfinished_attempt_runs_again(before, ran, after)?;

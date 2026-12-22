@@ -6,7 +6,7 @@
 
 use fleet_sched::core::{
     AttemptId, CleanupOutcome, Config, Effect, Event, ExitStatus, Fence, JobId, JobSpec, MachineId, Os, PlacementMode,
-    RetryClass, Scheduler, SpeedFactor, Timestamp, TrustClass,
+    Refusal, RetryClass, Scheduler, SpeedFactor, Timestamp, TrustClass,
 };
 use std::num::NonZeroU32;
 
@@ -53,8 +53,8 @@ impl Replay {
     fn new(config: Config, job: JobSpec) -> Replay {
         let machines: Vec<MachineId> = config.machines.keys().cloned().collect();
         let mut replay = Replay {
+            rule: check::Quarantines::new(&config),
             scheduler: Scheduler::new(config.clone()),
-            rule: check::Quarantines::default(),
             log: Vec::new(),
             now: EPOCH,
         };
@@ -78,7 +78,9 @@ impl Replay {
         };
         self.rule.follow(&before, &ran, &self.scheduler).expect("B4 and B5");
         check::no_abandoned_reservations(&self.scheduler).expect("NothingAbandoned");
+        check::settled_on_report(&ran, &self.scheduler).expect("SettledIsReleased");
         check::an_assigned_job_holds_its_reservation(&self.scheduler).expect("AssignedHasReservation");
+        check::a_start_is_still_permitted(&before, &ran).expect("StartsWherePermitted");
         effects
     }
 
@@ -233,6 +235,42 @@ fn trace_choose_manual() {
     let manual_first = fleet([("m1", 1_000), ("m2", 1_000), ("m3", 9_000)]);
     let mut replay = Replay::new(manual_first, j1());
     assert_eq!(replay.assign(), Some(m1()), "ManualNeverChosen");
+}
+
+/// `FleetQuarantineKeepsForbidden.cfg`: assign, restart with a disposable m1, start. The same with a
+/// manual m1, and with none.
+#[test]
+fn trace_keeps_forbidden() {
+    let edits: [fn(&mut Config); 3] = [
+        |now| now.machines.get_mut(&m1()).expect("in the fleet").trust = TrustClass::Disposable,
+        |now| now.machines.get_mut(&m1()).expect("in the fleet").placement = PlacementMode::Manual,
+        |now| assert!(now.machines.remove(&m1()).is_some()),
+    ];
+    for edit in edits {
+        let mut replay = Replay::new(trusted_first(), j1());
+        assert_eq!(replay.assign(), Some(m1()));
+        let mut now = trusted_first();
+        edit(&mut now);
+        replay.step(Event::Configured(Box::new(now)));
+        replay.step(Event::Restarted);
+        assert_eq!(replay.scheduler.reservations().count(), 0);
+        let refused = Effect::Refused {
+            attempt: FIRST,
+            refusal: Refusal::NotCurrent,
+        };
+        assert_eq!(replay.step(Event::Started(FIRST)), [refused], "StartsWherePermitted");
+    }
+}
+
+/// `FleetQuarantineObserveKeeps.cfg`: assign, start, omit.
+#[test]
+fn trace_observe_keeps() {
+    let mut replay = Replay::new(trusted_first(), j1());
+    assert_eq!(replay.assign(), Some(m1()));
+    replay.step(Event::Started(FIRST));
+    assert_eq!(replay.scheduler.reservations().count(), 1);
+    replay.step(Event::Observe(m1(), fixture::idle()));
+    assert_eq!(replay.scheduler.reservations().count(), 0, "SettledIsReleased");
 }
 
 /// `FleetQuarantineCancelAbandons.cfg`: assign, cancel.
