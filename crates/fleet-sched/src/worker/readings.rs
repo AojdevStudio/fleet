@@ -154,11 +154,13 @@ impl Readings {
             if Some(*pid) == self.own_pid {
                 continue;
             }
-            let mut marked: BTreeSet<AttemptId> = process
+            let marked: BTreeSet<AttemptId> = process
                 .environ()
                 .iter()
                 .filter_map(|entry| entry.to_str()?.strip_prefix(&prefix)?.parse().ok())
                 .collect();
+            #[cfg(target_os = "macos")]
+            let mut marked = marked;
             #[cfg(target_os = "macos")]
             if (process.start_time() >= since || process.start_time() == 0)
                 && let Ok(raw) = i32::try_from(pid.as_u32())

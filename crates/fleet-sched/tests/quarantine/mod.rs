@@ -5,7 +5,7 @@
 
 use std::path::Path;
 
-use super::{Command, Duration, Fleet, QUICK, Read, STEADY, SlowAnswer, Stdio, TcpStream, Value, Write};
+use super::{Command, Duration, Fleet, QUICK, Read, STEADY, SlowAnswer, TcpStream, Value, Write};
 use super::{configure, git, state, wait_until};
 use serde_json::json;
 
