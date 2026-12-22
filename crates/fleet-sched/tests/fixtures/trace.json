@@ -4,8 +4,8 @@
     {"at":2000,"machine":"elm","usage":{"cpu":0,"memory":0}}
   ],
   "jobs": [
-    {"at":0,"id":"first","origin":"oak","class":"check","project":"pond","duration":12000,"actual":{"cpu":2000,"memory":512,"disk":0}},
-    {"at":0,"id":"second","origin":"oak","class":"check","project":"pond","duration":12000,"actual":{"cpu":2000,"memory":512,"disk":0}},
-    {"at":0,"id":"third","origin":"oak","class":"check","project":"pond","duration":12000,"actual":{"cpu":2000,"memory":512,"disk":0}}
+    {"at":0,"id":"first","origin":"oak","class":"check","trust":"trusted","project":"pond","duration":12000,"actual":{"cpu":2000,"memory":512,"disk":0}},
+    {"at":0,"id":"second","origin":"oak","class":"check","trust":"trusted","project":"pond","duration":12000,"actual":{"cpu":2000,"memory":512,"disk":0}},
+    {"at":0,"id":"third","origin":"oak","class":"check","trust":"trusted","project":"pond","duration":12000,"actual":{"cpu":2000,"memory":512,"disk":0}}
   ]
 }

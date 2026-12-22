@@ -39,6 +39,12 @@ impl CallError {
     pub fn is_not_found(&self) -> bool {
         matches!(self, CallError::Service { status: 404, .. })
     }
+
+    /// Whether the service refused the credential or its role/binding.
+    #[must_use]
+    pub fn is_auth_refused(&self) -> bool {
+        matches!(self, CallError::Service { status: 401 | 403, .. })
+    }
 }
 
 /// How long a short request may take.

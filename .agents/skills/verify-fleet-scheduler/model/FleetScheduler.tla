@@ -31,7 +31,8 @@
 \*
 \* Not modelled (property tests on `place` and `apply` cover them): compatibility and
 \* permission (invariant 3), the health check, foreign load, disk floors, VM host budgets,
-\* the completion-time estimate, Cancel, priorities other than age, artifacts and source state.
+\* the completion-time estimate, priorities other than age, artifacts and source state.
+\* FleetQuarantine.tla models Cancel, trust classes, manual machines and failed cleanups.
 \* Placement may pick any queued job that fits. That over-approximates the real queue order, so
 \* the age hold is the only ordering rule that liveness relies on.
 \*

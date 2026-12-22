@@ -71,7 +71,7 @@ service = [
 serde.workspace = true
 thiserror.workspace = true
 anyhow = { version = "1", optional = true }
-axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "query"], optional = true }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "matched-path", "tokio", "query"], optional = true }
 clap = { version = "4", features = ["derive", "env"], optional = true }
 hex = { version = "0.4", optional = true }
 reqwest = { workspace = true, features = ["stream"], optional = true }
@@ -94,6 +94,7 @@ futures = { version = "0.3", optional = true }
 libc = { version = "0.2", optional = true }
 
 [dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
 proptest = "1.12.0"
 # The core's own property tests read policies written as TOML and check JSON round trips, also
 # without the service.

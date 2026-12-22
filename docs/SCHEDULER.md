@@ -50,6 +50,9 @@ moment it is assigned, and can send work to another machine.
 | Fence | A number that goes up with each attempt. A result with an old fence is refused. |
 | Observation | One reading of a machine's live state, stamped by the scheduler's clock when it arrives. |
 | Outside load | CPU and memory in use on a machine that no Fleet job's processes account for. |
+| Trust class | `trusted` or `disposable`. Required on every machine and job, with no default. |
+| Placement mode | `automatic` (default) or `manual`. A `manual` machine is never chosen automatically. |
+| Quarantine | A record of one attempt whose cleanup failed on one machine. It keeps the machine out of placement and the attempt's demand charged there until an operator clears it. |
 | Decision | The record of one placement: inputs, every machine's verdict, and the choice. |
 
 ## Shape
@@ -69,7 +72,8 @@ Three programs, one binary (`fleet`), in a new crate `crates/fleet-sched`:
 - `fleet worker` runs on each machine. It reports observations, asks for work, runs each job
   with a tag, and reports the result.
 - `fleet run`, `submit`, `wait`, `status`, `logs`, `cancel`, `explain`, `capacity`, `jobs`,
-  `classes`, `artifacts`, `retry` and `resolve` are the client commands. Each takes `--json`.
+  `classes`, `artifacts`, `retry`, `resolve`, and `clear-quarantine` are the client commands.
+  Each takes `--json`.
 
 The dashboard reads the same HTTP API later. The scheduler never depends on it.
 
@@ -109,6 +113,8 @@ pub struct MachineSpec {
     pub id: MachineId,
     pub os: Os,                          // Macos | Linux | Windows
     pub arch: Arch,                      // Arm64 | X86_64
+    pub trust: TrustClass,               // Trusted | Disposable (required, no default)
+    pub placement: PlacementMode,        // Automatic (default) | Manual
     pub cores: CoreUnits,                // CPU capacity
     pub protected: Demand,               // kept free for services and the operator
     pub limits: HealthLimits,            // measured: load-per-core knee, swap limit, disk floors
@@ -134,6 +140,7 @@ pub struct Observation {
 pub struct JobSpec {
     pub key: IdempotencyKey,
     pub class: ClassName,
+    pub trust: TrustClass,               // Trusted | Disposable (required, no default)
     pub command: Vec<String>,
     pub source: Option<SourceRef>,       // repo + snapshot commit + tree hash
     pub project: Option<ProjectName>,
@@ -163,15 +170,29 @@ pub struct Reservation {
     pub phase: ReservationPhase,         // Pending { until: Timestamp } | Live
 }
 
+pub enum CleanupOutcome {
+    Clean,
+    Failed { reason: String },
+}
+
+pub struct Quarantine {
+    pub machine: MachineId,
+    pub attempt: AttemptId,
+    pub reason: String,
+    pub opened_at: Timestamp,
+}
+
 pub enum Event {
+    Configured(Box<Config>),             // the configuration in force from here on
     Submit(JobSpec),
     Observe(MachineId, Observation),
     Tick,                                // place queued jobs, expire leases
     Started(AttemptId),
     Heartbeat(AttemptId),
-    Finished { attempt: AttemptId, exit: ExitStatus },
+    Finished { attempt: AttemptId, machine: MachineId, exit: ExitStatus, cleanup: CleanupOutcome },
     Cancel(JobId),
     Resolve { job: JobId, ran: bool },
+    ClearQuarantine { machine: MachineId, attempt: AttemptId, operator: Principal },
     Forget(MachineId),                   // the operator removed a machine for good
 }
 
@@ -199,19 +220,49 @@ break them.
 A reservation starts `Pending` at assignment. `Started` makes it `Live`. A `Pending`
 reservation whose time runs out is dropped, because the worker never started the attempt.
 
-A `Live` reservation ends on the first observation from its machine that no longer lists the
-attempt in `live`. There is one rule, with no separate release message. It covers each case:
+A `Pending` reservation also ends when a changed configuration takes effect and the scheduler would
+not make that assignment under it: the machine is gone, manual or of another trust class, it does
+not take the class or the project, it is quarantined or not healthy, or the job does not fit there
+any more. The scheduler judges the machine on its newest observation, however old that is. The job
+is queued again, and a late start of the old attempt is refused. An attempt that has started goes
+on, and its result counts.
 
-- The command exits and nothing is left: the next observation drops the reservation.
+A `Live` reservation ends on the first observation from its machine that no longer lists the
+attempt in `live`. There is one rule, with no separate release message. An open quarantine is the
+one exception to these rules: it keeps the attempt's reservation until an operator clears it. The
+rules cover each case:
+
+- The command exits, cleanup succeeds, and nothing is left: the next observation drops the
+  reservation.
 - The command exits but a child is still running: the reservation stays.
+- Cleanup fails: a stop leaves something, or the worker cannot remove the worktree, the job folder
+  or its own files of the attempt. The finish report carries `CleanupOutcome::Failed`, which opens
+  a quarantine for the attempt on the machine that reported. It opens whatever became of the job
+  before the report: a cancel, a start or a lease that ran out, or an observation without the
+  attempt. If one of those had ended the reservation, the demand is charged again.
+- An operator clears the quarantine with `fleet clear-quarantine`: the reservation ends, unless the
+  job still counts on the attempt or the newest observation still lists it. Nothing else closes a
+  quarantine. It survives a restart, a changed configuration and `Forget`. A machine that has left
+  the configuration stays in `fleet capacity` while it has one, and an operator can clear it there.
+- An older worker that sends a finish report without a `cleanup` field fails closed: the service
+  treats `cleanup` as `CleanupOutcome::Failed` unless the exit status means the command never
+  ran (`NotStarted`, `SourceUnavailable`, `SourceMismatch`).
 - The worker crashes and comes back: its first observation lists what is really left.
 - The machine is cut off: its reservations stay. A stale machine gets no new work anyway.
-  `Forget` drops them when the operator removes the machine.
+  `Forget` drops them when the operator removes the machine, except what a quarantine holds.
 
 The service derives stop orders from the reservations, the way it derives assignments, so a
 lost answer or a restart loses none.
 
-The worker decides what is "left" of an attempt in two ways:
+The worker looks for what is "left" of an attempt when its command ends, and reports the result
+only when it finds nothing. It also looks after every stop: for a cancel, a lost lease, or an
+attempt that an earlier run of the worker left. There it gives what it finds five seconds to go,
+and then reports a failed cleanup. A look that fails, such as a process list that cannot be read or
+a probe that ends in an error, counts as something left. The attempt's source, probe and probe
+baseline are in the worker's `started` folder while it runs, so a later run of the worker can look
+too.
+
+It looks in two ways:
 
 1. **By tag.** The worker marks the command in three ways, and every process the job starts
    inherits them. A child that forks twice and starts a new session still carries them.
@@ -220,8 +271,20 @@ The worker decides what is "left" of an attempt in two ways:
    - An open marker file named for the attempt. macOS 27 hides another process's
      environment, even from its parent, so on a Mac the worker looks for this file among a
      process's open files.
-   - A working folder inside the attempt's job folder. This keeps the reservation, but
-     Fleet signals only a process that carries the variable or holds the marker file.
+   - A working folder inside the attempt's job folder. This keeps the reservation, but Fleet does
+     not signal a process that only this ties to the attempt. So a stop leaves a process that
+     someone else has in that folder, and counts it as something left.
+
+   macOS does not list the open files of a process that runs a setuid program, such as `sudo` or
+   `top`, also when the job started it. "Gone" and "cannot be read" are different answers. A process
+   that cannot be read belongs to the attempt when the last scan found it there, when its parent
+   belongs to it, or when a process of the attempt leads its process group. The command leads the
+   group that its children start in, and writes its number into the marker file. Such a process
+   keeps the reservation and is stopped like the others. If it is still there when the stop gives
+   up, the cleanup failed. When macOS tells nothing at all about a process that the last scan found
+   there, it still counts as something left, and Fleet does not signal it. Fleet takes any other
+   process that cannot be read for somebody else's. The limits below name the cases where that is
+   wrong.
 
    A job and a class probe never get the worker's own settings, such as its token. The worker
    removes them from every command it starts.
@@ -236,23 +299,28 @@ The worker decides what is "left" of an attempt in two ways:
 A machine can take a job only when all of these hold:
 
 1. **Compatible.** The OS, architecture, GPU kind and capabilities meet the class's needs.
-2. **Permitted.** The machine's `allowed` list includes the class and the project. A machine
-   set aside for one project allows only that project.
-3. **Fresh.** The newest observation is younger than the stale limit. A machine with no fresh
+2. **Permitted.** The machine's trust class (`trusted` or `disposable`, required with no
+   default) matches the job's required trust class, its `placement` mode is `automatic` (not
+   `manual`), and its `allowed` list includes the class and the project. A machine set aside for
+   one project allows only that project.
+3. **Not quarantined.** The machine has no open quarantine. `fleet capacity --json` lists every
+   open one. `fleet explain` shows the first check that each machine failed, so it names a
+   quarantine only on a machine that passed checks 1 and 2.
+4. **Fresh.** The newest observation is younger than the stale limit. A machine with no fresh
    observation gets nothing.
-4. **Healthy.** Load per core is under the machine's measured knee, swap in use is under the
+5. **Healthy.** Load per core is under the machine's measured knee, swap in use is under the
    machine's limit, pressure is not Critical, and each volume is above its floor. The kernel's
    pressure level alone is not enough: it read Normal on the overloaded Mac at load 440.
-5. **CPU fits.**
+6. **CPU fits.**
    `max(protected.cpu, busy_cores - fleet_usage.cpu) + reserved.cpu + demand.cpu <= cores`
    Outside load is measured as busy cores minus what Fleet's own tagged processes use. The
    protected share is a floor for it, so idle services are not counted twice.
-6. **Memory fits.**
+7. **Memory fits.**
    `memory_available - unused_reserved - demand.memory >= protected.memory`
    where `unused_reserved` is memory reserved for running jobs that they have not taken yet.
    The rule reads memory available now, so it holds when a VM's memory shrinks, and on a Mac
    where the GPU shares the same memory.
-7. **Host fits.** For a VM, the reservations of every Fleet guest on its physical host stay
+8. **Host fits.** For a VM, the reservations of every Fleet guest on its physical host stay
    within the host's budget.
 
 `reserved` counts from the instant of assignment, so work that has not yet shown up in any
@@ -291,8 +359,9 @@ never sits idle behind it.
 Classes are data in `classes.toml`, not code. A class gives a default demand, needs, a retry
 class, an optional probe command and whether the work may be split. Defaults come from
 benchmarks. After three runs of the same class, project and command, Fleet uses the measured
-95th percentile in place of the default. An agent names a class and nothing else. `fleet run`
-can also infer the class from a known command, such as `cargo build` or `xcodebuild test`.
+95th percentile in place of the default. An agent names a trust class and a workload class.
+`fleet run` can also infer the workload class from a known command, such as `cargo build` or
+`xcodebuild test`. It never infers the trust class.
 
 Starting set: `agent-light`, `agent-coordination`, `rust-build`, `ts-build`, `test`,
 `review-gate`, `xcode-build`, `ios-simulator`, `gpu-render`, `video-encode`, `tts`,
@@ -303,9 +372,24 @@ Starting set: `agent-light`, `agent-coordination`, `rust-build`, `ts-build`, `te
 `fleet serve` keeps an append-only event log in SQLite. One task owns the `Scheduler`. For
 each event it opens a write transaction with `BEGIN IMMEDIATE`, appends the event with its
 timestamp, commits, and only then applies the event in memory. A failed write changes
-nothing. On start the scheduler replays the log, from the newest saved snapshot, to rebuild
-the same state. Two submitters wait their turn at the write lock, so they can never both read
-the same free capacity.
+nothing. On start the scheduler replays the whole log to rebuild the same state. Two submitters
+wait their turn at the write lock, so they can never both read the same free capacity.
+
+The log also stores the configuration: the policy, the classes, the machines and the host budgets.
+`fleet serve` appends an `Event::Configured` before the first event of the log that concerns a job
+or a machine, and then at each start under one that differs from the last one in the log. A replay
+therefore runs each event under the configuration it happened under, and an edit changes only what
+comes after it. A finish event names the machine that reported, so a quarantine opens there also if
+a later version of the placement code would choose another machine for that attempt.
+
+A service that only ever brokers threads hears no such event and stores no configuration, so an
+older `fleet` can still read its log. An older `fleet` refuses to start on a log that has one. This
+version refuses to start on a workload log from before it: one that holds a job and no
+configuration, a configuration that a development build stored under its earlier name, or an event
+without a field that it needs. It changes no event in a log that it refuses. (SQLite may still fold a
+leftover `-wal` file into the database when it closes it.) There is no migration:
+stop the workers, move `events.sqlite3` away together with any `-wal` and `-shm` file beside it, and
+submit the jobs again. The new log knows no earlier quarantine, so clean those machines first.
 
 ## Source state and artifacts
 
@@ -335,17 +419,24 @@ A job must run on exactly the source the submitter had.
    line-ending filters, and any file that did not arrive intact.
 6. **Artifacts.** The worker packs the named artifact paths only after nothing of the attempt
    is left, so a late child cannot change a file after its hash is taken. It records a
-   SHA-256 for each file. The client checks the hashes when it fetches them.
+   SHA-256 for each file. The client checks the hashes when it fetches them. The worker uploads
+   before it cleans up and reports the result, and it renews the lease all the while, so a slow
+   upload does not make the job run twice. Nor does a service that is away for longer than the
+   lease meanwhile: the command has ended, so the worker goes on and renews as soon as it can. A
+   cancel ends the upload, and so does a service that has given the attempt up. An attempt that a
+   person resolved as ran, after its lease lapsed, keeps its reservation until the worker has
+   finished the upload and reported.
 
 ## Failure handling
 
 | Event | What Fleet does |
 | --- | --- |
-| Worker cannot renew a lease | The worker stops a retry-safe (`Idempotent`) attempt before the lease runs out. It reports that it stopped the attempt for a lost lease, and the scheduler queues the job again. It lets an `AtMostOnce` attempt finish and reports later. A worker never starts a command after its own lease deadline has passed. It reports that the attempt never started. |
+| Worker cannot renew a lease | While the command runs, the worker stops a retry-safe (`Idempotent`) attempt when the lease runs out. It reports that it stopped the attempt for a lost lease, and the scheduler queues the job again. It lets an `AtMostOnce` attempt finish and reports later. A worker never starts a command after its own lease deadline has passed. It reports that the attempt never started. Once the command has ended, the worker stops nothing for the lease. It keeps trying to renew until its report is answered or the service refuses the attempt. |
 | Lease runs out at the scheduler | An `Idempotent` job is queued again with a higher fence, after a margin that lets the worker stop first. An `AtMostOnce` job moves to `NeedsConfirmation`. |
 | `NeedsConfirmation` | The job leaves this state in three ways. The worker returns and reports the attempt's result, which is accepted because no other attempt exists. The worker returns and reports the attempt never started, and the job is queued again. A person runs `fleet resolve` and states whether it ran. |
+| A stop or a cleanup leaves something | The report of the failed cleanup quarantines the machine. The job's result counts as usual. |
 | Lost worker comes back | Its observation lists what is left, and reservations settle. A result with an old fence is refused. |
-| Scheduler restarts | It replays the event log. Live leases get one lease period to heartbeat again before they expire. |
+| Scheduler restarts | It replays the event log. Live leases get one lease period to heartbeat again before they expire. A changed configuration applies from then on, also to assignments that have not started. |
 | Same submission arrives twice | The idempotency key matches, so the client gets the existing job. |
 | Stale observation | The machine gets no new work. Running jobs continue. |
 | Disk below its floor, or swap above its limit | The machine fails the health check and gets no new work. |
@@ -357,17 +448,18 @@ Fleet never stops a process it did not start, and it never moves a running job.
 Agents and scripts use the client commands. Each one takes `--json`.
 
 ```sh
-fleet run -- cargo build                      # picks the class, streams output, exits with the job's code
-fleet run --artifact out/app --out /tmp/got -- make   # fetches the named files and checks each SHA-256
-fleet run --at-most-once --class batch --no-source -- ./deploy.sh
-fleet submit --class test --key ci-42 -- cargo test   # returns at once with the job number
+fleet run --trust trusted -- cargo build              # picks the class, streams output, exits with the job's code
+fleet run --trust disposable --artifact out/app --out /tmp/got -- make   # fetches the named files and checks each SHA-256
+fleet run --trust trusted --at-most-once --class batch --no-source -- ./deploy.sh
+fleet submit --trust trusted --class test --key ci-42 -- cargo test      # returns at once with the job number
 fleet wait 12                                 # long poll, exits with the job's code
 fleet status 12                               # a queued job says why it waits
 fleet logs 12 --follow
 fleet explain 12                              # one line per machine: chosen, or the reason it was not
-fleet capacity                                # each machine's free room, and why not when it has none
+fleet capacity                                # each machine's trust, free room, and why not when it has none
 fleet cancel 12
 fleet resolve 12 --ran                        # or --did-not-run, for a job that needs confirmation
+fleet clear-quarantine linux-vm-01 12.1       # operator role: close an open quarantine after cleanup
 ```
 
 `fleet run` and `fleet wait` exit with the job's own code, or with one of these:
@@ -383,17 +475,64 @@ fleet resolve 12 --ran                        # or --did-not-run, for a job that
 To start one by hand:
 
 1. On the service machine, copy `fleet-sched.example.toml` and `classes.toml` from
-   `crates/fleet-sched/`, name the real machines, and write a token file with mode 600. Start
+   `crates/fleet-sched/`, name the real machines, and write separate mode-600 token files for
+   each `[[credentials]]` entry: a `client` token, one `worker` token bound to each machine
+   (`machine = "<id>"`), and an `operator` token for `fleet resolve`. Start
    `fleet serve --config <file>`.
 2. On each machine, start
-   `fleet worker --machine <id> --server http://<service>:7480 --token-file <path> --data <folder>`.
-3. Point clients at the service with `FLEET_SERVER` and `FLEET_TOKEN_FILE`, or a `client.toml`
-   in the user's config folder.
+   `fleet worker --machine <id> --server http://<service>:7480 --token-file <worker-token-path> --data <folder>`.
+3. Point clients at the service with `FLEET_SERVER` and `FLEET_TOKEN_FILE` (a `client` token),
+   or a `client.toml` in the user's config folder. Pass an `operator` token file when running
+   `fleet resolve`.
 4. `fleet capacity` shows every machine fresh, or the reason it is not.
 
-Clients and workers share one token in the prototype. On a Mac, a worker started from an SSH
-session and left running lost its connection to a LAN address in the first real trial, so a
-Mac worker must run as a signed background job.
+### Credentials and roles
+
+Every `/v1` route requires one of three roles, defined in `crates/fleet-sched/src/core/auth.rs`:
+
+- `client`: job submission, reads, cancellation, capacity, classes, uploading source bundles
+  (`PUT /v1/bundles/{commit}`), and `/v1/threads`.
+- `worker`: machine-bound worker routes (`/v1/workers/{machine}/*`), attempt lifecycle and
+  upload routes (`/v1/attempts/{attempt}/*`), and downloading source bundles
+  (`GET /v1/bundles/{commit}`). Each worker credential binds to exactly one machine and is
+  refused (`403`) on another machine's worker routes or on an attempt assigned to another
+  machine.
+- `operator`: resolving `NeedsConfirmation` jobs (`POST /v1/jobs/{id}/resolve`) and clearing
+  open machine quarantines (`POST /v1/machines/{machine}/quarantines/{attempt}/clear`). The
+  service records the authenticated operator credential's `name` in `resolutions.jsonl` or
+  `quarantines.jsonl` and ignores any `who` field in the request body. The scheduler commits both
+  before the separate append to those files, so an append failure can leave either without its
+  audit line. The answer is about what was committed, so both succeed then, and the service writes
+  the line and the error to its own log. `Event::ClearQuarantine` in the event log names the
+  operator too. `Event::Resolve` does not, so for a resolve the service's log is then the only
+  place that does.
+
+A legacy configuration that sets only the top-level `token_file` continues serving `client`
+routes (including `/v1/threads`) and is refused (`403`) on every `worker` and `operator` route,
+so no worker can start on a shared client token.
+
+Only the explicit HTTP methods declared in the `/v1` route table (`GET`, `POST`, and `PUT` on
+their listed paths) are accepted. Authenticated `HEAD` and `OPTIONS` requests to known `/v1`
+paths return `405 Method Not Allowed` (the service does not implicitly answer `HEAD` on `GET`
+routes and does not serve CORS preflight), while authenticated requests to unknown `/v1` paths
+return `404 Not Found`. Unauthenticated `HEAD` and `OPTIONS` requests under `/v1` still return
+`401 Unauthorized` before route matching.
+
+Every `/v1` request must carry exactly one `Authorization` header with a `Bearer` scheme
+(matched case-insensitively per RFC 9110, so `Bearer`, `bearer`, and `BEARER` are equivalent),
+a single ASCII space, and the exact token. Missing headers, omitted or wrong schemes, extra
+spaces after the scheme, empty, unknown, prefix, extended, or oversized tokens, and requests
+with more than one `Authorization` header (in any order) are all refused with `401 Unauthorized`
+and the same generic error body. Trailing spaces or tabs at the end of the `Authorization`
+header value are trimmed by the HTTP layer before authentication per HTTP/1.1 whitespace rules.
+
+Two trust assumptions remain in this role design. All `client` credentials share one trust
+domain for reading and cancelling jobs, so one client can read and cancel a job another client
+submitted, and any `worker` credential can fetch any source bundle regardless of machine. Both
+assumptions must be revisited before workload execution is deployed.
+
+On a Mac, a worker started from an SSH session and left running lost its connection to a LAN
+address in the first real trial, so a Mac worker must run as a signed background job.
 
 ## Invariants and how each is proved
 
@@ -409,6 +548,9 @@ Mac worker must run as a signed background job.
 | 8 | A queued job that fits makes progress when capacity returns | TLA+ liveness `QueuedEventuallyRuns`. Property test on queue order. |
 | 9 | Remote execution uses the intended source and returns the right artifacts | Real integration test with two local workers, including the round-trip check. |
 | 10 | A decision can be explained from recorded inputs | Property test: replaying `place` on the stored inputs gives the stored decision. |
+| 11 | Jobs start only on machines of their trust class, never on `manual` machines, also when the configuration changes after the assignment | Property tests on `place` and on every accepted start. Configuration and wire tests. Integration tests with the real service and worker. TLA+ `TrustMatches`, `ManualNeverChosen`, `StartsWherePermitted`. |
+| 12 | A failed cleanup quarantines its machine, whatever became of the job. The quarantine blocks placement, holds the charge, survives a restart under any configuration, and closes only on an operator's clear | Property test over event sequences, against a rule worked out from the events alone. Integration tests with the real service and worker. TLA+ `EveryFailureOpens`, `QuarantineHoldsCharge`, `OnlyOperatorCloses`, `NoAssignToQuarantined`, `NothingAbandoned`, `SettledIsReleased`. |
+| 13 | A stop that leaves something behind is a failed cleanup | Integration tests with the real worker. TLA+ `NothingLeftUnseen`. |
 
 Each property test and model has a planted-bug variant that must fail, checked in
 `scripts/verify.sh`.
@@ -422,9 +564,28 @@ Each property test and model has a planted-bug variant that must fail, checked i
   that the test caused. Fleet guards against it by sending a job to a machine with room and
   by sizing the class from measurement, not by limiting the job. A hard limit per job is
   possible on Linux with cgroups and is not possible on macOS.
-- A worker that reports a result and then dies before it uploads the artifacts leaves the
-  artifacts pending. `fleet run` with `--artifact` then waits with no end. This is an open
+- A worker that cannot send the list of the artifacts it uploaded still reports the result, and
+  the artifacts stay pending. `fleet run` with `--artifact` then waits with no end. This is an open
   defect in the prototype.
+- A quarantine opens when the report of the failed cleanup arrives. A cancel or a start that ran out
+  frees the capacity before that, so another job can be assigned to the machine in between, and the
+  late charge can then take the machine past its capacity. It gets no more jobs until the clear.
+  Work that was already assigned there goes on. A changed configuration takes back what has not
+  started.
+- A changed configuration does not touch an attempt that has started, also when its machine is now of
+  another trust class, manual or gone from the configuration. Cancel the job to end it.
+- A clear is the operator's word that the machine is clean. Fleet does not check it. A report that
+  arrives again after the clear, because its first answer was lost, quarantines the machine again.
+- A worker that dies loses what it had not reported. A failed cleanup that the service never heard of
+  opens no quarantine. After the crash the reservation of an attempt lasts only while a process of
+  it is left, so a resource that only the class probe can see is then missed, unless the worker
+  still has a process of that attempt to stop.
+- A class probe does not know which attempt a resource belongs to, unless the class writes it to
+  use `FLEET_PROBE_ATTEMPT`. When two attempts of the `ios-simulator` class share a Mac and one is
+  stopped, a simulator that the other booted after it counts as left, and the Mac is quarantined.
+- The charge of a quarantine on a VM that has left the configuration does not count against its
+  physical host's budget, because nothing says any more which host that is. It counts again when
+  the VM is back.
 - The capacity checker in the property tests adds reservations and protected shares against
   total cores and memory. It does not check outside CPU, memory available, swap or disk on
   its own, and the progress checker calls the placement function it tests.
@@ -433,8 +594,18 @@ Each property test and model has a planted-bug variant that must fail, checked i
   accepts one result. It cannot guarantee a cut-off process has stopped.
 - `fleet resolve --did-not-run` is a person's statement. If it is wrong, an `AtMostOnce` job
   runs twice. Fleet records who made it.
-- Tag tracking finds only processes the worker may read, which means the worker's own user.
-  On macOS a process that closes its inherited files and also leaves the job folder escapes.
+- Tag tracking finds only processes the worker may read, which means the worker's own user, and on
+  macOS the ones that it cannot read and can tie to the attempt. These are missed, and a stop then
+  reports a clean cleanup while they run:
+  - On macOS, a process that closes its inherited files and also leaves the job folder. When that
+    process is the job's command itself, a stop reports that it is still running.
+  - On macOS, a process that cannot be read, that has left the command's process group, and that no
+    scan saw while its parent was still there.
+  - On macOS, a process that nothing at all can be told about, when no scan of this run of the
+    worker saw it before. A restarted worker does not remember what the earlier run saw, so it can
+    miss such a process also in the command's process group.
+  - On Linux, a process whose environment cannot be read, such as one that runs a setuid program.
+    Reading `/proc` gives the same empty answer for it as for a process with no tag.
   A job that hands work to a system service is covered only when its class has a probe.
   The prototype has a probe for simulators and none for Docker containers.
 - On macOS a normal user cannot count runnable threads for the whole machine without starting

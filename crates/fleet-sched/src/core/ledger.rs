@@ -34,6 +34,20 @@ pub struct Reservation {
     pub phase: ReservationPhase,
 }
 
+/// An open quarantine on a machine, opened by a failed attempt cleanup and closed only by an
+/// operator event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Quarantine {
+    /// The quarantined machine.
+    pub machine: MachineId,
+    /// The attempt whose cleanup failed.
+    pub attempt: AttemptId,
+    /// Why cleanup failed.
+    pub reason: String,
+    /// When the quarantine was opened.
+    pub opened_at: Timestamp,
+}
+
 /// Capacity counted against a machine when `place` decides.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]

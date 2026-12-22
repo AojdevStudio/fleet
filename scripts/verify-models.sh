@@ -21,8 +21,29 @@
 #   FleetSchedulerAmoRequeue.cfg       must violate AtMostOnceNeverRepeats (exit 12)
 #   FleetSchedulerStarve.cfg           must violate QueuedEventuallyRuns   (exit 13, liveness)
 #   FleetSchedulerLeaseStop.cfg        must violate LeaseStopIsNoResult    (exit 12)
+#   FleetQuarantine.cfg                must pass, safety              (exit 0)
+#   FleetQuarantineNeedsReservation.cfg  must violate EveryFailureOpens     (exit 12)
+#   FleetQuarantineNoCharge.cfg          must violate QuarantineHoldsCharge (exit 12)
+#   FleetQuarantineReportClears.cfg      must violate OnlyOperatorCloses    (exit 12)
+#   FleetQuarantineReplayMoves.cfg       must violate OnlyOperatorCloses    (exit 12)
+#   FleetQuarantineForgetClears.cfg      must violate OnlyOperatorCloses    (exit 12)
+#   FleetQuarantinePlaceQuarantined.cfg  must violate NoAssignToQuarantined (exit 12)
+#   FleetQuarantineIgnoreTrust.cfg       must violate TrustMatches          (exit 12)
+#   FleetQuarantineChooseManual.cfg      must violate ManualNeverChosen     (exit 12)
+#   FleetQuarantineKeepsForbidden.cfg    must violate StartsWherePermitted  (exit 12)
+#   FleetQuarantineCancelAbandons.cfg    must violate NothingAbandoned      (exit 12)
+#   FleetQuarantineObserveKeeps.cfg      must violate SettledIsReleased     (exit 12)
+#   FleetQuarantineBlindStop.cfg         must violate NothingLeftUnseen     (exit 12)
 #   ThreadPlacementRedecide.cfg        must violate TerminalStays          (exit 12)
 #   ThreadPlacementSteal.cfg           must violate LocalNeverLaunched     (exit 12)
+#   ThreadPlacementRevive.cfg          must violate ExpiredNeverRevived       (exit 12)
+#   ThreadPlacementStaleReport.cfg     must violate StaleReportRefused        (exit 12)
+#   ThreadPlacementNoFence.cfg         must violate FenceMonotonic            (exit 12)
+#   ThreadPlacementRecomputeClock.cfg  must violate ExpiredNeverRevived       (exit 12)
+#   ThreadPlacementRecomputeTtl.cfg    must violate ExpiredNeverRevived       (exit 12)
+#   ThreadPlacementPrelockClock.cfg    must violate StaleReportRefused        (exit 12)
+#   ThreadPlacementDecreasingFence.cfg must violate FenceMonotonic            (exit 12)
+#   ThreadPlacementNoExpiry.cfg        must violate PastDeadlineReclaimed     (exit 12)
 # Any tool or config error fails the script.
 set -eu
 CDPATH='' cd -- "$(dirname "$0")/.."
@@ -97,12 +118,33 @@ fails FleetSchedulerNoFence.cfg FleetScheduler.tla 12 OneAcceptedAttempt
 fails FleetSchedulerAmoRequeue.cfg FleetScheduler.tla 12 AtMostOnceNeverRepeats
 fails FleetSchedulerStarve.cfg FleetScheduler.tla 13 QueuedEventuallyRuns
 fails FleetSchedulerLeaseStop.cfg FleetScheduler.tla 12 LeaseStopIsNoResult
+pass FleetQuarantine.cfg FleetQuarantine.tla
+fails FleetQuarantineNeedsReservation.cfg FleetQuarantine.tla 12 EveryFailureOpens
+fails FleetQuarantineNoCharge.cfg FleetQuarantine.tla 12 QuarantineHoldsCharge
+fails FleetQuarantineReportClears.cfg FleetQuarantine.tla 12 OnlyOperatorCloses
+fails FleetQuarantineReplayMoves.cfg FleetQuarantine.tla 12 OnlyOperatorCloses
+fails FleetQuarantineForgetClears.cfg FleetQuarantine.tla 12 OnlyOperatorCloses
+fails FleetQuarantinePlaceQuarantined.cfg FleetQuarantine.tla 12 NoAssignToQuarantined
+fails FleetQuarantineIgnoreTrust.cfg FleetQuarantine.tla 12 TrustMatches
+fails FleetQuarantineChooseManual.cfg FleetQuarantine.tla 12 ManualNeverChosen
+fails FleetQuarantineKeepsForbidden.cfg FleetQuarantine.tla 12 StartsWherePermitted
+fails FleetQuarantineCancelAbandons.cfg FleetQuarantine.tla 12 NothingAbandoned
+fails FleetQuarantineObserveKeeps.cfg FleetQuarantine.tla 12 SettledIsReleased
+fails FleetQuarantineBlindStop.cfg FleetQuarantine.tla 12 NothingLeftUnseen
 pass ThreadPlacement.cfg ThreadPlacement.tla
 fails ThreadPlacementSplit.cfg ThreadPlacement.tla 12 HostBound
 fails ThreadPlacementStale.cfg ThreadPlacement.tla 12 FreshOnly
 fails ThreadPlacementLost.cfg ThreadPlacement.tla 12 OneGrant
 fails ThreadPlacementRedecide.cfg ThreadPlacement.tla 12 TerminalStays
 fails ThreadPlacementSteal.cfg ThreadPlacement.tla 12 LocalNeverLaunched
+fails ThreadPlacementRevive.cfg ThreadPlacement.tla 12 ExpiredNeverRevived
+fails ThreadPlacementStaleReport.cfg ThreadPlacement.tla 12 StaleReportRefused
+fails ThreadPlacementNoFence.cfg ThreadPlacement.tla 12 FenceMonotonic
+fails ThreadPlacementRecomputeClock.cfg ThreadPlacement.tla 12 ExpiredNeverRevived
+fails ThreadPlacementRecomputeTtl.cfg ThreadPlacement.tla 12 ExpiredNeverRevived
+fails ThreadPlacementPrelockClock.cfg ThreadPlacement.tla 12 StaleReportRefused
+fails ThreadPlacementDecreasingFence.cfg ThreadPlacement.tla 12 FenceMonotonic
+fails ThreadPlacementNoExpiry.cfg ThreadPlacement.tla 12 PastDeadlineReclaimed
 pass AutomaticDispatch.cfg AutomaticDispatch.tla
 # Not planted bugs: a slot held with no child is reachable, which is the stated cost, and each of
 # the two paths below reaches it on its own.

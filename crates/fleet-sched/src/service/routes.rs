@@ -5,12 +5,11 @@ use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::Json;
 use axum::body::{Body, Bytes};
-use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::extract::{Extension, Path, Query, State};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post, put};
-use axum::{Json, Router};
 use futures::StreamExt;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -18,13 +17,16 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
+use super::registry::{ServiceRouter, axum_method};
 use super::{ApiError, App, views};
 use crate::api::{
     self, ArtifactManifest, ArtifactsView, AssignOrder, AttemptAnswer, ClassList, Explanation, FinishedRequest,
     JobView, MachineCapacity, Orders, SubmitRequest, SubmitResponse, WorkerSettings,
 };
+use crate::core::auth::{self, Caller, Route};
 use crate::core::{
-    AttemptId, Effect, Event, ExitStatus, Ignored, JobId, JobState, MachineId, Observation, Scheduler, Timestamp,
+    AttemptId, CleanupOutcome, Effect, Event, ExitStatus, Ignored, JobId, JobState, MachineId, Observation, Scheduler,
+    Timestamp,
 };
 
 type Result<T> = std::result::Result<T, ApiError>;
@@ -35,30 +37,51 @@ const MAX_WAIT: Duration = Duration::from_secs(600);
 /// The most log bytes one answer carries.
 const LOG_CHUNK: u64 = 1024 * 1024;
 
-pub(super) fn router() -> Router<Arc<App>> {
-    Router::new()
-        .route("/threads", post(super::threads::handle).get(super::threads::board))
-        .route("/jobs", post(submit).get(list_jobs))
-        .route("/jobs/{id}", get(job))
-        .route("/jobs/{id}/wait", get(wait_job))
-        .route("/jobs/{id}/cancel", post(cancel))
-        .route("/jobs/{id}/resolve", post(resolve))
-        .route("/jobs/{id}/explain", get(explain))
-        .route("/jobs/{id}/logs", get(logs))
-        .route("/jobs/{id}/artifacts", get(artifacts))
-        .route("/jobs/{id}/artifacts/{index}", get(artifact_file))
-        .route("/capacity", get(capacity))
-        .route("/classes", get(classes))
-        .route("/bundles/{commit}", put(put_bundle).get(get_bundle))
-        .route("/workers/{machine}/settings", get(settings))
-        .route("/workers/{machine}/observe", post(observe))
-        .route("/workers/{machine}/orders", get(orders))
-        .route("/attempts/{attempt}/started", post(started))
-        .route("/attempts/{attempt}/heartbeat", post(heartbeat))
-        .route("/attempts/{attempt}/finished", post(finished))
-        .route("/attempts/{attempt}/log", post(append_log))
-        .route("/attempts/{attempt}/artifacts", post(put_manifest))
-        .route("/attempts/{attempt}/artifacts/{index}", put(put_artifact))
+/// Registers every service route through [`ServiceRouter::register`].
+///
+/// Every variant of [`Route`] maps to its handler here using `route.method()` and `route.path()`,
+/// and every registration is recorded in the router's inventory for [`super::PreparedService::protect`]
+/// to verify against [`Route::ALL`]. Default-deny authentication and role enforcement live in the
+/// outermost middleware applied by [`super::PreparedService::protect`].
+pub(super) fn register_all(mut router: ServiceRouter) -> ServiceRouter {
+    router = router.register(Method::GET, "/health", || async { "ok" });
+    for &route in Route::ALL {
+        let method = axum_method(route.method());
+        let path = format!("/v1{}", route.path());
+        router = match route {
+            Route::ThreadsHandle => router.register(method, path, super::threads::handle),
+            Route::ThreadsBoard => router.register(method, path, super::threads::board),
+            Route::JobsSubmit => router.register(method, path, submit),
+            Route::JobsList => router.register(method, path, list_jobs),
+            Route::JobGet => router.register(method, path, job),
+            Route::JobWait => router.register(method, path, wait_job),
+            Route::JobCancel => router.register(method, path, cancel),
+            Route::JobResolve => router.register(method, path, resolve),
+            Route::QuarantineClear => router.register(method, path, clear_quarantine),
+            Route::JobExplain => router.register(method, path, explain),
+            Route::JobLogs => router.register(method, path, logs),
+            Route::JobArtifacts => router.register(method, path, artifacts),
+            Route::JobArtifactFile => router.register(method, path, artifact_file),
+            Route::Capacity => router.register(method, path, capacity),
+            Route::Classes => router.register(method, path, classes),
+            Route::BundlePut => router.register(method, path, put_bundle),
+            Route::BundleGet => router.register(method, path, get_bundle),
+            Route::WorkerSettings => router.register(method, path, settings),
+            Route::WorkerObserve => router.register(method, path, observe),
+            Route::WorkerOrders => router.register(method, path, orders),
+            Route::AttemptStarted => router.register(method, path, started),
+            Route::AttemptHeartbeat => router.register(method, path, heartbeat),
+            Route::AttemptFinished => router.register(method, path, finished),
+            Route::AttemptLog => router.register(method, path, append_log),
+            Route::AttemptArtifactsManifest => router.register(method, path, put_manifest),
+            Route::AttemptArtifactFile => router.register(method, path, put_artifact),
+        };
+    }
+    router
+}
+
+fn check_machine_access(caller: &Caller, route: Route, machine: &MachineId) -> Result<()> {
+    auth::check_access(caller, route, Some(machine)).map_err(|denied| ApiError::access_denied(caller, route, &denied))
 }
 
 #[derive(Debug, Deserialize)]
@@ -194,30 +217,72 @@ async fn cancel(State(app): AppState, Path(id): Path<u64>) -> Result<Json<JobVie
     Ok(Json(job_view(&app, job).await?))
 }
 
-#[derive(Debug, Deserialize, serde::Serialize)]
+#[derive(Debug, Deserialize)]
 struct ResolveRequest {
     ran: bool,
-    who: String,
 }
 
 async fn resolve(
     State(app): AppState,
+    Extension(caller): Extension<Caller>,
     Path(id): Path<u64>,
     Json(request): Json<ResolveRequest>,
 ) -> Result<Json<JobView>> {
     let job = JobId(id);
     let applied = app.owner.apply(Event::Resolve { job, ran: request.ran }).await?;
     ignored(&applied.effects)?;
-    // The statement is a person's word, so the service records who made it. It records only a
-    // statement the scheduler accepted. The event log already holds the statement itself.
-    let mut audit = tokio::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(app.data.join("resolutions.jsonl"))
-        .await?;
-    let line = serde_json::json!({ "job": job, "ran": request.ran, "who": request.who });
-    audit.write_all(format!("{line}\n").as_bytes()).await?;
+    // The statement is a person's word, so the service records the authenticated operator
+    // credential name. It records only a statement the scheduler accepted.
+    let line = serde_json::json!({ "job": job, "ran": request.ran, "who": caller.name });
+    audit(&app, "resolutions.jsonl", &line).await;
     Ok(Json(job_view(&app, job).await?))
+}
+
+async fn clear_quarantine(
+    State(app): AppState,
+    Extension(caller): Extension<Caller>,
+    Path((machine, attempt)): Path<(String, String)>,
+) -> Result<Json<MachineCapacity>> {
+    let machine = MachineId(machine);
+    let attempt = parse_attempt(&attempt)?;
+    let applied = app
+        .owner
+        .apply(Event::ClearQuarantine {
+            machine: machine.clone(),
+            attempt,
+            operator: caller.name.clone(),
+        })
+        .await?;
+    ignored(&applied.effects)?;
+    let line = serde_json::json!({ "machine": machine, "attempt": attempt, "operator": caller.name });
+    audit(&app, "quarantines.jsonl", &line).await;
+    let updated = app
+        .owner
+        .read(move |scheduler, now| {
+            views::capacity(scheduler, now)
+                .into_iter()
+                .find(|entry| entry.machine == machine)
+                .unwrap_or_else(|| views::unconfigured(scheduler, machine))
+        })
+        .await?;
+    Ok(Json(updated))
+}
+
+/// Adds what an operator did to an audit file. It is committed by then, and asking again would be
+/// refused, so a line that cannot be written goes to the service's own log and not into the answer.
+async fn audit(app: &App, file: &str, line: &serde_json::Value) {
+    let append = async {
+        let mut audit = tokio::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(app.data.join(file))
+            .await?;
+        audit.write_all(format!("{line}\n").as_bytes()).await?;
+        audit.flush().await
+    };
+    if let Err(error) = append.await {
+        tracing::error!(%line, file, %error, "could not write an audit line");
+    }
 }
 
 /// Turns an `Ignored` effect into an error answer.
@@ -231,6 +296,10 @@ fn ignored(effects: &[Effect]) -> Result<()> {
                 Ignored::NothingToResolve(job) => {
                     ApiError::new(StatusCode::CONFLICT, format!("Job {job} does not need confirmation."))
                 }
+                Ignored::NoQuarantine { machine, attempt } => ApiError::new(
+                    StatusCode::CONFLICT,
+                    format!("Machine {machine} has no open quarantine for attempt {attempt}."),
+                ),
             });
         }
     }
@@ -418,8 +487,13 @@ async fn get_bundle(State(app): AppState, Path(commit): Path<String>) -> Result<
     file_body(&path).await
 }
 
-async fn settings(State(app): AppState, Path(machine): Path<String>) -> Result<Json<WorkerSettings>> {
+async fn settings(
+    State(app): AppState,
+    Extension(caller): Extension<Caller>,
+    Path(machine): Path<String>,
+) -> Result<Json<WorkerSettings>> {
     let machine = MachineId(machine);
+    check_machine_access(&caller, Route::WorkerSettings, &machine)?;
     let lookup = machine.clone();
     let volumes = app
         .owner
@@ -441,10 +515,13 @@ async fn settings(State(app): AppState, Path(machine): Path<String>) -> Result<J
 
 async fn observe(
     State(app): AppState,
+    Extension(caller): Extension<Caller>,
     Path(machine): Path<String>,
     Json(observation): Json<Observation>,
 ) -> Result<StatusCode> {
-    let applied = app.owner.apply(Event::Observe(MachineId(machine), observation)).await?;
+    let machine = MachineId(machine);
+    check_machine_access(&caller, Route::WorkerObserve, &machine)?;
+    let applied = app.owner.apply(Event::Observe(machine, observation)).await?;
     ignored(&applied.effects)?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -470,10 +547,12 @@ fn attempt_list(text: &str) -> Result<BTreeSet<AttemptId>> {
 
 async fn orders(
     State(app): AppState,
+    Extension(caller): Extension<Caller>,
     Path(machine): Path<String>,
     Query(query): Query<OrdersQuery>,
 ) -> Result<Json<Orders>> {
     let machine = MachineId(machine);
+    check_machine_access(&caller, Route::WorkerOrders, &machine)?;
     let have = attempt_list(&query.have)?;
     let stopping = attempt_list(&query.stopping)?;
     let deadline = Instant::now() + Duration::from_millis(query.wait_ms).min(MAX_WAIT);
@@ -560,53 +639,68 @@ fn answer(attempt: AttemptId, effects: &[Effect], now: Timestamp) -> Option<Atte
     })
 }
 
-async fn started(State(app): AppState, Path(attempt): Path<String>) -> Result<Json<AttemptAnswer>> {
+async fn started(
+    State(app): AppState,
+    Extension(caller): Extension<Caller>,
+    Path(attempt): Path<String>,
+) -> Result<Json<AttemptAnswer>> {
     let attempt = parse_attempt(&attempt)?;
+    require_attempt_owner(&app, &caller, Route::AttemptStarted, attempt).await?;
     attempt_event(&app, attempt, Event::Started(attempt)).await
 }
 
-async fn heartbeat(State(app): AppState, Path(attempt): Path<String>) -> Result<Json<AttemptAnswer>> {
+async fn heartbeat(
+    State(app): AppState,
+    Extension(caller): Extension<Caller>,
+    Path(attempt): Path<String>,
+) -> Result<Json<AttemptAnswer>> {
     let attempt = parse_attempt(&attempt)?;
+    require_attempt_owner(&app, &caller, Route::AttemptHeartbeat, attempt).await?;
     attempt_event(&app, attempt, Event::Heartbeat(attempt)).await
 }
 
 async fn finished(
     State(app): AppState,
+    Extension(caller): Extension<Caller>,
     Path(attempt): Path<String>,
     Json(request): Json<FinishedRequest>,
 ) -> Result<Json<AttemptAnswer>> {
     let attempt = parse_attempt(&attempt)?;
+    let machine = require_attempt_owner(&app, &caller, Route::AttemptFinished, attempt).await?;
+    let cleanup = CleanupOutcome::resolve_wire(request.exit, request.cleanup);
     attempt_event(
         &app,
         attempt,
         Event::Finished {
             attempt,
+            machine,
             exit: request.exit,
+            cleanup,
         },
     )
     .await
 }
 
-/// Checks that the attempt is one the job has had, so a stray upload cannot make a folder.
-async fn known_attempt(app: &App, attempt: AttemptId) -> Result<()> {
-    let known = app
+/// Checks that the attempt exists and is assigned to the machine bound to `caller`. Returns that
+/// machine.
+async fn require_attempt_owner(app: &App, caller: &Caller, route: Route, attempt: AttemptId) -> Result<MachineId> {
+    let assigned = app
         .owner
-        .read(move |scheduler, _| {
-            scheduler
-                .job(attempt.job)
-                .is_some_and(|record| attempt.fence.0 > 0 && attempt.fence <= record.last_fence)
-        })
-        .await?;
-    if known {
-        Ok(())
-    } else {
-        Err(ApiError::not_found(format!("There is no attempt {attempt}.")))
-    }
+        .read(move |scheduler, _| scheduler.attempt_machine(attempt).cloned())
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("There is no attempt {attempt}.")))?;
+    check_machine_access(caller, route, &assigned)?;
+    Ok(assigned)
 }
 
-async fn append_log(State(app): AppState, Path(attempt): Path<String>, body: Bytes) -> Result<StatusCode> {
+async fn append_log(
+    State(app): AppState,
+    Extension(caller): Extension<Caller>,
+    Path(attempt): Path<String>,
+    body: Bytes,
+) -> Result<StatusCode> {
     let attempt = parse_attempt(&attempt)?;
-    known_attempt(&app, attempt).await?;
+    require_attempt_owner(&app, &caller, Route::AttemptLog, attempt).await?;
     let mut file = tokio::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -625,12 +719,13 @@ struct ArtifactQuery {
 
 async fn put_artifact(
     State(app): AppState,
+    Extension(caller): Extension<Caller>,
     Path((attempt, index)): Path<(String, usize)>,
     Query(query): Query<ArtifactQuery>,
     body: Body,
 ) -> Result<StatusCode> {
     let attempt = parse_attempt(&attempt)?;
-    known_attempt(&app, attempt).await?;
+    require_attempt_owner(&app, &caller, Route::AttemptArtifactFile, attempt).await?;
     let folder = artifact_dir(&app.data, attempt);
     tokio::fs::create_dir_all(&folder).await?;
     let (temporary, digest) = receive(&folder, body).await?;
@@ -647,11 +742,12 @@ async fn put_artifact(
 
 async fn put_manifest(
     State(app): AppState,
+    Extension(caller): Extension<Caller>,
     Path(attempt): Path<String>,
     Json(manifest): Json<ArtifactManifest>,
 ) -> Result<StatusCode> {
     let attempt = parse_attempt(&attempt)?;
-    known_attempt(&app, attempt).await?;
+    require_attempt_owner(&app, &caller, Route::AttemptArtifactsManifest, attempt).await?;
     let folder = artifact_dir(&app.data, attempt);
     for (index, file) in manifest.files.iter().enumerate() {
         let size = tokio::fs::metadata(folder.join(index.to_string()))

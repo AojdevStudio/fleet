@@ -6,9 +6,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
 
 use fleet_sched::core::{
-    AttemptId, Claim, ClassName, Demand, DurationMs, Effect, Event, ExitStatus, Fence, FleetView, Interval, JobId,
-    JobRequest, MachineId, MachineView, Mib, MilliCores, Os, Outcome, Policy, Reservation, ReservationPhase,
-    RetryClass, Scheduler, Scope, Stamped, Timestamp, place,
+    AttemptId, Claim, ClassName, CleanupOutcome, Demand, DurationMs, Effect, Event, ExitStatus, Fence, FleetView,
+    Interval, JobId, JobRequest, MachineId, MachineView, Mib, MilliCores, Os, Outcome, PlacementMode, Policy,
+    Principal, Quarantine, Reservation, ReservationPhase, RetryClass, Scheduler, Scope, Stamped, Timestamp, TrustClass,
+    place,
 };
 
 use crate::check;
@@ -49,6 +50,7 @@ fn fleet() -> FleetView {
                         spec,
                         observation,
                         claims: Vec::new(),
+                        quarantines: Vec::new(),
                     },
                 )
             })
@@ -130,7 +132,7 @@ fn invariant_1_catches_placement_that_forgets_the_ledger() {
                 phase: ReservationPhase::Pending { until: EPOCH },
             }));
     }
-    assert!(check::no_overcommit(&ledger).is_err());
+    assert!(check::no_overcommit(&ledger, &BTreeSet::new()).is_err());
 }
 
 #[test]
@@ -184,7 +186,7 @@ fn invariant_4_catches_a_ledger_that_ignores_the_protected_share() {
                 disk: Mib(0),
             },
         });
-    assert!(check::no_overcommit(&view).is_err());
+    assert!(check::no_overcommit(&view, &BTreeSet::new()).is_err());
 }
 
 /// Applies events to a scheduler and records them.
@@ -270,7 +272,9 @@ fn invariant_6_catches_an_old_result_that_changed_the_job() {
     assert_eq!(before.job(JobId(1)).map(|record| record.last_fence), Some(Fence(2)));
     let late = Event::Finished {
         attempt: attempt(1, 1),
+        machine: MachineId::from("linux"),
         exit: ExitStatus::Code(0),
+        cleanup: CleanupOutcome::Clean,
     };
     let mut after = before.clone();
     let ran = Ran {
@@ -284,7 +288,9 @@ fn invariant_6_catches_an_old_result_that_changed_the_job() {
         EPOCH,
         Event::Finished {
             attempt: attempt(1, 2),
+            machine: MachineId::from("linux"),
             exit: ExitStatus::Code(0),
+            cleanup: CleanupOutcome::Clean,
         },
     );
     assert!(check::old_result_changes_nothing(&before, &ran, &after).is_err());
@@ -297,7 +303,9 @@ fn the_failure_table_catches_a_lease_stop_taken_for_the_result() {
     let (before, _) = running(RetryClass::Idempotent);
     let stopped = Event::Finished {
         attempt: attempt(1, 1),
+        machine: MachineId::from("linux"),
         exit: ExitStatus::LeaseLost,
+        cleanup: CleanupOutcome::Clean,
     };
     let mut after = before.clone();
     let ran = Ran {
@@ -311,7 +319,9 @@ fn the_failure_table_catches_a_lease_stop_taken_for_the_result() {
         EPOCH,
         Event::Finished {
             attempt: attempt(1, 1),
+            machine: MachineId::from("linux"),
             exit: ExitStatus::Signal(15),
+            cleanup: CleanupOutcome::Clean,
         },
     );
     assert!(check::unfinished_attempt_runs_again(&before, &ran, &buggy).is_err());
@@ -385,4 +395,203 @@ fn invariant_8_catches_starvation_when_jobs_never_age() {
     let (big, small) = cpu_bound(1_500);
     let (_, trace) = stream(never, big, small, 3);
     assert!(check::served_by(&trace, BIG, Timestamp(EPOCH.0 + 40 * ROUND)).is_err());
+}
+
+#[test]
+fn b1_catches_a_decision_that_mismatches_trust_class() {
+    let mut view = fleet();
+    view.machines
+        .get_mut(&MachineId::from("mac"))
+        .expect("in the fleet")
+        .spec
+        .trust = TrustClass::Disposable;
+    let mut job = request(1, "build");
+    job.spec.trust = TrustClass::Disposable;
+    let mut decision = place(&job, &view, EPOCH);
+    assert_eq!(decision.choice, Some(MachineId::from("mac")));
+    check::chosen_matches_trust(&decision).expect("real decision matches trust");
+    decision.choice = Some(MachineId::from("linux"));
+    assert!(check::chosen_matches_trust(&decision).is_err());
+}
+
+#[test]
+fn b2_catches_a_decision_that_picked_a_manual_only_machine() {
+    let mut view = fleet();
+    view.machines
+        .get_mut(&MachineId::from("linux"))
+        .expect("in the fleet")
+        .spec
+        .placement = PlacementMode::Manual;
+    let mut decision = place(&request(1, "build"), &view, EPOCH);
+    assert_eq!(decision.choice, Some(MachineId::from("mac")));
+    check::chosen_is_automatic(&decision).expect("real decision skips manual machine");
+    decision.choice = Some(MachineId::from("linux"));
+    assert!(check::chosen_is_automatic(&decision).is_err());
+}
+
+#[test]
+fn b1_catches_an_assignment_that_the_new_configuration_forbids() {
+    let mut assigned = Scheduler::new(config());
+    drive(
+        &mut assigned,
+        [
+            observe_linux(0),
+            (0, Event::Submit(spec("k1", "build", RetryClass::Idempotent))),
+            (0, Event::Tick),
+        ],
+    );
+    check::an_assigned_job_is_still_permitted(&assigned).expect("the machine is a trusted one");
+    // A scheduler that only swaps the configuration keeps the assignment.
+    let mut json = serde_json::to_value(&assigned).expect("the state serializes");
+    json["config"]["machines"]["linux"]["trust"] = serde_json::json!("disposable");
+    let buggy: Scheduler = serde_json::from_value(json).expect("the state parses");
+    assert!(check::an_assigned_job_is_still_permitted(&buggy).is_err());
+}
+
+#[test]
+fn b4_catches_a_decision_that_picked_a_quarantined_machine() {
+    let mut view = fleet();
+    view.machines
+        .get_mut(&MachineId::from("linux"))
+        .expect("in the fleet")
+        .quarantines
+        .push(Quarantine {
+            machine: MachineId::from("linux"),
+            attempt: attempt(9, 1),
+            reason: "worktree removal failed".to_owned(),
+            opened_at: EPOCH,
+        });
+    let mut decision = place(&request(1, "build"), &view, EPOCH);
+    assert_eq!(decision.choice, Some(MachineId::from("mac")));
+    check::chosen_is_not_quarantined(&decision).expect("real decision skips quarantined machine");
+    decision.choice = Some(MachineId::from("linux"));
+    assert!(check::chosen_is_not_quarantined(&decision).is_err());
+}
+
+fn failed_cleanup() -> Event {
+    Event::Finished {
+        attempt: attempt(1, 1),
+        machine: MachineId::from("linux"),
+        exit: ExitStatus::Code(0),
+        cleanup: CleanupOutcome::Failed {
+            reason: "could not remove folder".to_owned(),
+        },
+    }
+}
+
+/// Follows the run of attempt 1.1 up to its failed cleanup. Returns the rule, the state before
+/// the failed cleanup, its event and the state after it.
+fn quarantined() -> (check::Quarantines, Scheduler, Ran, Scheduler) {
+    let (before, trace) = running(RetryClass::Idempotent);
+    let mut rule = check::Quarantines::new(&config());
+    for ran in &trace {
+        rule.follow(&before, ran, &before).expect("nothing is quarantined yet");
+    }
+    let mut after = before.clone();
+    let failed = drive(&mut after, [(0, failed_cleanup())]).remove(0);
+    (rule, before, failed, after)
+}
+
+fn report() -> Ran {
+    Ran {
+        now: EPOCH,
+        event: observe_linux(0).1,
+        effects: Vec::new(),
+    }
+}
+
+#[test]
+fn b4_catches_a_failed_cleanup_that_opened_no_quarantine() {
+    let (mut rule, before, failed, _) = quarantined();
+    assert!(rule.follow(&before, &failed, &before).is_err());
+}
+
+#[test]
+fn b4_catches_a_job_assigned_to_a_quarantined_machine() {
+    let (mut rule, before, failed, after) = quarantined();
+    rule.follow(&before, &failed, &after)
+        .expect("the real scheduler opens it");
+    let assign = Ran {
+        effects: vec![Effect::Assign {
+            attempt: attempt(2, 1),
+            machine: MachineId::from("linux"),
+            demand: Demand::default(),
+            start_by: EPOCH,
+        }],
+        ..report()
+    };
+    assert!(rule.follow(&after, &assign, &after).is_err());
+}
+
+#[test]
+fn b4_catches_a_quarantined_reservation_released_by_a_report() {
+    let (mut rule, before, failed, mut after) = quarantined();
+    rule.follow(&before, &failed, &after)
+        .expect("the real scheduler opens it");
+    after.apply(EPOCH, report().event);
+    rule.follow(&after, &report(), &after)
+        .expect("the real scheduler keeps it");
+    let mut json = serde_json::to_value(&after).expect("the state serializes");
+    json["reservations"] = serde_json::json!({});
+    let buggy: Scheduler = serde_json::from_value(json).expect("the state parses");
+    assert!(rule.follow(&after, &report(), &buggy).is_err());
+}
+
+#[test]
+fn b4_catches_a_charge_that_is_not_the_demand_of_the_job() {
+    // A scheduler that works out a demand of zero reserves, charges and assigns it everywhere. The
+    // expected charge must not come from its own answer.
+    let (scheduler, mut trace) = running(RetryClass::Idempotent);
+    let follow = |trace: &[Ran]| {
+        let mut rule = check::Quarantines::new(&config());
+        trace
+            .iter()
+            .try_for_each(|ran| rule.follow(&scheduler, ran, &scheduler))
+    };
+    follow(&trace).expect("the real scheduler reserves what the class says");
+    for effect in trace.iter_mut().flat_map(|ran| &mut ran.effects) {
+        if let Effect::Assign { demand, .. } = effect {
+            *demand = Demand::default();
+        }
+    }
+    assert!(follow(&trace).is_err());
+}
+
+#[test]
+fn b5_catches_a_quarantine_closed_without_an_operator() {
+    let (mut rule, before, failed, after) = quarantined();
+    rule.follow(&before, &failed, &after)
+        .expect("the real scheduler opens it");
+    let clear = Event::ClearQuarantine {
+        machine: MachineId::from("linux"),
+        attempt: attempt(1, 1),
+        operator: Principal::from("ops-alice"),
+    };
+    let mut closed = after.clone();
+    let cleared = drive(&mut closed, [(0, clear)]).remove(0);
+    assert!(rule.follow(&after, &report(), &closed).is_err(), "a report closed it");
+    rule.follow(&after, &cleared, &closed)
+        .expect("an operator may close it");
+}
+
+#[test]
+fn b6_catches_an_abandoned_pending_reservation_after_cancel() {
+    let mut scheduler = Scheduler::new(config());
+    drive(
+        &mut scheduler,
+        [
+            observe_linux(0),
+            (0, Event::Submit(spec("k1", "build", RetryClass::Idempotent))),
+            (0, Event::Tick),
+        ],
+    );
+    let mut cancelled = scheduler.clone();
+    cancelled.apply(EPOCH, Event::Cancel(JobId(1)));
+    check::no_abandoned_reservations(&cancelled).expect("real cancel releases pending reservation");
+
+    // Plant a bug where the job is cancelled but the pending reservation was left behind.
+    let mut buggy_json: serde_json::Value = serde_json::to_value(&scheduler).expect("serialize");
+    buggy_json["jobs"]["1"]["state"] = serde_json::json!("cancelled");
+    let buggy: Scheduler = serde_json::from_value(buggy_json).expect("deserialize");
+    assert!(check::no_abandoned_reservations(&buggy).is_err());
 }

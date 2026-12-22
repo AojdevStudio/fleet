@@ -95,24 +95,32 @@ impl Fleet {
 
     /// Starts a worker that reaches the service at `server`.
     fn start_worker_via(&mut self, machine: &'static str, server: &str) {
+        self.start_worker_with(machine, server, &[]);
+    }
+
+    /// Starts a worker that reaches the service at `server`, with more `variables` set.
+    fn start_worker_with(&mut self, machine: &'static str, server: &str, variables: &[(&str, &str)]) {
         let log = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(self.path(&format!("worker-{machine}.log")))
             .unwrap();
+        let token_file = self.path(&format!("worker-{machine}.token"));
+        let token_value = format!("worker-{machine}-token");
         // A relative data folder, as a person would type it. Git runs in other folders, so the
         // worker must make it absolute.
         let child = Command::new(FLEET)
             .current_dir(self.root.path())
             .args(["worker", "--machine", machine, "--data", &format!("worker-{machine}")])
             .args(["--server", server, "--token-file"])
-            .arg(self.path("token"))
+            .arg(&token_file)
             .env("FLEET_LOG", "info")
             // The variables a person may start a worker with instead of the flags.
-            .env("FLEET_TOKEN", "test-token")
-            .env("FLEET_TOKEN_FILE", self.path("token"))
+            .env("FLEET_TOKEN", &token_value)
+            .env("FLEET_TOKEN_FILE", &token_file)
             .env("FLEET_SERVER", server)
             .env("FLEET_WORKER_DATA", self.path(&format!("worker-{machine}")))
+            .envs(variables.iter().copied())
             .stdout(Stdio::null())
             .stderr(log)
             .spawn()
@@ -146,12 +154,17 @@ impl Fleet {
         child.wait().unwrap();
     }
 
-    /// Runs `fleet <args>` in `folder`.
+    /// Runs `fleet <args>` in `folder` with the default client token.
     fn fleet(&self, folder: &Path, args: &[&str]) -> Output {
+        self.fleet_with_token("token", folder, args)
+    }
+
+    /// Runs `fleet <args>` in `folder` using the named token file in the test root.
+    fn fleet_with_token(&self, token_name: &str, folder: &Path, args: &[&str]) -> Output {
         Command::new(FLEET)
             .current_dir(folder)
             .args(["--server", &self.server(), "--token-file"])
-            .arg(self.path("token"))
+            .arg(self.path(token_name))
             .args(args)
             .env("XDG_CONFIG_HOME", self.path("config"))
             .env("NO_PROXY", "*")
@@ -159,12 +172,11 @@ impl Fleet {
             .unwrap()
     }
 
-    /// Runs a `fleet` command that must succeed and returns its standard output as JSON.
-    fn json(&self, args: &[&str]) -> Value {
-        // The flag goes right after the subcommand, ahead of any `--` and the job's command.
+    /// Runs a `fleet` command with the given token file that must succeed and returns its JSON.
+    fn json_with_token(&self, token_name: &str, args: &[&str]) -> Value {
         let mut args = args.to_vec();
         args.insert(1, "--json");
-        let output = self.fleet(self.root.path(), &args);
+        let output = self.fleet_with_token(token_name, self.root.path(), &args);
         assert!(
             output.status.success(),
             "fleet {args:?} failed: {}",
@@ -173,8 +185,13 @@ impl Fleet {
         serde_json::from_slice(&output.stdout).unwrap()
     }
 
+    /// Runs a `fleet` command that must succeed and returns its standard output as JSON.
+    fn json(&self, args: &[&str]) -> Value {
+        self.json_with_token("token", args)
+    }
+
     fn submit(&self, args: &[&str]) -> u64 {
-        let mut full = vec!["submit"];
+        let mut full = vec!["submit", "--trust", "trusted"];
         full.extend_from_slice(args);
         self.json(&full)["job"].as_u64().unwrap()
     }
@@ -203,12 +220,12 @@ impl Fleet {
         (view["exit_code"].as_i64().unwrap(), view)
     }
 
-    /// `GET /v1{path}` straight to the service. Returns the status and the JSON body.
-    fn get(&self, path: &str) -> (u16, Value) {
+    /// `GET /v1{path}` straight to the service with `bearer`. Returns the status and JSON body.
+    fn get_with_token(&self, path: &str, bearer: &str) -> (u16, Value) {
         let mut stream = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
         write!(
             stream,
-            "GET /v1{path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer test-token\r\nConnection: close\r\n\r\n"
+            "GET /v1{path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {bearer}\r\nConnection: close\r\n\r\n"
         )
         .unwrap();
         let mut answer = String::new();
@@ -218,9 +235,17 @@ impl Fleet {
         (status, serde_json::from_str(body).unwrap_or(Value::Null))
     }
 
+    /// `GET /v1{path}` straight to the service using the client token.
+    fn get(&self, path: &str) -> (u16, Value) {
+        self.get_with_token(path, "test-token")
+    }
+
     /// The stop orders a worker on `machine` would get now.
     fn stop_orders(&self, machine: &str) -> Vec<String> {
-        let (status, orders) = self.get(&format!("/workers/{machine}/orders?wait_ms=0"));
+        let (status, orders) = self.get_with_token(
+            &format!("/workers/{machine}/orders?wait_ms=0"),
+            &format!("worker-{machine}-token"),
+        );
         assert_eq!(status, 200, "{orders}");
         orders["stop"]
             .as_array()
@@ -249,21 +274,24 @@ impl Fleet {
 }
 
 /// A TCP relay between a worker and the service, as a slow network. Once armed, it holds back
-/// the service's answer to the next start request for the armed time.
-struct SlowStart {
+/// the service's answer to the next request that names `route`, for the armed time.
+struct SlowAnswer {
     port: u16,
     delay_ms: Arc<AtomicU64>,
 }
 
-impl SlowStart {
-    fn start(service: u16) -> SlowStart {
+impl SlowAnswer {
+    fn start(service: u16, route: &'static str) -> SlowAnswer {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let delay_ms = Arc::new(AtomicU64::new(0));
         let armed = Arc::clone(&delay_ms);
         std::thread::spawn(move || {
             for client in listener.incoming().flatten() {
-                let server = TcpStream::connect(("127.0.0.1", service)).unwrap();
+                // A stopped service drops this connection, as it would without the relay.
+                let Ok(server) = TcpStream::connect(("127.0.0.1", service)) else {
+                    continue;
+                };
                 // The delay for the answer to the request just sent on this connection.
                 let hold = Arc::new(AtomicU64::new(0));
                 let (mut from_client, mut to_server) = (client.try_clone().unwrap(), server.try_clone().unwrap());
@@ -272,7 +300,7 @@ impl SlowStart {
                     let mut buffer = vec![0_u8; 64 * 1024];
                     while let Ok(read @ 1..) = from_client.read(&mut buffer) {
                         let chunk = &buffer[..read];
-                        let needle = b"/started HTTP/1.1";
+                        let needle = route.as_bytes();
                         if chunk.windows(needle.len()).any(|part| part == needle) {
                             held.store(armed.swap(0, Ordering::SeqCst), Ordering::SeqCst);
                         }
@@ -295,14 +323,14 @@ impl SlowStart {
                 });
             }
         });
-        SlowStart { port, delay_ms }
+        SlowAnswer { port, delay_ms }
     }
 
     fn server(&self) -> String {
         format!("http://127.0.0.1:{}", self.port)
     }
 
-    /// Holds back the answer to the next start request for `delay`.
+    /// Holds back the answer to the next such request for `delay`.
     fn arm(&self, delay: Duration) {
         self.delay_ms
             .store(u64::try_from(delay.as_millis()).unwrap(), Ordering::SeqCst);
@@ -401,6 +429,9 @@ fn configure(policy: &str) -> Fleet {
         "x86-64"
     };
     std::fs::write(root.path().join("token"), "test-token\n").unwrap();
+    std::fs::write(root.path().join("worker-a.token"), "worker-a-token\n").unwrap();
+    std::fs::write(root.path().join("worker-b.token"), "worker-b-token\n").unwrap();
+    std::fs::write(root.path().join("operator.token"), "operator-token\n").unwrap();
     let probe_env = root.path().join("probe-env");
     std::fs::write(
         root.path().join("classes.toml"),
@@ -438,6 +469,7 @@ probe = ["sh", "-c", "env > {}"]
 id = "{id}"
 os = "{os}"
 arch = "{arch}"
+trust = "trusted"
 cores = 1000
 load_knee = 1000
 swap_limit_mib = 100000000
@@ -456,6 +488,23 @@ listen = "127.0.0.1:{port}"
 data = "service-data"
 token_file = "token"
 classes = "classes.toml"
+
+[[credentials]]
+name = "worker-a"
+role = "worker"
+machine = "a"
+token_file = "worker-a.token"
+
+[[credentials]]
+name = "worker-b"
+role = "worker"
+machine = "b"
+token_file = "worker-b.token"
+
+[[credentials]]
+name = "ops-test"
+role = "operator"
+token_file = "operator.token"
 
 [policy]{policy}{}{}"#,
             machine("a", 2.0, "\"slot-a\""),
@@ -498,6 +547,8 @@ fn the_fleet_schedules_runs_and_recovers() {
         &work,
         &[
             "run",
+            "--trust",
+            "trusted",
             "--class",
             "work",
             "--artifact",
@@ -584,8 +635,14 @@ fn the_fleet_schedules_runs_and_recovers() {
     }
 
     // 4. A child that detaches: it forks twice, starts a new session, leaves the job folder and
-    //    closes its output. It writes its artifact three seconds after the command exits.
-    let detach = "use POSIX; use Cwd; my $d = getcwd(); exit 0 if fork; POSIX::setsid(); exit 0 if fork; chdir q{/}; close STDIN; close STDOUT; close STDERR; sleep 3; open my $f, q{>}, qq{$d/late.txt}; print $f qq{late\\n}; close $f;";
+    //    closes its output. It writes its artifact three seconds after the parent command exits.
+    //    The worker now waits for drain and cleanup before reporting Finished, so we check that
+    //    the reservation stays held after the parent exits while the detached child still runs.
+    let parent_done = fleet.path("parent-done");
+    let detach = format!(
+        "use POSIX; use Cwd; my $d = getcwd(); if (fork) {{ open my $p, q{{>}}, q{{{}}}; close $p; exit 0; }} POSIX::setsid(); exit 0 if fork; chdir q{{/}}; close STDIN; close STDOUT; close STDERR; sleep 3; open my $f, q{{>}}, qq{{$d/late.txt}}; print $f qq{{late\\n}}; close $f;",
+        parent_done.display()
+    );
     let job = fleet.submit(&[
         "--no-source",
         "--class",
@@ -595,16 +652,24 @@ fn the_fleet_schedules_runs_and_recovers() {
         "--",
         "perl",
         "-e",
-        detach,
+        &detach,
     ]);
-    let (code, view) = fleet.wait(job);
-    assert_eq!(code, 0);
-    let attempt = view["attempt"].as_str().unwrap().to_owned();
-    // Several observations arrive in this second. The child sleeps three.
+    let attempt = fleet.running_attempt(job);
+    wait_until("the parent process to exit", Duration::from_secs(10), || {
+        parent_done.exists()
+    });
+    // Several observations arrive in this second. The detached child sleeps three.
     std::thread::sleep(Duration::from_secs(1));
     assert!(
         fleet.reservations().values().flatten().any(|held| *held == attempt),
         "the reservation ended while the detached child still ran"
+    );
+    let (code, view) = fleet.wait(job);
+    assert_eq!(code, 0);
+    assert_eq!(
+        view["attempt"],
+        attempt.as_str(),
+        "the drained attempt is not the one that counted"
     );
     let saved = fleet.path("late");
     let output = fleet.fleet(
@@ -687,8 +752,14 @@ fn the_fleet_schedules_runs_and_recovers() {
     let (code, view) = fleet.wait(once);
     assert_eq!(code, 76, "{view}");
     assert_eq!(state(&view), "needs-confirmation");
-    let resolved = fleet.json(&["resolve", &once.to_string(), "--ran"]);
+    let resolved = fleet.json_with_token("operator.token", &["resolve", &once.to_string(), "--ran"]);
     assert_eq!(state(&resolved), "ran-no-result");
+    let audit = std::fs::read_to_string(fleet.path("service-data").join("resolutions.jsonl")).unwrap();
+    let entry: Value = serde_json::from_str(audit.lines().last().unwrap()).unwrap();
+    assert_eq!(
+        entry["who"], "ops-test",
+        "resolution must record operator credential name"
+    );
 }
 
 /// The service is down longer than the lease while an `Idempotent` job runs. The worker stops
@@ -717,7 +788,7 @@ fn a_job_stopped_for_its_lease_runs_again() {
 fn a_late_start_answer_never_starts_the_command() {
     let mut fleet = configure(QUICK);
     fleet.start_service();
-    let relay = SlowStart::start(fleet.port);
+    let relay = SlowAnswer::start(fleet.port, "/started HTTP/1.1");
     fleet.start_worker_via("a", &relay.server());
     fleet.wait_ready(&["a"]);
     let ran = fleet.path("ran");
@@ -786,6 +857,8 @@ fn run_with_an_artifact_exits_76_when_the_job_needs_confirmation() {
         .arg(fleet.path("token"))
         .args([
             "run",
+            "--trust",
+            "trusted",
             "--no-source",
             "--class",
             "pinned",
@@ -830,7 +903,16 @@ fn jobs_and_probes_never_see_the_worker_token() {
     fleet.wait_ready(&["a"]);
     let output = fleet.fleet(
         fleet.root.path(),
-        &["run", "--no-source", "--class", "probed", "--", "env"],
+        &[
+            "run",
+            "--trust",
+            "trusted",
+            "--no-source",
+            "--class",
+            "probed",
+            "--",
+            "env",
+        ],
     );
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     let job = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -850,7 +932,7 @@ fn jobs_and_probes_never_see_the_worker_token() {
             let leaked = seen.lines().find(|line| line.starts_with(&format!("{name}=")));
             assert!(leaked.is_none(), "{who} saw {leaked:?}");
         }
-        assert!(!seen.contains("test-token"), "{who} saw the token");
+        assert!(!seen.contains("worker-a-token"), "{who} saw the token");
     }
 }
 
@@ -886,7 +968,7 @@ fn a_stop_leaves_processes_fleet_did_not_start() {
 fn a_stop_during_the_start_request_never_starts_the_command() {
     let mut fleet = configure(QUICK);
     fleet.start_service();
-    let relay = SlowStart::start(fleet.port);
+    let relay = SlowAnswer::start(fleet.port, "/started HTTP/1.1");
     fleet.start_worker_via("a", &relay.server());
     fleet.wait_ready(&["a"]);
     let ran = fleet.path("ran");
@@ -941,7 +1023,11 @@ fn a_refused_resolve_leaves_no_audit_line() {
     fleet.wait_ready(&["a"]);
     let job = fleet.submit(&["--no-source", "--class", "work", "--", "true"]);
     assert_eq!(fleet.wait(job).0, 0);
-    let refused = fleet.fleet(fleet.root.path(), &["resolve", &job.to_string(), "--ran"]);
+    let refused = fleet.fleet_with_token(
+        "operator.token",
+        fleet.root.path(),
+        &["resolve", &job.to_string(), "--ran"],
+    );
     assert!(!refused.status.success(), "a finished job took a resolve");
     let audit = std::fs::read_to_string(fleet.path("service-data").join("resolutions.jsonl")).unwrap_or_default();
     assert_eq!(audit, "", "the audit file recorded a statement the scheduler refused");
@@ -957,6 +1043,8 @@ fn an_artifact_path_must_name_something_inside_the_folder() {
             fleet.root.path(),
             &[
                 "submit",
+                "--trust",
+                "trusted",
                 "--no-source",
                 "--class",
                 "work",
@@ -996,7 +1084,10 @@ fn a_folder_left_by_a_crashed_checkout_is_cleared() {
     fleet.start_service();
     fleet.start_worker("a");
     fleet.wait_ready(&["a"]);
-    let output = fleet.fleet(&work, &["run", "--class", "work", "--", "cat", "a.txt"]);
+    let output = fleet.fleet(
+        &work,
+        &["run", "--trust", "trusted", "--class", "work", "--", "cat", "a.txt"],
+    );
     assert_eq!(
         output.status.code(),
         Some(0),
@@ -1008,5 +1099,320 @@ fn a_folder_left_by_a_crashed_checkout_is_cleared() {
     assert_eq!(String::from_utf8_lossy(&output.stdout), "committed\n");
 }
 
+/// B1 & B2 end-to-end: trusted and disposable jobs land only on matching machines, manual-only
+/// machines are never chosen automatically, and `fleet submit` without `--trust` is rejected.
+#[test]
+fn trust_and_manual_placement_govern_real_scheduling() {
+    let root = tempfile::tempdir().unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let os = if cfg!(target_os = "macos") { "macos" } else { "linux" };
+    let arch = if cfg!(target_arch = "aarch64") {
+        "arm64"
+    } else {
+        "x86-64"
+    };
+    std::fs::write(root.path().join("token"), "test-token\n").unwrap();
+    for m in ["trusted-auto", "disposable-auto", "trusted-manual"] {
+        std::fs::write(
+            root.path().join(format!("worker-{m}.token")),
+            format!("worker-{m}-token\n"),
+        )
+        .unwrap();
+    }
+    std::fs::write(
+        root.path().join("classes.toml"),
+        r#"
+[work]
+cpu = 400
+memory_mib = 64
+retry = "idempotent"
+baseline_s = 1.0
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.path().join("service.toml"),
+        format!(
+            r#"
+listen = "127.0.0.1:{port}"
+data = "service-data"
+token_file = "token"
+classes = "classes.toml"
+
+[[credentials]]
+name = "worker-trusted-auto"
+role = "worker"
+machine = "trusted-auto"
+token_file = "worker-trusted-auto.token"
+
+[[credentials]]
+name = "worker-disposable-auto"
+role = "worker"
+machine = "disposable-auto"
+token_file = "worker-disposable-auto.token"
+
+[[credentials]]
+name = "worker-trusted-manual"
+role = "worker"
+machine = "trusted-manual"
+token_file = "worker-trusted-manual.token"
+
+[policy]{QUICK}
+
+[[machines]]
+id = "trusted-auto"
+os = "{os}"
+arch = "{arch}"
+trust = "trusted"
+cores = 1000
+load_knee = 1000
+swap_limit_mib = 100000000
+work_volume = "/"
+speed = 1.0
+link_mib_per_s = 100
+
+[[machines]]
+id = "disposable-auto"
+os = "{os}"
+arch = "{arch}"
+trust = "disposable"
+cores = 1000
+load_knee = 1000
+swap_limit_mib = 100000000
+work_volume = "/"
+speed = 4.0
+link_mib_per_s = 100
+
+[[machines]]
+id = "trusted-manual"
+os = "{os}"
+arch = "{arch}"
+trust = "trusted"
+placement = "manual"
+cores = 1000
+load_knee = 1000
+swap_limit_mib = 100000000
+work_volume = "/"
+speed = 10.0
+link_mib_per_s = 100
+"#
+        ),
+    )
+    .unwrap();
+    let mut fleet = Fleet {
+        root,
+        port,
+        service: None,
+        workers: BTreeMap::new(),
+    };
+    fleet.start_service();
+    fleet.start_worker("trusted-auto");
+    fleet.start_worker("disposable-auto");
+    fleet.start_worker("trusted-manual");
+    fleet.wait_ready(&["trusted-auto", "disposable-auto"]);
+    // Wait until trusted-manual has also sent a fresh observation.
+    wait_until("trusted-manual to be fresh", Duration::from_secs(10), || {
+        fleet
+            .json(&["capacity"])
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["machine"] == "trusted-manual")
+            .is_some_and(|m| m["fresh"] == Value::Bool(true))
+    });
+
+    // CLI refuses submit without --trust.
+    let missing = fleet.fleet(
+        fleet.root.path(),
+        &["submit", "--no-source", "--class", "work", "--", "true"],
+    );
+    assert!(!missing.status.success());
+    assert!(
+        String::from_utf8_lossy(&missing.stderr).contains("--trust"),
+        "{}",
+        String::from_utf8_lossy(&missing.stderr)
+    );
+
+    // Disposable job lands ONLY on disposable-auto even though trusted-manual is faster.
+    let disp_job = fleet.json(&[
+        "submit",
+        "--trust",
+        "disposable",
+        "--no-source",
+        "--class",
+        "work",
+        "--",
+        "true",
+    ])["job"]
+        .as_u64()
+        .unwrap();
+    let (code, view) = fleet.wait(disp_job);
+    assert_eq!(code, 0);
+    assert_eq!(view["machine"], "disposable-auto");
+    let explained = fleet.json(&["explain", &disp_job.to_string()]);
+    let lines: Vec<&str> = explained["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l.as_str().unwrap())
+        .collect();
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("trusted-auto") && l.contains("requires disposable")),
+        "{lines:?}"
+    );
+
+    // Trusted job lands ONLY on trusted-auto, never on disposable-auto (4x faster) or trusted-manual (10x faster).
+    let trusted_job = fleet.submit(&["--no-source", "--class", "work", "--", "true"]);
+    let (code, view) = fleet.wait(trusted_job);
+    assert_eq!(code, 0);
+    assert_eq!(view["machine"], "trusted-auto");
+    let explained = fleet.json(&["explain", &trusted_job.to_string()]);
+    let lines: Vec<&str> = explained["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l.as_str().unwrap())
+        .collect();
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("trusted-manual") && l.contains("manual placement only")),
+        "{lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("disposable-auto") && l.contains("requires trusted")),
+        "{lines:?}"
+    );
+}
+
+/// B3, B4, B5 end-to-end: when a real worker cannot remove its job folder, it reports failed
+/// cleanup, which opens a quarantine on that machine, keeps the reservation charged, shows in
+/// `capacity` and `explain`, blocks new placements there, survives service restart, and closes
+/// only when an operator calls `clear-quarantine`.
+#[test]
+fn failed_folder_cleanup_quarantines_machine_until_operator_clears_it() {
+    let mut fleet = configure(STEADY);
+    fleet.start_service();
+    fleet.start_worker("a");
+    fleet.start_worker("b");
+    fleet.wait_ready(&["a", "b"]);
+
+    // Job 1 runs on `a` (faster) and makes a subdirectory read-only so `remove_dir_all` fails.
+    let job1 = fleet.submit(&[
+        "--no-source",
+        "--class",
+        "work",
+        "--",
+        "sh",
+        "-c",
+        "mkdir locked && touch locked/file && chmod 500 locked",
+    ]);
+    let (code, view) = fleet.wait(job1);
+    assert_eq!(code, 0, "{view}");
+    assert_eq!(view["machine"], "a");
+    let attempt1 = view["attempt"].as_str().unwrap().to_owned();
+
+    // Wait a couple observation rounds so a clean attempt would have released its reservation.
+    std::thread::sleep(Duration::from_millis(800));
+
+    // Capacity shows `a` is quarantined, not ready, and still holding attempt1's reservation.
+    let cap = fleet.json(&["capacity"]);
+    let cap_a = cap.as_array().unwrap().iter().find(|m| m["machine"] == "a").unwrap();
+    assert_eq!(cap_a["ready"], Value::Bool(false), "{cap_a}");
+    assert_eq!(cap_a["quarantines"].as_array().unwrap().len(), 1, "{cap_a}");
+    assert!(cap_a["problem"].as_str().unwrap().contains("quarantined"), "{cap_a}");
+    assert!(
+        cap_a["reservations"]
+            .as_array()
+            .unwrap()
+            .contains(&Value::String(attempt1.clone())),
+        "quarantined reservation must stay charged: {cap_a}"
+    );
+
+    // Job 2 must land on `b`, and `explain` must say `a` was excluded because it is quarantined.
+    let job2 = fleet.submit(&["--no-source", "--class", "work", "--", "true"]);
+    let (code, view2) = fleet.wait(job2);
+    assert_eq!(code, 0, "{view2}");
+    assert_eq!(view2["machine"], "b");
+    let explained = fleet.json(&["explain", &job2.to_string()]);
+    let lines: Vec<&str> = explained["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l.as_str().unwrap())
+        .collect();
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("a: excluded. The machine is quarantined")),
+        "{lines:?}"
+    );
+
+    // Restarting the service reproduces the open quarantine on `a` (B5 replay).
+    fleet.stop_service();
+    fleet.start_service();
+    let cap_replayed = fleet.json(&["capacity"]);
+    let cap_a_replayed = cap_replayed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["machine"] == "a")
+        .unwrap();
+    assert_eq!(
+        cap_a_replayed["quarantines"].as_array().unwrap().len(),
+        1,
+        "{cap_a_replayed}"
+    );
+    assert!(
+        cap_a_replayed["reservations"]
+            .as_array()
+            .unwrap()
+            .contains(&Value::String(attempt1.clone())),
+        "{cap_a_replayed}"
+    );
+
+    // Unlock the directory so teardown and future runs on `a` are clean.
+    let locked = fleet.path("worker-a").join("jobs").join(&attempt1).join("locked");
+    if locked.exists() {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let _ = std::fs::remove_dir_all(fleet.path("worker-a").join("jobs").join(&attempt1));
+    }
+
+    // Client and worker credentials cannot clear the quarantine.
+    for token_file in ["token", "worker-a.token"] {
+        let refused = fleet.fleet_with_token(token_file, fleet.root.path(), &["clear-quarantine", "a", &attempt1]);
+        assert!(!refused.status.success(), "{token_file} should be refused");
+    }
+
+    // Operator clears the quarantine, releasing the reservation and making `a` ready again.
+    let cleared = fleet.json_with_token("operator.token", &["clear-quarantine", "a", &attempt1]);
+    assert_eq!(cleared["quarantines"].as_array().unwrap().len(), 0, "{cleared}");
+    assert!(cleared["reservations"].as_array().unwrap().is_empty(), "{cleared}");
+    fleet.wait_ready(&["a"]);
+
+    let audit = std::fs::read_to_string(fleet.path("service-data").join("quarantines.jsonl")).unwrap();
+    let entry: Value = serde_json::from_str(audit.lines().last().unwrap()).unwrap();
+    assert_eq!(entry["operator"], "ops-test");
+    assert_eq!(entry["machine"], "a");
+    assert_eq!(entry["attempt"], attempt1);
+
+    // Next job goes back to `a` (the faster machine).
+    let job3 = fleet.submit(&["--no-source", "--class", "work", "--", "true"]);
+    let (code, view3) = fleet.wait(job3);
+    assert_eq!(code, 0, "{view3}");
+    assert_eq!(view3["machine"], "a");
+}
+
+#[path = "quarantine/mod.rs"]
+mod quarantine;
 #[path = "threads/mod.rs"]
 mod threads;

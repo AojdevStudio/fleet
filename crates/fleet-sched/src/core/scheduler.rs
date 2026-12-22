@@ -12,11 +12,11 @@ use serde::{Deserialize, Serialize};
 use super::class::{ClassSpec, ClassTable};
 use super::decision::{Decision, FleetView, JobRequest, MachineView};
 use super::event::{Admission, Effect, Event, Ignored, Outcome, Refusal, SubmitError};
-use super::ids::{AttemptId, Fence, HostId, IdempotencyKey, JobId, MachineId};
-use super::job::{ExitStatus, JobSpec, JobState, RequeueCause, RetryClass, WaitReason};
-use super::ledger::{Claim, Reservation, ReservationPhase};
+use super::ids::{AttemptId, Fence, HostId, IdempotencyKey, JobId, MachineId, Principal};
+use super::job::{CleanupOutcome, ExitStatus, JobSpec, JobState, RequeueCause, RetryClass, WaitReason};
+use super::ledger::{Claim, Quarantine, Reservation, ReservationPhase};
 use super::machine::{HostBudget, MachineSpec, Observation, Stamped};
-use super::place::place;
+use super::place::{admit, place};
 use super::policy::Policy;
 use super::units::Timestamp;
 
@@ -66,6 +66,8 @@ impl JobRecord {
     }
 }
 
+type Quarantines = BTreeMap<MachineId, BTreeMap<AttemptId, Quarantine>>;
+
 /// The scheduler's whole state. It reads no clock and does no I/O.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Scheduler {
@@ -74,6 +76,7 @@ pub struct Scheduler {
     jobs: BTreeMap<JobId, JobRecord>,
     keys: BTreeMap<IdempotencyKey, JobId>,
     reservations: BTreeMap<AttemptId, Reservation>,
+    quarantines: Quarantines,
     next_job: JobId,
 }
 
@@ -87,6 +90,7 @@ impl Scheduler {
             jobs: BTreeMap::new(),
             keys: BTreeMap::new(),
             reservations: BTreeMap::new(),
+            quarantines: BTreeMap::new(),
             next_job: JobId(1),
         }
     }
@@ -111,6 +115,39 @@ impl Scheduler {
     /// Every reservation, by attempt.
     pub fn reservations(&self) -> impl Iterator<Item = &Reservation> {
         self.reservations.values()
+    }
+
+    /// Every open quarantine, ordered by machine and attempt.
+    pub fn quarantines(&self) -> impl Iterator<Item = &Quarantine> {
+        self.quarantines.values().flat_map(BTreeMap::values)
+    }
+
+    /// Every open quarantine on `machine`, ordered by attempt.
+    pub fn quarantines_for(&self, machine: &MachineId) -> impl Iterator<Item = &Quarantine> {
+        self.quarantines.get(machine).into_iter().flat_map(BTreeMap::values)
+    }
+
+    /// Whether `machine` currently has any open quarantine.
+    #[must_use]
+    pub fn is_quarantined(&self, machine: &MachineId) -> bool {
+        self.quarantines.get(machine).is_some_and(|entries| !entries.is_empty())
+    }
+
+    /// Whether `(machine, attempt)` currently has an open quarantine.
+    #[must_use]
+    pub fn is_attempt_quarantined(&self, machine: &MachineId, attempt: AttemptId) -> bool {
+        is_open(&self.quarantines, machine, attempt)
+    }
+
+    /// The machine `attempt` was assigned to, if that attempt exists.
+    #[must_use]
+    pub fn attempt_machine(&self, attempt: AttemptId) -> Option<&MachineId> {
+        self.jobs
+            .get(&attempt.job)?
+            .placements
+            .get(&attempt.fence)?
+            .choice
+            .as_ref()
     }
 
     /// The newest decision about a job: why it waits, or why its newest attempt went where it did.
@@ -145,12 +182,14 @@ impl Scheduler {
                     .cloned()
                     .map(Claim::Reservation)
                     .collect();
+                let quarantines = self.quarantines_for(id).cloned().collect();
                 (
                     id.clone(),
                     MachineView {
                         spec: spec.clone(),
                         observation: self.observations.get(id).cloned(),
                         claims,
+                        quarantines,
                     },
                 )
             })
@@ -210,6 +249,10 @@ impl Scheduler {
     pub fn apply(&mut self, now: Timestamp, event: Event) -> Vec<Effect> {
         let mut effects = Vec::new();
         match event {
+            Event::Configured(config) => {
+                self.config = *config;
+                self.withdraw_unstarted(now, &mut effects);
+            }
             Event::Submit(spec) => self.submit(now, spec, &mut effects),
             Event::Observe(machine, observation) => self.observe(now, machine, observation, &mut effects),
             Event::Tick => {
@@ -219,9 +262,24 @@ impl Scheduler {
             }
             Event::Started(attempt) => effects.push(self.start(now, attempt)),
             Event::Heartbeat(attempt) => effects.push(self.heartbeat(now, attempt)),
-            Event::Finished { attempt, exit } => self.finish(now, attempt, exit, &mut effects),
+            Event::Finished {
+                attempt,
+                machine,
+                exit,
+                cleanup,
+            } => {
+                if let CleanupOutcome::Failed { reason } = cleanup {
+                    self.open_quarantine(now, machine, attempt, reason, &mut effects);
+                }
+                self.finish(now, attempt, exit, &mut effects);
+            }
             Event::Cancel(job) => self.cancel(job, &mut effects),
             Event::Resolve { job, ran } => self.resolve(now, job, ran, &mut effects),
+            Event::ClearQuarantine {
+                machine,
+                attempt,
+                operator,
+            } => self.clear_quarantine(machine, attempt, operator, &mut effects),
             Event::Forget(machine) => self.forget(now, machine, &mut effects),
             Event::Restarted => self.restart(now),
         }
@@ -278,7 +336,8 @@ impl Scheduler {
         self.reservations.retain(|attempt, reservation| {
             let ended = reservation.machine == machine
                 && reservation.phase == ReservationPhase::Live
-                && !observation.live.contains(attempt);
+                && !observation.live.contains(attempt)
+                && !is_open(&self.quarantines, &machine, *attempt);
             if ended {
                 effects.push(Effect::Released {
                     attempt: *attempt,
@@ -297,7 +356,8 @@ impl Scheduler {
     }
 
     /// Drops each pending reservation whose start time ran out. Its attempt never started, because
-    /// a worker runs an attempt only after `Started` is accepted, so the job is queued again.
+    /// a worker runs an attempt only after `Started` is accepted, so the job is queued again. An
+    /// open quarantine keeps the reservation, not the job.
     fn expire_pending(&mut self, now: Timestamp, effects: &mut Vec<Effect>) {
         let expired: Vec<Reservation> = self
             .reservations
@@ -306,22 +366,58 @@ impl Scheduler {
             .cloned()
             .collect();
         for reservation in expired {
-            let attempt = reservation.attempt;
-            self.reservations.remove(&attempt);
-            effects.push(Effect::Released {
+            self.withdraw(now, reservation, RequeueCause::NeverStarted, effects);
+        }
+    }
+
+    /// Takes back an attempt that has not started, and queues its job again. The fence goes up with
+    /// the next attempt, so a late start of this one is refused.
+    fn withdraw(&mut self, now: Timestamp, reservation: Reservation, cause: RequeueCause, effects: &mut Vec<Effect>) {
+        let attempt = reservation.attempt;
+        self.release(attempt, effects);
+        if let Some(record) = self.jobs.get_mut(&attempt.job)
+            && matches!(record.state, JobState::Leased { fence, .. } if fence == attempt.fence)
+        {
+            effects.push(Effect::StopAttempt {
                 attempt,
-                machine: reservation.machine.clone(),
+                machine: reservation.machine,
             });
-            if let Some(record) = self.jobs.get_mut(&attempt.job)
-                && matches!(record.state, JobState::Leased { fence, .. } if fence == attempt.fence)
-            {
-                effects.push(Effect::StopAttempt {
-                    attempt,
-                    machine: reservation.machine,
-                });
-                requeue(record, now, RequeueCause::NeverStarted, effects);
+            requeue(record, now, cause, effects);
+        }
+    }
+
+    /// Takes back each assignment that the new configuration would not make: the job has not started,
+    /// and its machine would not admit it now. The machine is judged on its newest observation
+    /// whatever the age, because a machine that was not heard from says nothing about the change. An
+    /// attempt that runs goes on.
+    fn withdraw_unstarted(&mut self, now: Timestamp, effects: &mut Vec<Effect>) {
+        let pending: Vec<Reservation> = self
+            .reservations
+            .values()
+            .filter(|held| matches!(held.phase, ReservationPhase::Pending { .. }))
+            .cloned()
+            .collect();
+        for reservation in pending {
+            if !self.would_assign(&reservation) {
+                self.withdraw(now, reservation, RequeueCause::ConfigurationChanged, effects);
             }
         }
+    }
+
+    /// Whether the machine of `reservation` would admit its job, were it not reserved there yet.
+    fn would_assign(&self, reservation: &Reservation) -> bool {
+        let mut view = self.view();
+        let Some(machine) = view.machines.get_mut(&reservation.machine) else {
+            return false;
+        };
+        machine
+            .claims
+            .retain(|claim| !matches!(claim, Claim::Reservation(held) if held.attempt == reservation.attempt));
+        let machine = &view.machines[&reservation.machine];
+        let (Some(record), Some(seen)) = (self.jobs.get(&reservation.attempt.job), &machine.observation) else {
+            return false;
+        };
+        admit(&record.request(), reservation.demand, machine, &view, seen.at).is_ok()
     }
 
     /// Ends running attempts whose lease ran out. An `Idempotent` job is queued again after the
@@ -494,53 +590,34 @@ impl Scheduler {
     }
 
     /// Accepts the result of the job's current attempt, once. A leased attempt may report only
-    /// that it never ran. A result for any other attempt changes nothing. An `Idempotent` attempt
-    /// that the worker stopped for its lease is queued again, like one whose lease ran out here.
+    /// that it never ran. A result for any other attempt changes nothing on the job. An
+    /// `Idempotent` attempt that the worker stopped for its lease is queued again, like one whose
+    /// lease ran out here.
     fn finish(&mut self, now: Timestamp, attempt: AttemptId, exit: ExitStatus, effects: &mut Vec<Effect>) {
-        let Some(record) = self.jobs.get_mut(&attempt.job) else {
-            effects.push(Effect::Refused {
-                attempt,
-                refusal: Refusal::UnknownJob,
-            });
+        let refuse = |refusal| Effect::Refused { attempt, refusal };
+        let Some(record) = self.jobs.get(&attempt.job) else {
+            effects.push(refuse(Refusal::UnknownJob));
             return;
         };
-        let current = match &record.state {
-            JobState::Running { fence, .. } | JobState::NeedsConfirmation { fence, .. } => *fence == attempt.fence,
-            JobState::Leased { fence, machine, .. } => {
-                let never_ran = matches!(
-                    exit,
-                    ExitStatus::NotStarted | ExitStatus::SourceUnavailable | ExitStatus::SourceMismatch
-                );
-                if *fence == attempt.fence && never_ran && self.reservations.remove(&attempt).is_some() {
-                    effects.push(Effect::Released {
-                        attempt,
-                        machine: machine.clone(),
-                    });
-                }
-                *fence == attempt.fence && never_ran
+        match &record.state {
+            JobState::Leased { fence, .. } if *fence == attempt.fence && exit.never_ran() => {
+                self.release(attempt, effects);
             }
+            JobState::Running { fence, .. } | JobState::NeedsConfirmation { fence, .. } if *fence == attempt.fence => {}
             JobState::Succeeded { fence } | JobState::Failed { fence, .. } | JobState::RanNoResult { fence }
                 if *fence == attempt.fence =>
             {
-                effects.push(Effect::Refused {
-                    attempt,
-                    refusal: Refusal::AlreadyRecorded,
-                });
+                effects.push(refuse(Refusal::AlreadyRecorded));
                 return;
             }
-            JobState::Queued { .. }
-            | JobState::Succeeded { .. }
-            | JobState::Failed { .. }
-            | JobState::RanNoResult { .. }
-            | JobState::Cancelled => false,
-        };
-        if !current {
-            effects.push(Effect::Refused {
-                attempt,
-                refusal: refusal(&record.state),
-            });
-            return;
+            state => {
+                effects.push(refuse(refusal(state)));
+                return;
+            }
         }
+        let Some(record) = self.jobs.get_mut(&attempt.job) else {
+            return;
+        };
         let (state, outcome) = match exit {
             ExitStatus::NotStarted => {
                 requeue(record, now, RequeueCause::WorkerNotStarted, effects);
@@ -567,25 +644,117 @@ impl Scheduler {
         effects.push(Effect::ResultAccepted { attempt, outcome });
     }
 
+    /// Opens a quarantine for `attempt` on the machine that reported its failed cleanup, whatever
+    /// became of the job since. The attempt's demand is charged there until an operator clears
+    /// it, also when a cancel, an expiry or an observation had already ended its reservation.
+    /// A report about an attempt that was never assigned opens nothing.
+    fn open_quarantine(
+        &mut self,
+        now: Timestamp,
+        machine: MachineId,
+        attempt: AttemptId,
+        reason: String,
+        effects: &mut Vec<Effect>,
+    ) {
+        let Some(record) = self.jobs.get(&attempt.job) else {
+            return;
+        };
+        if !record.placements.contains_key(&attempt.fence) || is_open(&self.quarantines, &machine, attempt) {
+            return;
+        }
+        self.reservations
+            .entry(attempt)
+            .and_modify(|held| held.machine = machine.clone())
+            .or_insert_with(|| Reservation {
+                attempt,
+                machine: machine.clone(),
+                demand: record.request().demand(),
+                phase: ReservationPhase::Live,
+            });
+        self.quarantines.entry(machine.clone()).or_default().insert(
+            attempt,
+            Quarantine {
+                machine: machine.clone(),
+                attempt,
+                reason: reason.clone(),
+                opened_at: now,
+            },
+        );
+        effects.push(Effect::Quarantined {
+            machine,
+            attempt,
+            reason,
+        });
+    }
+
+    /// Closes a quarantine, also on a machine that has left the configuration. The reservation
+    /// ends too, unless the job still counts on the attempt or the machine still finds it.
+    fn clear_quarantine(
+        &mut self,
+        machine: MachineId,
+        attempt: AttemptId,
+        operator: Principal,
+        effects: &mut Vec<Effect>,
+    ) {
+        let removed = self
+            .quarantines
+            .get_mut(&machine)
+            .and_then(|entries| entries.remove(&attempt));
+        if removed.is_none() {
+            effects.push(Effect::Ignored(if self.config.machines.contains_key(&machine) {
+                Ignored::NoQuarantine { machine, attempt }
+            } else {
+                Ignored::UnknownMachine(machine)
+            }));
+            return;
+        }
+        self.quarantines.retain(|_, entries| !entries.is_empty());
+        let needed = self.jobs.get(&attempt.job).is_some_and(|record| {
+            matches!(&record.state, JobState::Leased { fence, .. }
+                | JobState::Running { fence, .. }
+                | JobState::NeedsConfirmation { fence, .. } if *fence == attempt.fence)
+        });
+        // A worker lists an attempt just before it asks to start it, so a pending one holds nothing.
+        let started = |held: &Reservation| held.phase == ReservationPhase::Live;
+        let found = self.reservations.get(&attempt).is_some_and(started)
+            && self
+                .observations
+                .get(&machine)
+                .is_some_and(|stamped| stamped.value.live.contains(&attempt));
+        effects.push(Effect::QuarantineCleared {
+            machine,
+            attempt,
+            operator,
+        });
+        if !needed && !found {
+            self.release(attempt, effects);
+        }
+    }
+
+    /// Ends the attempt's reservation, unless an open quarantine holds it.
+    fn release(&mut self, attempt: AttemptId, effects: &mut Vec<Effect>) {
+        let Some(held) = self.reservations.get(&attempt) else {
+            return;
+        };
+        if is_open(&self.quarantines, &held.machine, attempt) {
+            return;
+        }
+        let machine = held.machine.clone();
+        self.reservations.remove(&attempt);
+        effects.push(Effect::Released { attempt, machine });
+    }
+
     fn cancel(&mut self, job: JobId, effects: &mut Vec<Effect>) {
-        let Some(record) = self.jobs.get_mut(&job) else {
+        let Some(record) = self.jobs.get(&job) else {
             effects.push(Effect::Ignored(Ignored::UnknownJob(job)));
             return;
         };
         match &record.state {
             JobState::Queued { .. } => {}
             JobState::Leased { machine, fence, .. } => {
-                let attempt = AttemptId { job, fence: *fence };
-                if self.reservations.remove(&attempt).is_some() {
-                    effects.push(Effect::Released {
-                        attempt,
-                        machine: machine.clone(),
-                    });
-                }
-                effects.push(Effect::StopAttempt {
-                    attempt,
-                    machine: machine.clone(),
-                });
+                let (machine, attempt) = (machine.clone(), AttemptId { job, fence: *fence });
+                self.release(attempt, effects);
+                effects.push(Effect::StopAttempt { attempt, machine });
             }
             JobState::Running { machine, fence, .. } | JobState::NeedsConfirmation { machine, fence } => {
                 effects.push(Effect::StopAttempt {
@@ -601,7 +770,9 @@ impl Scheduler {
                 return;
             }
         }
-        record.state = JobState::Cancelled;
+        if let Some(record) = self.jobs.get_mut(&job) {
+            record.state = JobState::Cancelled;
+        }
         effects.push(Effect::Cancelled { job });
     }
 
@@ -625,9 +796,10 @@ impl Scheduler {
         }
     }
 
-    /// Removes a machine for good with its observation and reservations. A job that had not
-    /// started there is queued again. A running `Idempotent` job is queued again. A running
-    /// `AtMostOnce` job needs confirmation.
+    /// Removes a machine for good with its observation and reservations. An open quarantine stays,
+    /// with its reservation, until an operator clears it. A job that had not started there is
+    /// queued again. A running `Idempotent` job is queued again. A running `AtMostOnce` job needs
+    /// confirmation.
     fn forget(&mut self, now: Timestamp, machine: MachineId, effects: &mut Vec<Effect>) {
         if self.config.machines.remove(&machine).is_none() {
             effects.push(Effect::Ignored(Ignored::UnknownMachine(machine)));
@@ -635,7 +807,7 @@ impl Scheduler {
         }
         self.observations.remove(&machine);
         self.reservations.retain(|attempt, reservation| {
-            let gone = reservation.machine == machine;
+            let gone = reservation.machine == machine && !is_open(&self.quarantines, &machine, *attempt);
             if gone {
                 effects.push(Effect::Released {
                     attempt: *attempt,
@@ -693,6 +865,13 @@ fn requeue(record: &mut JobRecord, now: Timestamp, cause: RequeueCause, effects:
         reason: WaitReason::Retrying(cause),
     };
     effects.push(Effect::Requeued { job: record.id, cause });
+}
+
+/// Whether `attempt` has an open quarantine on `machine`.
+fn is_open(quarantines: &Quarantines, machine: &MachineId, attempt: AttemptId) -> bool {
+    quarantines
+        .get(machine)
+        .is_some_and(|entries| entries.contains_key(&attempt))
 }
 
 fn refusal(state: &JobState) -> Refusal {

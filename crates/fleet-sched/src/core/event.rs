@@ -2,15 +2,28 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::ids::{AttemptId, ClassName, IdempotencyKey, JobId, MachineId};
-use super::job::{ExitStatus, JobSpec, RequeueCause};
+use super::ids::{AttemptId, ClassName, IdempotencyKey, JobId, MachineId, Principal};
+use super::job::{CleanupOutcome, ExitStatus, JobSpec, RequeueCause};
 use super::machine::Observation;
+use super::scheduler::Config;
 use super::units::{Demand, Timestamp};
 
 /// Something that happened. The service stamps each event with the scheduler's time.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Event {
+    /// The configuration in force from here on. The service logs it before the first workload event,
+    /// and at each start under a changed one, so a replay runs each event under the configuration it
+    /// happened under. An assignment that has not started and that the scheduler would not make under
+    /// this configuration is taken back. A forgotten machine that a changed configuration still lists
+    /// is back in the fleet.
+    ///
+    /// What an event does on a replay is part of the log's format. Development builds wrote this one
+    /// as `configured`, when it did not yet take back an unstarted assignment. Replaying such a log
+    /// under today's rule would rewrite its history, so its name changed and the log is refused. A
+    /// later change to a rule that a replay runs needs the same care.
+    #[serde(rename = "configuration")]
+    Configured(Box<Config>),
     /// A client submits a job.
     Submit(JobSpec),
     /// A machine's worker reports an observation.
@@ -26,8 +39,12 @@ pub enum Event {
     Finished {
         /// The attempt.
         attempt: AttemptId,
+        /// The machine that reports. A failed cleanup opens a quarantine there.
+        machine: MachineId,
         /// How it ended.
         exit: ExitStatus,
+        /// Whether cleanup succeeded or failed.
+        cleanup: CleanupOutcome,
     },
     /// Someone cancels a job.
     Cancel(JobId),
@@ -37,6 +54,15 @@ pub enum Event {
         job: JobId,
         /// Whether the attempt ran.
         ran: bool,
+    },
+    /// An operator clears an open quarantine on a machine.
+    ClearQuarantine {
+        /// The quarantined machine.
+        machine: MachineId,
+        /// The attempt whose failed cleanup opened the quarantine.
+        attempt: AttemptId,
+        /// The authenticated operator who cleared the quarantine.
+        operator: Principal,
     },
     /// The operator removed a machine for good.
     Forget(MachineId),
@@ -93,6 +119,13 @@ pub enum Ignored {
     JobEnded(JobId),
     /// The job does not need confirmation.
     NothingToResolve(JobId),
+    /// The machine has no open quarantine for this attempt.
+    NoQuarantine {
+        /// The machine.
+        machine: MachineId,
+        /// The attempt.
+        attempt: AttemptId,
+    },
 }
 
 /// The job's accepted outcome.
@@ -193,6 +226,24 @@ pub enum Effect {
         attempt: AttemptId,
         /// The machine.
         machine: MachineId,
+    },
+    /// Failed cleanup opened a quarantine on `machine`.
+    Quarantined {
+        /// The quarantined machine.
+        machine: MachineId,
+        /// The attempt whose cleanup failed.
+        attempt: AttemptId,
+        /// Why cleanup failed.
+        reason: String,
+    },
+    /// An operator cleared an open quarantine on `machine`.
+    QuarantineCleared {
+        /// The machine.
+        machine: MachineId,
+        /// The attempt.
+        attempt: AttemptId,
+        /// The authenticated operator who cleared it.
+        operator: Principal,
     },
     /// The job is cancelled.
     Cancelled {

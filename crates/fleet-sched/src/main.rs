@@ -4,12 +4,12 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 
 use fleet_sched::api::EXIT_CLIENT_ERROR;
 use fleet_sched::client::{Client, SubmitOptions};
 use fleet_sched::config::ServiceConfig;
-use fleet_sched::core::{AttemptId, JobId, MachineId, RetryClass};
+use fleet_sched::core::{AttemptId, JobId, MachineId, RetryClass, TrustClass};
 use fleet_sched::http::{Api, Connection};
 use fleet_sched::worker::WorkerOptions;
 
@@ -56,11 +56,29 @@ struct JobArgs {
     output: Output,
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum TrustArg {
+    Trusted,
+    Disposable,
+}
+
+impl From<TrustArg> for TrustClass {
+    fn from(arg: TrustArg) -> Self {
+        match arg {
+            TrustArg::Trusted => TrustClass::Trusted,
+            TrustArg::Disposable => TrustClass::Disposable,
+        }
+    }
+}
+
 #[derive(Debug, Args)]
 struct SubmitArgs {
     /// The workload class. Fleet infers it from the command when you leave it out.
     #[arg(long)]
     class: Option<String>,
+    /// The trust class of machine this job requires (`trusted` or `disposable`). Required.
+    #[arg(long, value_enum)]
+    trust: TrustArg,
     /// The job is safe to run twice. A lost attempt is queued again.
     #[arg(long, conflicts_with = "at_most_once")]
     idempotent: bool,
@@ -106,6 +124,7 @@ impl SubmitArgs {
         SubmitOptions {
             command: self.command.clone(),
             class: self.class.clone(),
+            trust: self.trust.into(),
             retry: match (self.idempotent, self.at_most_once) {
                 (true, _) => Some(RetryClass::Idempotent),
                 (false, true) => Some(RetryClass::AtMostOnce),
@@ -128,6 +147,14 @@ impl SubmitArgs {
 enum Command {
     /// Reserve, inspect or finish a T3 delegate. Reads a JSON request from stdin.
     Thread,
+    /// Offline maintenance for the thread broker store (requires `fleet serve` to be stopped).
+    ThreadStore {
+        /// The service's configuration file.
+        #[arg(long, short)]
+        config: PathBuf,
+        #[command(subcommand)]
+        action: ThreadStoreAction,
+    },
     /// Run the scheduler service.
     Serve {
         /// The service's configuration file.
@@ -214,6 +241,35 @@ enum Command {
         #[arg(long)]
         did_not_run: bool,
     },
+    /// Clear an open quarantine on a machine after inspecting or resetting it (operator role).
+    ClearQuarantine {
+        /// The quarantined machine id.
+        machine: String,
+        /// The attempt whose failed cleanup opened the quarantine (for example `12.1`).
+        attempt: AttemptId,
+        #[command(flatten)]
+        output: Output,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ThreadStoreAction {
+    /// Record stamped expired holds as withdrawn before downgrading to a pre-lease broker. Dry run unless --apply is passed.
+    PrepareDowngrade {
+        /// Record stamped expired holds in the `withdrawn` table (dry run when omitted).
+        #[arg(long)]
+        apply: bool,
+        #[command(flatten)]
+        output: Output,
+    },
+    /// Inspect or reset a forward-skewed `broker_clock.high_water_ms` back to wall time. Dry run unless --apply is passed.
+    ResetClock {
+        /// Reset `broker_clock.high_water_ms` to the host wall clock (dry run when omitted).
+        #[arg(long)]
+        apply: bool,
+        #[command(flatten)]
+        output: Output,
+    },
 }
 
 fn main() -> ExitCode {
@@ -252,6 +308,44 @@ async fn dispatch(cli: Cli) -> anyhow::Result<i32> {
             let reply: serde_json::Value = connection.api()?.post("/threads", &request).await?;
             println!("{reply}");
             Ok(0)
+        }
+        Command::ThreadStore { config, action } => {
+            let cfg = ServiceConfig::load(&config)?;
+            let policy = cfg
+                .threads
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("Thread routing is not configured in {}.", config.display()))?;
+            match action {
+                ThreadStoreAction::PrepareDowngrade { apply, output } => {
+                    let report = fleet_sched::service::threads_admin::prepare_downgrade(&cfg.data, apply)?;
+                    if output.json {
+                        println!("{}", serde_json::to_string_pretty(&report)?);
+                    } else {
+                        print!(
+                            "{}",
+                            fleet_sched::service::threads_admin::format_prepare_downgrade_report(&report)
+                        );
+                    }
+                    Ok(0)
+                }
+                ThreadStoreAction::ResetClock { apply, output } => {
+                    let report = fleet_sched::service::threads_admin::reset_clock(
+                        &cfg.data,
+                        policy,
+                        apply,
+                        fleet_sched::service::threads_admin::current_wall_ms,
+                    )?;
+                    if output.json {
+                        println!("{}", serde_json::to_string_pretty(&report)?);
+                    } else {
+                        print!(
+                            "{}",
+                            fleet_sched::service::threads_admin::format_reset_clock_report(&report)
+                        );
+                    }
+                    Ok(0)
+                }
+            }
         }
         Command::Serve { config } => {
             let config = ServiceConfig::load(&config)?;
@@ -300,6 +394,15 @@ async fn dispatch(cli: Cli) -> anyhow::Result<i32> {
         }
         Command::Retry(job) => client(job.output.json)?.retry(JobId(job.job)).await,
         Command::Resolve { job, ran, .. } => client(job.output.json)?.resolve(JobId(job.job), ran).await,
+        Command::ClearQuarantine {
+            machine,
+            attempt,
+            output,
+        } => {
+            client(output.json)?
+                .clear_quarantine(&MachineId(machine), attempt)
+                .await
+        }
     }
 }
 

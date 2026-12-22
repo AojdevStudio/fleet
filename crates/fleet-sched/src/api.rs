@@ -6,8 +6,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::ClassListing;
 use crate::core::{
-    Admission, AttemptId, Decision, Demand, DurationMs, ExitStatus, JobId, JobSpec, JobState, MachineId, Mib,
-    MilliCores, Observation, Outcome, ProbeCommand, Refusal, Timestamp, Volume,
+    Admission, AttemptId, CleanupOutcome, Decision, Demand, DurationMs, ExitStatus, JobId, JobSpec, JobState,
+    MachineId, Mib, MilliCores, Observation, Outcome, PlacementMode, ProbeCommand, Quarantine, Refusal, Timestamp,
+    TrustClass, Volume,
 };
 
 /// The body of `POST /v1/jobs`.
@@ -67,6 +68,12 @@ pub struct Explanation {
 pub struct MachineCapacity {
     /// The machine.
     pub machine: MachineId,
+    /// Its trust class. `None` when the machine has left the service's configuration.
+    pub trust: Option<TrustClass>,
+    /// Whether the scheduler may choose this machine automatically. `None` as for `trust`.
+    pub placement: Option<PlacementMode>,
+    /// Open quarantines holding this machine out of placement.
+    pub quarantines: Vec<Quarantine>,
     /// Whether its newest observation is younger than the stale limit.
     pub fresh: bool,
     /// The age of its newest observation, if it ever reported.
@@ -128,6 +135,10 @@ pub struct Orders {
 pub struct FinishedRequest {
     /// How the attempt ended.
     pub exit: ExitStatus,
+    /// Whether the worker cleaned up the attempt cleanly. Absent from older workers, which the
+    /// service resolves fail-closed.
+    #[serde(default)]
+    pub cleanup: Option<CleanupOutcome>,
 }
 
 /// The service's answer to a worker's message about an attempt.

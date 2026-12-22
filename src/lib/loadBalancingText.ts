@@ -107,6 +107,8 @@ export function stateLabel(state: FleetRequestState): string {
       return "Waiting";
     case "held":
       return "Held";
+    case "expired":
+      return "Expired";
     case "finished":
       return "Finished";
     case "withdrawn":
@@ -121,7 +123,7 @@ export function stateLabel(state: FleetRequestState): string {
  * where every path to the state proves it. `finished` comes only from a `finish` with a child ID on
  * a held key (the rule lines in `FINISHED_RULES`), which the caller sends after T3 delivers the
  * child's terminal result. `held` proves only a grant, which T3 may never have received.
- * `withdrawn` and `ranLocally` record that no child started there, or that Fleet does not know.
+ * `expired`, `withdrawn` and `ranLocally` record that no child reported, none started, or Fleet does not know.
  */
 export function placeLabel(state: FleetRequestState): string | null {
   switch (state) {
@@ -129,6 +131,7 @@ export function placeLabel(state: FleetRequestState): string | null {
       return "Went to";
     case "waiting":
     case "held":
+    case "expired":
     case "withdrawn":
     case "ranLocally":
       return null;
@@ -140,7 +143,7 @@ export const FINISHED_RULES = {
   /** A stored record is finished only with both an environment and a child. */
   state: "(Some(environment), Some(child)) => StoredState::Finished { environment, child },",
   /** In the `finish` arm, a child is taken only for a held key, in its own environment. */
-  finish: "StoredState::Held { environment } => (environment, None),",
+  finish: "StoredState::Held { environment, .. } => (environment, None),",
 } as const;
 
 /**

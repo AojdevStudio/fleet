@@ -40,6 +40,10 @@ pub struct Board {
     /// The broker's clock, read inside the snapshot the records come from, in Unix milliseconds.
     /// A record's age is `now_ms - decided_ms`. A record dated after `now_ms` has no age.
     pub now_ms: u64,
+    /// Positive skew of the stored clock high-water mark ahead of the host wall clock, in
+    /// milliseconds (`high_water_ms.saturating_sub(wall_now_ms)`). Zero when in sync.
+    #[serde(default)]
+    pub clock_skew_ms: u64,
     pub policy: ThreadPolicy,
     /// Every key that holds a slot, with the environment it holds.
     pub holds: BTreeMap<String, String>,
@@ -65,6 +69,8 @@ pub struct Totals {
     pub requests: u32,
     pub waiting: u32,
     pub held: u32,
+    #[serde(default)]
+    pub expired: u32,
     pub finished: u32,
     pub withdrawn: u32,
     pub ran_locally: u32,
@@ -96,6 +102,8 @@ pub enum RequestState {
     /// unknown to the broker.
     Waiting,
     Held,
+    /// The hold elapsed past `hold_ttl_ms` with no child reported. It holds no capacity.
+    Expired,
     Finished,
     Withdrawn,
     /// The broker left the request to the caller's own machine and holds nothing for it. Whether a
@@ -113,7 +121,13 @@ pub(crate) struct Stored {
 }
 
 impl Board {
-    pub(crate) fn build(policy: ThreadPolicy, now_ms: u64, stored: Vec<Stored>, limit: Limit) -> Self {
+    pub(crate) fn build(
+        policy: ThreadPolicy,
+        now_ms: u64,
+        clock_skew_ms: u64,
+        stored: Vec<Stored>,
+        limit: Limit,
+    ) -> Self {
         let mut totals = Totals::default();
         let mut holds = BTreeMap::new();
         let mut provider_holds: BTreeMap<String, u32> = BTreeMap::new();
@@ -126,14 +140,14 @@ impl Board {
                     bump(&mut totals.future_dated);
                 }
                 // One match gives each stored state its board state, its count, its environment and
-                // any hold.
+                // any hold. It reads durable state alone, so a hold that no write has expired stays held.
                 let granted = s.record.environment.clone();
-                let (state, environment) = match s.record.state() {
+                let (state, environment) = match s.record.durable_state() {
                     StoredState::Waiting => {
                         bump(&mut totals.waiting);
                         (RequestState::Waiting, granted)
                     }
-                    StoredState::Held { environment } => {
+                    StoredState::Held { environment, .. } => {
                         bump(&mut totals.held);
                         holds.insert(s.key.clone(), environment.to_owned());
                         bump(
@@ -142,6 +156,10 @@ impl Board {
                                 .or_default(),
                         );
                         (RequestState::Held, granted)
+                    }
+                    StoredState::Expired { .. } => {
+                        bump(&mut totals.expired);
+                        (RequestState::Expired, granted)
                     }
                     StoredState::Finished { .. } => {
                         bump(&mut totals.finished);
@@ -184,6 +202,7 @@ impl Board {
         requests.truncate(usize::from(limit.0));
         Self {
             now_ms,
+            clock_skew_ms,
             policy,
             holds,
             providers,

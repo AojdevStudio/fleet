@@ -1,6 +1,6 @@
 ---
 name: verify-fleet-scheduler
-description: Model-check the Fleet workload scheduler protocol (docs/SCHEDULER.md) with TLA+ - racing submitters, placement and reservations, stale observations, leases and fences, cut-off workers, AtMostOnce jobs and NeedsConfirmation, scheduler restarts, and the age hold against starvation. Use whenever changing the scheduler design, its invariant table, or crates/fleet-sched's Scheduler::apply, place, lease expiry, Resolve, restart reload or the worker's lease handling.
+description: Model-check the Fleet workload scheduler protocol (docs/SCHEDULER.md) with TLA+ - racing submitters, placement and reservations, stale observations, leases and fences, cut-off workers, AtMostOnce jobs and NeedsConfirmation, scheduler restarts, the age hold against starvation, and quarantine after a failed cleanup with trust classes, manual machines and cancels. Use whenever changing the scheduler design, its invariant table, or crates/fleet-sched's Scheduler::apply, place, lease expiry, Resolve, quarantine, restart reload or the worker's lease, stop and cleanup handling.
 ---
 
 # Verify Fleet Scheduler
@@ -51,6 +51,54 @@ observations, and someone answers NeedsConfirmation. All of it is weak fairness.
 cut-offs, crashes and record collection get none. Cut-offs and crashes are bounded, so the
 liveness property says "once failures stop".
 
+## Quarantine, trust and manual machines
+
+`model/FleetQuarantine.tla` models what a failed cleanup holds. It keeps assigned and running jobs
+apart, which FleetScheduler.tla does not, because a cancel or an expiry ends the reservation of an
+attempt that never started and not that of a running one.
+
+- **Harm prevented:** a job sent to a machine where an earlier attempt left something, a
+  quarantine that disappears or moves to another machine, and a job that lands on a machine of the
+  wrong trust class or on a manual one.
+- **Bounds:** 3 machines with 2 units each (m1 trusted, m2 disposable, m3 trusted and manual), 2 jobs
+  of 1 unit (j1 trusted, j2 disposable), 2 attempts per job, and 2 changes of the fleet, each a
+  restart under a configuration that declares m1 trusted, disposable, manual or not at all, or a
+  `Forget`. That is 3,664,019 states. A run with 3 attempts per job and 1 change was stopped
+  unfinished after 14 minutes on 2026-12-22, so nothing is claimed beyond these bounds.
+- **The properties come from the events.** `must` is the set of failed cleanups that no operator has
+  cleared, `reported` is the set of started attempts that an observation left out, and `last` is the
+  last assignment, start or failed cleanup. Each step writes them from the event alone. A planted bug
+  changes only what the scheduler or the worker does, so it cannot tell the property that something
+  went wrong.
+
+| Config | Result | Replayed by |
+| --- | --- | --- |
+| `FleetQuarantine.cfg` | passes | |
+| `FleetQuarantineNeedsReservation.cfg` | fails `EveryFailureOpens`: a cancel or an expiry before the report hides a failed cleanup | `trace_needs_reservation` |
+| `FleetQuarantineNoCharge.cfg` | fails `QuarantineHoldsCharge`: a quarantine without its charge | `trace_no_charge` |
+| `FleetQuarantineReportClears.cfg` | fails `OnlyOperatorCloses`: an observation closes a quarantine | `trace_report_clears` |
+| `FleetQuarantineReplayMoves.cfg` | fails `OnlyOperatorCloses`: a restart under another configuration moves a quarantine | `trace_replay_moves` |
+| `FleetQuarantineForgetClears.cfg` | fails `OnlyOperatorCloses`: `Forget` drops a quarantine | `trace_forget_clears` |
+| `FleetQuarantinePlaceQuarantined.cfg` | fails `NoAssignToQuarantined` | `trace_place_quarantined` |
+| `FleetQuarantineIgnoreTrust.cfg` | fails `TrustMatches` | `trace_ignore_trust` |
+| `FleetQuarantineChooseManual.cfg` | fails `ManualNeverChosen` | `trace_choose_manual` |
+| `FleetQuarantineKeepsForbidden.cfg` | fails `StartsWherePermitted`: a job assigned before a configuration change starts on a machine that is now forbidden | `trace_keeps_forbidden` |
+| `FleetQuarantineCancelAbandons.cfg` | fails `NothingAbandoned`: a cancel leaves a pending reservation | `trace_cancel_abandons` |
+| `FleetQuarantineObserveKeeps.cfg` | fails `SettledIsReleased`: a report without a started attempt leaves its live reservation | `trace_observe_keeps` |
+| `FleetQuarantineBlindStop.cfg` | fails `NothingLeftUnseen`: the worker does not look again after a stop | `trace_blind_stop` |
+
+The replays are in `crates/fleet-sched/tests/invariants/model_traces.rs`. `trace_blind_stop` runs the
+real worker and is in `crates/fleet-sched/tests/quarantine/worker.rs`. When a config's trace
+changes, change its replay.
+
+It is a safety check. It does not claim that a quarantine is ever cleared, or that a job on a
+quarantined machine finishes. It leaves out freshness, demand sizes other than one unit, VM host
+budgets, `NeedsConfirmation`, a report that arrives twice, and a worker that reports a command it
+was never allowed to start. Generated event sequences in `tests/invariants` cover the last two and
+the sizes. A configuration that makes a machine too small also takes back what has not started there.
+Only `tests/quarantine/reports.rs` covers that. The model assumes that the worker's look finds what is
+left. "Limits of these guarantees" in `docs/SCHEDULER.md` says what the look misses.
+
 ## Timing assumptions the model relies on
 
 The model has no clock. It assumes the following, and the Rust must make them true:
@@ -61,13 +109,16 @@ The model has no clock. It assumes the following, and the Rust must make them tr
 - A worker's copy of a lease runs out no later than the scheduler's, so a cut-off worker never
   starts an attempt the scheduler has already expired.
 
-`run_attempt` in `crates/fleet-sched/src/worker/attempt.rs` makes the third one true at the
-start: it never starts the command after its local deadline, and reports `NotStarted` instead.
+`Lease` in `crates/fleet-sched/src/worker/attempt.rs` makes the first one true for the whole
+attempt. Its task renews the lease from the accepted start until the finish report is answered, also
+while the worker uploads artifacts or cleans up. The worker's own deadline (the third one) stops a
+command that runs. After the command has ended it stops nothing, so an outage in between ends in a
+renewal or a refusal, and not in a second run. `begin` makes the third one true at the start: it never starts the command after its local deadline, and reports `NotStarted` instead.
 `config::check_timing` refuses timing values that break the first two.
 
 ## What the Rust must match
 
-The model was last synced with `crates/fleet-sched` on the branch `feat/distributed-workload-scheduler`.
+The models were last synced with `crates/fleet-sched` on the branch `feat/m4-trust-quarantine`.
 Mirror every change to these by hand, then rerun the models.
 
 | Model step | Rust |
@@ -75,46 +126,67 @@ Mirror every change to these by hand, then rerun the models.
 | `Submit` | `Scheduler::submit` in `src/core/scheduler.rs` |
 | `Place`, `Admits`, `Assign` | `Scheduler::place_queue` and `place` in `src/core/place.rs` |
 | `Age` (fits on the machine when empty) | the hold in `place_queue`, placed with `FleetView::without_fleet_work`, which drops the claims and gives back the CPU and memory Fleet's own processes use |
-| `Start` | `start` and `run_attempt` in `src/worker/attempt.rs`, after `Scheduler::start` |
+| `Start` | `start` and `begin` in `src/worker/attempt.rs`, after `Scheduler::start` |
 | `Finish`, fence check | `Scheduler::finish` |
-| `LeaseRunsOut`, `ReportLeaseLost` | `supervise` in `src/worker/attempt.rs` (reports `ExitStatus::LeaseLost`) and `Scheduler::finish` |
-| `Refused` | the heartbeat answer in `supervise` |
+| `LeaseRunsOut`, `ReportLeaseLost` | `Lease::halted` and `supervise` in `src/worker/attempt.rs` (reports `ExitStatus::LeaseLost`) and `Scheduler::finish` |
+| `Refused` | the heartbeat answer in `renew` |
 | `Release`, `Reconcile` | `Scheduler::observe`, with `live` from `observe_loop` in `src/worker/mod.rs` |
 | `Expire` | `Scheduler::expire_pending` and `Scheduler::expire_leases` |
 | `Resolve` | `Scheduler::resolve`, and `Scheduler::finish` with `NotStarted` from the worker |
 | `Restart` | `Owner::start` in `src/service/owner.rs` and `Scheduler::restart` |
+| FleetQuarantine: `Finish` | `stop`, `nothing_left` and `clean_up` in `src/worker/attempt.rs`, then `Scheduler::open_quarantine` and `Scheduler::finish` |
+| FleetQuarantine: `Omit`, `Clear`, `Forget`, `Cancel`, `Expire` | `Scheduler::observe`, `clear_quarantine`, `forget`, `cancel`, `expire_pending` and `expire_leases`, with `release` |
+| FleetQuarantine: `Restart` | `Event::Configured`, logged by `Owner::start` when the configuration changed, then `Scheduler::withdraw_unstarted` |
+| FleetQuarantine: `Admits` | `permitted` and the quarantine check in `src/core/place.rs` |
 
 ## What it does not cover
 
 It checks the design and the steps above, not every line of the Rust. Property tests in
-`crates/fleet-sched/tests/invariants` must cover what the model leaves out: compatibility and
-permission (invariant 3), health, foreign load, memory and disk readings, VM host budgets, the
-completion-time estimate, Cancel, priorities other than age, explain replay (invariant 10), and
+`crates/fleet-sched/tests/invariants` must cover what the models leave out: compatibility and the
+allowed classes and projects (invariant 3), health, foreign load, memory and disk readings, VM host
+budgets, the completion-time estimate, priorities other than age, explain replay (invariant 10), and
 source state and artifacts (invariant 9), and stop orders, which `Scheduler::stops` derives
-from the reservations and which `stops_follow_state` checks. The model treats Leased and Running as one state, so it
+from the reservations and which `stops_follow_state` checks. FleetScheduler.tla treats Leased and Running as one state, so it
 leaves out `start_within`, `requeue_margin` and the `POST /started` handshake. Safety configs
 leave ageing off, because a hold only ever removes placements.
 
 ## T3 delegate reservations
 
-ThreadPlacement.tla tracks two distinct keys racing for one host slot in
-`core/threads.rs` and `service/threads.rs`. Grant is the SQLite immediate transaction.
-A repeated key or a refused request stutters. Finish assumes a trusted parent has
-confirmed the terminal child. Restart preserves the ledger. ChangeCapacity includes
-stale reads, loss of a link, and a VM shrinking below its last free slot.
-KeepLocal is a reserve with `local` whose choice is the caller's own machine, or
-no machine. It ends the key in ran_locally, holding nothing, with no capacity
-guard, since Fleet may choose the caller's machine whatever the capacity. A
-reserve with `local` whose choice is the shared host is Grant.
-The model checks HostBound, FreshOnly and OneGrant. The Split, Stale and Lost
-configs break each one respectively. It also checks TerminalStays (an ended key
-stays ended across retries, capacity changes and a restart) and
-LocalNeverLaunched (an ended key never launched, so a held key is never ended).
-The Redecide config lets an ended key be granted again and breaks
-TerminalStays. The Steal config lets KeepLocal end a held key and breaks
-LocalNeverLaunched. Run the same verify-models command above.
-This is a safety check. It assumes no automatic retry and makes no progress claim
-if the parent disappears. Property tests check the numerical admission rule.
+ThreadPlacement.tla tracks two distinct keys (`"a"`, `"b"`) racing for one host slot in
+`core/threads.rs` and `service/threads.rs`. Bounds: 2 keys, 1 shared slot, wall clock
+`0..2` (stepping forward and backward), lifetime setting `{1, 2}` (changeable between steps),
+at most 1 restart, 1 pending lock-contended `Finish` slot, and at most 3 grants per trace.
+`Grant` is the SQLite `BEGIN IMMEDIATE` transaction; it reads the clock after taking the lock,
+advances the persisted `highWater` mark, stamps each hold's fixed `deadline = now + ttl`, and
+durably expires any past-deadline holds in the same write. `Expire` models a repeated reserve
+on a key past its deadline durably marking it expired. `StartFinish` and
+`CompletePendingFinish` model a `Finish` that captures wall clock before the lock and checks
+against the lock's clock (or, under `Bug = "prelock_clock"`, the pre-lock clock). `KeepLocal`
+is a reserve with `local` that ends the key in `ran_locally`, holding nothing, and also
+reclaims any past-deadline holds as a write step.
+
+Every invariant is derived from trace events and never from a flag set by a planted bug:
+`HostBound`, `FreshOnly`, `OneGrant`, `TerminalStays`, `LocalNeverLaunched`,
+`ExpiredNeverRevived` (a hold expired by a write step never returns to live holds under clock
+rollbacks, TTL changes, or restarts), `StaleReportRefused` (any accepted `Finish` or
+`NotStarted` targets a non-expired hold with matching fence before its deadline using the
+post-lock clock), `FenceMonotonic` (every grant's fence in `grantFences` is positive and
+strictly greater than every earlier grant's fence), `CapacityCountedOnce` (broker slot charge
+equals live holds and non-held states never count), and `PastDeadlineReclaimed` (no hold with
+`deadline <= highWater` remains held).
+
+Planted failing configs (all checked by `scripts/verify-models.sh` and replayed as Rust tests
+in `crates/fleet-sched/src/service/threads_tests.rs`): `Split` (`HostBound`), `Stale`
+(`FreshOnly`), `Lost` (`OneGrant`), `Redecide` (`TerminalStays`), `Steal`
+(`LocalNeverLaunched`), `Revive` (`ExpiredNeverRevived`), `StaleReport`
+(`StaleReportRefused`), `NoFence` (`FenceMonotonic`), `RecomputeClock` (`ExpiredNeverRevived`),
+`RecomputeTtl` (`ExpiredNeverRevived`), `PrelockClock` (`StaleReportRefused`),
+`DecreasingFence` (`FenceMonotonic`), and `NoExpiry` (`PastDeadlineReclaimed`). Run the same
+verify-models command above.
+This is a bounded safety check. It does not cover more than two keys, multi-slot hosts,
+multiple providers, SQLite corruption, or whether a remote T3 child still runs after its hold
+expires. Property tests in `crates/fleet-sched/src/core/threads_props.rs` check numerical
+admission and longer random sequences against an independent oracle.
 
 AutomaticDispatch.tla models one request ID in integrations/t3/automatic.patch:
 the first call and a retry, which can run beside it or after a restart. Each

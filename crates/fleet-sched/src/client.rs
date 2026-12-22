@@ -21,7 +21,7 @@ use crate::api::{
 use crate::config::ClassListing;
 use crate::core::{
     AttemptId, ClassName, Demand, ExitStatus, IdempotencyKey, JobId, JobSpec, JobState, MachineId, Mib, MilliCores,
-    Principal, Priority, ProjectName, RetryClass, SourceRef, Submitter,
+    Principal, Priority, ProjectName, RetryClass, SourceRef, Submitter, TrustClass,
 };
 use crate::http::Api;
 use crate::source::{self, BundleKind, Snapshot};
@@ -36,6 +36,8 @@ pub struct SubmitOptions {
     pub command: Vec<String>,
     /// The class. Inferred from the command when absent.
     pub class: Option<String>,
+    /// The trust class of machine this job requires.
+    pub trust: TrustClass,
     /// The retry class. The class's default when absent.
     pub retry: Option<RetryClass>,
     /// The priority.
@@ -222,6 +224,7 @@ impl Client {
                     .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
             ),
             class: class.name.clone(),
+            trust: options.trust,
             command,
             source: snapshot.as_ref().map(|snapshot| SourceRef {
                 repo: snapshot.remote.clone(),
@@ -413,6 +416,7 @@ impl Client {
         }
         println!("Job {}: {}", view.id, view.summary);
         println!("  class    {}", view.spec.class);
+        println!("  trust    {}", view.spec.trust);
         println!("  command  {}", view.spec.command.join(" "));
         println!("  retry    {}", retry_name(view.spec.retry));
         println!("  key      {}", view.spec.key);
@@ -493,17 +497,32 @@ impl Client {
     ///
     /// Fails when the job does not need confirmation.
     pub async fn resolve(&self, job: JobId, ran: bool) -> anyhow::Result<i32> {
-        let who = std::env::var("FLEET_WHO")
-            .or_else(|_| std::env::var("USER"))
-            .unwrap_or_else(|_| "unknown".to_owned());
         let view: JobView = self
             .api
-            .post(
-                &format!("/jobs/{job}/resolve"),
-                &serde_json::json!({ "ran": ran, "who": who }),
-            )
+            .post(&format!("/jobs/{job}/resolve"), &serde_json::json!({ "ran": ran }))
             .await?;
         self.show_job(&view)?;
+        Ok(0)
+    }
+
+    /// `fleet clear-quarantine`: an operator clears an open quarantine on a machine.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the machine has no open quarantine for the attempt or the caller is not an operator.
+    pub async fn clear_quarantine(&self, machine: &MachineId, attempt: AttemptId) -> anyhow::Result<i32> {
+        let updated: MachineCapacity = self
+            .api
+            .post(&format!("/machines/{machine}/quarantines/{attempt}/clear"), &())
+            .await?;
+        if self.json {
+            self.print_json(&updated)?;
+        } else {
+            println!(
+                "Cleared quarantine for attempt {attempt} on {machine}. Open quarantines remaining: {}.",
+                updated.quarantines.len()
+            );
+        }
         Ok(0)
     }
 
@@ -562,13 +581,25 @@ impl Client {
             return Ok(0);
         }
         println!(
-            "{:<20} {:<6} {:<6} {:>12} {:>12} {:>9}  WHY NOT",
-            "MACHINE", "READY", "FRESH", "FREE CPU", "FREE MEMORY", "ATTEMPTS"
+            "{:<20} {:<10} {:<6} {:<6} {:>12} {:>12} {:>9}  WHY NOT",
+            "MACHINE", "TRUST", "READY", "FRESH", "FREE CPU", "FREE MEMORY", "ATTEMPTS"
         );
         for machine in machines {
+            let why = match machine.problem {
+                Some(problem) => problem,
+                None if !machine.quarantines.is_empty() => {
+                    let first = &machine.quarantines[0];
+                    format!(
+                        "The machine is quarantined after failed cleanup of attempt {}: {}",
+                        first.attempt, first.reason
+                    )
+                }
+                None => String::new(),
+            };
             println!(
-                "{:<20} {:<6} {:<6} {:>12} {:>12} {:>9}  {}",
+                "{:<20} {:<10} {:<6} {:<6} {:>12} {:>12} {:>9}  {}",
                 machine.machine.to_string(),
+                machine.trust.map_or_else(|| "-".to_owned(), |trust| trust.to_string()),
                 yes_no(machine.ready),
                 yes_no(machine.fresh),
                 machine.free_cpu.map_or_else(|| "-".to_owned(), |cpu| cpu.to_string()),
@@ -576,7 +607,7 @@ impl Client {
                     .free_memory
                     .map_or_else(|| "-".to_owned(), |memory| memory.to_string()),
                 machine.reservations.len(),
-                machine.problem.unwrap_or_default()
+                why
             );
         }
         Ok(0)

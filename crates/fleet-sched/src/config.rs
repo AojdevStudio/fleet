@@ -10,11 +10,16 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::core::auth::{Caller, Grant};
 use crate::core::{
     Allowed, Arch, BytesPerSec, Capability, ClassName, ClassSpec, ClassTable, Config, Demand, DurationMs, Gpu, GpuKind,
     HealthLimits, HostBudget, HostId, Interval, LoadPerCore, MachineId, MachineSpec, Mib, MilliCores, Needs, Os,
-    Permille, Policy, ProbeCommand, ProjectName, RetryClass, Scope, SpeedFactor, Split, Volume,
+    Permille, PlacementMode, Policy, Principal, ProbeCommand, ProjectName, RetryClass, Scope, SpeedFactor, Split,
+    TrustClass, Volume,
 };
+
+/// The credential name assigned to the legacy top-level `token_file`, which grants `client` only.
+pub const LEGACY_CLIENT_NAME: &str = "legacy-client";
 
 /// A configuration file could not be used. The text is a sentence for the operator.
 #[derive(Debug, thiserror::Error)]
@@ -47,6 +52,15 @@ pub struct ClassListing {
     pub matches: Vec<String>,
 }
 
+/// One configured credential: its caller identity and the path to its bearer token file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CredentialSpec {
+    /// The credential's name, role, and optional worker machine binding.
+    pub caller: Caller,
+    /// The file that holds this credential's bearer token.
+    pub token_file: PathBuf,
+}
+
 /// Everything `fleet serve` needs, parsed and checked.
 #[derive(Debug, Clone)]
 pub struct ServiceConfig {
@@ -54,8 +68,8 @@ pub struct ServiceConfig {
     pub listen: SocketAddr,
     /// The folder for the event log, bundles, logs and artifacts.
     pub data: PathBuf,
-    /// The file that holds the bearer token.
-    pub token_file: PathBuf,
+    /// Every configured role-scoped credential (including any legacy `token_file` as `client`).
+    pub credentials: Vec<CredentialSpec>,
     /// The core's configuration.
     pub core: Config,
     /// How often things happen.
@@ -85,7 +99,9 @@ impl ServiceConfig {
             .map_err(|ConfigError(message)| ConfigError(format!("{}: {message}", classes_path.display())))?;
         let mut config = build(file, classes)?;
         config.data = base.join(&config.data);
-        config.token_file = base.join(&config.token_file);
+        for credential in &mut config.credentials {
+            credential.token_file = base.join(&credential.token_file);
+        }
         Ok(config)
     }
 }
@@ -128,6 +144,32 @@ fn build(file: ServiceFile, classes: Vec<ClassListing>) -> Result<ServiceConfig,
             return fail("Two machines in the configuration have the same id.");
         }
     }
+    let mut credentials = Vec::new();
+    let mut credential_names = BTreeSet::new();
+    if let Some(token_file) = file.token_file {
+        let name = Principal::from(LEGACY_CLIENT_NAME);
+        credential_names.insert(name.clone());
+        credentials.push(CredentialSpec {
+            caller: Caller {
+                name,
+                grant: Grant::Client,
+            },
+            token_file,
+        });
+    }
+    for entry in file.credentials {
+        let spec = entry.parse(&machines)?;
+        if !credential_names.insert(spec.caller.name.clone()) {
+            return fail(format!(
+                "Two credentials in the configuration share the name {}.",
+                spec.caller.name
+            ));
+        }
+        credentials.push(spec);
+    }
+    if credentials.is_empty() {
+        return fail("Configure at least one [[credentials]] entry or a legacy token_file.");
+    }
     let table = ClassTable(
         classes
             .iter()
@@ -140,11 +182,23 @@ fn build(file: ServiceFile, classes: Vec<ClassListing>) -> Result<ServiceConfig,
     if file.threads.as_ref().is_some_and(|t| !t.valid_providers()) {
         return fail("Supply nonempty T3 provider names without surrounding whitespace or slashes.");
     }
+    if file.threads.as_ref().is_some_and(|t| !t.valid_hold_ttl()) {
+        return fail(format!(
+            "The T3 hold_ttl_ms must be between 1 ms and {} ms.",
+            crate::core::threads::MAX_HOLD_TTL_MS
+        ));
+    }
+    if file.threads.as_ref().is_some_and(|t| !t.valid_max_clock_skew()) {
+        return fail(format!(
+            "The T3 max_clock_skew_ms must be between 1 ms and {} ms.",
+            crate::core::threads::MAX_MAX_CLOCK_SKEW_MS
+        ));
+    }
     Ok(ServiceConfig {
         threads: file.threads,
         listen: file.listen,
         data: file.data,
-        token_file: file.token_file,
+        credentials,
         core: Config {
             policy,
             classes: table,
@@ -199,7 +253,9 @@ pub fn check_timing(policy: &Policy, cadence: &Cadence) -> Result<(), ConfigErro
 struct ServiceFile {
     listen: SocketAddr,
     data: PathBuf,
-    token_file: PathBuf,
+    token_file: Option<PathBuf>,
+    #[serde(default)]
+    credentials: Vec<CredentialFile>,
     classes: PathBuf,
     policy: PolicyFile,
     threads: Option<crate::core::threads::ThreadPolicy>,
@@ -207,6 +263,62 @@ struct ServiceFile {
     machines: Vec<MachineFile>,
     #[serde(default)]
     hosts: Vec<HostFile>,
+}
+
+/// Internally tagged so a worker without a machine and a non-worker with a machine cannot parse.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "role", rename_all = "kebab-case", deny_unknown_fields)]
+enum CredentialFile {
+    Client {
+        name: String,
+        token_file: PathBuf,
+    },
+    Worker {
+        name: String,
+        machine: String,
+        token_file: PathBuf,
+    },
+    Operator {
+        name: String,
+        token_file: PathBuf,
+    },
+}
+
+impl CredentialFile {
+    fn parse(self, machines: &BTreeMap<MachineId, MachineSpec>) -> Result<CredentialSpec, ConfigError> {
+        let (name, grant, token_file) = match self {
+            CredentialFile::Client { name, token_file } => {
+                check_name(&name, "credential")?;
+                (name, Grant::Client, token_file)
+            }
+            CredentialFile::Worker {
+                name,
+                machine,
+                token_file,
+            } => {
+                check_name(&name, "credential")?;
+                check_name(&machine, "machine")?;
+                let machine_id = MachineId(machine);
+                if !machines.contains_key(&machine_id) {
+                    return fail(format!(
+                        "Worker credential {name} names machine {machine_id}, which has no [[machines]] entry."
+                    ));
+                }
+                (name, Grant::Worker { machine: machine_id }, token_file)
+            }
+            CredentialFile::Operator { name, token_file } => {
+                check_name(&name, "credential")?;
+                (name, Grant::Operator, token_file)
+            }
+        };
+        Ok(CredentialSpec {
+            caller: Caller {
+                name: Principal(name),
+                grant,
+            },
+            token_file,
+        })
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -279,6 +391,9 @@ struct MachineFile {
     id: String,
     os: Os,
     arch: Arch,
+    trust: Option<TrustClass>,
+    #[serde(default)]
+    placement: PlacementMode,
     cores: f64,
     #[serde(default)]
     protected: ProtectedFile,
@@ -305,6 +420,9 @@ impl MachineFile {
     ) -> Result<MachineSpec, ConfigError> {
         check_name(&self.id, "machine")?;
         let id = self.id;
+        let Some(trust) = self.trust else {
+            return fail(format!("Machine {id} must set trust = \"trusted\" or \"disposable\"."));
+        };
         let allowed_classes = match self.classes {
             None => Scope::Any,
             Some(names) => {
@@ -342,6 +460,8 @@ impl MachineFile {
         Ok(MachineSpec {
             os: self.os,
             arch: self.arch,
+            trust,
+            placement: self.placement,
             cores: cores(self.cores, &format!("The core count of machine {id}"))?,
             protected: Demand {
                 cpu: cores(self.protected.cpu, &format!("The protected CPU of machine {id}"))?,

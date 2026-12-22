@@ -4,8 +4,43 @@
 
 listen = "0.0.0.0:7480"
 data = "fleet-sched-data"
-token_file = "fleet-sched.token"
 classes = "classes.toml"
+
+# Optional legacy top-level token_file: grants the `client` role only (refused on every worker
+# and operator route). Keep it during migration from single-token configs, or use [[credentials]]
+# exclusively.
+# token_file = "fleet-sched.token"
+
+# Role-scoped credentials. Every entry names a principal, one role (`client`, `worker`, or
+# `operator`), and a mode-600 token file. Each `worker` credential must name one `machine` from
+# [[machines]] below; `client` and `operator` credentials may not set `machine`.
+[[credentials]]
+name = "agent-client"
+role = "client"
+token_file = "tokens/client.token"
+
+[[credentials]]
+name = "worker-mac-build-01"
+role = "worker"
+machine = "mac-build-01"
+token_file = "tokens/worker-mac-build-01.token"
+
+[[credentials]]
+name = "worker-linux-build-01"
+role = "worker"
+machine = "linux-build-01"
+token_file = "tokens/worker-linux-build-01.token"
+
+[[credentials]]
+name = "worker-linux-vm-01"
+role = "worker"
+machine = "linux-vm-01"
+token_file = "tokens/worker-linux-vm-01.token"
+
+[[credentials]]
+name = "operator-alice"
+role = "operator"
+token_file = "tokens/operator-alice.token"
 
 [policy]
 # A machine with no observation younger than this gets no new work. It must be shorter than
@@ -37,6 +72,9 @@ heartbeat_every_ms = 5000
 id = "mac-build-01"
 os = "macos"
 arch = "arm64"
+# Required, no default: "trusted" or "disposable". Jobs run only on a matching trust class.
+trust = "trusted"
+# Optional, defaults to "automatic". Set placement = "manual" to prevent automatic placement.
 cores = 18
 # Kept free for services and the person at the keyboard.
 protected = { cpu = 2, memory_mib = 8192 }
@@ -57,6 +95,7 @@ link_mib_per_s = 100
 id = "linux-build-01"
 os = "linux"
 arch = "x86-64"
+trust = "trusted"
 cores = 8
 protected = { cpu = 1, memory_mib = 2048 }
 load_knee = 1.5
@@ -73,6 +112,8 @@ link_mib_per_s = 100
 id = "linux-vm-01"
 os = "linux"
 arch = "x86-64"
+trust = "disposable"
+placement = "automatic"
 cores = 8
 protected = { cpu = 1, memory_mib = 1024 }
 load_knee = 1.2
@@ -95,6 +136,11 @@ memory_mib = 24576
 # [threads]
 # cores_per_thread = 1
 # mb_per_thread = 1500
+# # Unconfirmed holds expire after this many milliseconds (default 1800000 = 30 min, max 7 days).
+# hold_ttl_ms = 1800000
+# # Maximum allowed positive clock skew (stored high-water mark minus wall clock) before
+# # warning and refusing new grants (default 60000 = 60 s, max 7 days).
+# max_clock_skew_ms = 60000
 #
 # # Optional fleet-wide concurrent hold caps per provider prefix (the part before `/` in `model`).
 # # Providers omitted here are governed only by host and environment limits.

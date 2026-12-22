@@ -5,8 +5,8 @@ use std::collections::BTreeSet;
 use crate::api::{self, Explanation, JobView, MachineCapacity};
 use crate::core::{
     AttemptId, Claim, ClassName, ClassSpec, Demand, DurationMs, ExitStatus, JobId, JobRecord, JobRequest, JobSpec,
-    JobState, MachineId, Needs, Principal, Priority, RetryClass, Scheduler, Scope, Split, Submitter, Timestamp,
-    Verdict, place,
+    JobState, MachineId, MilliCores, Needs, Principal, Priority, RetryClass, Scheduler, Scope, Split, Submitter,
+    Timestamp, Verdict, place,
 };
 
 /// One job as the client sees it.
@@ -128,11 +128,17 @@ fn seconds(duration: DurationMs) -> f64 {
 }
 
 /// Every machine's capacity now. It asks `place` about a job with no demand, so the fresh,
-/// health and fit checks are the same ones placement uses.
+/// health and fit checks are the same ones placement uses. A machine that left the configuration
+/// is listed while it has an open quarantine, so an operator can find and clear it.
 #[must_use]
 pub fn capacity(scheduler: &Scheduler, now: Timestamp) -> Vec<MachineCapacity> {
     let view = scheduler.view();
     let policy = view.policy;
+    let left: BTreeSet<&MachineId> = scheduler
+        .quarantines()
+        .map(|quarantine| &quarantine.machine)
+        .filter(|machine| !view.machines.contains_key(*machine))
+        .collect();
     view.machines
         .iter()
         .map(|(id, machine)| {
@@ -148,6 +154,9 @@ pub fn capacity(scheduler: &Scheduler, now: Timestamp) -> Vec<MachineCapacity> {
                 .collect();
             let mut entry = MachineCapacity {
                 machine: id.clone(),
+                trust: Some(spec.trust),
+                placement: Some(spec.placement),
+                quarantines: machine.quarantines.clone(),
                 fresh: age.is_some_and(|age| age < policy.stale_after),
                 age,
                 ready: false,
@@ -178,6 +187,7 @@ pub fn capacity(scheduler: &Scheduler, now: Timestamp) -> Vec<MachineCapacity> {
                 spec: JobSpec {
                     key: "capacity".into(),
                     class,
+                    trust: spec.trust,
                     command: Vec::new(),
                     source: None,
                     project,
@@ -215,5 +225,34 @@ pub fn capacity(scheduler: &Scheduler, now: Timestamp) -> Vec<MachineCapacity> {
             }
             entry
         })
+        .chain(left.into_iter().map(|machine| unconfigured(scheduler, machine.clone())))
         .collect()
+}
+
+/// The entry of a machine that left the configuration. Its trust class, its placement mode and
+/// its cores are unknown, and it takes no work.
+#[must_use]
+pub fn unconfigured(scheduler: &Scheduler, machine: MachineId) -> MachineCapacity {
+    let held: Vec<_> = scheduler
+        .reservations()
+        .filter(|reservation| reservation.machine == machine)
+        .collect();
+    MachineCapacity {
+        trust: None,
+        placement: None,
+        quarantines: scheduler.quarantines_for(&machine).cloned().collect(),
+        fresh: false,
+        age: None,
+        ready: false,
+        problem: Some("The machine is not in the service's configuration.".to_owned()),
+        free_cpu: None,
+        free_memory: None,
+        cores: MilliCores(0),
+        reserved: held
+            .iter()
+            .fold(Demand::default(), |sum, reservation| sum + reservation.demand),
+        reservations: held.iter().map(|reservation| reservation.attempt).collect(),
+        observation: None,
+        machine,
+    }
 }

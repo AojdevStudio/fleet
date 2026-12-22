@@ -43,18 +43,37 @@ pub struct Owner {
 impl Owner {
     /// Rebuilds the scheduler from the log, records a restart, and starts the owner thread.
     ///
+    /// The log also holds each configuration the service ran under. History replays under those,
+    /// and the one `scheduler` was made with takes over at the end. So a changed configuration
+    /// cannot rewrite where an attempt ran or which machine is quarantined.
+    ///
     /// # Errors
     ///
-    /// Fails when the log cannot be read or the restart cannot be recorded.
+    /// Fails when the log cannot be read, when it holds a job from before configurations were
+    /// logged, or when the restart cannot be recorded.
     pub fn start(mut scheduler: Scheduler, mut log: EventLog) -> anyhow::Result<Owner> {
         let mut clock = Clock::default();
+        let current = Event::Configured(Box::new(scheduler.config().clone()));
+        let mut logged = None;
         let history = log.read_all()?;
         let replayed = history.len();
         for (at, event) in history {
             clock.last = clock.last.max(at.0);
+            match &event {
+                Event::Configured(_) => logged = Some(event.clone()),
+                Event::Submit(_) if logged.is_none() => anyhow::bail!(
+                    "The event log holds a job and not the configuration it was accepted under, so an earlier version of fleet wrote it. This version cannot replay it."
+                ),
+                _ => {}
+            }
             scheduler.apply(at, event);
         }
         let at = clock.now();
+        let configured = logged.is_some();
+        if logged.is_some_and(|logged| logged != current) {
+            log.append(at, &current)?;
+            scheduler.apply(at, current);
+        }
         log.append(at, &Event::Restarted)?;
         scheduler.apply(at, Event::Restarted);
         tracing::info!(replayed, "rebuilt the scheduler from the event log");
@@ -64,7 +83,12 @@ impl Owner {
         std::thread::Builder::new()
             .name("fleet-scheduler".into())
             .spawn(move || {
-                let mut state = State { scheduler, log, clock };
+                let mut state = State {
+                    scheduler,
+                    log,
+                    clock,
+                    configured,
+                };
                 while let Some(command) = receiver.blocking_recv() {
                     match command {
                         Command::Apply { event, reply } => {
@@ -149,15 +173,34 @@ struct State {
     scheduler: Scheduler,
     log: EventLog,
     clock: Clock,
+    /// Whether the log holds a configuration.
+    configured: bool,
 }
 
 impl State {
     /// Logs, commits and applies `event`. After a change that can free capacity or add work it
     /// also logs and applies a tick, so queued jobs do not wait for the timer.
+    ///
+    /// The configuration goes into the log before its first event. A thread broker applies none, so
+    /// its log stays one that a binary from before [`Event::Configured`] can read.
+    ///
+    /// # Errors
+    ///
+    /// Fails when `event` could not be logged, and then it was not applied. The answer is about
+    /// `event` alone: when the tick after it fails, the timer's next tick does its work.
     fn apply(&mut self, event: Event) -> anyhow::Result<Applied> {
+        if !self.configured {
+            let configured = Event::Configured(Box::new(self.scheduler.config().clone()));
+            self.log.append(self.clock.now(), &configured)?;
+            self.configured = true;
+        }
         let follow_with_tick = matches!(
             event,
-            Event::Submit(_) | Event::Finished { .. } | Event::Cancel(_) | Event::Resolve { .. }
+            Event::Submit(_)
+                | Event::Finished { .. }
+                | Event::Cancel(_)
+                | Event::Resolve { .. }
+                | Event::ClearQuarantine { .. }
         );
         let at = self.clock.now();
         self.log.append(at, &event)?;
@@ -165,8 +208,10 @@ impl State {
         let released = effects.iter().any(|effect| matches!(effect, Effect::Released { .. }));
         if (follow_with_tick || released) && self.tick_needed() {
             let at = self.clock.now();
-            self.log.append(at, &Event::Tick)?;
-            effects.extend(self.scheduler.apply(at, Event::Tick));
+            match self.log.append(at, &Event::Tick) {
+                Ok(()) => effects.extend(self.scheduler.apply(at, Event::Tick)),
+                Err(error) => tracing::error!(%error, "could not record the tick after an event"),
+            }
         }
         Ok(Applied { at, effects })
     }
