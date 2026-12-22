@@ -16,7 +16,8 @@ import type { OrgAuth } from "../bindings/OrgAuth";
 import type { RepoScope } from "../bindings/RepoScope";
 import type { T3Handoff } from "../bindings/T3Handoff";
 import type { T3Status } from "../bindings/T3Status";
-import { previewFleet } from "./preview";
+import type { FleetProjects } from "../bindings/FleetProjects";
+import { previewFleet, previewProjects } from "./preview";
 
 const previewConfigEvents = new EventTarget();
 
@@ -44,6 +45,7 @@ export const commands = {
   getFleet: (): Promise<FleetView> => (isTauri ? invoke("get_fleet") : Promise.resolve(previewFleet())),
   getConfig: (): Promise<AppConfig> =>
     isTauri ? invoke("get_config") : Promise.resolve({ orgs: [], machinePreferences: {}, demoMode: true, localApi: false, desktopNotifications: false, seeThrough: 50, inventoryPath: null, slopalyticsUrl: null, t3Project: null, broker: null }),
+  readProjects: (): Promise<FleetProjects> => (isTauri ? invoke("read_projects") : Promise.resolve(previewProjects())),
   refreshNow: () => invoke<void>("refresh_now"),
   addOrg: (login: string, auth: OrgAuth, token: string | null, repoScope: RepoScope) =>
     updateConfig("add_org", { login, auth, token, repoScope }),

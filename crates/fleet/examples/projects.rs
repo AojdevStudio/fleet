@@ -76,7 +76,8 @@ async fn run() -> Result<bool, String> {
         (Some(_), _) => return Err("--commit takes a full commit ID and needs --repository.".into()),
     };
 
-    let setting = BrokerSetting::parse(&approved.broker.address, &approved.broker.token_file)?;
+    let broker = approved.broker.as_ref().ok_or("the file has no [broker].")?;
+    let setting = BrokerSetting::parse(&broker.address, &broker.token_file)?;
     let runner = Arc::new(SubprocessRunner);
     let remote = RemoteClient::new(runner.clone(), Duration::from_secs(20), Programs::installed());
     let local = RemoteClient::local(runner, Duration::from_secs(20));

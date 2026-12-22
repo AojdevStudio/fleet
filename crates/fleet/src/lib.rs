@@ -21,6 +21,7 @@ pub mod broker;
 mod cli;
 pub mod demo;
 pub mod demo_desired;
+pub mod demo_projects;
 pub mod derive;
 pub mod desired;
 pub mod engine;

@@ -1,3 +1,5 @@
+import type { FleetProjects } from "../bindings/FleetProjects";
+import projects from "../fixtures/demo-projects.json";
 import type { FleetView } from "../bindings/FleetView";
 import fixture from "../fixtures/demo-fleet.json";
 
@@ -13,6 +15,13 @@ function shiftTimestamps<T>(value: T, deltaMs: number): T {
     return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, shiftTimestamps(v, deltaMs)])) as T;
   }
   return value;
+}
+
+/** Browser-only preview of the Projects page. `?projects=notSetUp` in the URL shows that state. */
+export function previewProjects(): FleetProjects {
+  const asked = typeof location === "undefined" ? null : new URLSearchParams(location.search).get("projects");
+  if (asked === "notSetUp") return { state: "notSetUp", path: "/Users/you/fleet/inventory/projects.toml" };
+  return { ...(projects as FleetProjects), readAt: new Date().toISOString() } as FleetProjects;
 }
 
 /** Browser-only preview: the demo fixture with timestamps moved to now. */

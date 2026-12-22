@@ -6,6 +6,7 @@ import { commands, isLive, isTauri } from "../lib/tauri";
 import { useUi } from "../store";
 import { AddMachine } from "./details/AddMachine";
 import { LoadBalancingDetail } from "./details/LoadBalancing";
+import { ProjectsDetail } from "./details/Projects";
 import { LB_TEXT } from "../lib/loadBalancingText";
 import { MachineDetail } from "./details/MachineDetail";
 import { Overview } from "./details/Overview";
@@ -35,6 +36,7 @@ export function DetailPane({ view, selection }: { view: FleetView; selection: Se
   if (selection.kind === "overview") crumbs.push({ label: "Fleet overview" });
   if (selection.kind === "queue") crumbs.push({ label: "Queued jobs" });
   if (selection.kind === "load-balancing") crumbs.push({ label: LB_TEXT.title });
+  if (selection.kind === "projects") crumbs.push({ label: "Projects" });
   if (selection.kind === "add-machine") crumbs.push({ label: "Add host" });
   if (selection.kind === "moving") crumbs.push({ label: "Moving to central" });
   if (selection.kind === "retiring") crumbs.push({ label: "Retiring" });
@@ -46,6 +48,7 @@ export function DetailPane({ view, selection }: { view: FleetView; selection: Se
     case "overview": body = <Overview view={view} />; break;
     case "queue": body = <QueueDetail view={view} />; break;
     case "load-balancing": body = <LoadBalancingDetail view={view} />; break;
+    case "projects": body = <ProjectsDetail />; break;
     case "machine": body = machine ? <MachineDetail machine={machine} view={view} /> : null; break;
     case "runner": body = runner ? <RunnerDetail runner={runner} view={view} /> : null; break;
     case "add-machine": body = <AddMachine view={view} />; break;

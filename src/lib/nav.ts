@@ -8,6 +8,7 @@ export type Selection =
   | { kind: "overview" }
   | { kind: "queue" }
   | { kind: "load-balancing" }
+  | { kind: "projects" }
   | { kind: "moving" }
   | { kind: "retiring" }
   | { kind: "machine"; id: string }
@@ -19,6 +20,7 @@ export function selectionId(s: Selection): string {
     case "overview":
     case "queue":
     case "load-balancing":
+    case "projects":
     case "moving":
     case "retiring":
     case "add-machine":
