@@ -1171,6 +1171,7 @@ fn finding2_real_clock_lock_contention_refuses_late_finish_and_decides_reserve_a
 /// Finding 3 (F3.4): Frozen-client contract test.
 /// 1. Compares the hand-written list of six legacy reply states against the `Reply` decoder in
 ///    `integrations/t3/automatic.patch`. A rebase onto a newer T3 may change the rest of it.
+///    The patch must not ask for the seventh state, `expired`.
 /// 2. Verifies every broker reply to a non-opted-in request stays in those six states (an expired
 ///    hold answers `withdrawn`, never `expired` or `launch`), and opt-in `allow_expired: true`
 ///    answers `expired`.
@@ -1204,6 +1205,11 @@ fn frozen_legacy_client_contract() {
         parsed_states,
         LEGACY_STATES.to_vec(),
         "automatic.patch Reply decoder states changed"
+    );
+    // The opt-in makes the broker answer `expired`, which this decoder does not know.
+    assert!(
+        !patch_text.contains("allow_expired"),
+        "automatic.patch asks for `expired` replies that its Reply decoder refuses"
     );
 
     // Explicit `"allow_expired": null` must be refused at JSON parse time.
