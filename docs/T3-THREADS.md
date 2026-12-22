@@ -384,9 +384,13 @@ Read the board with care:
   hold's grant time but no deadline: `requests` has `granted_ms` and no
   `expires_at_ms`, or a row has a `granted_ms` and no `expires_at_ms`. It can't
   say whether such a hold already lost its slot, so the broker's reads and
-  writes, `prepare-downgrade` and `reset-clock` all refuse it and leave the file
-  unchanged. To start an empty store, stop `fleet serve` and move the file aside.
-  The new store won't know about any slot the old one held.
+  writes, `prepare-downgrade` and `reset-clock` all refuse it and change no data
+  in it. SQLite itself may still fold a leftover `-wal` file into the store when
+  it closes, if someone switched the store to WAL. Fleet never does. To start an
+  empty store, stop `fleet serve` and everything else that has the file open, then
+  move the file aside together with any `-wal`, `-shm`, or `-journal` file beside
+  it, because those can hold saved data. The new store won't know about any slot
+  the old one held.
 - Downgrade and re-upgrade: a pre-lease (`main`) broker does not read
   `expired_ms` and counts stamped expired holds as live holds (answering
   `waiting` and allowing late `finish`). Before downgrading, stop new

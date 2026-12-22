@@ -125,7 +125,7 @@ pub(super) fn refuse_unreleased_format(db: &Connection, path: &Path) -> Result<(
 
 fn unreleased_format(path: &Path) -> ApiError {
     ApiError::conflict(format!(
-        "Fleet can't use the thread store {}. An unreleased development build wrote it, with hold grant times but no deadlines. Fleet left it unchanged. To start an empty store, stop fleet serve and move the file aside. The new store won't know about any slot the old one held.",
+        "Fleet can't use the thread store {}. An unreleased development build wrote it, with hold grant times but no deadlines. Fleet changed no data in it. To start an empty store, stop fleet serve and everything else that has the file open, then move the file aside together with any file beside it that has the same name plus -wal, -shm, or -journal, because those can hold saved data. The new store won't know about any slot the old one held.",
         path.display()
     ))
 }

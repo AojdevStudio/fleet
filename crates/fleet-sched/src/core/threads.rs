@@ -564,6 +564,9 @@ impl ThreadPolicy {
                 return match state {
                     StoredState::RanLocally { .. } => Err(LEFT_LOCAL),
                     StoredState::Expired { .. } => Err(HOLD_EXPIRED),
+                    // `prepare-downgrade` marks an expired hold as withdrawn, for an older broker
+                    // that knows no expiry. The hold still expired, so a late report is refused.
+                    StoredState::Withdrawn if saved.expired_ms.is_some() => Err(HOLD_EXPIRED),
                     StoredState::Withdrawn => {
                         if saved.environment.as_ref() != Some(environment) || saved.child.is_some() {
                             return Err("Only the assigned machine can return an unused permit.");

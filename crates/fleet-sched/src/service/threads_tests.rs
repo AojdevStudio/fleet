@@ -1475,9 +1475,6 @@ fn finding4_downgrade_null_rows_are_backfilled_on_reupgrade() {
     assert_eq!(board.totals.expired, 2);
 }
 
-/// Migrating an intermediate `ebd5116`-shaped database (has `granted_ms` and `fence`, lacks
-/// `expires_at_ms` and `expired_ms`) preserves each hold's original `granted_ms + evidence.policy.hold_ttl_ms`
-/// deadline and expires overdue holds cleanly. Schema and evidence shape taken from commit `ebd5116`.
 /// Exact DDL written by intermediate commit `ebd5116` (`git show ebd5116:crates/fleet-sched/src/service/threads.rs`).
 const EBD5116_DDL: &str = r#"
 CREATE TABLE requests (
@@ -1617,7 +1614,7 @@ fn an_unreleased_format_store_is_refused_on_every_path_and_left_unchanged() {
             match open(&broker, &path, folder.path()) {
                 Err(message)
                     if message.contains("An unreleased development build wrote it")
-                        && message.contains("Fleet left it unchanged.") => {}
+                        && message.contains("Fleet changed no data in it.") => {}
                 Err(message) => wrong.push(format!("{store}, {name}: another error: {message}")),
                 Ok(()) => wrong.push(format!("{store}, {name}: accepted")),
             }
@@ -1711,6 +1708,29 @@ fn item2_prepare_downgrade_clears_stamped_expired_rows_for_pre_lease_broker() {
     assert!(!second_run.applied);
     assert!(second_run.withdrawn_keys.is_empty());
     assert_eq!(std::fs::read(&path).unwrap(), after);
+
+    // Back on this broker, `first` is still an expired hold. The `withdrawn` row is there for the
+    // older broker only, so a late report is refused and changes nothing.
+    for fence in [None, Some(Fence(1))] {
+        let not_started = Request::NotStarted {
+            key: "first".into(),
+            environment: "east".into(),
+            fence,
+        };
+        let finish = Request::Finish {
+            key: "first".into(),
+            child: "child-first".into(),
+            fence,
+        };
+        for (report, message) in [
+            (not_started, "This hold has expired."),
+            (finish, "A withdrawn permit has no child."),
+        ] {
+            let refused = broker.apply_at(&path, &report, 10_800).unwrap_err();
+            assert_eq!(refused.message, message, "{report:?}");
+            assert_eq!(std::fs::read(&path).unwrap(), after, "{report:?}");
+        }
+    }
 }
 
 fn skew_broker(hold_ttl_ms: u64, max_clock_skew_ms: u64, two_envs: bool) -> Broker {
