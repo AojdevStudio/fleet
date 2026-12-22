@@ -415,7 +415,7 @@ To roll back or downgrade the broker to a pre-lease binary:
 
 1. Stop new submissions, drain or cancel pending T3 tasks, and finish or
    withdraw every live hold.
-2. Stop `fleet serve` and reconcile durably expired holds before starting the
+2. Stop `fleet serve` and record durably expired holds before starting the
    older binary. A pre-lease broker ignores `expired_ms` and counts every
    stamped expired row as a live hold (answering `waiting` even with zero live
    holds, and accepting late `finish` reports). Inspect first (dry run):

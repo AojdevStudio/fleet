@@ -242,9 +242,10 @@ Clock-skew detection, bound, and recovery:
   It shows `high_water_ms`, `wall_now_ms`, `clock_skew_ms`, the count of
   stamped expired holds, and every live hold whose deadline depends on the
   skewed mark. Run with `--apply` to reset `broker_clock.high_water_ms` to
-  `wall_now_ms`. Resetting is safe only when the store has durable `expired_ms`
-  columns and no unmigrated intermediate holds (the command refuses otherwise
-  and stamps any past-mark unstamped hold expired in the same transaction).
+  `wall_now_ms`, read after the command holds the store's write lock. Resetting
+  is safe only when the store has durable `expired_ms` columns (the command
+  refuses otherwise). It stamps any past-mark unstamped hold expired in the same
+  transaction.
   Durably stamped holds (`expired_ms IS NOT NULL`) remain expired forever
   regardless of `high_water_ms`. Live holds that were granted under a skewed
   clock keep their stored `expires_at_ms` until finished or withdrawn.
@@ -372,29 +373,20 @@ Read the board with care:
 - A store from before withdrawals, with no `withdrawn` table, reads with no
   withdrawn keys. A store with no `ran_locally` table reads with no keys in
   that state, and the broker creates that table with its first `ran_locally`
-  record. A store from before hold leases (shape 1, production/main: no
+  record. A store from before hold leases (the released format: no
   `granted_ms`, `expires_at_ms`, `fence`, or `expired_ms` columns, or rows
   inserted with `granted_ms IS NULL` and `expires_at_ms IS NULL`) reads active
   legacy holds as live without expiring them immediately; on the first write the
   broker adds any missing columns, creates `broker_clock`, and backfills each
   such hold with `granted_ms = now`, `expires_at_ms = now + hold_ttl_ms`, and
   monotonic fences.
-- An intermediate pre-deadline store (shape 2, written by the earlier branch
-  revision `ebd5116`, where holds have `granted_ms` and `fence` but lack
-  `expires_at_ms` and `expired_ms`) never uses the current `hold_ttl_ms` to
-  compute an existing hold's deadline. Both read paths (`GET /v1/threads`,
-  `status`) and write paths read the original lifetime from each hold's own
-  recorded `evidence.policy.hold_ttl_ms` and evaluate `granted_ms +
-  evidence.policy.hold_ttl_ms`, so overdue holds never appear revived and valid
-  long-lived holds are never evicted early. If any intermediate hold lacks
-  usable `evidence.policy.hold_ttl_ms`, or if live-looking holds exceed any
-  environment/host/provider limit or contradict grant-time `evidence.held` or a
-  later `granted_ms` (possible prior reclamation or clock rollback), the broker
-  **fails closed** (HTTP 409) on all thread routing reads and writes without
-  modifying the database, names every affected key, and requires offline
-  reconciliation: stop `fleet serve` and run
-  `fleet thread-store --config <service.toml> reconcile` (dry run by default;
-  pass `--apply --expire <key> --keep-live <key>` once reviewed).
+- A store written by an unreleased development build (commit `ebd5116`) records a
+  hold's grant time but no deadline: `requests` has `granted_ms` and no
+  `expires_at_ms`, or a row has a `granted_ms` and no `expires_at_ms`. It can't
+  say whether such a hold already lost its slot, so the broker's reads and
+  writes, `prepare-downgrade` and `reset-clock` all refuse it and leave the file
+  unchanged. To start an empty store, stop `fleet serve` and move the file aside.
+  The new store won't know about any slot the old one held.
 - Downgrade and re-upgrade: a pre-lease (`main`) broker does not read
   `expired_ms` and counts stamped expired holds as live holds (answering
   `waiting` and allowing late `finish`). Before downgrading, stop new
@@ -417,8 +409,8 @@ broker's lease, fencing, clock, and capacity rules with `everystate` (`sh script
   `0..2` (stepping forward or backward), `hold_ttl_ms` in `{1, 2}` (changeable
   between steps), at most 1 restart, 1 pending lock-contended `Finish` request,
   and at most 3 grants per trace.
-- **Not covered by these bounds:** schema migration (pre-lease and intermediate
-  databases, covered by regression tests in
+- **Not covered by these bounds:** schema migration and the refusal of the
+  unreleased format (covered by regression tests in
   `crates/fleet-sched/src/service/threads_tests.rs` rather than the model),
   more than two concurrent keys, multi-slot hosts, multiple providers, SQLite
   file corruption or disk-full failures, and whether a remote T3 child process
