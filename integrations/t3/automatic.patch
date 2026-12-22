@@ -1117,7 +1117,7 @@ index 00000000..cbc0d920
 +    ),
 +  );
 diff --git a/apps/server/src/peer/RemoteDelegation.ts b/apps/server/src/peer/RemoteDelegation.ts
-index d01d403e..9d88f346 100644
+index d01d403e..a27c81d3 100644
 --- a/apps/server/src/peer/RemoteDelegation.ts
 +++ b/apps/server/src/peer/RemoteDelegation.ts
 @@ -1,3 +1,23 @@
@@ -1345,7 +1345,7 @@ index d01d403e..9d88f346 100644
      if (matches.length === 1) return matches[0]!.id;
      return yield* new OrchestratorMcpFailure({
        code: "invalid_request",
-@@ -277,32 +388,226 @@ const make = Effect.gen(function* () {
+@@ -277,32 +388,229 @@ const make = Effect.gen(function* () {
      return chosen.providerInstanceId;
    });
  
@@ -1399,12 +1399,15 @@ index d01d403e..9d88f346 100644
 +  ) =>
 +    Effect.gen(function* () {
 +      const asked = yield* monotonicMs;
-+      // A launch gives its message the thread's own ID. A thread launched with no message has none,
-+      // and whoever wrote to it first is not who launched it.
++      // A launch gives its message the thread's own ID, and the server stamps it as an agent's. A
++      // thread launched with no message has none, and whoever wrote to it first is not who launched
++      // it. A client can pick an ID and a sender for its message, but the server stamps it "user".
 +      const { messages } = yield* threads.getThreadRecords(parent.thread.id, ["messages"], {
 +        messageIds: [MessageId.make(parent.thread.id)],
 +      });
-+      const sender = messages[0]?.linkedSender;
++      const launch = messages[0];
++      if (launch?.createdBy !== "agent" || launch.creationSource !== "mcp") return false;
++      const sender = launch.linkedSender;
 +      if (sender === undefined || sender.environmentId === hereId) return false;
 +      const { thread } = yield* forwarding.call(scope, ThreadReadTool, sender.environmentId, {
 +        threadId: sender.threadId,
@@ -1596,7 +1599,7 @@ index d01d403e..9d88f346 100644
        const { target } = input;
        // The provider and model inherit as they do for a task here. Another
        // provider there has no model to inherit, so the caller names one.
-@@ -785,7 +1090,7 @@ const make = Effect.gen(function* () {
+@@ -785,7 +1093,7 @@ const make = Effect.gen(function* () {
     */
    const finalReason = Effect.fn("RemoteDelegation.finalReason")(
      function* (parentThreadId: ThreadId, taskId: NodeId, error: OrchestratorMcpFailure) {
@@ -1605,7 +1608,7 @@ index d01d403e..9d88f346 100644
        if (error.code !== "invalid_request") return undefined;
        const { task } = yield* readTask(parentThreadId, taskId);
        const environmentId = task?.remoteChild?.environmentId;
-@@ -881,7 +1186,14 @@ const make = Effect.gen(function* () {
+@@ -881,7 +1189,14 @@ const make = Effect.gen(function* () {
              // Gone there, or no link to reach it by: nothing left to stop there.
              const { task } = yield* readTask(parentThreadId, taskId);
              const stopCount = task?.remoteChild?.stopCount;
@@ -1621,7 +1624,7 @@ index d01d403e..9d88f346 100644
            }),
          }),
          Effect.tapError(() => noDefect),
-@@ -916,6 +1228,238 @@ const make = Effect.gen(function* () {
+@@ -916,6 +1231,238 @@ const make = Effect.gen(function* () {
        );
      });
  
@@ -1860,7 +1863,7 @@ index d01d403e..9d88f346 100644
    /**
     * One wait on the task's thread there; true once the task here is done.
     * A task completed here first (cancelled, or its parent stopped) is
-@@ -928,6 +1472,206 @@ const make = Effect.gen(function* () {
+@@ -928,6 +1475,206 @@ const make = Effect.gen(function* () {
    ) {
      const sequence = yield* threads.getThreadEventSequence(parentThreadId);
      const { thread, task } = yield* readTask(parentThreadId, taskId);
@@ -2067,7 +2070,7 @@ index d01d403e..9d88f346 100644
      if (task?.remoteChild === undefined) return true;
      const remote = task.remoteChild;
      const scope = followScope(
-@@ -938,6 +1682,31 @@ const make = Effect.gen(function* () {
+@@ -938,6 +1685,31 @@ const make = Effect.gen(function* () {
      // machine or before a restart: it still has to be stopped there. So
      // does one its parent here was stopped after, for what followed there.
      if (task.result !== null) {
@@ -2099,7 +2102,7 @@ index d01d403e..9d88f346 100644
        if (
          remote.stoppedThere === false ||
          ((task.status === "cancelled" || task.status === "interrupted") &&
-@@ -956,6 +1725,18 @@ const make = Effect.gen(function* () {
+@@ -956,6 +1728,18 @@ const make = Effect.gen(function* () {
              }),
            ),
          );
@@ -2118,7 +2121,7 @@ index d01d403e..9d88f346 100644
          yield* complete(
            parentThreadId,
            taskId,
-@@ -1034,6 +1815,12 @@ const make = Effect.gen(function* () {
+@@ -1034,6 +1818,12 @@ const make = Effect.gen(function* () {
      // A task recorded without its run waits on the thread's latest; a
      // thread there with none has nothing left to wait for.
      if (waited.runId === null) {
@@ -2131,7 +2134,7 @@ index d01d403e..9d88f346 100644
        const reply = yield* lastReply(scope, remote, null);
        yield* complete(
          parentThreadId,
-@@ -1081,12 +1868,21 @@ const make = Effect.gen(function* () {
+@@ -1081,12 +1871,21 @@ const make = Effect.gen(function* () {
        resultRun.status === "failed",
        resultRun.status === "completed",
      );
@@ -2154,7 +2157,7 @@ index d01d403e..9d88f346 100644
        undefined,
        result.executedModel,
      );
-@@ -1141,8 +1937,27 @@ const make = Effect.gen(function* () {
+@@ -1141,8 +1940,27 @@ const make = Effect.gen(function* () {
            },
          }),
          Effect.ensuring(
@@ -2183,7 +2186,7 @@ index d01d403e..9d88f346 100644
            }),
          ),
        );
-@@ -1150,6 +1965,25 @@ const make = Effect.gen(function* () {
+@@ -1150,6 +1968,25 @@ const make = Effect.gen(function* () {
  
    const cancel: RemoteDelegation["Service"]["cancel"] = Effect.fn("RemoteDelegation.cancel")(
      function* (scope, task, input) {
@@ -2209,7 +2212,7 @@ index d01d403e..9d88f346 100644
        const remote = task.remoteChild;
        if (remote === undefined) {
          return yield* new OrchestratorMcpFailure({
-@@ -1166,15 +2000,19 @@ const make = Effect.gen(function* () {
+@@ -1166,15 +2003,19 @@ const make = Effect.gen(function* () {
        if (task.result !== null) {
          // Best effort: the result stands whether or not the stop gets there.
          yield* stopThere(there, remote, key, reason).pipe(
@@ -2237,7 +2240,7 @@ index d01d403e..9d88f346 100644
            ),
            Effect.ignoreCause({ log: true }),
          );
-@@ -1200,7 +2038,7 @@ const make = Effect.gen(function* () {
+@@ -1200,7 +2041,7 @@ const make = Effect.gen(function* () {
          unstopped === undefined
            ? cancelled
            : `${cancelled} It could not be stopped in ${remote.label} and may still run there: ${unstopped}`,
@@ -2246,7 +2249,7 @@ index d01d403e..9d88f346 100644
          remote.stopCount,
        ).pipe(
          Effect.tapError((cause) =>
-@@ -1287,7 +2125,7 @@ const make = Effect.gen(function* () {
+@@ -1287,7 +2128,7 @@ const make = Effect.gen(function* () {
        }).pipe(Effect.ignoreCause({ log: true })),
      );
  

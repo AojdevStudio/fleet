@@ -139,8 +139,11 @@ This machine needs its own link to the environment that started the thread. Any
 access level works, because the check only reads. The other environment needs no
 patch, so a stock desktop app can be the one that starts the work.
 
-The check asks the environment itself, so the launch request and its agent can't
-claim the answer. When a person did not start that thread, or the read fails or
+This machine takes the launcher's name only from the message that T3's own launch
+wrote, never from one a client or another agent sent. It then asks that environment
+itself, so the launch request and its agent can't claim the answer. A machine linked
+with full access is trusted to name its own thread, as it already is for everything
+else such a link may do here. When a person did not start that thread, or the read fails or
 takes more than 2 seconds (`ORIGIN_BUDGET_MS`), the delegate stays here and
 nothing is sent to Fleet. The 2 seconds come before the 5 second decision, so
 these two budgets add up to 7 seconds for a linked parent. The checkout check, the wait

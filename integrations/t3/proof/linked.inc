@@ -5,7 +5,7 @@ const fullAccess = { sessionId: "mcp-session:macbook", label: "MacBook", access:
 const starter = { environmentId: EnvironmentId.make("environment-west"), threadId: ThreadId.make("thread:box"), title: "Started there" };
 const byPerson = { createdBy: "user", creationSource: "web", parentThreadId: null, relationshipToParent: null };
 /** The parent's first message as the link recorded it. A launch gives it the thread's own ID. */
-const seedLinkedMessage = (a: Laptop, linkedSender: typeof starter | undefined, id: string) => Effect.gen(function* () {
+const seedLinkedMessage = (a: Laptop, linkedSender: typeof starter | undefined, id: string, createdBy: "agent" | "user") => Effect.gen(function* () {
   const now = yield* DateTime.now;
   yield* a.sink.write({
     commandId: CommandId.make("command:seed-message:laptop-parent"),
@@ -16,14 +16,14 @@ const seedLinkedMessage = (a: Laptop, linkedSender: typeof starter | undefined, 
       occurredAt: now,
       payload: {
         id: MessageId.make(id), threadId: parentThreadId, runId: null, nodeId: null,
-        createdBy: "agent", creationSource: "mcp", role: "user", text: "Review this.", attachments: [],
+        createdBy, creationSource: createdBy === "agent" ? "mcp" : "web", role: "user", text: "Review this.", attachments: [],
         ...(linkedSender === undefined ? {} : { linkedSender }),
         streaming: false, createdAt: now, updatedAt: now,
       },
     }],
   });
 });
-const linkedParent = (stamp: object, origin: object | undefined, sender: typeof starter | undefined, messageId: string = parentThreadId) =>
+const linkedParent = (stamp: object, origin: object | undefined, sender: typeof starter | undefined, messageId: string = parentThreadId, createdBy: "agent" | "user" = "agent") =>
   Effect.gen(function* () {
     peerCpu = 0.1; laptopCpu = 1;
     parentStamp = stamp; originThread = origin; originReads = 0;
@@ -34,7 +34,7 @@ const linkedParent = (stamp: object, origin: object | undefined, sender: typeof 
     slowPeers.set("environment-west", 8000);
     yield* Effect.addFinalizer(() => Effect.sync(() => slowPeers.clear()));
     const { a, launches } = yield* laptopWith(list);
-    yield* seedLinkedMessage(a, sender, messageId);
+    yield* seedLinkedMessage(a, sender, messageId, createdBy);
     return { a, launches, east: list[0]!.thread };
   });
 
@@ -85,6 +85,17 @@ it.live("Fleet keeps a linked parent's delegate here when it was launched idle a
     const { a } = yield* linkedParent({ linkOrigin: fullAccess }, byPerson, starter, "message:seed-user:laptop-parent");
     const key = crypto.randomUUID();
     yield* sends(key, 0, "the launcher is unknown");
+    yield* expectOrdinary(a, yield* submit(a, key));
+    expect(originReads).toBe(0);
+  }).pipe(Effect.provide(NodeHttpServer.layerTest))), 30000,
+);
+
+it.live("Fleet keeps a linked parent's delegate here when a client wrote the message that names its launcher", () =>
+  Effect.scoped(Effect.gen(function* () {
+    // A client's message can carry the thread's ID and any sender. The server stamps it as a person's.
+    const { a } = yield* linkedParent({ linkOrigin: fullAccess }, byPerson, starter, parentThreadId, "user");
+    const key = crypto.randomUUID();
+    yield* sends(key, 0, "only a launch names the launcher");
     yield* expectOrdinary(a, yield* submit(a, key));
     expect(originReads).toBe(0);
   }).pipe(Effect.provide(NodeHttpServer.layerTest))), 30000,
