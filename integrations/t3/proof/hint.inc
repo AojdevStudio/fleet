@@ -6,23 +6,30 @@ const hintOf = (a: Laptop) => a.call("orchestrator_capabilities", {}).pipe(Effec
   return (reply.structuredContent as { placement?: string }).placement;
 }));
 
-it.live("Fleet's hint names the fields that turn placement off, and a delegate that follows it is placed", () =>
+it.live("Fleet places a delegate that follows the hint, and the finished task names the machine", () =>
   Effect.scoped(Effect.gen(function* () {
     peerCpu = 0.1; laptopCpu = 1;
     const list = yield* peers(["east"]);
     const { a, launches } = yield* laptopWith(list);
     const hint = yield* hintOf(a);
-    for (const field of ["isolation", "target.environmentId", "target.projectId", "'review'", "placementKey", "remoteChild"]) expect(hint).toContain(field);
-    const reply = yield* a.call("delegate_task", { task: "Review this code. Change nothing.", role: "review", title: "Review", clientRequestId: crypto.randomUUID() });
+    const key = crypto.randomUUID();
+    for (const field of ["isolation", "target.environmentId", "target.projectId", "'review'", "remoteChild", "childThreadId"]) expect(hint).toContain(field);
+    const reply = yield* a.call("delegate_task", { task: "Review this code. Change nothing.", role: "review", title: "Review", clientRequestId: key });
     expect(reply.isError, JSON.stringify(reply.content)).toBe(false);
-    const placed = reply.structuredContent as { taskId: NodeId; placementKey?: string };
-    expect(placed.placementKey, "the agent cannot tell that it was placed").toBeDefined();
-    yield* Queue.take(launches);
-    expect((yield* taskOf(a, placed.taskId)).childThreadId, "it ran here").toBeNull();
+    const { taskId } = reply.structuredContent as { taskId: NodeId };
+    yield* Queue.take(launches).pipe(Effect.timeout("5 seconds"));
+    const east = list[0]!.thread;
+    yield* Ref.set(east.reply, "Confirmed terminal result");
+    yield* Ref.set(east.status, "completed");
+    yield* Deferred.succeed(east.finished, undefined);
+    expect(yield* taskResult(a, taskId)).toMatchObject({ status: "completed" });
+    const status = yield* a.call("task_status", { taskId });
+    expect(status.structuredContent).toMatchObject({ childThreadId: null, remoteChild: { environmentId: "environment-east" } });
+    expect((yield* settleTo(key, ["finished"])).body.state).toBe("finished");
   }).pipe(Effect.provide(NodeHttpServer.layerTest))), 30000,
 );
 
-it.live("Fleet's hint is true for a delegate that stays here: its result has no placementKey", () =>
+it.live("Fleet keeps a delegate that follows the hint here when this machine has more room, and the task says so", () =>
   Effect.scoped(Effect.gen(function* () {
     peerCpu = 1; laptopCpu = 0.1;
     yield* Effect.addFinalizer(() => Effect.sync(() => { peerCpu = 0.1; laptopCpu = 1; }));
@@ -30,9 +37,9 @@ it.live("Fleet's hint is true for a delegate that stays here: its result has no 
     expect(yield* hintOf(a)).toBeDefined();
     const reply = yield* a.call("delegate_task", { task: "Review this code. Change nothing.", role: "review", clientRequestId: crypto.randomUUID() });
     expect(reply.isError, JSON.stringify(reply.content)).toBe(false);
-    const kept = reply.structuredContent as { childThreadId: string | null; placementKey?: string };
-    expect(kept.placementKey).toBeUndefined();
+    const kept = reply.structuredContent as { childThreadId: string | null; remoteChild?: object };
     expect(kept.childThreadId).not.toBeNull();
+    expect(kept.remoteChild).toBeUndefined();
   }).pipe(Effect.provide(NodeHttpServer.layerTest))), 30000,
 );
 

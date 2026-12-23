@@ -20,7 +20,7 @@ index 19a951af..22d99750 100644
    EnvironmentHandlers.layer,
  ).pipe(Layer.provide(ThreadCommandExecutor.layer));
 diff --git a/apps/server/src/mcp/OrchestratorMcpService.ts b/apps/server/src/mcp/OrchestratorMcpService.ts
-index fb104674..82a78bc2 100644
+index fb104674..f8e988c1 100644
 --- a/apps/server/src/mcp/OrchestratorMcpService.ts
 +++ b/apps/server/src/mcp/OrchestratorMcpService.ts
 @@ -1,5 +1,15 @@
@@ -215,7 +215,7 @@ index fb104674..82a78bc2 100644
            provider.instanceId,
          );
        const providerInstances = yield* Effect.serviceOption(
-@@ -3248,7 +3360,38 @@ const make = Effect.gen(function* () {
+@@ -3248,7 +3360,39 @@ const make = Effect.gen(function* () {
        const searchTerms = foldSearchText(input.search ?? "")
          .split(/\s+/)
          .filter(Boolean);
@@ -242,9 +242,10 @@ index fb104674..82a78bc2 100644
 +        parent !== undefined &&
 +        scope.client === undefined &&
 +        scope.linkedEnvironments !== false &&
-+        (yield* remoteDelegation
-+          .mayBePlaced(parent.thread)
-+          .pipe(Effect.orElseSucceed(() => false)));
++        (yield* remoteDelegation.mayBePlaced(parent.thread).pipe(
++          Effect.timeout("2 seconds"),
++          Effect.orElseSucceed(() => false),
++        ));
        return {
 +        ...(mayBePlaced ? { placement: PLACEMENT_HINT } : {}),
 +        ...(prior && initialRun
@@ -254,7 +255,7 @@ index fb104674..82a78bc2 100644
          parentThreadId: parent?.thread.id ?? null,
          inheritedProviderInstanceId: inherited?.instanceId ?? null,
          inheritedModel: inherited?.model ?? null,
-@@ -3274,15 +3417,22 @@ const make = Effect.gen(function* () {
+@@ -3274,15 +3418,22 @@ const make = Effect.gen(function* () {
                  favorite.provider === provider.instanceId &&
                  resolveModelFavoriteSlug([provider], favorite) === model.slug,
              );
@@ -286,7 +287,7 @@ index fb104674..82a78bc2 100644
            return {
              providerInstanceId: provider.instanceId,
              driverKind: provider.driver,
-@@ -3321,7 +3471,76 @@ const make = Effect.gen(function* () {
+@@ -3321,7 +3472,76 @@ const make = Effect.gen(function* () {
        };
      }),
      delegateTask: Effect.fn("OrchestratorMcpService.delegateTask")(function* (callerScope, input) {
@@ -363,7 +364,7 @@ index fb104674..82a78bc2 100644
        const environmentId =
          input.target === undefined
            ? undefined
-@@ -3335,6 +3554,7 @@ const make = Effect.gen(function* () {
+@@ -3335,6 +3555,7 @@ const make = Effect.gen(function* () {
            ...(title === undefined ? {} : { title }),
            target: { ...input.target, environmentId },
          });
@@ -371,7 +372,7 @@ index fb104674..82a78bc2 100644
          return yield* input.mode === "wait"
            ? awaitTask(scope, taskId, taskId, input.timeoutMs)
            : readTask(scope, taskId, false, true);
-@@ -3507,6 +3727,7 @@ const make = Effect.gen(function* () {
+@@ -3507,6 +3728,7 @@ const make = Effect.gen(function* () {
                      ),
                ),
              );
@@ -379,7 +380,7 @@ index fb104674..82a78bc2 100644
            const taskEvent = result.storedEvents.find(
              (stored) =>
                stored.event.type === "subagent.updated" &&
-@@ -3540,7 +3761,7 @@ const make = Effect.gen(function* () {
+@@ -3540,7 +3762,7 @@ const make = Effect.gen(function* () {
              : restore(readTask(scope, taskId, false, true));
          }),
        );
@@ -388,7 +389,7 @@ index fb104674..82a78bc2 100644
      taskStatus: Effect.fn("OrchestratorMcpService.taskStatus")(function* (callerScope, taskId) {
        const scope = yield* requireThreadScope(callerScope, "task_status");
        return yield* readTask(scope, taskId, false, true);
-@@ -3556,7 +3777,7 @@ const make = Effect.gen(function* () {
+@@ -3556,7 +3778,7 @@ const make = Effect.gen(function* () {
            (task) =>
              task.id === input.taskId &&
              task.origin === "app_owned" &&
@@ -397,7 +398,7 @@ index fb104674..82a78bc2 100644
          );
          if (remoteTask === undefined) {
            return yield* taskNotFound(scope, input.taskId);
-@@ -4553,6 +4774,7 @@ const make = Effect.gen(function* () {
+@@ -4553,6 +4775,7 @@ const make = Effect.gen(function* () {
          );
      }),
    });
@@ -857,10 +858,10 @@ index d3440d1c..8177c7c5 100644
            task.result === null
 diff --git a/apps/server/src/peer/FleetPlacement.ts b/apps/server/src/peer/FleetPlacement.ts
 new file mode 100644
-index 00000000..c7b6abb2
+index 00000000..19dd6bda
 --- /dev/null
 +++ b/apps/server/src/peer/FleetPlacement.ts
-@@ -0,0 +1,319 @@
+@@ -0,0 +1,320 @@
 +import * as NodeServices from "@effect/platform-node/NodeServices";
 +import * as NodeChildProcess from "node:child_process";
 +import {
@@ -895,9 +896,10 @@ index 00000000..c7b6abb2
 +export const PLACEMENT_HINT = [
 +  "Fleet can choose another machine for a read-only review or research child.",
 +  "When the user wants another machine and names none, let Fleet choose: call delegate_task with role 'review' or 'research', and leave out isolation, target.environmentId and target.projectId.",
++  "Leave out the rest of target too, unless the child needs another provider. Then give both providerInstanceId and model.",
 +  "Do not compare or pick machines yourself.",
-+  "A result with placementKey went to another machine. When the child ends, task_status names that machine in remoteChild, so tell the user which one it was.",
-+  "A result without placementKey runs on this machine. Tell the user in one sentence that Fleet kept it here, and start no other child for it.",
++  "When the child ends, say where it ran from its task_status. remoteChild names the other machine. A childThreadId means it ran on this machine, so say in one sentence that Fleet kept it here.",
++  "With neither, it did not start: report its status and name no machine. Start no other child to replace it.",
 +].join(" ");
 +
 +// Git never asks for credentials here, so a fetch with none fails at once.
