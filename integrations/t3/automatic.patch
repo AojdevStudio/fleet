@@ -897,7 +897,7 @@ index d3440d1c..8177c7c5 100644
            task.result === null
 diff --git a/apps/server/src/peer/FleetPlacement.ts b/apps/server/src/peer/FleetPlacement.ts
 new file mode 100644
-index 00000000..3c0e4244
+index 00000000..3f90809f
 --- /dev/null
 +++ b/apps/server/src/peer/FleetPlacement.ts
 @@ -0,0 +1,320 @@
@@ -934,10 +934,10 @@ index 00000000..3c0e4244
 +/** For an agent about to delegate. The fields it leaves out are the ones that turn placement off. */
 +export const PLACEMENT_HINT = [
 +  "Fleet can choose another machine for a read-only review or research child.",
-+  "When the user wants another machine and names none, let Fleet choose: call delegate_task with role 'review' or 'research', and leave out isolation, target.environmentId and target.projectId.",
++  "When the user wants another machine and names none, let Fleet choose: call delegate_task with role 'review' or 'research' and anotherMachine true, and leave out isolation, target.environmentId and target.projectId.",
 +  "Leave out the rest of target too, unless the child needs another provider. Then give both providerInstanceId and model.",
 +  "Do not compare or pick machines yourself.",
-+  "When the child ends, say where it ran from its task_status. remoteChild names the other machine. A childThreadId means it ran on this machine, so say in one sentence that Fleet kept it here.",
++  "When the child ends, say where it ran from its task_status. remoteChild names the other machine. A childThreadId means it ran on this machine, so say in one sentence that no other machine could take it.",
 +  "With neither, the launch is unconfirmed: report the task's status and name no machine. Start no other child to replace it.",
 +].join(" ");
 +
@@ -1222,7 +1222,7 @@ index 00000000..3c0e4244
 +    ),
 +  );
 diff --git a/apps/server/src/peer/RemoteDelegation.ts b/apps/server/src/peer/RemoteDelegation.ts
-index 024bac64..71bfa6c2 100644
+index 024bac64..1f821567 100644
 --- a/apps/server/src/peer/RemoteDelegation.ts
 +++ b/apps/server/src/peer/RemoteDelegation.ts
 @@ -1,3 +1,23 @@
@@ -1446,7 +1446,7 @@ index 024bac64..71bfa6c2 100644
      if (matches.length === 1) return matches[0]!.id;
      return yield* new OrchestratorMcpFailure({
        code: "invalid_request",
-@@ -279,36 +393,248 @@ const make = Effect.gen(function* () {
+@@ -279,36 +393,255 @@ const make = Effect.gen(function* () {
      return chosen.providerInstanceId;
    });
  
@@ -1629,7 +1629,14 @@ index 024bac64..71bfa6c2 100644
 +        interactionMode,
 +        caller: scope.thread.providerInstanceId,
 +      };
-+      const placement = yield* place(scope, parent.thread.projectId, fleet, modelSelection, here);
++      const placement = yield* place(
++        scope,
++        parent.thread.projectId,
++        fleet,
++        modelSelection,
++        here,
++        input.anotherMachine === true,
++      );
 +      // Here returns to T3's ordinary path and sends Fleet nothing more.
 +      if (placement._tag === "Here") return;
 +      // Published before the task is recorded, so any follower that can see the task finds its
@@ -1723,7 +1730,7 @@ index 024bac64..71bfa6c2 100644
        const { target } = input;
        // The provider and model inherit as they do for a task here. Another
        // provider there has no model to inherit, so the caller names one.
-@@ -800,7 +1126,7 @@ const make = Effect.gen(function* () {
+@@ -800,7 +1133,7 @@ const make = Effect.gen(function* () {
     */
    const finalReason = Effect.fn("RemoteDelegation.finalReason")(
      function* (parentThreadId: ThreadId, taskId: NodeId, error: OrchestratorMcpFailure) {
@@ -1732,7 +1739,7 @@ index 024bac64..71bfa6c2 100644
        if (error.code !== "invalid_request") return undefined;
        const { task } = yield* readTask(parentThreadId, taskId);
        const environmentId = task?.remoteChild?.environmentId;
-@@ -903,7 +1229,14 @@ const make = Effect.gen(function* () {
+@@ -903,7 +1236,14 @@ const make = Effect.gen(function* () {
              // Gone there, or no link to reach it by: nothing left to stop there.
              const { task } = yield* readTask(parentThreadId, taskId);
              const stopCount = task?.remoteChild?.stopCount;
@@ -1748,7 +1755,7 @@ index 024bac64..71bfa6c2 100644
            }),
          }),
          Effect.tapError(() => noDefect),
-@@ -938,6 +1271,238 @@ const make = Effect.gen(function* () {
+@@ -938,6 +1278,241 @@ const make = Effect.gen(function* () {
        );
      });
  
@@ -1872,6 +1879,7 @@ index 024bac64..71bfa6c2 100644
 +    intent: NonNullable<OrchestrationV2Subagent["fleet"]>,
 +    selection: NonNullable<OrchestrationV2Subagent["modelSelection"]>,
 +    here: Effect.Effect<LocalReading, OrchestratorMcpFailure>,
++    anotherMachine: boolean,
 +  ): Effect.Effect<Placement<Candidate>> =>
 +    Effect.gen(function* () {
 +      const started = yield* monotonicMs;
@@ -1952,7 +1960,9 @@ index 024bac64..71bfa6c2 100644
 +                    model,
 +                    samples: Object.fromEntries([
 +                      ...peers.map((c) => [c.id, c.sample] as const),
-+                      [hereId, local] as const,
++                      // Asked for another machine, Fleet compares only the others. With no room
++                      // on them it still answers ran_locally.
++                      ...(anotherMachine ? [] : [[hereId, local] as const]),
 +                    ]),
 +                    local: hereId,
 +                  },
@@ -1987,7 +1997,7 @@ index 024bac64..71bfa6c2 100644
    /**
     * One wait on the task's thread there; true once the task here is done.
     * A task completed here first (cancelled, or its parent stopped) is
-@@ -950,6 +1515,206 @@ const make = Effect.gen(function* () {
+@@ -950,6 +1525,206 @@ const make = Effect.gen(function* () {
    ) {
      const sequence = yield* threads.getThreadEventSequence(parentThreadId);
      const { thread, task } = yield* readTask(parentThreadId, taskId);
@@ -2194,7 +2204,7 @@ index 024bac64..71bfa6c2 100644
      if (task?.remoteChild === undefined) return true;
      const remote = task.remoteChild;
      const scope = followScope(
-@@ -960,6 +1725,31 @@ const make = Effect.gen(function* () {
+@@ -960,6 +1735,31 @@ const make = Effect.gen(function* () {
      // machine or before a restart: it still has to be stopped there. So
      // does one its parent here was stopped after, for what followed there.
      if (task.result !== null) {
@@ -2226,7 +2236,7 @@ index 024bac64..71bfa6c2 100644
        if (
          remote.stoppedThere === false ||
          ((task.status === "cancelled" || task.status === "interrupted") &&
-@@ -978,6 +1768,18 @@ const make = Effect.gen(function* () {
+@@ -978,6 +1778,18 @@ const make = Effect.gen(function* () {
              }),
            ),
          );
@@ -2245,7 +2255,7 @@ index 024bac64..71bfa6c2 100644
          yield* complete(
            parentThreadId,
            taskId,
-@@ -1056,6 +1858,12 @@ const make = Effect.gen(function* () {
+@@ -1056,6 +1868,12 @@ const make = Effect.gen(function* () {
      // A task recorded without its run waits on the thread's latest; a
      // thread there with none has nothing left to wait for.
      if (waited.runId === null) {
@@ -2258,7 +2268,7 @@ index 024bac64..71bfa6c2 100644
        const reply = yield* lastReply(scope, remote, null);
        yield* complete(
          parentThreadId,
-@@ -1112,12 +1920,21 @@ const make = Effect.gen(function* () {
+@@ -1112,12 +1930,21 @@ const make = Effect.gen(function* () {
            owner?.result == null
              ? yield* lastReply(scope, remote, runId, status === "failed", status === "completed")
              : { text: owner.result, executedModel: owner.executedModel };
@@ -2281,7 +2291,7 @@ index 024bac64..71bfa6c2 100644
            undefined,
            { runId, executedModel: reply.executedModel },
          );
-@@ -1174,8 +1991,27 @@ const make = Effect.gen(function* () {
+@@ -1174,8 +2001,27 @@ const make = Effect.gen(function* () {
            },
          }),
          Effect.ensuring(
@@ -2310,7 +2320,7 @@ index 024bac64..71bfa6c2 100644
            }),
          ),
        );
-@@ -1183,6 +2019,25 @@ const make = Effect.gen(function* () {
+@@ -1183,6 +2029,25 @@ const make = Effect.gen(function* () {
  
    const cancel: RemoteDelegation["Service"]["cancel"] = Effect.fn("RemoteDelegation.cancel")(
      function* (scope, task, input) {
@@ -2336,7 +2346,7 @@ index 024bac64..71bfa6c2 100644
        const remote = task.remoteChild;
        if (remote === undefined) {
          return yield* new OrchestratorMcpFailure({
-@@ -1199,15 +2054,19 @@ const make = Effect.gen(function* () {
+@@ -1199,15 +2064,19 @@ const make = Effect.gen(function* () {
        if (task.result !== null) {
          // Best effort: the result stands whether or not the stop gets there.
          yield* stopThere(there, remote, key, reason).pipe(
@@ -2364,7 +2374,7 @@ index 024bac64..71bfa6c2 100644
            ),
            Effect.ignoreCause({ log: true }),
          );
-@@ -1233,7 +2092,7 @@ const make = Effect.gen(function* () {
+@@ -1233,7 +2102,7 @@ const make = Effect.gen(function* () {
          unstopped === undefined
            ? cancelled
            : `${cancelled} It could not be stopped in ${remote.label} and may still run there: ${unstopped}`,
@@ -2373,7 +2383,7 @@ index 024bac64..71bfa6c2 100644
          remote.stopCount,
        ).pipe(
          Effect.tapError((cause) =>
-@@ -1320,7 +2179,15 @@ const make = Effect.gen(function* () {
+@@ -1320,7 +2189,15 @@ const make = Effect.gen(function* () {
        }).pipe(Effect.ignoreCause({ log: true })),
      );
  
@@ -2439,10 +2449,22 @@ index 0cdc948c..cf51d510 100644
      parentThreadId: ThreadId,
      taskId: NodeId,
 diff --git a/packages/contracts/src/orchestratorMcp.ts b/packages/contracts/src/orchestratorMcp.ts
-index c8d5d047..b2e53c80 100644
+index c8d5d047..eb81e94d 100644
 --- a/packages/contracts/src/orchestratorMcp.ts
 +++ b/packages/contracts/src/orchestratorMcp.ts
-@@ -294,6 +294,7 @@ const OrchestratorMcpExecutedModel = Schema.NullOr(Schema.String).annotate({
+@@ -215,6 +215,11 @@ export const OrchestratorMcpDelegateTaskInput = Schema.Struct({
+   timeoutMs: Schema.optional(Schema.Finite).annotate({
+     description: "Mode 'wait' only. At most 45 s. A timeout does not cancel the child.",
+   }),
++  anotherMachine: Schema.optional(
++    Schema.Boolean.annotate({
++      description: "Only as `placement` in t3_environment_links says. No effect without it.",
++    }),
++  ),
+   clientRequestId: Schema.optional(OrchestratorMcpClientRequestId),
+   runtimeMode: Schema.optional(
+     OrchestratorMcpRuntimeMode.annotate({
+@@ -294,6 +299,7 @@ const OrchestratorMcpExecutedModel = Schema.NullOr(Schema.String).annotate({
  });
  
  export const OrchestratorMcpDelegateTaskResult = Schema.Struct({
@@ -2450,7 +2472,7 @@ index c8d5d047..b2e53c80 100644
    taskId: NodeId,
    /** Null for a task that runs in a linked environment; see `remoteChild`. */
    childThreadId: Schema.NullOr(ThreadId),
-@@ -762,6 +763,11 @@ export const OrchestratorMcpThreadForceStopInput = Schema.Struct({
+@@ -762,6 +768,11 @@ export const OrchestratorMcpThreadForceStopInput = Schema.Struct({
  export type OrchestratorMcpThreadForceStopInput = typeof OrchestratorMcpThreadForceStopInput.Type;
  
  export const OrchestratorMcpCapabilitiesInput = Schema.Struct({
@@ -2462,7 +2484,7 @@ index c8d5d047..b2e53c80 100644
    environmentId: OrchestratorMcpEnvironmentTarget,
    search: Schema.optional(
      TrimmedNonEmptyString.check(Schema.isMaxLength(200)).annotate({
-@@ -926,6 +932,8 @@ export const OrchestratorMcpEnvironmentLink = Schema.Struct({
+@@ -926,6 +937,8 @@ export const OrchestratorMcpEnvironmentLink = Schema.Struct({
  export type OrchestratorMcpEnvironmentLink = typeof OrchestratorMcpEnvironmentLink.Type;
  
  export const OrchestratorMcpEnvironmentLinksResult = Schema.Struct({
@@ -2471,7 +2493,7 @@ index c8d5d047..b2e53c80 100644
    environmentId: EnvironmentId,
    links: Schema.Array(OrchestratorMcpEnvironmentLink),
    /** What to do when the machine the user means is not among `links`. */
-@@ -935,6 +943,8 @@ export type OrchestratorMcpEnvironmentLinksResult =
+@@ -935,6 +948,8 @@ export type OrchestratorMcpEnvironmentLinksResult =
    typeof OrchestratorMcpEnvironmentLinksResult.Type;
  
  export const OrchestratorMcpCapabilitiesResult = Schema.Struct({
