@@ -4,7 +4,7 @@ from contextlib import closing
 here = pathlib.Path(__file__).resolve().parent
 repo = here.parents[2]
 t3 = pathlib.Path(os.environ["T3_SOURCE"]).resolve()
-expected_commit = os.environ.get("T3_EXPECTED_COMMIT", "b4d7803bd99c8c2dd02486a647f0b4beb6a23d18")
+expected_commit = os.environ.get("T3_EXPECTED_COMMIT", "5af8b66ed9dac8aebff33296b86fed2af09971b7")
 # T3's tests hide the machine's git config, and Linux git will not commit without an author.
 for role in ("AUTHOR", "COMMITTER"):
     os.environ[f"GIT_{role}_NAME"] = "Fleet proof"
