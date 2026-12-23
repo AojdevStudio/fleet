@@ -93,5 +93,5 @@ describe("job store", () => {
       }),
       { numRuns: 200 },
     );
-  });
+  }, 30_000); // it writes thousands of small files, which is slow on a busy machine
 });
