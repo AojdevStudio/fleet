@@ -20,7 +20,7 @@ index 19a951af..22d99750 100644
    EnvironmentHandlers.layer,
  ).pipe(Layer.provide(ThreadCommandExecutor.layer));
 diff --git a/apps/server/src/mcp/OrchestratorMcpService.ts b/apps/server/src/mcp/OrchestratorMcpService.ts
-index fb104674..369a5e3d 100644
+index fb104674..fbca435c 100644
 --- a/apps/server/src/mcp/OrchestratorMcpService.ts
 +++ b/apps/server/src/mcp/OrchestratorMcpService.ts
 @@ -1,5 +1,15 @@
@@ -180,7 +180,7 @@ index fb104674..369a5e3d 100644
      scheduleTask: Effect.fn("OrchestratorMcpService.scheduleTask")(function* (scope, input) {
        const { parent, limits } = yield* loadCaller(scope, ["runs"]);
        const projectId = yield* resolveProjectTarget(parent, input.projectId);
-@@ -3145,18 +3228,62 @@ const make = Effect.gen(function* () {
+@@ -3145,18 +3228,66 @@ const make = Effect.gen(function* () {
        return { status, secretRef: secretRef.value };
      }),
  
@@ -189,9 +189,13 @@ index fb104674..369a5e3d 100644
 +        if (!automatic || scope.client !== undefined || scope.linkedEnvironments === false) return;
 +        const { parent } = yield* loadCaller(scope, []);
 +        if (parent === undefined) return;
-+        // Detached, so the caller never waits for a stalled Git process to be cleaned up.
++        // Detached, so the caller never waits for a stalled Git process to be cleaned up. A timeout
++        // still stops the lookup, which a later delegate would otherwise join.
 +        const asked = yield* Effect.forkDetach(remoteDelegation.mayBePlaced(parent.thread));
-+        return (yield* Fiber.join(asked)) ? PLACEMENT_HINT : undefined;
++        const may = yield* Fiber.join(asked).pipe(
++          Effect.onInterrupt(() => Effect.sync(() => asked.interruptUnsafe())),
++        );
++        return may ? PLACEMENT_HINT : undefined;
 +      },
 +      Effect.timeout("2 seconds"),
 +      Effect.catchCause(() => Effect.undefined),
@@ -246,7 +250,7 @@ index fb104674..369a5e3d 100644
            provider.instanceId,
          );
        const providerInstances = yield* Effect.serviceOption(
-@@ -3248,7 +3375,29 @@ const make = Effect.gen(function* () {
+@@ -3248,7 +3379,29 @@ const make = Effect.gen(function* () {
        const searchTerms = foldSearchText(input.search ?? "")
          .split(/\s+/)
          .filter(Boolean);
@@ -276,7 +280,7 @@ index fb104674..369a5e3d 100644
          parentThreadId: parent?.thread.id ?? null,
          inheritedProviderInstanceId: inherited?.instanceId ?? null,
          inheritedModel: inherited?.model ?? null,
-@@ -3274,15 +3423,22 @@ const make = Effect.gen(function* () {
+@@ -3274,15 +3427,22 @@ const make = Effect.gen(function* () {
                  favorite.provider === provider.instanceId &&
                  resolveModelFavoriteSlug([provider], favorite) === model.slug,
              );
@@ -308,7 +312,7 @@ index fb104674..369a5e3d 100644
            return {
              providerInstanceId: provider.instanceId,
              driverKind: provider.driver,
-@@ -3321,7 +3477,76 @@ const make = Effect.gen(function* () {
+@@ -3321,7 +3481,76 @@ const make = Effect.gen(function* () {
        };
      }),
      delegateTask: Effect.fn("OrchestratorMcpService.delegateTask")(function* (callerScope, input) {
@@ -385,7 +389,7 @@ index fb104674..369a5e3d 100644
        const environmentId =
          input.target === undefined
            ? undefined
-@@ -3335,6 +3560,7 @@ const make = Effect.gen(function* () {
+@@ -3335,6 +3564,7 @@ const make = Effect.gen(function* () {
            ...(title === undefined ? {} : { title }),
            target: { ...input.target, environmentId },
          });
@@ -393,7 +397,7 @@ index fb104674..369a5e3d 100644
          return yield* input.mode === "wait"
            ? awaitTask(scope, taskId, taskId, input.timeoutMs)
            : readTask(scope, taskId, false, true);
-@@ -3507,6 +3733,7 @@ const make = Effect.gen(function* () {
+@@ -3507,6 +3737,7 @@ const make = Effect.gen(function* () {
                      ),
                ),
              );
@@ -401,7 +405,7 @@ index fb104674..369a5e3d 100644
            const taskEvent = result.storedEvents.find(
              (stored) =>
                stored.event.type === "subagent.updated" &&
-@@ -3540,7 +3767,7 @@ const make = Effect.gen(function* () {
+@@ -3540,7 +3771,7 @@ const make = Effect.gen(function* () {
              : restore(readTask(scope, taskId, false, true));
          }),
        );
@@ -410,7 +414,7 @@ index fb104674..369a5e3d 100644
      taskStatus: Effect.fn("OrchestratorMcpService.taskStatus")(function* (callerScope, taskId) {
        const scope = yield* requireThreadScope(callerScope, "task_status");
        return yield* readTask(scope, taskId, false, true);
-@@ -3556,7 +3783,7 @@ const make = Effect.gen(function* () {
+@@ -3556,7 +3787,7 @@ const make = Effect.gen(function* () {
            (task) =>
              task.id === input.taskId &&
              task.origin === "app_owned" &&
@@ -419,7 +423,7 @@ index fb104674..369a5e3d 100644
          );
          if (remoteTask === undefined) {
            return yield* taskNotFound(scope, input.taskId);
-@@ -4553,6 +4780,7 @@ const make = Effect.gen(function* () {
+@@ -4553,6 +4784,7 @@ const make = Effect.gen(function* () {
          );
      }),
    });

@@ -55,20 +55,26 @@ it.live("Fleet gives a parent no hint when its link is below full access: T3 ref
   }).pipe(Effect.provide(NodeHttpServer.layerTest))), 30000,
 );
 
-for (const [why, hook] of [
-  ["stalls and cannot be stopped", Effect.uninterruptible(Effect.sleep("7 seconds"))],
-  ["crashes", Effect.die(new Error("the lookup crashed"))],
+/** Whether the stalled lookup was told to stop. Its cleanup then takes 5 more seconds, as a stuck Git process can. */
+let lookupStopped = false;
+const stalled = Effect.never.pipe(
+  Effect.onInterrupt(() => Effect.sync(() => { lookupStopped = true; }).pipe(Effect.andThen(Effect.sleep("5 seconds")))),
+);
+for (const [why, hook, stops] of [
+  ["stalls", stalled, true],
+  ["crashes", Effect.die(new Error("the lookup crashed")), false],
 ] as const)
   it.live(`Fleet leaves the hint out and still lists the machines when the repository lookup ${why}`, () =>
     Effect.scoped(Effect.gen(function* () {
       const { a } = yield* laptopWith(yield* peers(["east"]));
       yield* Effect.addFinalizer(() => Effect.sync(() => { identityHook = Effect.void; }));
-      identityHook = hook;
+      identityHook = hook; lookupStopped = false;
       const [reply, ms] = yield* timed(a.call("t3_environment_links", {}));
       expect(reply.isError, JSON.stringify(reply.content)).toBe(false);
       expect(reply.structuredContent).toMatchObject({ links: [{ environmentId: "environment-east" }] });
       expect(reply.structuredContent).not.toHaveProperty("placement");
       expect(ms).toBeLessThan(3500);
+      expect(lookupStopped, "the abandoned lookup was left running").toBe(stops);
     }).pipe(Effect.provide(NodeHttpServer.layerTest))), 30000,
   );
 
