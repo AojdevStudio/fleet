@@ -119,3 +119,13 @@ fn decoded(commands: &RecordingRunner) -> String {
     let input = sent(commands);
     String::from_utf8(base64::engine::general_purpose::STANDARD.decode(input.trim()).unwrap()).unwrap()
 }
+
+/// `base()`'s host with one more runner, `ci-01`, that is a system service of another account.
+fn watched_inventory() -> Inventory {
+    load(&base().replace(
+        "directory = \"runner-01\" },",
+        "directory = \"runner-01\" },\n  { name = \"ci-01\", directory = \"/Users/ci/actions-runners/cad/actions-runner\", \
+         system_service = \"com.example.cad\" },",
+    ))
+    .unwrap()
+}

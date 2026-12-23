@@ -13,7 +13,7 @@ use std::time::Duration;
 use super::github::{FleetGithub, GithubError, ReleaseAsset};
 use super::model::{
     CheckStatus, DoctorCheck, GithubRunner, Host, Inventory, LegacyRunner, LocalRunner, LookupError, Runner,
-    RunnerRole, is_active,
+    RunnerRole, WATCHED_SERVICE, is_active,
 };
 use super::py::repr;
 use super::remote::{FleetRemote, InstallRequest, RemoteError, Transient};
@@ -389,6 +389,11 @@ impl Ops<'_> {
             return fail("--lines must be between 1 and 10000");
         }
         let (host, runner, role) = self.inventory.find_runner(name)?;
+        if runner.system_service.is_some() {
+            return fail(format!(
+                "{name} runs as a system service under another account, so Fleet can't read its logs"
+            ));
+        }
         Ok(self.remote.logs(host, runner, role, lines)?)
     }
 
@@ -440,8 +445,15 @@ pub(crate) fn check_enabled(host: &Host) -> Result<()> {
 /// The desired runners an apply covers: every one, or the one named.
 pub(crate) fn select_runners<'h>(host: &'h Host, name: Option<&str>) -> Result<Vec<&'h Runner>> {
     let Some(name) = name else {
-        return Ok(host.desired_runners().collect());
+        return Ok(host.desired_runners().filter(|r| r.system_service.is_none()).collect());
     };
+    if host
+        .runners
+        .iter()
+        .any(|r| r.name == name && r.system_service.is_some())
+    {
+        return fail(watched_refusal(name));
+    }
     if host.runners.iter().any(|r| r.name == name && r.decommission) {
         return fail(format!(
             "{name} is declared for decommission; use bin/fleet decommission {} --runner {name}",
@@ -537,10 +549,17 @@ pub(crate) fn check_declared_for_decommission(runner: &Runner) -> Result<()> {
 
 /// A runner declared for decommission is never restarted; its legacy runner may be.
 pub(crate) fn check_restartable(name: &str, runner: &Runner, role: RunnerRole) -> Result<()> {
+    if runner.system_service.is_some() {
+        return fail(watched_refusal(name));
+    }
     if runner.decommission && role == RunnerRole::Declared {
         return fail(format!("{name} is declared for decommission; refusing restart"));
     }
     Ok(())
+}
+
+fn watched_refusal(name: &str) -> String {
+    format!("{name} runs as a system service that Fleet only watches; refusing to change it")
 }
 
 /// Restart needs GitHub to confirm the runner is idle.
@@ -653,6 +672,16 @@ fn runner_checks(host: &Host, runner: &Runner, local: &LocalRunners, organizatio
         }];
     }
     let check = format!("runner:{}", runner.name);
+    if runner.system_service.is_some() {
+        let (status, service) = match state {
+            Some(s) if !s.configured => (CheckStatus::Fail, "not loaded"),
+            Some(s) if s.service_active() => (CheckStatus::Pass, "active"),
+            Some(s) if s.service_state != "unknown" => (CheckStatus::Fail, s.service_state.as_str()),
+            Some(_) | None => (CheckStatus::Warn, "could not be read"),
+        };
+        let detail = format!("service {service}; {path}; {WATCHED_SERVICE}");
+        return vec![DoctorCheck::new(&host.id, &check, status, detail)];
+    }
     let mut checks = vec![match state.filter(|s| s.configured) {
         None => DoctorCheck::new(&host.id, &check, CheckStatus::Warn, format!("not configured at {path}")),
         Some(s) => DoctorCheck::new(

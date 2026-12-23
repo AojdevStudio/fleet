@@ -12,6 +12,10 @@ export type RunnerDesired = { hostId: string, role: DesiredRunnerRole,
  */
 desiredLabels: Array<string>, 
 /**
+ * It runs as a system service that Fleet only watches, so no change or log read is offered.
+ */
+watched: boolean, 
+/**
  * Its row from the last check.
  */
 status: FleetStatusRow | null, 

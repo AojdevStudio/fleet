@@ -1,3 +1,4 @@
+import type { FleetHost } from "../../bindings/FleetHost";
 import type { FleetServiceMode } from "../../bindings/FleetServiceMode";
 import type { MachineView } from "../../bindings/MachineView";
 import { useNow } from "../../hooks";
@@ -35,7 +36,7 @@ export function MachineFacts({ m, inFleet, tailnetAsOf = null }: { m: MachineVie
       ["Host", <span className="mono">{h.id}</span>, h.id],
       ["Kind", HOST_KIND_META[m.kind].singular],
       ["Platform", h.platform, h.platform],
-      ["Runners as", serviceModeLabel(h.serviceMode)],
+      ["Runners as", runnersAs(h)],
       ["SSH", `${h.sshTarget ?? `unset ${h.sshSetting}`}${h.sshTransport === "tailscale" ? " · Tailscale SSH" : ""}`, h.sshTarget ?? undefined],
       ["Root", <span className="mono">{h.root}</span>, h.root],
     );
@@ -62,6 +63,13 @@ export function MachineFacts({ m, inFleet, tailnetAsOf = null }: { m: MachineVie
       </div>
     </Section>
   );
+}
+
+function runnersAs(h: FleetHost): string {
+  const watched = h.runners.filter((r) => r.systemService != null).length;
+  if (watched === 0) return serviceModeLabel(h.serviceMode);
+  if (watched === h.runners.length) return "System services (watched only)";
+  return `${serviceModeLabel(h.serviceMode)}, and ${watched} watched system service${watched === 1 ? "" : "s"}`;
 }
 
 function serviceModeLabel(mode: FleetServiceMode): string {

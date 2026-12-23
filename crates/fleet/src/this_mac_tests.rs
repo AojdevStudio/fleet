@@ -199,6 +199,7 @@ fn a_runner_change_on_this_mac_is_refused_and_runs_nothing() {
         exclude_labels: Vec::new(),
         replaces: None,
         decommission: false,
+        system_service: None,
     };
     let none = Transient::new(None);
     let refused = remote.restart(host, &runner, RunnerRole::Declared, &none).unwrap_err();

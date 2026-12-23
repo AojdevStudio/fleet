@@ -9,4 +9,10 @@ excludeLabels: Array<string>, replaces: FleetLegacyRunner | null,
 /**
  * Declared for removal: never installed or started, only deregistered.
  */
-decommission: boolean, };
+decommission: boolean, 
+/**
+ * The label of the macOS system service (a LaunchDaemon) that runs this runner, often under
+ * another account. Fleet only watches such a runner: it never installs, starts, restarts or
+ * removes it, and `directory` is its absolute path.
+ */
+systemService: string | null, };

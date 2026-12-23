@@ -454,6 +454,25 @@ async fn restart_refuses_a_busy_runner() {
 }
 
 #[tokio::test]
+async fn restarting_a_watched_system_service_is_refused_before_a_review_exists() {
+    let f = fixture(&INVENTORY.replace(
+        "directory = \"runner-01\" },\n  { name = \"mini-02\"",
+        "directory = \"/Users/ci/actions-runners/a/actions-runner\", system_service = \"com.example.a\" },\n  \
+         { name = \"mini-02\"",
+    ));
+    healthy(&f.fleet, "mini-01", &["fleet", "macos-build"]);
+    let refused = f
+        .engine
+        .desired_review(ChangeRequest::Restart {
+            runner: "mini-01".into(),
+        })
+        .await
+        .unwrap_err();
+    assert!(refused.to_string().contains("only watches"), "{refused}");
+    assert_no_changes(&f);
+}
+
+#[tokio::test]
 async fn demo_mode_and_bad_inventory_are_reported_not_hidden() {
     let f = fixture(INVENTORY);
     f.engine.set_demo_mode(true).unwrap();

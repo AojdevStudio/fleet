@@ -250,7 +250,12 @@ fn review_restart(
     blockers: &mut Vec<String>,
 ) -> Result<Proposal, EngineError> {
     let (_, declared, role) = inventory.find_runner(runner).map_err(not_found)?;
-    block(blockers, check_restartable(runner, declared, role));
+    let restartable = check_restartable(runner, declared, role);
+    if declared.system_service.is_some() {
+        restartable.map_err(refused)?;
+    } else {
+        block(blockers, restartable);
+    }
     if snapshot.github_error.is_none() {
         block(blockers, check_idle(runner, &snapshot.github));
     }

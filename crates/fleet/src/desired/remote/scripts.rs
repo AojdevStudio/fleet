@@ -339,10 +339,30 @@ tail -n {lines} \"$log\"\n",
     }
 }
 
-/// Every inventory runner and the legacy runner it replaces.
+/// One watched macOS system service. Its runner's directory belongs to another account, so launchd
+/// answers instead: any account may read a system service. `launchctl print` lists the service's own
+/// state first, before those of its endpoints, and exits 113 for a label it has not loaded. Any
+/// other answer is a failed read, so the state is unknown. Prints the directory probe's row,
+/// without a version.
+fn system_service_probe(name: &str, path: &str, label: &str) -> String {
+    format!(
+        "printed=\"$(launchctl print system/{label} 2>/dev/null)\"; code=$?\n\
+state=\"$(printf '%s\\n' \"$printed\" | awk '$1 == \"state\" && $2 == \"=\" {{ print $3; exit }}')\"\n\
+configured=true; service=unknown\n\
+if [ \"$code\" = 113 ]; then configured=false; service=missing\n\
+elif [ \"$code\" = 0 ] && [ \"$state\" = running ]; then service=active\n\
+elif [ \"$code\" = 0 ] && [ -n \"$state\" ]; then service=inactive; fi\n\
+printf 'RF1\\t%s\\t%s\\t%s\\t%s\\t\\n' {name} {path} \"$configured\" \"$service\"\n",
+        label = sh_quote(label),
+        name = sh_quote(name),
+        path = sh_quote(path),
+    )
+}
+
+/// Every inventory runner whose directory this account reads, and the legacy runner it replaces.
 fn probe_targets(host: &Host) -> Vec<(String, String)> {
     let mut targets = Vec::new();
-    for runner in &host.runners {
+    for runner in host.runners.iter().filter(|r| r.system_service.is_none()) {
         targets.push((runner.name.clone(), host.runner_path(runner)));
         if let Some(old) = &runner.replaces {
             targets.push((old.name.clone(), old.directory.clone()));
@@ -390,6 +410,11 @@ printf 'RF1\\t%s\\t%s\\t%s\\t%s\\t%s\\n' {name} \"$path\" \"$configured\" \"$ser
             path = sh_remote_path(&path),
             name = sh_quote(&name),
         ));
+    }
+    for runner in &host.runners {
+        if let Some(label) = &runner.system_service {
+            blocks.push(system_service_probe(&runner.name, &host.runner_path(runner), label));
+        }
     }
     blocks.join("\n")
 }
@@ -453,10 +478,15 @@ available=\"$(df -Pk \"$HOME\" | awk 'NR==2 {{print $4}}')\"\n\
 printf 'RFD\\tdisk\\tpass\\t%s KiB available on home volume\\n' \"$available\"\n"
     );
     if darwin {
+        let service_mode = if host.only_watched() {
+            "pass\\tsystem services start before login and survive reboot"
+        } else {
+            "warn\\tLaunchAgents require user login after reboot; verify the LaunchAgent owner is logged in"
+        };
         format!(
             "{head}power=\"$({power})\"\n\
 printf 'RFD\\tpower\\twarn\\t%s\\n' \"$power\"\n\
-printf 'RFD\\tservice-mode\\twarn\\tLaunchAgents require user login after reboot; verify the LaunchAgent owner is logged in\\n'\n"
+printf 'RFD\\tservice-mode\\t{service_mode}\\n'\n"
         )
     } else {
         format!(

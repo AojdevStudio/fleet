@@ -52,6 +52,8 @@ pub fn generate_plan(
         } else if runner.decommission {
             items.push(decommission_plan(host, runner, github, local));
             continue;
+        } else if let Some(service) = &runner.system_service {
+            items.push(watched_plan(host, runner, service, group, github, local));
         } else {
             items.extend(desired_runner_plan(host, runner, group, github, local));
         }
@@ -163,6 +165,53 @@ fn desired_runner_plan(
         items.push(item(FleetPlanAction::NoChange, "desired state is satisfied".into()));
     }
     items
+}
+
+/// A system service Fleet only watches: what differs, as one blocked step that carries no command.
+fn watched_plan(
+    host: &Host,
+    runner: &Runner,
+    service: &str,
+    group: Option<&str>,
+    github: Option<&GithubRunner>,
+    local: Option<&LocalRunner>,
+) -> PlanItem {
+    let mut issues = Vec::new();
+    match local.filter(|l| l.configured) {
+        None if local.is_some() => issues.push(format!("system service {service} is not loaded")),
+        None => issues.push(format!("system service {service} couldn't be read")),
+        Some(l) if l.service_state == "unknown" => issues.push(format!("system service {service} couldn't be read")),
+        Some(l) if !l.service_active() => issues.push(format!("system service {service} is {}", l.service_state)),
+        Some(_) => {}
+    }
+    match github {
+        None => issues.push("GitHub has no runner with this name".into()),
+        Some(g) => {
+            if g.status != "online" {
+                issues.push(format!("GitHub reports the runner {}", g.status));
+            }
+            let (missing, unexpected) = label_drift(&host.labels_for(runner), g);
+            if !missing.is_empty() {
+                issues.push(format!("GitHub lacks labels {}", missing.join(", ")));
+            }
+            if !unexpected.is_empty() {
+                issues.push(format!("GitHub has extra labels {}", unexpected.join(", ")));
+            }
+            if let (Some(group), false) = (group, g.in_desired_group == Some(true)) {
+                issues.push(format!("not confirmed in runner group {group}"));
+            }
+        }
+    }
+    let item = |action, reason: String| PlanItem::new(action, &host.id, &runner.name, reason);
+    if issues.is_empty() {
+        item(FleetPlanAction::NoChange, "desired state is satisfied".into())
+    } else {
+        item(
+            FleetPlanAction::Inspect,
+            format!("{}; Fleet only watches this system service", issues.join("; ")),
+        )
+        .blocked()
+    }
 }
 
 /// The replacement is online, idle, configured and its service active.

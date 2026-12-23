@@ -6,7 +6,7 @@ import type { FleetPlanAction } from "../bindings/FleetPlanAction";
 import type { FleetPlanItem } from "../bindings/FleetPlanItem";
 import type { RunnerActivity } from "../bindings/RunnerActivity";
 import type { RunnerView } from "../bindings/RunnerView";
-import { actionLabel, changeOffReason, driftText, groupByStem, isBuiltinLabel, labelDiff, machineNeedsChanges, requestTargetsMachine, requestTargetsRunner, roleLabel, runnerActions } from "./desired";
+import { actionLabel, changeOffReason, driftText, groupByStem, hasLogs, isBuiltinLabel, labelDiff, machineNeedsChanges, requestTargetsMachine, requestTargetsRunner, roleLabel, runnerActions } from "./desired";
 import { previewFleet } from "./preview";
 
 const NUM_RUNS = Number(process.env.FC_NUM_RUNS) || 300;
@@ -74,7 +74,8 @@ describe("desired properties", () => {
         fc.option(fc.constantFrom("active", "running", "stopped", "missing", "unknown"), { nil: null }),
         fc.option(fc.boolean(), { nil: null }),
         fc.array(arbPlanItem("studio", "studio-2"), { maxLength: 4 }),
-        (role, activity, serviceState, statusBusy, plan) => {
+        fc.boolean(),
+        (role, activity, serviceState, statusBusy, plan, watched) => {
           const candidate: RunnerView = {
             ...baseRunner,
             activity,
@@ -82,6 +83,7 @@ describe("desired properties", () => {
               hostId: "studio",
               role,
               desiredLabels: ["fleet", "macos-build"],
+              watched,
               status: serviceState == null && statusBusy == null ? null : {
                 runner: "studio-2",
                 host: "studio",
@@ -120,7 +122,9 @@ describe("desired properties", () => {
           const serviceReady = serviceState != null && serviceState !== "missing" && serviceState !== "unknown";
           const idle = statusBusy === false && activity.kind !== "busy";
           const hasRestart = actions.some((a) => a.request.kind === "restart");
-          expect(hasRestart).toBe(serviceReady && role.kind !== "decommission" && role.kind !== "undeclared" && idle);
+          expect(hasRestart).toBe(!watched && serviceReady && role.kind !== "decommission" && role.kind !== "undeclared" && idle);
+
+          expect(hasLogs(candidate)).toBe(!watched && serviceReady && role.kind !== "undeclared");
 
           for (const action of actions) {
             expect(action.disabled).toBe(changeOffReason(action.request.kind));

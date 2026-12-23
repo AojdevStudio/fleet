@@ -1616,3 +1616,46 @@ fn posix_probe_falls_back_to_the_listener_without_a_deps_file() {
     assert_eq!(version.as_deref().map(str::trim), Some("9.9.9"));
     assert!(ran);
 }
+
+/// The machine account can't read another account's runner directory, so launchd's system domain
+/// answers for it. `launchctl print` lists an endpoint's `state = active` after the service's own.
+#[cfg(unix)]
+#[test]
+fn a_system_service_probe_reads_launchd_and_not_the_directory() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = tempfile::tempdir().unwrap();
+    let launchctl = directory.path().join("launchctl");
+    let path = format!("{}:{}", directory.path().display(), std::env::var("PATH").unwrap());
+    let host = watched_inventory().find_host("test").unwrap().clone();
+    for (printed, code, expected) in [
+        ("\tstate = running\n\t\tstate = active", 0, (true, "active")),
+        ("\tstate = not running\n\t\tstate = running", 0, (true, "inactive")),
+        ("\tstate = spawn scheduled", 0, (true, "inactive")),
+        ("no state line", 0, (true, "unknown")),
+        ("", 1, (true, "unknown")),
+        ("", 127, (true, "unknown")),
+        ("", 113, (false, "missing")),
+    ] {
+        std::fs::write(
+            &launchctl,
+            format!(
+                "#!/bin/sh\n[ \"$1 $2\" = 'print system/com.example.cad' ] || exit 99\nprintf '%s\\n' '{printed}'\nexit {code}\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&launchctl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let output = std::process::Command::new("/bin/bash")
+            .args(["-c", &probe_script(&host)])
+            .env("PATH", &path)
+            .env("HOME", directory.path())
+            .output()
+            .unwrap();
+        let rows = parse_posix_probe(&String::from_utf8(output.stdout).unwrap()).unwrap();
+        let row = &rows["ci-01"];
+        assert_eq!((row.configured, row.service_state.as_str()), expected, "{printed:?}");
+        assert_eq!(row.path, "/Users/ci/actions-runners/cad/actions-runner");
+        assert_eq!(row.version, None);
+        assert!(rows.contains_key("test-01"));
+    }
+}

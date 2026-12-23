@@ -127,6 +127,18 @@ supersedes (add `repository = "org/repo"` for a repository-level one), and
 `decommission = true`. Validation rejects duplicate names or paths, traversal, the wrong service
 mode for the platform, and roots outside the runner area.
 
+A Mac runner that runs as a system service (a LaunchDaemon), often under another account, takes
+`system_service = "<launchd label>"` and its absolute path as `directory`, which must be
+`/Users/<user>/actions-runners/<lane>/actions-runner`. It stays on the host it runs on. Fleet only
+watches it: it reads the service's state with `launchctl print system/<label>`, which needs no
+access to the other account's files, and compares its labels and status on GitHub. The app offers
+no install, start, restart, removal or logs for it, and it can't declare `replaces` or
+`decommission`. Its runner version shows as unknown.
+
+```toml
+{ name = "mini-cad", directory = "/Users/ci/actions-runners/cad/actions-runner", system_service = "com.example.ci-runner.cad" }
+```
+
 ## The example fleet
 
 [`inventory/fleet.example.toml`](../inventory/fleet.example.toml) demonstrates macOS LaunchAgents,

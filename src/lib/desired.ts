@@ -134,7 +134,7 @@ export function runnerActions(r: RunnerView): RowAction[] {
   }
   // Idle both at the last check and now: a review re-checks, but don't offer it for a busy runner.
   const idle = d.status?.busy === false && r.activity.kind !== "busy";
-  if (serviceConfigured(d.status) && d.role.kind !== "decommission" && d.role.kind !== "undeclared" && idle) {
+  if (!d.watched && serviceConfigured(d.status) && d.role.kind !== "decommission" && d.role.kind !== "undeclared" && idle) {
     out.push({ label: "Restart", request: { kind: "restart", runner: r.name } });
   }
   return out;
@@ -146,10 +146,10 @@ function serviceConfigured(status: FleetStatusRow | null): boolean {
   return service != null && service !== "missing" && service !== "unknown";
 }
 
-/** Can logs be read for this runner (an inventory runner with a configured directory)? */
+/** Can logs be read for this runner (an inventory runner with a configured directory this account can read)? */
 export function hasLogs(r: RunnerView): boolean {
   const d = r.desired;
-  return !!d && d.role.kind !== "undeclared" && serviceConfigured(d.status);
+  return !!d && !d.watched && d.role.kind !== "undeclared" && serviceConfigured(d.status);
 }
 
 export function requestTitle(r: ChangeRequest): string {

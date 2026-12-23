@@ -372,3 +372,34 @@ fn unmanaged_github_runner_is_visible_in_full_status() {
     assert_eq!(unmanaged.drift, "unmanaged");
     assert_eq!(unmanaged.host, None);
 }
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(300))]
+
+    /// Whatever GitHub and the machine report, a watched runner's plan is one step that can't run and
+    /// names no command, and it is quiet exactly when the status row says the runner is in sync.
+    #[test]
+    fn a_watched_system_service_never_gets_a_step_that_runs(
+        has_group in any::<bool>(),
+        gh in prop::option::of(arb_github_runner("ci-01".into())),
+        local in prop::option::of(arb_local_runner("ci-01".into(), "/Users/ci/actions-runners/cad/actions-runner".into())),
+    ) {
+        let mut inventory = watched_inventory();
+        if !has_group {
+            inventory.organization.runner_group = None;
+        }
+        let snap = snapshot(gh.into_iter().collect(), local.into_iter().collect());
+        let plan = generate_plan(&inventory, &snap, Some("test"), Some("ci-01")).unwrap();
+        prop_assert_eq!(plan.len(), 1);
+        let step = &plan[0];
+        prop_assert!(!step.apply && step.command.is_none());
+        let rows = build_status_rows(&inventory, &snap, Some("test")).unwrap();
+        let row = rows.iter().find(|r| r.runner == "ci-01").unwrap();
+        let in_sync = row.drift == "in sync";
+        // Only a read says a service isn't loaded.
+        prop_assert_eq!(row.drift.contains("not loaded"), snap.local.get("ci-01").is_some_and(|l| !l.configured));
+        prop_assert_eq!(row.service_state.as_deref() == Some("unknown"), snap.local.is_empty());
+        prop_assert_eq!(step.action == FleetPlanAction::NoChange, in_sync, "{}", step.reason);
+        prop_assert_eq!(step.blocked, !in_sync);
+    }
+}

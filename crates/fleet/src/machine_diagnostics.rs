@@ -4,7 +4,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use crate::desired::model::{Host, ServiceMode, is_active};
+use crate::desired::model::{Host, ServiceMode, WATCHED_SERVICE, is_active};
 use crate::machine::{LOW_DISK_FREE_PERCENT, MachineReport, OsFamily, disk_gb, free_percent};
 use DiagnosticGroup::{Network, Power, Runners, System};
 use DiagnosticStatus::{Info, Pass, Unknown, Warn};
@@ -466,6 +466,10 @@ impl<'a> Checks<'a> {
 
     fn runners(&mut self, host: &Host) {
         let (value, detail) = match host.service_mode {
+            ServiceMode::Launchagent if host.only_watched() => (
+                "System services",
+                "Fleet only watches these runners' system services. Service state is checked separately below.".into(),
+            ),
             ServiceMode::Launchagent => (
                 "User login required",
                 format!(
@@ -486,6 +490,7 @@ impl<'a> Checks<'a> {
         for runner in host.runners.iter().filter(|r| !r.decommission) {
             let local = self.report.runners.get(&runner.name);
             let (status, value) = match local {
+                Some(r) if !r.configured && runner.system_service.is_some() => (Warn, "Not loaded"),
                 Some(r) if !r.configured => (Warn, "Not configured"),
                 Some(r) if is_active(&r.service_state) => (Pass, "Running"),
                 Some(r) if r.service_state == "unknown" => (Unknown, "Unknown"),
@@ -501,8 +506,13 @@ impl<'a> Checks<'a> {
                 local.map_or_else(
                     || "No local runner facts were returned.".into(),
                     |r| {
+                        let watched = if runner.system_service.is_some() {
+                            format!(" · {WATCHED_SERVICE}")
+                        } else {
+                            String::new()
+                        };
                         format!(
-                            "Service: {} · version: {} · {}",
+                            "Service: {} · version: {} · {}{watched}",
                             r.service_state,
                             r.version.as_deref().unwrap_or("unknown"),
                             r.path

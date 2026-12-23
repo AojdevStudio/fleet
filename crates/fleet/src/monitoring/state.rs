@@ -288,6 +288,7 @@ impl MachineState {
                 continue;
             };
             let status = match local.service_state.as_str() {
+                _ if !local.configured && runner.desired.as_ref().is_some_and(|d| d.watched) => "not loaded",
                 _ if !local.configured => "not configured",
                 state if is_active(state) => "running",
                 "unknown" => continue,

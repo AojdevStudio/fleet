@@ -88,11 +88,28 @@ pub fn build_status_rows(
             runner: runner.name.clone(),
             host: Some(host.id.clone()),
             github_state: github_state(github, error),
-            service_state: Some(service_state(local, host, snapshot)),
+            service_state: Some(if runner.system_service.is_some() && local.is_none() {
+                "unknown".into()
+            } else {
+                service_state(local, host, snapshot)
+            }),
             busy: busy(github, error),
             version: version(local),
             drift: if runner.decommission {
                 decommission_drift(github, local, host, snapshot)
+            } else if runner.system_service.is_some()
+                && error.is_none()
+                && !snapshot.host_errors.contains_key(&host.id)
+                && !local.is_some_and(|l| l.configured)
+            {
+                let missing = if github.is_none() { "; missing on GitHub" } else { "" };
+                // No row at all is a read that hasn't happened, not an answer.
+                let service = if local.is_some() {
+                    "not loaded"
+                } else {
+                    "couldn't be read"
+                };
+                format!("service {service}{missing}")
             } else {
                 desired_drift(&host.labels_for(runner), group, github, local, host, snapshot)
             },

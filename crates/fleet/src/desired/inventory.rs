@@ -225,6 +225,7 @@ fn parse_host(raw: &Value, environ: &HashMap<String, String>) -> Result<Host> {
                     exclude_labels: strings(raw, "exclude_labels")?,
                     replaces,
                     decommission,
+                    system_service: optional_string(raw, "system_service")?,
                 });
             }
         }
@@ -329,6 +330,8 @@ struct Declared<'a> {
     names: HashSet<&'a str>,
     /// Inventory and legacy runner directories, normalized, per host.
     paths: HashSet<(&'a str, String)>,
+    /// Watched system services, per host.
+    services: HashSet<(&'a str, &'a str)>,
 }
 
 fn validate_inventory(inventory: &Inventory) -> Result<()> {
@@ -363,6 +366,18 @@ fn validate_inventory(inventory: &Inventory) -> Result<()> {
         }
         if !repositories.insert(repository.to_lowercase()) {
             return err(format!("duplicate repository: {repository}"));
+        }
+    }
+    // The app matches runner names without case, so a watched runner that shared one that way would
+    // mark the other as watched too.
+    let names: Vec<&str> = inventory.hosts.iter().flat_map(Host::runner_names).collect();
+    for watched in inventory.hosts.iter().flat_map(|h| &h.runners) {
+        if watched.system_service.is_some()
+            && names
+                .iter()
+                .any(|n| *n != watched.name && n.eq_ignore_ascii_case(&watched.name))
+        {
+            return err(format!("duplicate runner name: {} (names ignore case)", watched.name));
         }
     }
     let mut declared = Declared::default();
@@ -479,7 +494,15 @@ fn validate_runner<'a>(host: &'a Host, runner: &'a Runner, declared: &mut Declar
     if !declared.names.insert(&runner.name) {
         return err(format!("duplicate runner name: {}", runner.name));
     }
-    validate_relative_directory(host, &runner.directory)?;
+    match &runner.system_service {
+        Some(label) => {
+            validate_system_service(host, runner, label)?;
+            if !declared.services.insert((&host.id, label)) {
+                return err(format!("duplicate system_service on {}: {label}", host.id));
+            }
+        }
+        None => validate_relative_directory(host, &runner.directory)?,
+    }
     let normalized = normalized_path(host, &host.runner_path(runner));
     if !declared.paths.insert((&host.id, normalized.clone())) {
         return err(format!("duplicate runner path on {}: {normalized}", host.id));
@@ -500,6 +523,34 @@ fn validate_runner<'a>(host: &'a Host, runner: &'a Runner, declared: &mut Declar
         }
     }
     Ok(())
+}
+
+/// A watched runner is a macOS LaunchDaemon in some account's lane layout. Fleet never changes it,
+/// so it can't be declared for a change.
+fn validate_system_service(host: &Host, runner: &Runner, label: &str) -> Result<()> {
+    if host.platform != Platform::DarwinArm64 {
+        return err(format!("{}: system_service is supported only on macOS", runner.name));
+    }
+    validate_name(label, &format!("{} system_service", runner.name))?;
+    if runner.decommission || runner.replaces.is_some() {
+        return err(format!(
+            "{}: a system_service runner is only watched, so it cannot declare decommission or replaces",
+            runner.name
+        ));
+    }
+    let parts: Vec<&str> = runner.directory.split('/').collect();
+    match parts.as_slice() {
+        ["", "Users", user, root, lane, leaf]
+            if *root == LANE_ROOT && *leaf == LANE_RUNNER && safe_name(user) && safe_name(lane) =>
+        {
+            Ok(())
+        }
+        _ => err(format!(
+            "{}: a system_service runner's directory must be /Users/<user>/{LANE_ROOT}/<lane>/{LANE_RUNNER}: {}",
+            runner.name,
+            repr(&runner.directory)
+        )),
+    }
 }
 
 fn validate_legacy<'a>(
