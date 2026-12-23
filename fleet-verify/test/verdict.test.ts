@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import type { AgentRun, Finding, Report, Triage, Verdict } from "../src/agent";
-import { sanitize } from "../src/report";
+import { markdown, sanitize } from "../src/report";
 import { type Look, proveSight } from "../src/sight";
 import { type Check, decide, type Lane } from "../src/verdict";
 
@@ -30,12 +30,12 @@ describe("sight", () => {
 });
 
 const finding: Finding = { title: "t", steps: "", expected: "", actual: "", severity: "minor", certainty: "certain", pictures: [] };
-const ran = <T>(answer: T, proven = true): Lane<T> => ({
+const ran = <T>(answer: T, proven = true, cited = ["PIC22"]): Lane<T> => ({
   ok: true,
-  run: { answer, model: "m", startedAt: "", endedAt: "", turns: 1, sight: { received: [], cited: [], invented: [], leaked: [], proven } } as AgentRun<T>,
+  run: { answer, model: "m", startedAt: "", endedAt: "", turns: 1, sight: { received: [], cited, invented: [], leaked: [], proven } } as AgentRun<T>,
 });
 const report = (findings: Finding[], finished = true): Report => ({ finished, summary: "", observations: [], findings });
-const verdict = (id: string, value: Verdict["verdict"]): Verdict => ({ finding: id, verdict: value, reason: "", pictures: [], also_found_by_other_tester: false });
+const verdict = (id: string, value: Verdict["verdict"]): Verdict => ({ finding: id, verdict: value, reason: "", pictures: ["PIC22"], also_found_by_other_tester: false });
 const pass: Check[] = [{ id: "text", ok: true, detail: "" }];
 const fail: Check[] = [{ id: "text", ok: false, detail: "missing" }];
 const script = (base: Check[], head: Check[]) => ({ base, head, pagesThatDiffer: [] });
@@ -66,6 +66,39 @@ describe("decision", () => {
     ];
     for (const outcome of cases) expect(outcome).toMatchObject({ conclusion: "neutral", title: "Blocked: not fully verified" });
   });
+  it("never passes when a required step around the tests was lost, or pages were not compared", () => {
+    const good = ran(report([]));
+    expect(decide(script(pass, pass), good, good, undefined, ["cleanup: not confirmed"]).conclusion).toBe("neutral");
+    expect(decide({ base: pass, head: pass, pagesThatDiffer: null }, good, good, undefined).conclusion).toBe("neutral");
+  });
+  it("ignores a comparison that is blind, contradicts itself or cites no picture", () => {
+    const one = ran(report([finding]));
+    const good = ran(report([]));
+    const judged = (verdicts: Verdict[], cited = ["PIC22"]) => ran<Triage>({ observations: [], verdicts }, true, cited);
+    const existing = verdict("E1", "existing");
+    expect(decide(script(pass, pass), one, good, judged([existing])).conclusion).toBe("success");
+    expect(decide(script(pass, pass), one, good, judged([existing], [])).conclusion).toBe("neutral");
+    expect(decide(script(pass, pass), one, good, judged([existing, verdict("E1", "regression")])).conclusion).toBe("neutral");
+    expect(decide(script(pass, pass), one, good, judged([{ ...existing, pictures: [] }])).conclusion).toBe("neutral");
+  });
+  it("splits a content failure into new and old missing items", () => {
+    const missing = (...items: string[]): Check[] => [{ id: "text", ok: false, detail: `missing: ${items.join(" | ")}`, missing: items }];
+    const good = ran(report([]));
+    fc.assert(
+      fc.property(fc.uniqueArray(fc.nat(9).map(String), { minLength: 1 }), fc.uniqueArray(fc.nat(9).map(String), { minLength: 1 }), (old, now) => {
+        const { checks, conclusion } = decide(script(missing(...old), missing(...now)), good, good, undefined);
+        const fresh = now.filter((item) => !old.includes(item));
+        expect(checks.regressions.flatMap((c) => c.missing)).toEqual(fresh);
+        expect(checks.existing.flatMap((c) => c.missing)).toEqual(now.filter((item) => old.includes(item)));
+        expect(conclusion).toBe(fresh.length ? "neutral" : "success");
+      }),
+    );
+  });
+  it("is blocked when the old version has no result, or fails in another way", () => {
+    const good = ran(report([]));
+    expect(decide(script([], fail), good, good, undefined).blocked).toHaveLength(1);
+    expect(decide(script([{ id: "text", ok: false, detail: "other" }], fail), good, good, undefined).blocked).toHaveLength(1);
+  });
   it("reports a regression exactly when a finding is judged one", () => {
     const values = fc.constantFrom<Verdict["verdict"]>("regression", "existing", "test_setup", "not_reproduced");
     fc.assert(
@@ -81,7 +114,7 @@ describe("decision", () => {
 
 describe("sanitizer", () => {
   it("removes private details wherever they stand", () => {
-    const secrets = ["10.1.2.3", "100.99.1.2", "192.168.4.5", "box.tail0.ts.net", "/Users/casey/x.pem", "casey@example.test", `ghs_${"a1".repeat(12)}`, ["pass", "word: hunter2hunter2"].join("")];
+    const secrets = ["factory-cell-700-0123456789ab", "10.1.2.3", "100.99.1.2", "192.168.4.5", "box.tail0.ts.net", "/Users/casey/x.pem", "casey@example.test", `ghs_${"a1".repeat(12)}`, ["pass", "word: hunter2hunter2"].join("")];
     fc.assert(
       fc.property(fc.constantFrom(...secrets), fc.lorem(), fc.lorem(), (secret, before, after) => {
         const clean = sanitize(`${before} ${secret} ${after}`);
@@ -96,5 +129,15 @@ describe("sanitizer", () => {
     expect(sanitize(`a ${edge("BEGIN")}
 abc
 ${edge("END")} b`)).toBe("a [removed key] b");
+  });
+});
+
+describe("markdown", () => {
+  it("lets no application text start a link, image, tag, code span, table cell or mention", () => {
+    fc.assert(
+      fc.property(fc.string({ unit: fc.constantFrom(..."[](){}<>`|@!*_~#\\\n ab:/") }), (text) => {
+        expect(markdown(text)).not.toMatch(/[[\](){}<>`|@!*_~\\\n]|:\/\//);
+      }),
+    );
   });
 });

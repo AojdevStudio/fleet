@@ -1,30 +1,32 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
+import type { CheckUpdate } from "./github";
 import type { Command } from "./webhook";
 
 export type Cell = { vmid: number; name: string; stopped: boolean; destroyCommand?: string };
+/**
+ * received: saved before GitHub gets its answer, not yet authorized.
+ * queued: authorized, pinned to a commit, with a check on it.
+ * running: a Cell may exist.
+ * reporting: the result is saved and still has to reach GitHub.
+ * done: nothing is left to do, except a Cell that waits for a person.
+ */
+export type State = "received" | "queued" | "running" | "reporting" | "done";
 export type Job = Command & {
   id: string;
-  head: string;
-  base: string;
-  state: "queued" | "running" | "done";
-  checkId?: number;
+  state: State;
   createdAt: string;
   finishedAt?: string;
-  conclusion?: "success" | "neutral";
-  title?: string;
+  tries?: number;
+  head?: string;
+  base?: string;
+  checkId?: number;
+  /** The final check text, kept until GitHub has it. */
+  final?: CheckUpdate;
+  note?: string;
   cell?: Cell;
 };
-
-const active = (job: Job) => job.state !== "done";
-
-/** One comment starts at most one job, and one commit has at most one unfinished job. */
-export function duplicateOf(jobs: readonly Job[], want: Pick<Job, "repo" | "commentId"> & { head?: string }): Job | undefined {
-  return jobs.find(
-    (job) =>
-      job.repo === want.repo && (job.commentId === want.commentId || (active(job) && job.head === want.head)),
-  );
-}
+export type PinnedJob = Job & { head: string; base: string; checkId: number };
 
 /** The job list, written whole and atomically. One process owns the file. */
 export class JobStore {
@@ -32,15 +34,24 @@ export class JobStore {
   constructor(private readonly path: string) {
     this.jobs = existsSync(path) ? (JSON.parse(readFileSync(path, "utf8")) as Job[]) : [];
   }
-  save(): void {
+  private save(): void {
     mkdirSync(dirname(this.path), { recursive: true });
     writeFileSync(`${this.path}.tmp`, JSON.stringify(this.jobs, null, 1), { mode: 0o600 });
     renameSync(`${this.path}.tmp`, this.path);
   }
-  add(job: Job): boolean {
-    if (duplicateOf(this.jobs, job)) return false;
+  /** Saves a new command. One comment makes at most one job, however often GitHub sends it. */
+  receive(command: Command, id: string): Job | undefined {
+    if (this.jobs.some((job) => job.repo === command.repo && job.commentId === command.commentId)) return undefined;
+    const job: Job = { ...command, id, state: "received", createdAt: new Date().toISOString() };
     this.jobs.push(job);
     this.save();
+    return job;
+  }
+  /** Pins a job to its commits, unless another unfinished job already has that head. */
+  pin(job: Job, commits: { head: string; base: string }): boolean {
+    const busy = this.jobs.some((other) => other !== job && other.state !== "done" && other.repo === job.repo && other.head === commits.head);
+    if (busy) return false;
+    this.update(job, commits);
     return true;
   }
   update(job: Job, change: Partial<Job>): void {

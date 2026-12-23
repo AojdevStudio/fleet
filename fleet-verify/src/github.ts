@@ -1,5 +1,6 @@
 import { createSign } from "node:crypto";
 
+const CHECK_NAME = "Fleet Verify (advisory)";
 const API = "https://api.github.com";
 const b64 = (value: string | Buffer) => Buffer.from(value).toString("base64url");
 
@@ -66,17 +67,17 @@ export class Repo {
     return permission === "admin" || permission === "write";
   }
 
-  /** The PR's current head and the commit it branched from. Refuses a head in another repository. */
-  async commits(pr: number): Promise<{ head: string; base: string }> {
+  /** The PR's current head and the commit it branched from, or why this PR cannot be tested. */
+  async commits(pr: number): Promise<{ head: string; base: string } | string> {
     const pull = (await (await this.call(`/pulls/${pr}`)).json()) as {
       state: string;
       head: { sha: string; repo: { full_name: string } | null };
       base: { sha: string; ref: string; repo: { default_branch: string } };
     };
-    if (pull.state !== "open") throw new Error("The pull request is closed.");
-    if (pull.head.repo?.full_name !== this.name) throw new Error("The pull request comes from another repository.");
+    if (pull.state !== "open") return "the pull request is closed";
+    if (pull.head.repo?.full_name !== this.name) return "the pull request comes from another repository";
     // The old version supplies the test guidance, so it must be reviewed code.
-    if (pull.base.ref !== pull.base.repo.default_branch) throw new Error("The pull request does not target the default branch.");
+    if (pull.base.ref !== pull.base.repo.default_branch) return "the pull request does not target the default branch";
     const compare = (await (await this.call(`/compare/${pull.base.sha}...${pull.head.sha}?per_page=1`)).json()) as {
       merge_base_commit: { sha: string };
     };
@@ -95,9 +96,16 @@ export class Repo {
     return reply.text();
   }
 
+  /** The check this job already made on the commit, if a crash hid it. */
+  async findCheck(sha: string, jobId: string): Promise<number | undefined> {
+    const reply = await this.call(`/commits/${sha}/check-runs?check_name=${encodeURIComponent(CHECK_NAME)}&filter=all&per_page=100`);
+    const { check_runs } = (await reply.json()) as { check_runs: { id: number; external_id: string }[] };
+    return check_runs.find((run) => run.external_id === jobId)?.id;
+  }
+
   async createCheck(sha: string, jobId: string): Promise<number> {
     const reply = await this.call("/check-runs", "POST", {
-      name: "Fleet Verify (advisory)",
+      name: CHECK_NAME,
       head_sha: sha,
       external_id: jobId,
       status: "queued",

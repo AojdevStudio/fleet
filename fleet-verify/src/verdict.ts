@@ -1,10 +1,11 @@
 import type { AgentRun, Finding, Report, Triage, Verdict } from "./agent";
 
-export type Check = { id: string; ok: boolean; detail: string };
+/** One scripted check. `missing` lists the separate things it did not find, so two failures can be compared. */
+export type Check = { id: string; ok: boolean; detail: string; missing?: string[] };
 export type Script = { base: Check[]; head: Check[]; pagesThatDiffer: { page: number; percent: number }[] | null };
 export type Lane<T> = { ok: true; run: AgentRun<T> } | { ok: false; why: string };
 export type Numbered = Finding & { id: string; from: "explorer" | "guide" };
-export type Judged = Numbered & { verdict: Verdict["verdict"] | "not_judged"; reason: string; other: boolean };
+export type Judged = Numbered & { verdict: Verdict["verdict"] | "not_judged"; reason: string; other: boolean; compared: string[] };
 export type Outcome = {
   conclusion: "success" | "neutral";
   title: string;
@@ -26,29 +27,66 @@ const blockedBy = (name: string, lane: Lane<Report>): string[] => {
   return answer.finished ? [] : [`${name}: it could not finish`];
 };
 
-/** Advisory only: the check never fails a PR. A run that could not verify something says so and is never a pass. */
-export function decide(script: Script | string, explorer: Lane<Report>, guide: Lane<Report>, triage: Lane<Triage> | undefined): Outcome {
-  const checks = { regressions: [] as Check[], existing: [] as Check[] };
-  const blocked: string[] = [];
-  if (typeof script === "string") blocked.push(`guided script: ${script}`);
-  else {
-    if (script.base.some((check) => check.id === "finished" && !check.ok)) blocked.push("guided script: the old version did not finish either");
-    for (const check of script.head.filter((c) => !c.ok)) {
-      const before = script.base.find((c) => c.id === check.id);
-      // `finished` exists only on failure, so a base without it finished.
-      const passedBefore = before ? before.ok : check.id === "finished";
-      (passedBefore ? checks.regressions : checks.existing).push(check);
-    }
+function judgeScript(script: Script, checks: Outcome["checks"], blocked: string[]): void {
+  if (script.base.some((check) => check.id === "finished" && !check.ok)) blocked.push("guided script: the old version did not finish");
+  if (!script.pagesThatDiffer) blocked.push("guided script: the PDF pages of the two versions could not be compared");
+  for (const check of script.head.filter((c) => !c.ok)) {
+    const before = script.base.find((c) => c.id === check.id);
+    // `finished` is recorded only on failure, so a base without it did finish.
+    if (before ? before.ok : check.id === "finished") checks.regressions.push(check);
+    else if (!before) blocked.push(`guided script: the old version has no result for "${check.id}"`);
+    else if (check.missing && before.missing) {
+      const old = new Set(before.missing);
+      const split = { new: check.missing.filter((item) => !old.has(item)), same: check.missing.filter((item) => old.has(item)) };
+      if (split.new.length) checks.regressions.push({ ...check, detail: `missing: ${split.new.join(" | ")}`, missing: split.new });
+      if (split.same.length) checks.existing.push({ ...check, detail: `missing: ${split.same.join(" | ")}`, missing: split.same });
+    } else if (check.detail === before.detail) checks.existing.push(check);
+    else blocked.push(`guided script: "${check.id}" fails in both versions, but not in the same way`);
   }
+}
+
+/** The verdict for one finding. It counts only when there is exactly one and it cites a picture the judge received. */
+function verdictFor(id: string, triage: Lane<Triage> | undefined): Verdict | undefined {
+  if (!triage?.ok) return undefined;
+  const given = triage.run.answer.verdicts.filter((verdict) => verdict.finding === id);
+  const seen = new Set(triage.run.sight.cited);
+  const [verdict] = given;
+  return given.length === 1 && verdict?.pictures.some((code) => seen.has(code)) ? verdict : undefined;
+}
+
+/**
+ * Advisory only: the check never fails a PR. A run that could not verify something says so and is never a pass.
+ * `lost` names required steps outside the tests that did not happen, such as the shutdown or the upload.
+ */
+export function decide(
+  script: Script | string,
+  explorer: Lane<Report>,
+  guide: Lane<Report>,
+  triage: Lane<Triage> | undefined,
+  lost: readonly string[] = [],
+): Outcome {
+  const checks: Outcome["checks"] = { regressions: [], existing: [] };
+  const blocked: string[] = [...lost];
+  if (typeof script === "string") blocked.push(`guided script: ${script}`);
+  else judgeScript(script, checks, blocked);
   blocked.push(...blockedBy("explorer", explorer), ...blockedBy("guided tester", guide));
   const all = numbered(explorer.ok ? explorer.run.answer : undefined, guide.ok ? guide.run.answer : undefined);
   if (triage && !triage.ok) blocked.push(`comparison: ${triage.why}`);
-  const verdicts = new Map((triage?.ok ? triage.run.answer.verdicts : []).map((v) => [v.finding, v]));
+  // A comparison may need only screens or only PDF pages, but every code it cites must be real.
+  const blind = triage?.ok && (triage.run.sight.invented.length > 0 || triage.run.sight.leaked.length > 0);
+  if (blind) blocked.push("comparison: it cited pictures it did not receive");
   const findings = all.map((finding): Judged => {
-    const verdict = verdicts.get(finding.id);
-    return { ...finding, verdict: verdict?.verdict ?? "not_judged", reason: verdict?.reason ?? "", other: verdict?.also_found_by_other_tester ?? false };
+    const verdict = blind ? undefined : verdictFor(finding.id, triage);
+    return {
+      ...finding,
+      verdict: verdict?.verdict ?? "not_judged",
+      reason: verdict?.reason ?? "",
+      other: verdict?.also_found_by_other_tester ?? false,
+      compared: verdict?.pictures ?? [],
+    };
   });
-  if (triage?.ok && findings.some((f) => f.verdict === "not_judged")) blocked.push("comparison: it left a finding without a verdict");
+  const unjudged = findings.filter((f) => f.verdict === "not_judged").map((f) => f.id);
+  if (unjudged.length) blocked.push(`comparison: no single verdict with a picture for ${unjudged.join(", ")}`);
   const found = findings.filter((f) => f.verdict === "regression").length + checks.regressions.length;
   const title = found
     ? `Regressions found (advisory)${blocked.length ? ", and part of the run was blocked" : ""}`

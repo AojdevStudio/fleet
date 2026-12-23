@@ -1,15 +1,16 @@
 import { randomBytes } from "node:crypto";
-import { mkdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import type { Config } from "./config";
 import { type ExecOptions, exec } from "./exec";
 import type { Cell } from "./jobs";
 
-const NAME = /^factory-cell-\d+-[0-9a-f]{12}$/;
+const NAME = /^factory-cell-(\d+)-[0-9a-f]{12}$/;
+const RUN_ID = /^[0-9a-f-]{36}$/;
 const sleep = (ms: number) => new Promise((done) => setTimeout(done, ms));
-const onNode = (config: Config, script: string, options?: ExecOptions) =>
-  exec("ssh", ["-o", "BatchMode=yes", config.cell.node, script], options);
+const onNode = async (config: Config, script: string, options?: ExecOptions) =>
+  (await exec("ssh", ["-o", "BatchMode=yes", config.cell.node, script], options)).toString().trim();
 
-/** SSH access to one Cell, with a key made for this run only. */
+/** SSH access to one Cell, with a key made for this run only. No other machine trusts that key. */
 export class CellShell {
   readonly args: string[];
   constructor(config: Config, vmid: number, keyDir: string) {
@@ -33,18 +34,23 @@ export class CellShell {
   }
 }
 
+/** The Cell that carries this run's id, if one was made. It works after a crash at any point of the creation. */
+export async function findCell(config: Config, runId: string): Promise<Cell | undefined> {
+  if (!RUN_ID.test(runId)) throw new Error("Not a run id.");
+  const listed = await onNode(
+    config,
+    `cd /var/lib/vz/snippets && grep -lsF '"run_id": "${runId}"' factory-cell-*-user.yaml | sed 's/-user.yaml$//' || true`,
+  );
+  const name = listed.split("\n")[0] ?? "";
+  const vmid = Number(NAME.exec(name)?.[1]);
+  return vmid ? { vmid, name, stopped: false } : undefined;
+}
+
 /** Clones a Cell with the homelab's own script, which writes the firewall before the first boot. */
-export async function createCell(
-  config: Config,
-  runId: string,
-  keyDir: string,
-  found: (cell: Cell) => void,
-): Promise<CellShell> {
+export async function createCell(config: Config, runId: string, keyDir: string, found: (cell: Cell) => void): Promise<CellShell> {
   mkdirSync(keyDir, { recursive: true, mode: 0o700 });
   await exec("ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-C", "fleet-verify", "-f", `${keyDir}/id`]);
-  const used = JSON.parse(
-    (await onNode(config, "pvesh get /cluster/resources --type vm --output-format json")).toString(),
-  ) as { vmid: number }[];
+  const used = JSON.parse(await onNode(config, "pvesh get /cluster/resources --type vm --output-format json")) as { vmid: number }[];
   const taken = new Set(used.map((vm) => vm.vmid));
   let vmid = config.cell.vmidMin;
   while (taken.has(vmid)) vmid += 1;
@@ -58,50 +64,67 @@ export async function createCell(
   try {
     await onNode(config, `mkdir -m 700 ${stage} && tar -xf - -C ${stage}`, { input: files });
     await onNode(config, `cat > ${stage}/run.pub`, { input: readFileSync(`${keyDir}/id.pub`) });
-    try {
-      await onNode(
-        config,
-        `bash ${stage}/proxmox/factory-cells/cell-lifecycle.sh create --apply --vmid ${vmid} --run-id ${runId} --arm-id fleet-verify --arm-pubkey ${stage}/run.pub --memory ${config.cell.memoryMib} --disk ${config.cell.diskGib}`,
-        { timeoutMs: 300_000 },
-      );
-    } finally {
-      // The run id is unique, so this names only a Cell this call made, even when create failed half way.
-      const name = (
-        await onNode(
-          config,
-          `n=$(sed -n 's/^name: //p;/^\\[/q' /etc/pve/qemu-server/${vmid}.conf 2>/dev/null); grep -qsF '"run_id": "${runId}"' "/var/lib/vz/snippets/$n-user.yaml" && echo "$n" || true`,
-        )
-      )
-        .toString()
-        .trim();
-      if (NAME.test(name)) found({ vmid, name, stopped: false });
-    }
+    await onNode(
+      config,
+      `bash ${stage}/proxmox/factory-cells/cell-lifecycle.sh create --apply --vmid ${vmid} --run-id ${runId} --arm-id fleet-verify --arm-pubkey ${stage}/run.pub --memory ${config.cell.memoryMib} --disk ${config.cell.diskGib}`,
+      { timeoutMs: 300_000 },
+    );
   } finally {
+    const cell = await findCell(config, runId);
+    if (cell) found(cell);
     await onNode(config, `rm -rf ${stage}`);
   }
 
   const shell = new CellShell(config, vmid, keyDir);
   for (let attempt = 0; ; attempt += 1) {
     try {
-      await shell.run("cloud-init status --wait >/dev/null; test -s /etc/factory-cell/metadata.json", { timeoutMs: 180_000 });
+      await shell.run(`cloud-init status --wait >/dev/null; grep -qF '"run_id": "${runId}"' /etc/factory-cell/metadata.json`, { timeoutMs: 180_000 });
       break;
     } catch (error) {
       if (attempt >= 30) throw error;
       await sleep(5_000);
     }
   }
-  // Untrusted code only enters a Cell that has shown it cannot reach the private network.
-  const gateway = `${config.cell.ipPrefix}1`;
-  const closed = (port: number) => `! timeout 4 bash -c '</dev/tcp/${gateway}/${port}' 2>/dev/null`;
-  await shell.run(`curl -sS -o /dev/null -m 20 https://registry.npmjs.org/ && ${closed(443)} && ${closed(22)}`);
+  await proveIsolated(config, vmid, shell);
   return shell;
 }
 
-/** Shuts the Cell down after checking its name. Destroying it stays a person's decision. */
-export async function stopCell(config: Config, cell: Cell): Promise<Cell> {
+/**
+ * Untrusted code only enters a Cell whose firewall is on and that cannot reach private services which are up right
+ * now. The control host connects to each one first, because a service that is down also refuses a connection.
+ */
+async function proveIsolated(config: Config, vmid: number, shell: CellShell): Promise<void> {
+  await onNode(
+    config,
+    `grep -q '^enable: 1' /etc/pve/firewall/${vmid}.fw && grep -q '^policy_in: DROP' /etc/pve/firewall/${vmid}.fw && grep -q '^OUT DROP ' /etc/pve/firewall/${vmid}.fw && qm config ${vmid} | grep -q '^net0:.*firewall=1'`,
+  );
+  const targets = config.cell.liveTargets;
+  if (!targets.length) throw new Error("The config names no live private service to test the isolation with.");
+  const probe = (target: string) => `timeout 4 bash -c '</dev/tcp/${target.replace(":", "/")}' 2>/dev/null`;
+  await exec("ssh", ["-o", "BatchMode=yes", config.cell.jump, targets.map(probe).join(" && ")]).catch(() => {
+    throw new Error("A private test service is down, so the Cell's isolation cannot be proven.");
+  });
+  const open = (await shell.run(targets.map((target, index) => `if ${probe(target)}; then echo ${index}; fi`).join("; "))).toString().trim();
+  if (open) throw new Error("The Cell can reach the private network. No code was sent to it.");
+  await shell.run("curl -sS -o /dev/null -m 20 https://registry.npmjs.org/");
+}
+
+/**
+ * Turns the Cell off from the inside, with the key that only this Cell trusts, so another guest in the same slot can
+ * never be stopped by mistake. Without that key it touches nothing: the homelab's expiry job stops the Cell, and a
+ * person destroys it.
+ */
+export async function stopCell(config: Config, cell: Cell, keyDir: string): Promise<Cell> {
   if (!NAME.test(cell.name)) throw new Error("Not a Factory Cell name.");
   const named = `[ "$(sed '/^\\[/,$d' /etc/pve/qemu-server/${cell.vmid}.conf | grep '^name:')" = 'name: ${cell.name}' ]`;
-  const stopped = `qm status ${cell.vmid} | grep -q stopped`;
-  await onNode(config, `${named} && { ${stopped} || qm shutdown ${cell.vmid} --timeout 90; } && ${stopped}`, { timeoutMs: 150_000 });
+  const isStopped = () => onNode(config, `${named} && qm status ${cell.vmid}`).then((status) => status === "status: stopped");
+  if (!(await isStopped())) {
+    if (!existsSync(`${keyDir}/id`)) throw new Error("The run's key is gone, so the Cell is left to its expiry job.");
+    await new CellShell(config, cell.vmid, keyDir).run("sudo systemctl poweroff").catch(() => {}); // the connection drops
+    for (let waited = 0; !(await isStopped()); waited += 1) {
+      if (waited >= 30) throw new Error("The Cell did not turn off.");
+      await sleep(3_000);
+    }
+  }
   return { ...cell, stopped: true, destroyCommand: `${named} && qm destroy ${cell.vmid} --purge --destroy-unreferenced-disks 0` };
 }

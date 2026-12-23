@@ -25,6 +25,8 @@ export type Config = {
     vmidMax: number;
     ipPrefix: string;
     ipBase: number;
+    /** Private `host:port` services that are up. A Cell must fail to reach every one of them. */
+    liveTargets: string[];
     memoryMib: number;
     diskGib: number;
   };

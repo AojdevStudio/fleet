@@ -2,12 +2,12 @@ import { createHash } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { type AgentRun, type Model, type Report, runTester, SCHEMAS, type Triage } from "./agent";
-import { type CellShell, createCell, stopCell } from "./cell";
+import { type CellShell, createCell, findCell, stopCell } from "./cell";
 import type { Config } from "./config";
 import { exec } from "./exec";
-import type { Repo } from "./github";
-import type { Job } from "./jobs";
-import { type LaneView, page, sanitize, summary, type View } from "./report";
+import type { CheckUpdate, Repo } from "./github";
+import type { Job, PinnedJob } from "./jobs";
+import { type LaneView, markdown, page, sanitize, summary, type View } from "./report";
 import { picturesIn, type Seen } from "./sight";
 import { decide, type Lane, numbered, type Script } from "./verdict";
 
@@ -21,17 +21,19 @@ const lane = async <T>(work: Promise<AgentRun<T>>): Promise<Lane<T>> =>
     (error) => ({ ok: false, why: reason(error).split("\n")[0]?.slice(0, 300) ?? "failed" }),
   );
 
-/** Runs one job from an empty Cell to a finished check. It never throws: a failure becomes a blocked result. */
+export const keyDirOf = (config: Config, jobId: string) => join(config.stateDir, "evidence", jobId, "key");
+
+/** Runs one job from an empty Cell to the text of its check. It never throws: a failure becomes a blocked result. */
 export async function runJob(
   config: Config,
   model: Model,
-  job: Job,
+  job: PinnedJob,
   repo: Repo,
   update: (change: Partial<Job>) => void,
   log: (message: string) => void,
-): Promise<void> {
+): Promise<CheckUpdate> {
   const dir = join(config.stateDir, "evidence", job.id);
-  const keyDir = join(dir, "key");
+  const keyDir = keyDirOf(config, job.id);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const timings: [string, string][] = [];
   const timed = async <T>(what: string, work: () => Promise<T>): Promise<T> => {
@@ -45,7 +47,7 @@ export async function runJob(
   };
   const say = (title: string) =>
     repo
-      .updateCheck(job.checkId as number, { status: "in_progress", title, summary: `Advisory run for \`${job.head}\`.` })
+      .updateCheck(job.checkId, { status: "in_progress", title, summary: `Advisory run for \`${job.head}\`.` })
       .catch((error) => log(`job ${job.id}: ${reason(error)}`));
 
   let result: Awaited<ReturnType<typeof verify>> | undefined;
@@ -59,54 +61,55 @@ export async function runJob(
     log(`job ${job.id} blocked: ${failure}`);
   }
 
-  let cell = "No Cell was created.";
-  if (job.cell) {
-    try {
-      const { cell: made } = job;
-      const stopped = await timed("Stop the Cell", () => stopCell(config, made));
-      update({ cell: stopped });
-      cell = `${stopped.name} is stopped. Its disk waits for a person to approve its removal.`;
-    } catch (error) {
-      cell = `${job.cell.name} was not confirmed stopped, so a person must check it. The expiry job also stops it.`;
-      log(`job ${job.id}: ${reason(error)}`);
-    }
-  }
-  rmSync(keyDir, { recursive: true, force: true });
-
+  const lost: string[] = [];
+  let cell = "No disposable machine was created.";
   try {
-    if (!result) {
-      const title = "Blocked: nothing was verified";
-      update({ conclusion: "neutral", title });
-      await repo.updateCheck(job.checkId as number, {
-        status: "completed",
-        conclusion: "neutral",
-        title,
-        summary: `The run for \`${job.head}\` stopped early.\n\n\`\`\`\n${failure}\n\`\`\`\n\n${cell}`,
-      });
-      return;
+    const made = job.cell ?? (await findCell(config, job.id));
+    if (made) {
+      update({ cell: made });
+      update({ cell: await timed("Stop the Cell", () => stopCell(config, made, keyDir)) });
+      cell = "The disposable machine is stopped. Its disk waits for a person to approve its removal.";
     }
-    const view: View = { ...result, repo: job.repo, pr: job.pr, head: job.head, base: job.base, jobId: job.id, timings, cell, videos: [] };
-    update({ conclusion: view.outcome.conclusion, title: view.outcome.title });
-    const link = await publish(config, view, dir).catch((error) => {
-      log(`job ${job.id}: evidence was not uploaded: ${reason(error)}`);
-      return undefined;
-    });
-    await repo.updateCheck(job.checkId as number, {
-      status: "completed",
-      conclusion: view.outcome.conclusion,
-      title: view.outcome.title,
-      summary: summary(view, link),
-      detailsUrl: link,
-    });
+    rmSync(keyDir, { recursive: true, force: true });
   } catch (error) {
-    log(`job ${job.id}: the check was not updated: ${reason(error)}`);
+    // The key stays, so the service can try again.
+    log(`job ${job.id}: ${reason(error)}`);
+    cell = "The disposable machine was not confirmed stopped, so a person must check it.";
+    lost.push("cleanup: the disposable machine was not confirmed stopped");
   }
+
+  if (!result) {
+    const text = markdown(failure ?? "unknown reason");
+    return {
+      status: "completed",
+      conclusion: "neutral",
+      title: "Blocked: nothing was verified",
+      summary: `The run for \`${job.head}\` stopped early: ${text}\n\n${cell}`,
+    };
+  }
+  const { lanes, ...rest } = result;
+  const judge = () => decide(rest.script, rest.explorer, rest.guide, rest.triage, lost);
+  const view: View = { ...rest, lanes, outcome: judge(), repo: job.repo, pr: job.pr, head: job.head, base: job.base, jobId: job.id, timings, cell, videos: [] };
+  let link: string | undefined;
+  try {
+    await uploadVideos(config, view, dir);
+    const missing = ["explorer", "guided tester"].filter((name) => !view.videos.some((video) => video.name === name));
+    if (missing.length) lost.push(`evidence: no recording of the ${missing.join(" and the ")}`);
+    view.outcome = judge();
+    link = await uploadPage(config, view, dir);
+  } catch (error) {
+    log(`job ${job.id}: ${reason(error)}`);
+    lost.push("evidence: it was not uploaded");
+    view.outcome = judge();
+  }
+  const { conclusion, title } = view.outcome;
+  return { status: "completed", conclusion, title, summary: summary(view, link), detailsUrl: link };
 }
 
 async function verify(
   config: Config,
   model: Model,
-  job: Job,
+  job: PinnedJob,
   repo: Repo,
   shell: CellShell,
   dir: string,
@@ -204,7 +207,6 @@ ${JSON.stringify(findings, null, 1)}`;
     });
   }
 
-  await shell.pull(`${REMOTE}/sessions`, join(dir, "sessions")).catch(() => {});
   const lanes: LaneView[] = [];
   const add = (name: string, session: string, from: Lane<Report> | Lane<Triage> | undefined) => {
     if (!from?.ok) return;
@@ -225,31 +227,42 @@ ${JSON.stringify(findings, null, 1)}`;
   add("Independent explorer", "explore", explorer);
   add("Guided tester", "guided", guide);
   add("Comparison", "triage", triage);
-  return { outcome: decide(script, explorer, guide, triage), script, recipe, lanes, frozen };
+  return { explorer, guide, triage, script, recipe, lanes, frozen };
 }
 
-/** Uploads the recordings and the page to private storage. Raw transcripts stay on this machine. */
-async function publish(config: Config, view: View, dir: string): Promise<string | undefined> {
+/** Uploads one file to private storage. Raw transcripts are never uploaded. */
+async function upload(config: Config, path: string): Promise<string> {
   const [program, ...args] = config.publish;
-  if (!program) return undefined;
-  const upload = async (path: string) => {
-    const url = /https:\/\/\S+/.exec((await exec(program, [...args, path], { timeoutMs: 5 * MINUTE })).toString())?.[0];
-    if (!url) throw new Error("The upload printed no address.");
-    return url;
-  };
-  const short = view.head.slice(0, 12);
+  if (!program) throw new Error("No upload command is configured.");
+  const url = /https:\/\/\S+/.exec((await exec(program, [...args, path], { timeoutMs: 5 * MINUTE })).toString())?.[0];
+  if (!url) throw new Error("The upload printed no address.");
+  return url;
+}
+
+const VIDEOS = [
+  ["explorer", "explore/session/video"],
+  ["guided tester", "guided/session/video"],
+  ["guided script, new version", "guided/session/video-head"],
+  ["guided script, old version", "guided/session/video-base"],
+  ["comparison", "triage/session/video"],
+] as const;
+
+async function uploadVideos(config: Config, view: View, dir: string): Promise<void> {
   const out = join(dir, "publish");
   mkdirSync(out, { recursive: true });
-  for (const [session, folder] of [["explorer", "explore/video"], ["guided tester", "guided/video"], ["guided script, new version", "guided/video-head"], ["guided script, old version", "guided/video-base"], ["comparison", "triage/video"]] as const) {
-    const from = join(dir, "sessions", folder);
+  for (const [name, folder] of VIDEOS) {
+    const from = join(dir, folder);
     if (!existsSync(from)) continue;
-    for (const [index, file] of readdirSync(from).filter((name) => name.endsWith(".webm")).entries()) {
-      const name = join(out, `${short}-${session.replace(/\W+/g, "-")}-${index + 1}.webm`);
-      cpSync(join(from, file), name);
-      view.videos.push({ name: session, url: await upload(name) });
+    for (const [index, file] of readdirSync(from).filter((f) => f.endsWith(".webm")).entries()) {
+      const path = join(out, `${view.head.slice(0, 12)}-${name.replace(/\W+/g, "-")}-${index + 1}.webm`);
+      cpSync(join(from, file), path);
+      view.videos.push({ name, url: await upload(config, path) });
     }
   }
-  const report = join(out, `fleet-verify-${short}.html`);
-  writeFileSync(report, page(view));
-  return upload(report);
+}
+
+async function uploadPage(config: Config, view: View, dir: string): Promise<string> {
+  const path = join(dir, "publish", `fleet-verify-${view.head.slice(0, 12)}.html`);
+  writeFileSync(path, page(view));
+  return upload(config, path);
 }

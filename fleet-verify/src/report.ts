@@ -10,8 +10,18 @@ export function sanitize(text: string): string {
     .replace(/\b(?:10|127|192\.168|172\.(?:1[6-9]|2\d|3[01])|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7]))(?:\.\d{1,3}){2,3}\b/g, "[private address]")
     .replace(/\b[\w.-]+\.(?:ts\.net|internal|local|lan)\b/gi, "[private host]")
     .replace(/(?:\/Users|\/home|\/Volumes|\/root|\/srv)\/[^\s"'`<>)]*/g, "[private path]")
-    .replace(/[\w.+-]+@[\w-]+\.[\w.-]+/g, "[email]");
+    .replace(/[\w.+-]+@[\w-]+\.[\w.-]+/g, "[email]")
+    .replace(/\bfactory-cell-[\w-]+/g, "[disposable machine]");
 }
+
+/** Application text inside Markdown: no link, image, HTML, code or mention can start from it. */
+export const markdown = (text: string) =>
+  sanitize(text)
+    .replace(/\s+/g, " ")
+    .replace(/[\\`*_{}[\]()<>#|~!]/g, (c) => `&#${c.charCodeAt(0)};`)
+    .replace(/@/g, "&#64;")
+    .replace(/:\/\//g, "&#58;//")
+    .slice(0, 2000);
 
 const html = (value: unknown) =>
   sanitize(String(value)).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
@@ -56,13 +66,13 @@ const where = (look: Look | undefined) => (look?.kind === "pdf" ? `${look.file},
 /** The GitHub check summary. Plain Markdown, with no picture and no private address. */
 export function summary(view: View, link: string | undefined): string {
   const { outcome, script } = view;
-  const row = (cells: string[]) => `| ${cells.map((c) => sanitize(c).replace(/[|\n]/g, " ")).join(" | ")} |`;
+  const row = (cells: string[]) => `| ${cells.join(" | ")} |`;
   const lines = [`Advisory result for \`${view.head}\`, compared with \`${view.base}\`. It never blocks a merge.`, ""];
-  if (outcome.blocked.length) lines.push("**Blocked parts**", ...outcome.blocked.map((b) => `- ${sanitize(b).slice(0, 300)}`), "");
+  if (outcome.blocked.length) lines.push("**Blocked parts**", ...outcome.blocked.map((b) => `- ${markdown(b)}`), "");
   if (typeof script !== "string") {
     lines.push(`**Scripted checks:** ${script.head.filter((c) => c.ok).length} of ${script.head.length} pass on the new version.`);
-    for (const c of outcome.checks.regressions) lines.push(`- Regression: ${c.id}. ${sanitize(c.detail).slice(0, 400)}`);
-    for (const c of outcome.checks.existing) lines.push(`- Existing problem: ${c.id}. ${sanitize(c.detail).slice(0, 400)}`);
+    for (const c of outcome.checks.regressions) lines.push(`- Regression: ${markdown(`${c.id}. ${c.detail}`)}`);
+    for (const c of outcome.checks.existing) lines.push(`- Existing problem: ${markdown(`${c.id}. ${c.detail}`)}`);
     const differ = script.pagesThatDiffer;
     lines.push(differ === null ? "- Page pictures could not be compared." : `- PDF pages that look different: ${differ.map((d) => d.page).join(", ") || "none"}.`, "");
   }
@@ -70,13 +80,13 @@ export function summary(view: View, link: string | undefined): string {
     lines.push(
       row(["Finding", "Verdict", "Found by", "Missed by"]),
       row(["---", "---", "---", "---"]),
-      ...outcome.findings.map((f) => row([`${f.id}: ${f.title}`, VERDICT[f.verdict], f.from === "explorer" ? "explorer" : "guided tester", missedBy(f)])),
+      ...outcome.findings.map((f) => row([`${f.id}: ${markdown(f.title)}`, VERDICT[f.verdict], f.from === "explorer" ? "explorer" : "guided tester", missedBy(f)])),
       "",
     );
   else lines.push("The testers reported no problems.", "");
   for (const lane of view.lanes)
     lines.push(`- ${lane.name}: ${lane.model}, ${lane.minutes} min, ${lane.sight.received.length} pictures received, ${lane.sight.cited.length} read back by code.`);
-  lines.push(`- Teardown: ${sanitize(view.cell)}`);
+  lines.push(`- Teardown: ${view.cell}`);
   if (link) lines.push("", `[Private evidence and recording](${link})`);
   return lines.join("\n").slice(0, 60_000);
 }
@@ -109,7 +119,7 @@ ${outcome.blocked.length ? `<h2>Blocked parts</h2><ul>${outcome.blocked.map((b) 
     outcome.findings
       .map(
         (f) =>
-          `<details ${f.verdict === "regression" ? "open" : ""}><summary><b>${VERDICT[f.verdict]}</b> ${f.id}: ${html(f.title)}</summary><p>Found by the ${f.from === "explorer" ? "explorer" : "guided tester"}.${missedBy(f) ? ` Missed by the ${missedBy(f)}.` : ""} ${html(f.severity)}, ${html(f.certainty)}.</p><p><b>Steps:</b> ${html(f.steps)}</p><p><b>Expected:</b> ${html(f.expected)}</p><p><b>Saw:</b> ${html(f.actual)}</p><p><b>Comparison:</b> ${html(f.reason)}</p>${f.pictures.map(picture).join("")}</details>`,
+          `<details ${f.verdict === "regression" ? "open" : ""}><summary><b>${VERDICT[f.verdict]}</b> ${f.id}: ${html(f.title)}</summary><p>Found by the ${f.from === "explorer" ? "explorer" : "guided tester"}.${missedBy(f) ? ` Missed by the ${missedBy(f)}.` : ""} ${html(f.severity)}, ${html(f.certainty)}.</p><p><b>Steps:</b> ${html(f.steps)}</p><p><b>Expected:</b> ${html(f.expected)}</p><p><b>Saw:</b> ${html(f.actual)}</p>${f.pictures.map(picture).join("")}<p><b>Comparison:</b> ${html(f.reason)}</p>${f.compared.map(picture).join("")}</details>`,
       )
       .join("") || "<p>None.</p>"
   }

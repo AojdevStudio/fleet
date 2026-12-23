@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
-import { type Job, JobStore } from "../src/jobs";
+import { JobStore } from "../src/jobs";
 import { parseCommand, signatureIsValid } from "../src/webhook";
 
 const REPO = "example-org/example-app";
@@ -71,27 +71,24 @@ describe("/verify command", () => {
 });
 
 describe("job store", () => {
-  it("starts one job per comment and never two at once for a commit, across restarts", () => {
-    const step = fc.record({
-      commentId: fc.nat(4),
-      head: fc.constantFrom("a", "b"),
-      finish: fc.boolean(),
-      restart: fc.boolean(),
-    });
+  it("makes one job per comment and never two unfinished jobs for a commit, across restarts", () => {
+    const step = fc.record({ commentId: fc.nat(4), head: fc.constantFrom("a", "b"), finish: fc.boolean(), restart: fc.boolean() });
     fc.assert(
       fc.property(fc.array(step, { maxLength: 25 }), (steps) => {
         const path = join(mkdtempSync(join(tmpdir(), "fv-")), "jobs.json");
         let store = new JobStore(path);
         for (const [index, { commentId, head, finish, restart }] of steps.entries()) {
-          store.add({ repo: REPO, pr: 7, login: "casey", installation: 3, id: String(index), base: "0", state: "queued", createdAt: "", commentId, head } as Job);
-          const open = store.jobs.find((job) => job.state !== "done");
+          const known = store.jobs.some((job) => job.commentId === commentId);
+          const job = store.receive({ repo: REPO, pr: 7, login: "casey", installation: 3, commentId }, String(index));
+          expect(job === undefined).toBe(known);
+          // The command is on disk before anything else happens to it.
+          expect((JSON.parse(readFileSync(path, "utf8")) as unknown[]).length).toBe(store.jobs.length);
+          if (job && !store.pin(job, { head, base: "0" })) store.update(job, { state: "done" });
+          const open = store.jobs.find((other) => other.state !== "done");
           if (finish && open) store.update(open, { state: "done" });
           if (restart) store = new JobStore(path);
-          const comments = store.jobs.map((job) => job.commentId);
-          const heads = store.jobs.filter((job) => job.state !== "done").map((job) => job.head);
-          expect(new Set(comments).size).toBe(comments.length);
+          const heads = store.jobs.filter((other) => other.state !== "done").map((other) => other.head);
           expect(new Set(heads).size).toBe(heads.length);
-          expect(JSON.parse(readFileSync(path, "utf8"))).toEqual(store.jobs);
         }
       }),
       { numRuns: 200 },
