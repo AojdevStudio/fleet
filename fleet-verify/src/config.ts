@@ -30,6 +30,8 @@ export type Config = {
     memoryMib: number;
     diskGib: number;
   };
+  /** Only for tests or GitHub Enterprise. */
+  githubApi?: string;
   model: string;
   /** Anthropic-compatible address of the model gateway. */
   modelUrl: string;

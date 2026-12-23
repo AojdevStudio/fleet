@@ -1,7 +1,6 @@
 import { createSign } from "node:crypto";
 
 const CHECK_NAME = "Fleet Verify (advisory)";
-const API = "https://api.github.com";
 const b64 = (value: string | Buffer) => Buffer.from(value).toString("base64url");
 
 export function appJwt(appId: number, key: string, now = Date.now()): string {
@@ -27,11 +26,12 @@ export class Repo {
     private readonly key: string,
     private readonly installation: number,
     readonly name: string,
+    private readonly api = "https://api.github.com",
   ) {}
 
   private async auth(): Promise<string> {
     if (Date.now() < this.expires - 300_000) return this.token;
-    const reply = await fetch(`${API}/app/installations/${this.installation}/access_tokens`, {
+    const reply = await fetch(`${this.api}/app/installations/${this.installation}/access_tokens`, {
       method: "POST",
       headers: { authorization: `Bearer ${appJwt(this.appId, this.key)}`, accept: "application/vnd.github+json" },
       body: JSON.stringify({
@@ -47,7 +47,7 @@ export class Repo {
   }
 
   private async request(path: string, method: string, body: unknown, accept: string): Promise<Response> {
-    return fetch(`${API}/repos/${this.name}${path}`, {
+    return fetch(`${this.api}/repos/${this.name}${path}`, {
       method,
       headers: { authorization: `Bearer ${await this.auth()}`, accept },
       body: body === undefined ? undefined : JSON.stringify(body),
