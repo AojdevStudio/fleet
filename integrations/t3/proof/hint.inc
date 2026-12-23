@@ -1,7 +1,7 @@
 
 import * as FleetConfigProvider from "effect/ConfigProvider";
-// What an agent reads before its first delegate, so "another machine" reaches Fleet instead of its own pick.
-const hintOf = (a: Laptop) => a.call("orchestrator_capabilities", {}).pipe(Effect.map(reply => {
+// What an agent reads when it looks for another machine, so "another machine" reaches Fleet instead of its own pick.
+const hintOf = (a: Laptop) => a.call("t3_environment_links", {}).pipe(Effect.map(reply => {
   expect(reply.isError, JSON.stringify(reply.content)).toBe(false);
   return (reply.structuredContent as { placement?: string }).placement;
 }));
@@ -43,8 +43,19 @@ it.live("Fleet keeps a delegate that follows the hint here when this machine has
   }).pipe(Effect.provide(NodeHttpServer.layerTest))), 30000,
 );
 
+it.live("Fleet gives a parent no hint when its link is below full access: T3 refuses it the list", () =>
+  Effect.scoped(Effect.gen(function* () {
+    yield* Effect.addFinalizer(() => Effect.sync(() => { parentStamp = {}; }));
+    parentStamp = { linkOrigin: { ...fullAccess, access: "auto" } };
+    const { a } = yield* laptopWith(yield* peers(["east"]));
+    const reply = yield* a.call("t3_environment_links", {});
+    expect(reply.isError).toBe(true);
+    expect(JSON.stringify(reply.content)).toContain("capability_denied");
+    expect(JSON.stringify(reply.content)).not.toContain("Fleet can choose");
+  }).pipe(Effect.provide(NodeHttpServer.layerTest))), 30000,
+);
+
 for (const [why, stamp, projects] of [
-  ["its link is below full access", { linkOrigin: { ...fullAccess, access: "auto" } }, undefined],
   ["it is a placed child itself", { linkOrigin: fullAccess, delegatedFrom: child }, undefined],
   ["its project is not placed", {}, "github.com/acme/other"],
   ["placement is off", {}, ""],

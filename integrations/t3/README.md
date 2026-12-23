@@ -164,7 +164,7 @@ parent. It places as before.
 
 The person can ask in plain words, such as "Have another machine review this
 code and tell me what it found." With placement on for the thread's project,
-`orchestrator_capabilities` tells the agent to leave the machine, the project
+`t3_environment_links` tells the agent to leave the machine, the project
 and `isolation` out of `delegate_task`, so Fleet chooses. Without that hint an
 agent follows T3's general advice, picks a linked machine itself, and Fleet is
 never asked. The finished task says where the child ran: `remoteChild` names the
