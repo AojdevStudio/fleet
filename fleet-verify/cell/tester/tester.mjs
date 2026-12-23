@@ -35,7 +35,7 @@ const watch = (opened) => {
   opened.on("download", async (download) => {
     let name = basename(download.suggestedFilename());
     for (let n = 2; existsSync(join(files, name)); n += 1) name = `${n}-${basename(download.suggestedFilename())}`;
-    cameFrom.set(name, siteOf(opened.url()));
+    cameFrom.set(name, siteOf(download.url())); // not the page: a page can start a download from another site
     await download.saveAs(join(files, name));
   });
 };

@@ -160,6 +160,8 @@ async function verify(
       await timed("Scripted checks", () =>
         shell.run(`cd ${REMOTE}/tester && node recipe/guided.mjs recipe/goal.md ${REMOTE}/sessions/guided ${base} ${head}`, { timeoutMs: 8 * MINUTE }),
       );
+      // Copied now, before a tester opens the app: a later download could take a name of the old version.
+      await shell.run(`cd ${REMOTE}/sessions && mkdir -p triage/files && cp guided/files/*.pdf triage/files/ 2>/dev/null; true`);
       script = JSON.parse((await shell.run(`cat ${REMOTE}/sessions/guided/results.json`)).toString()) as Script;
     } catch (error) {
       script = sanitize(reason(error)).slice(0, 500);
@@ -192,7 +194,7 @@ async function verify(
     triage = await timed("Comparison", async () => {
       const sites = { old: await start("base", "triage", 3021), new: await start("head", "triage", 3022) };
       await shell.run(
-        `cd ${REMOTE}/sessions && mkdir -p triage/files && cp guided/files/*.pdf triage/files/ 2>/dev/null; for f in explore/files/*.pdf; do test -f "$f" && cp "$f" "triage/files/explorer-$(basename "$f")"; done; true`,
+        `cd ${REMOTE}/sessions && mkdir -p triage/files; for f in explore/files/*.pdf; do test -f "$f" && cp "$f" "triage/files/explorer-$(basename "$f")"; done; true`,
       );
       const prompt = `Two testers reported problems in a new version of a web app. Decide for each report whether the problem is new.
 
