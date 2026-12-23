@@ -20,7 +20,7 @@ index 19a951af..22d99750 100644
    EnvironmentHandlers.layer,
  ).pipe(Layer.provide(ThreadCommandExecutor.layer));
 diff --git a/apps/server/src/mcp/OrchestratorMcpService.ts b/apps/server/src/mcp/OrchestratorMcpService.ts
-index fb104674..fbca435c 100644
+index 4c87786f..a06fdf37 100644
 --- a/apps/server/src/mcp/OrchestratorMcpService.ts
 +++ b/apps/server/src/mcp/OrchestratorMcpService.ts
 @@ -1,5 +1,15 @@
@@ -47,7 +47,7 @@ index fb104674..fbca435c 100644
  import * as Layer from "effect/Layer";
  import * as Option from "effect/Option";
  import * as Ref from "effect/Ref";
-@@ -212,6 +223,8 @@ type TerminalTaskStatus = Extract<
+@@ -213,6 +224,8 @@ type TerminalTaskStatus = Extract<
  >;
  
  export interface OrchestratorMcpServiceShape {
@@ -56,7 +56,7 @@ index fb104674..fbca435c 100644
    readonly capabilities: (
      scope: McpInvocationScope,
      input?: OrchestratorMcpCapabilitiesInput,
-@@ -1596,6 +1609,70 @@ const make = Effect.gen(function* () {
+@@ -1598,6 +1611,70 @@ const make = Effect.gen(function* () {
    const gitDriver = yield* GitVcsDriver.GitVcsDriver;
    const serverSettings = yield* ServerSettings.ServerSettingsService;
    const remoteDelegation = yield* RemoteDelegation.RemoteDelegation;
@@ -127,7 +127,7 @@ index fb104674..fbca435c 100644
  
    const requireProject = (projectId: ProjectId) =>
      projects.getById(projectId).pipe(
-@@ -2157,7 +2234,7 @@ const make = Effect.gen(function* () {
+@@ -2160,7 +2237,7 @@ const make = Effect.gen(function* () {
      const open = subagents.filter(
        (task) =>
          task.origin === "app_owned" &&
@@ -136,7 +136,7 @@ index fb104674..fbca435c 100644
      );
      const listed = open
        .slice(0, MAX_LISTED_TASKS)
-@@ -2188,7 +2265,10 @@ const make = Effect.gen(function* () {
+@@ -2191,7 +2268,10 @@ const make = Effect.gen(function* () {
          candidate.origin === "app_owned" &&
          candidate.threadId === scope.thread.threadId,
      );
@@ -148,7 +148,7 @@ index fb104674..fbca435c 100644
        return yield* taskNotFound(scope, taskId);
      }
      if (task.childThreadId === null) {
-@@ -2486,9 +2566,11 @@ const make = Effect.gen(function* () {
+@@ -2489,9 +2569,11 @@ const make = Effect.gen(function* () {
    ): Effect.fn.Return<OrchestratorMcpDelegateTaskResult, OrchestratorMcpFailure> {
      const status: OrchestratorMcpDelegateTaskResult["status"] =
        task.result === null
@@ -163,7 +163,7 @@ index fb104674..fbca435c 100644
          : task.status === "completed" ||
              task.status === "failed" ||
              task.status === "cancelled" ||
-@@ -2531,6 +2613,7 @@ const make = Effect.gen(function* () {
+@@ -2534,6 +2616,7 @@ const make = Effect.gen(function* () {
      }
      return {
        taskId: task.id,
@@ -171,7 +171,7 @@ index fb104674..fbca435c 100644
        childThreadId: null,
        ...(task.remoteChild === undefined
          ? {}
-@@ -2755,7 +2838,7 @@ const make = Effect.gen(function* () {
+@@ -2758,7 +2841,7 @@ const make = Effect.gen(function* () {
      return task;
    });
  
@@ -179,8 +179,8 @@ index fb104674..fbca435c 100644
 +  const service: OrchestratorMcpService["Service"] = OrchestratorMcpService.of({
      scheduleTask: Effect.fn("OrchestratorMcpService.scheduleTask")(function* (scope, input) {
        const { parent, limits } = yield* loadCaller(scope, ["runs"]);
-       const projectId = yield* resolveProjectTarget(parent, input.projectId);
-@@ -3145,18 +3228,66 @@ const make = Effect.gen(function* () {
+       const projectId = yield* resolveProjectTarget(scope, parent, input.projectId);
+@@ -3148,18 +3231,66 @@ const make = Effect.gen(function* () {
        return { status, secretRef: secretRef.value };
      }),
  
@@ -250,7 +250,7 @@ index fb104674..fbca435c 100644
            provider.instanceId,
          );
        const providerInstances = yield* Effect.serviceOption(
-@@ -3248,7 +3379,29 @@ const make = Effect.gen(function* () {
+@@ -3251,7 +3382,29 @@ const make = Effect.gen(function* () {
        const searchTerms = foldSearchText(input.search ?? "")
          .split(/\s+/)
          .filter(Boolean);
@@ -280,7 +280,7 @@ index fb104674..fbca435c 100644
          parentThreadId: parent?.thread.id ?? null,
          inheritedProviderInstanceId: inherited?.instanceId ?? null,
          inheritedModel: inherited?.model ?? null,
-@@ -3274,15 +3427,22 @@ const make = Effect.gen(function* () {
+@@ -3277,15 +3430,22 @@ const make = Effect.gen(function* () {
                  favorite.provider === provider.instanceId &&
                  resolveModelFavoriteSlug([provider], favorite) === model.slug,
              );
@@ -312,7 +312,7 @@ index fb104674..fbca435c 100644
            return {
              providerInstanceId: provider.instanceId,
              driverKind: provider.driver,
-@@ -3321,7 +3481,76 @@ const make = Effect.gen(function* () {
+@@ -3324,7 +3484,76 @@ const make = Effect.gen(function* () {
        };
      }),
      delegateTask: Effect.fn("OrchestratorMcpService.delegateTask")(function* (callerScope, input) {
@@ -389,7 +389,7 @@ index fb104674..fbca435c 100644
        const environmentId =
          input.target === undefined
            ? undefined
-@@ -3335,6 +3564,7 @@ const make = Effect.gen(function* () {
+@@ -3338,6 +3567,7 @@ const make = Effect.gen(function* () {
            ...(title === undefined ? {} : { title }),
            target: { ...input.target, environmentId },
          });
@@ -397,7 +397,7 @@ index fb104674..fbca435c 100644
          return yield* input.mode === "wait"
            ? awaitTask(scope, taskId, taskId, input.timeoutMs)
            : readTask(scope, taskId, false, true);
-@@ -3507,6 +3737,7 @@ const make = Effect.gen(function* () {
+@@ -3510,6 +3740,7 @@ const make = Effect.gen(function* () {
                      ),
                ),
              );
@@ -405,7 +405,7 @@ index fb104674..fbca435c 100644
            const taskEvent = result.storedEvents.find(
              (stored) =>
                stored.event.type === "subagent.updated" &&
-@@ -3540,7 +3771,7 @@ const make = Effect.gen(function* () {
+@@ -3543,7 +3774,7 @@ const make = Effect.gen(function* () {
              : restore(readTask(scope, taskId, false, true));
          }),
        );
@@ -414,7 +414,7 @@ index fb104674..fbca435c 100644
      taskStatus: Effect.fn("OrchestratorMcpService.taskStatus")(function* (callerScope, taskId) {
        const scope = yield* requireThreadScope(callerScope, "task_status");
        return yield* readTask(scope, taskId, false, true);
-@@ -3556,7 +3787,7 @@ const make = Effect.gen(function* () {
+@@ -3559,7 +3790,7 @@ const make = Effect.gen(function* () {
            (task) =>
              task.id === input.taskId &&
              task.origin === "app_owned" &&
@@ -423,7 +423,7 @@ index fb104674..fbca435c 100644
          );
          if (remoteTask === undefined) {
            return yield* taskNotFound(scope, input.taskId);
-@@ -4553,6 +4784,7 @@ const make = Effect.gen(function* () {
+@@ -4562,6 +4793,7 @@ const make = Effect.gen(function* () {
          );
      }),
    });
@@ -636,10 +636,10 @@ index ec00ef0b..3c9b5d59 100644
    ProjectListTool,
    ProjectReadTool,
 diff --git a/apps/server/src/orchestration-v2/Orchestrator.ts b/apps/server/src/orchestration-v2/Orchestrator.ts
-index 1eece668..444850ae 100644
+index d9fc01e8..bc42541e 100644
 --- a/apps/server/src/orchestration-v2/Orchestrator.ts
 +++ b/apps/server/src/orchestration-v2/Orchestrator.ts
-@@ -12410,8 +12410,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -12494,8 +12494,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
          ),
        );
      // A follow-up to a finished task there binds as one to a child here does.
@@ -660,7 +660,7 @@ index 1eece668..444850ae 100644
          task.result !== null &&
          task.remoteChild?.environmentId === command.remoteChild.environmentId &&
          task.remoteChild.threadId === command.remoteChild.threadId,
-@@ -12513,6 +12525,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -12597,6 +12609,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
          providerInstanceId: command.modelSelection.instanceId,
          providerThreadId: null,
          childThreadId: null,
@@ -668,7 +668,7 @@ index 1eece668..444850ae 100644
          remoteChild: command.remoteChild,
          nativeTaskRef: null,
          prompt: command.task,
-@@ -12551,6 +12564,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -12635,6 +12648,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
          driver: command.driver,
          providerInstanceId: command.modelSelection.instanceId,
          childThreadId: null,
@@ -676,7 +676,7 @@ index 1eece668..444850ae 100644
          remoteChild: command.remoteChild,
          prompt: command.task,
          result: null,
-@@ -12585,9 +12599,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -12669,9 +12683,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
        },
      );
      const task = parentProjection.subagents.find(
@@ -692,7 +692,7 @@ index 1eece668..444850ae 100644
        return yield* new OrchestratorDispatchError({
          commandId: command.commandId,
          commandType: command.type,
-@@ -12596,27 +12614,28 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -12680,27 +12698,28 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
      }
      if (
        command.stoppedThere === "stopped" &&
@@ -725,7 +725,7 @@ index 1eece668..444850ae 100644
          (owesStop && command.stoppedThere !== "stopped")
        )
          return;
-@@ -12638,7 +12657,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -12722,7 +12741,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
      // Cancelling a wake can move delivery to a sibling between the follower's lookup
      // and this commit. Check who owns the answer now, under the parent lock.
      const owner =
@@ -734,7 +734,7 @@ index 1eece668..444850ae 100644
          ? undefined
          : (yield* loadProjectionForCommand(command, ["subagents"], {
              subagentRemoteResult: {
-@@ -12760,9 +12779,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -12844,9 +12863,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
        (candidate) =>
          candidate.id === command.taskId &&
          candidate.origin === "app_owned" &&
@@ -751,7 +751,7 @@ index 1eece668..444850ae 100644
      );
      if (task === undefined) {
        return yield* new OrchestratorDispatchError({
-@@ -12780,8 +12803,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -12864,8 +12887,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
        nodeId: task.id,
        driver: task.driver,
        occurredAt: now,
@@ -771,7 +771,7 @@ index 1eece668..444850ae 100644
      const node = parentProjection.nodes.find((candidate) => candidate.id === task.id);
      if (node !== undefined) {
        yield* emitEvent({
-@@ -12805,7 +12838,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -12889,7 +12922,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
          ...(item.nodeId === null ? {} : { nodeId: item.nodeId }),
          driver: task.driver,
          occurredAt: now,
@@ -786,7 +786,7 @@ index 1eece668..444850ae 100644
        });
      }
    });
-@@ -17117,7 +17156,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -17229,7 +17268,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
        !projection.subagents.some(
          (task) =>
            task.origin === "app_owned" &&
@@ -798,10 +798,10 @@ index 1eece668..444850ae 100644
          ? Effect.void
          : Ref.update(effects, (existing) => [...existing, delegatedTasksStopEffect(command)]);
 diff --git a/apps/server/src/orchestration-v2/ProjectionStore.ts b/apps/server/src/orchestration-v2/ProjectionStore.ts
-index 8c040185..baef5e8a 100644
+index 77424c31..d5853f69 100644
 --- a/apps/server/src/orchestration-v2/ProjectionStore.ts
 +++ b/apps/server/src/orchestration-v2/ProjectionStore.ts
-@@ -13450,7 +13450,21 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
+@@ -13560,7 +13560,21 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
        SELECT thread_id, subagent_id FROM orchestration_v2_projection_subagents
          INDEXED BY orchestration_v2_projection_subagents_remote_idx
        WHERE ${sql.literal(REMOTE_DELEGATED_TASK_CONDITION)}
@@ -824,7 +824,7 @@ index 8c040185..baef5e8a 100644
      `.pipe(
        Effect.map((rows) =>
          rows.map((row) => ({
-@@ -14254,10 +14268,19 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
+@@ -14368,10 +14382,19 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
            (${mayBeLiveSql}) AS may_be_live,
            -- One list for the whole read, from the partial index alone. Pinned: SQLite otherwise
            -- picks child_thread_idx and parses every remote task's payload.
@@ -883,10 +883,10 @@ index deeff032..acd78d4e 100644
        return false;
      const work = cancelledTurnItemWork(item);
 diff --git a/apps/server/src/orchestration-v2/ThreadManagementService.ts b/apps/server/src/orchestration-v2/ThreadManagementService.ts
-index d3440d1c..8177c7c5 100644
+index 415c2d5b..9763b304 100644
 --- a/apps/server/src/orchestration-v2/ThreadManagementService.ts
 +++ b/apps/server/src/orchestration-v2/ThreadManagementService.ts
-@@ -2303,7 +2303,7 @@ const make = Effect.gen(function* () {
+@@ -2345,7 +2345,7 @@ const make = Effect.gen(function* () {
        if (task.childThreadId === null) {
          // A task in a linked environment ends here; its follower then stops it there.
          // One with its result keeps it, but its thread there may run follow-up work.
@@ -2401,7 +2401,7 @@ index 024bac64..1f821567 100644
  
  /** A defect, logged, as a failure, so a retry covers it. */
 diff --git a/packages/contracts/src/orchestrationV2.ts b/packages/contracts/src/orchestrationV2.ts
-index 0cdc948c..cf51d510 100644
+index 1137505f..9c2a228f 100644
 --- a/packages/contracts/src/orchestrationV2.ts
 +++ b/packages/contracts/src/orchestrationV2.ts
 @@ -1188,7 +1188,17 @@ export const OrchestrationV2RemoteTaskChild = Schema.Struct({
@@ -2422,7 +2422,7 @@ index 0cdc948c..cf51d510 100644
    id: NodeId,
    threadId: ThreadId,
    runId: Schema.NullOr(RunId),
-@@ -2469,6 +2479,7 @@ function turnItemSchema<T extends Schema.DateTimeUtc | Schema.DateTimeUtcFromStr
+@@ -2480,6 +2490,7 @@ function turnItemSchema<T extends Schema.DateTimeUtc | Schema.DateTimeUtcFromStr
        driver: ProviderDriverKind,
        providerInstanceId: ProviderInstanceId,
        childThreadId: Schema.NullOr(ThreadId),
@@ -2430,7 +2430,7 @@ index 0cdc948c..cf51d510 100644
        remoteChild: Schema.optional(OrchestrationV2RemoteTaskChild),
        prompt: Schema.String,
        progress: Schema.optional(Schema.String),
-@@ -4322,7 +4333,8 @@ const OrchestrationV2InternalCommand = Schema.Union([
+@@ -4344,7 +4355,8 @@ const OrchestrationV2InternalCommand = Schema.Union([
      title: Schema.optional(TrimmedNonEmptyString),
      driver: ProviderDriverKind,
      modelSelection: ModelSelection,
@@ -2440,7 +2440,7 @@ index 0cdc948c..cf51d510 100644
      completionWake: Schema.optional(Schema.Literals(["always", "settled_only"])),
      /** Its run there is queued: the task is pending until `delegated_task.remote.start`. */
      queued: Schema.optional(Schema.Boolean),
-@@ -4330,6 +4342,7 @@ const OrchestrationV2InternalCommand = Schema.Union([
+@@ -4352,6 +4364,7 @@ const OrchestrationV2InternalCommand = Schema.Union([
    /** The queued run there of a pending remote task started: the task runs. */
    Schema.Struct({
      type: Schema.Literal("delegated_task.remote.start"),
