@@ -827,6 +827,18 @@ fn no_finding_about_a_watched_service_says_to_start_or_restart_it() {
             .iter()
             .filter(|i| i.title == "studio-1" || i.detail.contains("studio-1"))
             .collect();
+        let runner = view
+            .machines
+            .iter()
+            .flat_map(|m| &m.runners)
+            .find(|r| r.name == "studio-1")
+            .unwrap();
+        assert_eq!(
+            runner.installed == crate::model::Tri::Yes,
+            state == "inactive",
+            "{state}"
+        );
+        assert_ne!(runner.installed, crate::model::Tri::No, "{state}");
         let row = findings.iter().find(|i| i.category == Runner).unwrap();
         assert!(row.detail.contains(expected), "{}", row.detail);
         assert!(row.action.contains("only watches it"), "{}", row.action);

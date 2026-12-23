@@ -394,7 +394,11 @@ proptest! {
         let step = &plan[0];
         prop_assert!(!step.apply && step.command.is_none());
         let rows = build_status_rows(&inventory, &snap, Some("test")).unwrap();
-        let in_sync = rows.iter().find(|r| r.runner == "ci-01").unwrap().drift == "in sync";
+        let row = rows.iter().find(|r| r.runner == "ci-01").unwrap();
+        let in_sync = row.drift == "in sync";
+        // Only a read says a service isn't loaded.
+        prop_assert_eq!(row.drift.contains("not loaded"), snap.local.get("ci-01").is_some_and(|l| !l.configured));
+        prop_assert_eq!(row.service_state.as_deref() == Some("unknown"), snap.local.is_empty());
         prop_assert_eq!(step.action == FleetPlanAction::NoChange, in_sync, "{}", step.reason);
         prop_assert_eq!(step.blocked, !in_sync);
     }

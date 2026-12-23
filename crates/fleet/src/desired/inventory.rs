@@ -368,6 +368,18 @@ fn validate_inventory(inventory: &Inventory) -> Result<()> {
             return err(format!("duplicate repository: {repository}"));
         }
     }
+    // The app matches runner names without case, so a watched runner that shared one that way would
+    // mark the other as watched too.
+    let names: Vec<&str> = inventory.hosts.iter().flat_map(Host::runner_names).collect();
+    for watched in inventory.hosts.iter().flat_map(|h| &h.runners) {
+        if watched.system_service.is_some()
+            && names
+                .iter()
+                .any(|n| *n != watched.name && n.eq_ignore_ascii_case(&watched.name))
+        {
+            return err(format!("duplicate runner name: {} (names ignore case)", watched.name));
+        }
+    }
     let mut declared = Declared::default();
     for host in &inventory.hosts {
         validate_host(host, &mut declared)?;

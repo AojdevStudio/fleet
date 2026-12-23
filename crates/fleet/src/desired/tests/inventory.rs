@@ -703,6 +703,13 @@ fn a_system_service_runner_is_an_absolute_lane_of_a_mac_and_declares_no_change()
          { name = \"b\", directory = \"/Users/ci/actions-runners/b/actions-runner\", system_service = \"com.example.cad\" },",
     );
     assert_eq!(load_err(&twice), "duplicate system_service on test: com.example.cad");
+    let cased = base().replace(
+        "directory = \"runner-01\" },",
+        &format!(
+            "directory = \"runner-01\" }},\n  {{ name = \"TEST-01\", {lane}, system_service = \"com.example.cad\" }},"
+        ),
+    );
+    assert_eq!(load_err(&cased), "duplicate runner name: TEST-01 (names ignore case)");
     let linux = runner(&format!("{lane}, system_service = \"com.example.cad\""))
         .replace("darwin-arm64", "linux-x64")
         .replace("launchagent", "systemd")

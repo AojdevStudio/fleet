@@ -561,6 +561,8 @@ fn describe_watched(view: &mut RunnerView) {
         return;
     };
     let problem = if !local.configured {
+        // A service that isn't loaded can still be installed.
+        view.installed = Tri::Unknown;
         "is not loaded"
     } else if local.service_state == "unknown" {
         view.installed = Tri::Unknown;
