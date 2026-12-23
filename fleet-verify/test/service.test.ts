@@ -1,6 +1,6 @@
 // The real listener and job loop over HTTP, against a fake GitHub. Only the test run itself is a stand-in.
 import { createHmac, generateKeyPairSync } from "node:crypto";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -84,7 +84,7 @@ afterEach(() => {
 });
 
 function start(run?: () => Promise<CheckUpdate>): void {
-  const config = { stateDir, port, webhookPath: "/hook", targets: { [REPO]: {} }, githubApi: github.url } as unknown as Config;
+  const config = { stateDir, port, webhookPath: "/hook", targets: { [REPO]: {} }, githubApi: github.url, cell: { node: "no such host" } } as unknown as Config;
   stop = startService({
     config,
     appId: 1,
@@ -218,11 +218,35 @@ describe("service", () => {
     stop();
     // The Cell of this run was already stopped, so recovery contacts no machine.
     const saved = jobs();
-    writeFileSync(join(stateDir, "jobs.json"), JSON.stringify([{ ...saved[0], cell: { vmid: 700, name: "factory-cell-700-0123456789ab", stopped: true } }]));
+    writeFileSync(join(stateDir, "jobs.json"), JSON.stringify([{ ...saved[0], cleanup: true, cell: { vmid: 700, name: "factory-cell-700-0123456789ab", stopped: true } }]));
     port = await freePort();
     start();
     await settled();
     expect(runs).toHaveLength(1);
     expect(github.checks).toMatchObject([{ conclusion: "neutral", title: "Blocked: the service restarted during the run" }]);
+  });
+
+  it("keeps the cleanup pending when a restart cannot ask whether a Cell exists", async () => {
+    start(() => new Promise(() => {}));
+    await comment(1);
+    await vi.waitFor(() => expect(runs).toHaveLength(1));
+    expect(jobs()[0]).toMatchObject({ state: "running", cleanup: true }); // saved before a Cell can exist
+    stop();
+    port = await freePort();
+    start(); // the test config names no usable node, so the lookup fails
+    await settled();
+    expect(jobs()[0]).toMatchObject({ state: "done", cleanup: true, tries: expect.any(Number) });
+    expect(github.checks).toMatchObject([{ conclusion: "neutral", title: "Blocked: the service restarted during the run" }]);
+  });
+
+  it("answers 500 and keeps nothing when a comment cannot be saved, so GitHub's next delivery works", async () => {
+    start();
+    rmSync(stateDir, { recursive: true });
+    writeFileSync(stateDir, "a file where the folder was");
+    expect(await comment(1)).toBe(500);
+    rmSync(stateDir);
+    expect(await comment(1)).toBe(202);
+    await settled();
+    expect(runs).toEqual(["head-1"]);
   });
 });

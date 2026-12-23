@@ -34,14 +34,17 @@ export class CellShell {
   }
 }
 
-/** The Cell that carries this run's id, if one was made. It works after a crash at any point of the creation. */
+/**
+ * The Cell that carries this run's id, or undefined when there is surely none. A failed read throws. The creation
+ * script writes this file before it starts the Cell, so a Cell without it has never run.
+ */
 export async function findCell(config: Config, runId: string): Promise<Cell | undefined> {
   if (!RUN_ID.test(runId)) throw new Error("Not a run id.");
   const listed = await onNode(
     config,
-    `cd /var/lib/vz/snippets && grep -lsF '"run_id": "${runId}"' factory-cell-*-user.yaml | sed 's/-user.yaml$//' || true`,
+    `grep -rlF --include='factory-cell-*-user.yaml' '"run_id": "${runId}"' /var/lib/vz/snippets; [ $? -le 1 ]`,
   );
-  const name = listed.split("\n")[0] ?? "";
+  const name = /([^/]*)-user\.yaml$/m.exec(listed)?.[1] ?? "";
   const vmid = Number(NAME.exec(name)?.[1]);
   return vmid ? { vmid, name, stopped: false } : undefined;
 }

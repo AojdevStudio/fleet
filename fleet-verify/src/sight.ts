@@ -2,7 +2,7 @@
 import { createHash } from "node:crypto";
 
 /** One picture the tester tool made. The code is drawn in the picture and is never sent as text. */
-export type Look = { code: string; sha256: string; kind: "screen" | "pdf"; at: string; url?: string; file?: string; page?: number; of?: number };
+export type Look = { code: string; sha256: string; kind: "screen" | "pdf"; at: string; url?: string; site?: string; file?: string; page?: number; of?: number };
 export type Seen = { code: string; seen: string };
 export type Sight = {
   /** Pictures whose exact bytes are in the transcript the model was given. */

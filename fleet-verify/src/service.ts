@@ -24,6 +24,7 @@ export type ServiceOptions = {
 /** Starts the webhook listener and the job loop. Returns a function that stops listening. */
 export function startService(options: ServiceOptions): () => void {
   const { config, appId, key, secret, log } = options;
+  const retryMs = options.retryMs ?? 60_000;
   const store = new JobStore(`${config.stateDir}/jobs.json`);
   const repoFor = (job: Job) => new Repo(appId, key, job.installation, job.repo, config.githubApi);
   const finish = (job: Job, note: string) => {
@@ -41,7 +42,7 @@ export function startService(options: ServiceOptions): () => void {
       if (!store.pin(job, commits)) return finish(job, "refused: this commit already has an unfinished job");
     }
     const head = job.head as string;
-    store.update(job, { checkId: (await repo.findCheck(head, job.id)) ?? (await repo.createCheck(head, job.id)), state: "queued", tries: 0 });
+    store.update(job, { checkId: (await repo.findCheck(head, job.id)) ?? (await repo.createCheck(head, job.id)), state: "queued", tries: 0, retryAt: 0 });
     log(`job ${job.id} queued for ${job.repo}#${job.pr} at ${head}`);
   }
 
@@ -54,9 +55,10 @@ export function startService(options: ServiceOptions): () => void {
 
   /** Stops the Cell of a run that ended without doing so. */
   async function cleanUp(job: Job): Promise<void> {
-    const cell = job.cell ?? (await findCell(config, job.id));
-    if (cell && !cell.stopped) store.update(job, { cell: await stopCell(config, cell, keyDirOf(config, job.id)) });
+    if (!job.cell) store.update(job, { cell: await findCell(config, job.id) });
+    if (job.cell && !job.cell.stopped) store.update(job, { cell: await stopCell(config, job.cell, keyDirOf(config, job.id)) });
     rmSync(keyDirOf(config, job.id), { recursive: true, force: true });
+    store.update(job, { cleanup: false });
   }
 
   const step = async (job: Job, what: string, work: () => Promise<void>): Promise<void> => {
@@ -64,10 +66,14 @@ export function startService(options: ServiceOptions): () => void {
       await work();
     } catch (error) {
       const tries = (job.tries ?? 0) + 1;
-      store.update(job, { tries });
+      // Nothing is dropped. The wait doubles, up to an hour.
+      const retryAt = Date.now() + Math.min(retryMs * 2 ** (tries - 1), 3_600_000);
       log(`job ${job.id}: ${what} failed (${tries}): ${(error as Error).message}`);
-      // A command nobody could check for an hour is dropped. A result is kept until GitHub takes it.
-      if (job.state === "received" && tries >= 60) finish(job, "dropped: GitHub could not be reached");
+      try {
+        store.update(job, { tries, retryAt });
+      } catch (unsaved) {
+        log(`job ${job.id}: not saved: ${(unsaved as Error).message}`);
+      }
     }
   };
 
@@ -95,9 +101,10 @@ export function startService(options: ServiceOptions): () => void {
   /** Everything short. It runs beside a test, so a new comment is pinned to its commit at once. */
   const tend = single(async () => {
     for (const job of [...store.jobs]) {
+      if ((job.retryAt ?? 0) > Date.now()) continue;
       if (job.state === "received") await step(job, "admission", () => admit(job));
       if (job.state === "reporting") await step(job, "report", () => deliver(job));
-      if (job.state === "done" && job.cell && !job.cell.stopped) await step(job, "cleanup", () => cleanUp(job));
+      if (job.cleanup && job.state !== "running") await step(job, "cleanup", () => cleanUp(job));
     }
     void work();
   });
@@ -106,10 +113,10 @@ export function startService(options: ServiceOptions): () => void {
   const work = single(async () => {
     for (let job = store.jobs.find((j) => j.state === "queued"); job; job = store.jobs.find((j) => j.state === "queued")) {
       const current = job;
-      store.update(job, { state: "running" });
+      store.update(job, { state: "running", cleanup: true });
       log(`job ${job.id} started`);
       const final = await options.run(job as PinnedJob, repoFor(job), (change) => store.update(current, change), log);
-      store.update(job, { state: "reporting", final, tries: 0 });
+      store.update(job, { state: "reporting", final, tries: 0, retryAt: 0 });
       void tend();
     }
   });
@@ -118,15 +125,13 @@ export function startService(options: ServiceOptions): () => void {
   async function recover(): Promise<void> {
     for (const job of store.jobs.filter((j) => j.state === "running")) {
       await step(job, "cleanup", () => cleanUp(job));
-      const stopped = !job.cell || job.cell.stopped;
       store.update(job, {
         state: "reporting",
-        tries: 0,
         final: {
           status: "completed",
           conclusion: "neutral",
           title: "Blocked: the service restarted during the run",
-          summary: `Nothing was verified. Comment \`/verify\` again to start a new run.${stopped ? "" : "\n\nThe disposable machine was not confirmed stopped, so a person must check it."}`,
+          summary: `Nothing was verified. Comment \`/verify\` again to start a new run.${job.cleanup ? "\n\nThe disposable machine is not confirmed stopped yet. The service keeps trying." : ""}`,
         },
       });
     }
@@ -171,7 +176,7 @@ export function startService(options: ServiceOptions): () => void {
   let timer: NodeJS.Timeout | undefined;
   server.listen(config.port, "127.0.0.1", () => {
     log("listening");
-    timer = setInterval(() => void tend(), options.retryMs ?? 60_000);
+    timer = setInterval(() => void tend(), retryMs);
     void recover();
   });
   return () => {

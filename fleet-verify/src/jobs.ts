@@ -24,7 +24,11 @@ export type Job = Command & {
   /** The final check text, kept until GitHub has it. */
   final?: CheckUpdate;
   note?: string;
+  /** True from before a Cell can exist until it is proven stopped or never made. */
+  cleanup?: boolean;
   cell?: Cell;
+  /** Not before this time, in milliseconds. */
+  retryAt?: number;
 };
 export type PinnedJob = Job & { head: string; base: string; checkId: number };
 
@@ -44,7 +48,12 @@ export class JobStore {
     if (this.jobs.some((job) => job.repo === command.repo && job.commentId === command.commentId)) return undefined;
     const job: Job = { ...command, id, state: "received", createdAt: new Date().toISOString() };
     this.jobs.push(job);
-    this.save();
+    try {
+      this.save();
+    } catch (error) {
+      this.jobs.pop(); // not saved, so GitHub must send it again
+      throw error;
+    }
     return job;
   }
   /** Pins a job to its commits, unless another unfinished job already has that head. */
@@ -55,7 +64,14 @@ export class JobStore {
     return true;
   }
   update(job: Job, change: Partial<Job>): void {
+    const before = { ...job };
     Object.assign(job, change);
-    this.save();
+    try {
+      this.save();
+    } catch (error) {
+      for (const name of Object.keys(change)) delete job[name as keyof Job];
+      Object.assign(job, before);
+      throw error;
+    }
   }
 }

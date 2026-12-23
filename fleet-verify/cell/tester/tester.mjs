@@ -54,6 +54,7 @@ async function picture(png, about) {
   return stamped;
 }
 
+const siteOf = (url) => Object.keys(sites).find((name) => new URL(sites[name]).origin === new URL(url).origin);
 const text = (value) => [{ type: "text", text: value }];
 const snapshot = async () => {
   await page.waitForTimeout(400);
@@ -79,7 +80,7 @@ const tools = {
   look: [
     "See the screen as a picture. A code is drawn above the picture.",
     {},
-    async () => [{ type: "image", mimeType: "image/png", data: (await picture(await page.screenshot(), { kind: "screen", url: page.url() })).toString("base64") }],
+    async () => [{ type: "image", mimeType: "image/png", data: (await picture(await page.screenshot(), { kind: "screen", url: page.url(), site: siteOf(page.url()) })).toString("base64") }],
   ],
   files: [
     "List the files you downloaded.",

@@ -30,12 +30,14 @@ describe("sight", () => {
 });
 
 const finding: Finding = { title: "t", steps: "", expected: "", actual: "", severity: "minor", certainty: "certain", pictures: [] };
-const ran = <T>(answer: T, proven = true, cited = ["PIC22"]): Lane<T> => ({
+const OLD: Look = { code: "OLD22", kind: "screen", site: "old", sha256: "", at: "" };
+const NEW: Look = { code: "NEW22", kind: "pdf", file: "head-a.pdf", sha256: "", at: "" };
+const ran = <T>(answer: T, proven = true, received = [OLD, NEW]): Lane<T> => ({
   ok: true,
-  run: { answer, model: "m", startedAt: "", endedAt: "", turns: 1, sight: { received: [], cited, invented: [], leaked: [], proven } } as AgentRun<T>,
+  run: { answer, model: "m", startedAt: "", endedAt: "", turns: 1, sight: { received, cited: [], invented: [], leaked: [], proven } } as AgentRun<T>,
 });
 const report = (findings: Finding[], finished = true): Report => ({ finished, summary: "", observations: [], findings });
-const verdict = (id: string, value: Verdict["verdict"]): Verdict => ({ finding: id, verdict: value, reason: "", pictures: ["PIC22"], also_found_by_other_tester: false });
+const verdict = (id: string, value: Verdict["verdict"]): Verdict => ({ finding: id, verdict: value, reason: "", pictures: ["OLD22", "NEW22"], also_found_by_other_tester: false });
 const pass: Check[] = [{ id: "text", ok: true, detail: "" }];
 const fail: Check[] = [{ id: "text", ok: false, detail: "missing" }];
 const script = (base: Check[], head: Check[]) => ({ base, head, pagesThatDiffer: [] });
@@ -74,12 +76,16 @@ describe("decision", () => {
   it("ignores a comparison that is blind, contradicts itself or cites no picture", () => {
     const one = ran(report([finding]));
     const good = ran(report([]));
-    const judged = (verdicts: Verdict[], cited = ["PIC22"]) => ran<Triage>({ observations: [], verdicts }, true, cited);
+    const judged = (verdicts: Verdict[], received = [OLD, NEW]) => ran<Triage>({ observations: [], verdicts }, true, received);
     const existing = verdict("E1", "existing");
     expect(decide(script(pass, pass), one, good, judged([existing])).conclusion).toBe("success");
     expect(decide(script(pass, pass), one, good, judged([existing], [])).conclusion).toBe("neutral");
     expect(decide(script(pass, pass), one, good, judged([existing, verdict("E1", "regression")])).conclusion).toBe("neutral");
     expect(decide(script(pass, pass), one, good, judged([{ ...existing, pictures: [] }])).conclusion).toBe("neutral");
+    // One picture of one version proves nothing about the other version.
+    expect(decide(script(pass, pass), one, good, judged([{ ...existing, pictures: ["NEW22"] }])).conclusion).toBe("neutral");
+    expect(decide(script(pass, pass), one, good, judged([{ ...existing, pictures: ["OLD22"] }])).conclusion).toBe("neutral");
+    expect(decide(script(pass, pass), one, good, judged([existing], [OLD])).conclusion).toBe("neutral");
   });
   it("splits a content failure into new and old missing items", () => {
     const missing = (...items: string[]): Check[] => [{ id: "text", ok: false, detail: `missing: ${items.join(" | ")}`, missing: items }];

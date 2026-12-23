@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { type AgentRun, type Model, type Report, runTester, SCHEMAS, type Triage } from "./agent";
 import { type CellShell, createCell, findCell, stopCell } from "./cell";
@@ -71,6 +71,7 @@ export async function runJob(
       cell = "The disposable machine is stopped. Its disk waits for a person to approve its removal.";
     }
     rmSync(keyDir, { recursive: true, force: true });
+    update({ cleanup: false });
   } catch (error) {
     // The key stays, so the service can try again.
     log(`job ${job.id}: ${reason(error)}`);
@@ -93,8 +94,9 @@ export async function runJob(
   let link: string | undefined;
   try {
     await uploadVideos(config, view, dir);
-    const missing = ["explorer", "guided tester"].filter((name) => !view.videos.some((video) => video.name === name));
-    if (missing.length) lost.push(`evidence: no recording of the ${missing.join(" and the ")}`);
+    const expected = VIDEOS.filter(([name]) => name !== "comparison" || rest.triage).map(([name]) => name);
+    const missing = expected.filter((name) => !view.videos.some((video) => video.name === name));
+    if (missing.length) lost.push(`evidence: no recording of: ${missing.join("; ")}`);
     view.outcome = judge();
     link = await uploadPage(config, view, dir);
   } catch (error) {
@@ -200,6 +202,7 @@ For every report, look at the matching picture or repeat the steps in both versi
 - existing: both versions have it.
 - test_setup: it comes from the sample data or this test machine, not from the app.
 - not_reproduced: you could not see it in the new version.
+For regression and existing, cite at least one picture of the old version and one of the new version. For the others, cite one of the new version. A verdict without them does not count.
 Set also_found_by_other_tester to true only when the other tester reported the same problem. Judge only from what you see, never from how sure the report sounds.
 
 ${JSON.stringify(findings, null, 1)}`;
@@ -253,7 +256,7 @@ async function uploadVideos(config: Config, view: View, dir: string): Promise<vo
   for (const [name, folder] of VIDEOS) {
     const from = join(dir, folder);
     if (!existsSync(from)) continue;
-    for (const [index, file] of readdirSync(from).filter((f) => f.endsWith(".webm")).entries()) {
+    for (const [index, file] of readdirSync(from).filter((f) => f.endsWith(".webm") && statSync(join(from, f)).size > 0).entries()) {
       const path = join(out, `${view.head.slice(0, 12)}-${name.replace(/\W+/g, "-")}-${index + 1}.webm`);
       cpSync(join(from, file), path);
       view.videos.push({ name, url: await upload(config, path) });

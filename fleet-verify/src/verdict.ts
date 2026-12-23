@@ -1,3 +1,4 @@
+import type { Look } from "./sight";
 import type { AgentRun, Finding, Report, Triage, Verdict } from "./agent";
 
 /** One scripted check. `missing` lists the separate things it did not find, so two failures can be compared. */
@@ -45,13 +46,27 @@ function judgeScript(script: Script, checks: Outcome["checks"], blocked: string[
   }
 }
 
-/** The verdict for one finding. It counts only when there is exactly one and it cites a picture the judge received. */
+/** The version a picture of the comparison shows. The names are the ones run.ts gives to the sites and files. */
+function versionIn(look: Look): "old" | "new" | undefined {
+  if (look.kind === "screen") return look.site === "old" || look.site === "new" ? look.site : undefined;
+  return look.file?.startsWith("base-") ? "old" : /^(head|explorer)-/.test(look.file ?? "") ? "new" : undefined;
+}
+
+const NEEDS: Record<Verdict["verdict"], readonly ("old" | "new")[]> = {
+  regression: ["old", "new"],
+  existing: ["old", "new"],
+  not_reproduced: ["new"],
+  test_setup: ["new"],
+};
+
+/** The verdict for one finding. It counts only when it is the only one and cites pictures of every version it speaks about. */
 function verdictFor(id: string, triage: Lane<Triage> | undefined): Verdict | undefined {
   if (!triage?.ok) return undefined;
   const given = triage.run.answer.verdicts.filter((verdict) => verdict.finding === id);
-  const seen = new Set(triage.run.sight.cited);
   const [verdict] = given;
-  return given.length === 1 && verdict?.pictures.some((code) => seen.has(code)) ? verdict : undefined;
+  if (given.length !== 1 || !verdict) return undefined;
+  const shown = new Set(triage.run.sight.received.filter((look) => verdict.pictures.includes(look.code)).map(versionIn));
+  return NEEDS[verdict.verdict].every((version) => shown.has(version)) ? verdict : undefined;
 }
 
 /**
@@ -86,7 +101,7 @@ export function decide(
     };
   });
   const unjudged = findings.filter((f) => f.verdict === "not_judged").map((f) => f.id);
-  if (unjudged.length) blocked.push(`comparison: no single verdict with a picture for ${unjudged.join(", ")}`);
+  if (unjudged.length) blocked.push(`comparison: no single verdict with pictures of both versions for ${unjudged.join(", ")}`);
   const found = findings.filter((f) => f.verdict === "regression").length + checks.regressions.length;
   const title = found
     ? `Regressions found (advisory)${blocked.length ? ", and part of the run was blocked" : ""}`
