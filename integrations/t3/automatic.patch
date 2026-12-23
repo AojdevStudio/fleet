@@ -20,7 +20,7 @@ index 19a951af..22d99750 100644
    EnvironmentHandlers.layer,
  ).pipe(Layer.provide(ThreadCommandExecutor.layer));
 diff --git a/apps/server/src/mcp/OrchestratorMcpService.ts b/apps/server/src/mcp/OrchestratorMcpService.ts
-index fb104674..ff921e0f 100644
+index fb104674..369a5e3d 100644
 --- a/apps/server/src/mcp/OrchestratorMcpService.ts
 +++ b/apps/server/src/mcp/OrchestratorMcpService.ts
 @@ -1,5 +1,15 @@
@@ -39,7 +39,15 @@ index fb104674..ff921e0f 100644
  import {
    CommandId,
    ProviderDriverKind,
-@@ -212,6 +222,8 @@ type TerminalTaskStatus = Extract<
+@@ -98,6 +108,7 @@ import * as DateTime from "effect/DateTime";
+ import * as Duration from "effect/Duration";
+ import * as Effect from "effect/Effect";
+ import * as Exit from "effect/Exit";
++import * as Fiber from "effect/Fiber";
+ import * as Layer from "effect/Layer";
+ import * as Option from "effect/Option";
+ import * as Ref from "effect/Ref";
+@@ -212,6 +223,8 @@ type TerminalTaskStatus = Extract<
  >;
  
  export interface OrchestratorMcpServiceShape {
@@ -48,7 +56,7 @@ index fb104674..ff921e0f 100644
    readonly capabilities: (
      scope: McpInvocationScope,
      input?: OrchestratorMcpCapabilitiesInput,
-@@ -1596,6 +1608,70 @@ const make = Effect.gen(function* () {
+@@ -1596,6 +1609,70 @@ const make = Effect.gen(function* () {
    const gitDriver = yield* GitVcsDriver.GitVcsDriver;
    const serverSettings = yield* ServerSettings.ServerSettingsService;
    const remoteDelegation = yield* RemoteDelegation.RemoteDelegation;
@@ -119,7 +127,7 @@ index fb104674..ff921e0f 100644
  
    const requireProject = (projectId: ProjectId) =>
      projects.getById(projectId).pipe(
-@@ -2157,7 +2233,7 @@ const make = Effect.gen(function* () {
+@@ -2157,7 +2234,7 @@ const make = Effect.gen(function* () {
      const open = subagents.filter(
        (task) =>
          task.origin === "app_owned" &&
@@ -128,7 +136,7 @@ index fb104674..ff921e0f 100644
      );
      const listed = open
        .slice(0, MAX_LISTED_TASKS)
-@@ -2188,7 +2264,10 @@ const make = Effect.gen(function* () {
+@@ -2188,7 +2265,10 @@ const make = Effect.gen(function* () {
          candidate.origin === "app_owned" &&
          candidate.threadId === scope.thread.threadId,
      );
@@ -140,7 +148,7 @@ index fb104674..ff921e0f 100644
        return yield* taskNotFound(scope, taskId);
      }
      if (task.childThreadId === null) {
-@@ -2486,9 +2565,11 @@ const make = Effect.gen(function* () {
+@@ -2486,9 +2566,11 @@ const make = Effect.gen(function* () {
    ): Effect.fn.Return<OrchestratorMcpDelegateTaskResult, OrchestratorMcpFailure> {
      const status: OrchestratorMcpDelegateTaskResult["status"] =
        task.result === null
@@ -155,7 +163,7 @@ index fb104674..ff921e0f 100644
          : task.status === "completed" ||
              task.status === "failed" ||
              task.status === "cancelled" ||
-@@ -2531,6 +2612,7 @@ const make = Effect.gen(function* () {
+@@ -2531,6 +2613,7 @@ const make = Effect.gen(function* () {
      }
      return {
        taskId: task.id,
@@ -163,7 +171,7 @@ index fb104674..ff921e0f 100644
        childThreadId: null,
        ...(task.remoteChild === undefined
          ? {}
-@@ -2755,7 +2837,7 @@ const make = Effect.gen(function* () {
+@@ -2755,7 +2838,7 @@ const make = Effect.gen(function* () {
      return task;
    });
  
@@ -172,7 +180,7 @@ index fb104674..ff921e0f 100644
      scheduleTask: Effect.fn("OrchestratorMcpService.scheduleTask")(function* (scope, input) {
        const { parent, limits } = yield* loadCaller(scope, ["runs"]);
        const projectId = yield* resolveProjectTarget(parent, input.projectId);
-@@ -3145,18 +3227,60 @@ const make = Effect.gen(function* () {
+@@ -3145,18 +3228,62 @@ const make = Effect.gen(function* () {
        return { status, secretRef: secretRef.value };
      }),
  
@@ -180,11 +188,13 @@ index fb104674..ff921e0f 100644
 +      function* (scope) {
 +        if (!automatic || scope.client !== undefined || scope.linkedEnvironments === false) return;
 +        const { parent } = yield* loadCaller(scope, []);
-+        if (parent === undefined || !(yield* remoteDelegation.mayBePlaced(parent.thread))) return;
-+        return PLACEMENT_HINT;
++        if (parent === undefined) return;
++        // Detached, so the caller never waits for a stalled Git process to be cleaned up.
++        const asked = yield* Effect.forkDetach(remoteDelegation.mayBePlaced(parent.thread));
++        return (yield* Fiber.join(asked)) ? PLACEMENT_HINT : undefined;
 +      },
 +      Effect.timeout("2 seconds"),
-+      Effect.orElseSucceed(() => undefined),
++      Effect.catchCause(() => Effect.undefined),
 +    ),
      capabilities: Effect.fn("OrchestratorMcpService.capabilities")(function* (scope, input = {}) {
        const { parent, limits } = yield* loadCaller(scope, []);
@@ -236,7 +246,7 @@ index fb104674..ff921e0f 100644
            provider.instanceId,
          );
        const providerInstances = yield* Effect.serviceOption(
-@@ -3248,7 +3372,29 @@ const make = Effect.gen(function* () {
+@@ -3248,7 +3375,29 @@ const make = Effect.gen(function* () {
        const searchTerms = foldSearchText(input.search ?? "")
          .split(/\s+/)
          .filter(Boolean);
@@ -266,7 +276,7 @@ index fb104674..ff921e0f 100644
          parentThreadId: parent?.thread.id ?? null,
          inheritedProviderInstanceId: inherited?.instanceId ?? null,
          inheritedModel: inherited?.model ?? null,
-@@ -3274,15 +3420,22 @@ const make = Effect.gen(function* () {
+@@ -3274,15 +3423,22 @@ const make = Effect.gen(function* () {
                  favorite.provider === provider.instanceId &&
                  resolveModelFavoriteSlug([provider], favorite) === model.slug,
              );
@@ -298,7 +308,7 @@ index fb104674..ff921e0f 100644
            return {
              providerInstanceId: provider.instanceId,
              driverKind: provider.driver,
-@@ -3321,7 +3474,76 @@ const make = Effect.gen(function* () {
+@@ -3321,7 +3477,76 @@ const make = Effect.gen(function* () {
        };
      }),
      delegateTask: Effect.fn("OrchestratorMcpService.delegateTask")(function* (callerScope, input) {
@@ -375,7 +385,7 @@ index fb104674..ff921e0f 100644
        const environmentId =
          input.target === undefined
            ? undefined
-@@ -3335,6 +3557,7 @@ const make = Effect.gen(function* () {
+@@ -3335,6 +3560,7 @@ const make = Effect.gen(function* () {
            ...(title === undefined ? {} : { title }),
            target: { ...input.target, environmentId },
          });
@@ -383,7 +393,7 @@ index fb104674..ff921e0f 100644
          return yield* input.mode === "wait"
            ? awaitTask(scope, taskId, taskId, input.timeoutMs)
            : readTask(scope, taskId, false, true);
-@@ -3507,6 +3730,7 @@ const make = Effect.gen(function* () {
+@@ -3507,6 +3733,7 @@ const make = Effect.gen(function* () {
                      ),
                ),
              );
@@ -391,7 +401,7 @@ index fb104674..ff921e0f 100644
            const taskEvent = result.storedEvents.find(
              (stored) =>
                stored.event.type === "subagent.updated" &&
-@@ -3540,7 +3764,7 @@ const make = Effect.gen(function* () {
+@@ -3540,7 +3767,7 @@ const make = Effect.gen(function* () {
              : restore(readTask(scope, taskId, false, true));
          }),
        );
@@ -400,7 +410,7 @@ index fb104674..ff921e0f 100644
      taskStatus: Effect.fn("OrchestratorMcpService.taskStatus")(function* (callerScope, taskId) {
        const scope = yield* requireThreadScope(callerScope, "task_status");
        return yield* readTask(scope, taskId, false, true);
-@@ -3556,7 +3780,7 @@ const make = Effect.gen(function* () {
+@@ -3556,7 +3783,7 @@ const make = Effect.gen(function* () {
            (task) =>
              task.id === input.taskId &&
              task.origin === "app_owned" &&
@@ -409,7 +419,7 @@ index fb104674..ff921e0f 100644
          );
          if (remoteTask === undefined) {
            return yield* taskNotFound(scope, input.taskId);
-@@ -4553,6 +4777,7 @@ const make = Effect.gen(function* () {
+@@ -4553,6 +4780,7 @@ const make = Effect.gen(function* () {
          );
      }),
    });

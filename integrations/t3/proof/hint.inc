@@ -55,6 +55,23 @@ it.live("Fleet gives a parent no hint when its link is below full access: T3 ref
   }).pipe(Effect.provide(NodeHttpServer.layerTest))), 30000,
 );
 
+for (const [why, hook] of [
+  ["stalls and cannot be stopped", Effect.uninterruptible(Effect.sleep("7 seconds"))],
+  ["crashes", Effect.die(new Error("the lookup crashed"))],
+] as const)
+  it.live(`Fleet leaves the hint out and still lists the machines when the repository lookup ${why}`, () =>
+    Effect.scoped(Effect.gen(function* () {
+      const { a } = yield* laptopWith(yield* peers(["east"]));
+      yield* Effect.addFinalizer(() => Effect.sync(() => { identityHook = Effect.void; }));
+      identityHook = hook;
+      const [reply, ms] = yield* timed(a.call("t3_environment_links", {}));
+      expect(reply.isError, JSON.stringify(reply.content)).toBe(false);
+      expect(reply.structuredContent).toMatchObject({ links: [{ environmentId: "environment-east" }] });
+      expect(reply.structuredContent).not.toHaveProperty("placement");
+      expect(ms).toBeLessThan(3500);
+    }).pipe(Effect.provide(NodeHttpServer.layerTest))), 30000,
+  );
+
 for (const [why, stamp, projects] of [
   ["it is a placed child itself", { linkOrigin: fullAccess, delegatedFrom: child }, undefined],
   ["its project is not placed", {}, "github.com/acme/other"],
