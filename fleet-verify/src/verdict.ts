@@ -46,9 +46,12 @@ function judgeScript(script: Script, checks: Outcome["checks"], blocked: string[
   }
 }
 
-/** The version a picture of the comparison shows. The names are the ones run.ts gives to the sites and files. */
+/**
+ * The version a picture of the comparison shows. A file name counts only for a file that run.ts supplied. A download
+ * belongs to the site it came from, whatever the app called it.
+ */
 function versionIn(look: Look): "old" | "new" | undefined {
-  if (look.kind === "screen") return look.site === "old" || look.site === "new" ? look.site : undefined;
+  if (!look.supplied) return look.site === "old" || look.site === "new" ? look.site : undefined;
   return look.file?.startsWith("base-") ? "old" : /^(head|explorer)-/.test(look.file ?? "") ? "new" : undefined;
 }
 

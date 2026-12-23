@@ -35,14 +35,24 @@ export class CellShell {
 }
 
 /**
- * The Cell that carries this run's id, or undefined when there is surely none. A failed read throws. The creation
- * script writes this file before it starts the Cell, so a Cell without it has never run.
+ * Runs a node command that excludes every other one of the same run. A creation goes on when the service dies, so
+ * cleanup must wait for it. `-o` keeps the lock out of the Cell's own process, which outlives the creation.
+ */
+const locked = (runId: string, script: string) => `flock -o -w 330 /run/lock/fleet-verify-${runId} bash -c ${quote(script)}`;
+const closed = (runId: string) => `/run/lock/fleet-verify-${runId}.closed`;
+const quote = (text: string) => `'${text.replace(/'/g, "'\\''")}'`;
+
+/**
+ * Closes the run for creation, then returns the Cell that carries its id, or undefined when there is surely none. It
+ * waits for a creation that is still going, and one that starts later refuses. A failed read throws. The creation
+ * script writes the file searched here before it starts the Cell, so a Cell without it has never run.
  */
 export async function findCell(config: Config, runId: string): Promise<Cell | undefined> {
   if (!RUN_ID.test(runId)) throw new Error("Not a run id.");
   const listed = await onNode(
     config,
-    `grep -rlF --include='factory-cell-*-user.yaml' '"run_id": "${runId}"' /var/lib/vz/snippets; [ $? -le 1 ]`,
+    locked(runId, `touch ${closed(runId)} && { grep -rlF --include='factory-cell-*-user.yaml' '"run_id": "${runId}"' /var/lib/vz/snippets; [ $? -le 1 ]; }`),
+    { timeoutMs: 360_000 },
   );
   const name = /([^/]*)-user\.yaml$/m.exec(listed)?.[1] ?? "";
   const vmid = Number(NAME.exec(name)?.[1]);
@@ -51,6 +61,7 @@ export async function findCell(config: Config, runId: string): Promise<Cell | un
 
 /** Clones a Cell with the homelab's own script, which writes the firewall before the first boot. */
 export async function createCell(config: Config, runId: string, keyDir: string, found: (cell: Cell) => void): Promise<CellShell> {
+  if (!RUN_ID.test(runId)) throw new Error("Not a run id.");
   mkdirSync(keyDir, { recursive: true, mode: 0o700 });
   await exec("ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-C", "fleet-verify", "-f", `${keyDir}/id`]);
   const used = JSON.parse(await onNode(config, "pvesh get /cluster/resources --type vm --output-format json")) as { vmid: number }[];
@@ -69,7 +80,10 @@ export async function createCell(config: Config, runId: string, keyDir: string, 
     await onNode(config, `cat > ${stage}/run.pub`, { input: readFileSync(`${keyDir}/id.pub`) });
     await onNode(
       config,
-      `bash ${stage}/proxmox/factory-cells/cell-lifecycle.sh create --apply --vmid ${vmid} --run-id ${runId} --arm-id fleet-verify --arm-pubkey ${stage}/run.pub --memory ${config.cell.memoryMib} --disk ${config.cell.diskGib}`,
+      locked(
+        runId,
+        `test ! -e ${closed(runId)} && bash ${stage}/proxmox/factory-cells/cell-lifecycle.sh create --apply --vmid ${vmid} --run-id ${runId} --arm-id fleet-verify --arm-pubkey ${stage}/run.pub --memory ${config.cell.memoryMib} --disk ${config.cell.diskGib}`,
+      ),
       { timeoutMs: 300_000 },
     );
   } finally {

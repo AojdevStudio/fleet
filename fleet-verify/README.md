@@ -55,8 +55,9 @@ the report also says what each tester missed.
 
 The source of a pull request can still print misleading text to a tester or attack its own Cell. That is why the
 result is advisory. Text from the Cell is escaped and cleaned of private details before it leaves the host. Pictures and
-recordings are the app's own output, unedited. The browsers load nothing but the app under test, which has sample data and
-no credential, but a pull request decides what its app draws. They go only to private storage.
+recordings are the app's own output, unedited. The browsers block service workers and page requests to other
+sites. This filter keeps tests on the app, and it is not a security wall: the Cell's firewall is. The app has sample data
+and no credential, but a pull request decides what its app draws. They go only to private storage.
 
 ## Set up
 

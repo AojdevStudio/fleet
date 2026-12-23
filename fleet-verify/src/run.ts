@@ -93,7 +93,8 @@ export async function runJob(
   const view: View = { ...rest, lanes, outcome: judge(), repo: job.repo, pr: job.pr, head: job.head, base: job.base, jobId: job.id, timings, cell, videos: [] };
   let link: string | undefined;
   try {
-    await uploadVideos(config, view, dir);
+    const empty = await uploadVideos(config, view, dir);
+    if (empty.length) lost.push(`evidence: empty recording of: ${empty.join("; ")}`);
     const expected = VIDEOS.filter(([name]) => name !== "comparison" || rest.triage).map(([name]) => name);
     const missing = expected.filter((name) => !view.videos.some((video) => video.name === name));
     if (missing.length) lost.push(`evidence: no recording of: ${missing.join("; ")}`);
@@ -250,18 +251,25 @@ const VIDEOS = [
   ["comparison", "triage/session/video"],
 ] as const;
 
-async function uploadVideos(config: Config, view: View, dir: string): Promise<void> {
+/** Uploads every recording. Returns the names of those that are empty. */
+async function uploadVideos(config: Config, view: View, dir: string): Promise<string[]> {
+  const empty: string[] = [];
   const out = join(dir, "publish");
   mkdirSync(out, { recursive: true });
   for (const [name, folder] of VIDEOS) {
     const from = join(dir, folder);
     if (!existsSync(from)) continue;
-    for (const [index, file] of readdirSync(from).filter((f) => f.endsWith(".webm") && statSync(join(from, f)).size > 0).entries()) {
+    for (const [index, file] of readdirSync(from).filter((f) => f.endsWith(".webm")).entries()) {
+      if (!statSync(join(from, file)).size) {
+        empty.push(name);
+        continue;
+      }
       const path = join(out, `${view.head.slice(0, 12)}-${name.replace(/\W+/g, "-")}-${index + 1}.webm`);
       cpSync(join(from, file), path);
       view.videos.push({ name, url: await upload(config, path) });
     }
   }
+  return empty;
 }
 
 async function uploadPage(config: Config, view: View, dir: string): Promise<string> {

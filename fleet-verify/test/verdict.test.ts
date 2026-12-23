@@ -31,7 +31,7 @@ describe("sight", () => {
 
 const finding: Finding = { title: "t", steps: "", expected: "", actual: "", severity: "minor", certainty: "certain", pictures: [] };
 const OLD: Look = { code: "OLD22", kind: "screen", site: "old", sha256: "", at: "" };
-const NEW: Look = { code: "NEW22", kind: "pdf", file: "head-a.pdf", sha256: "", at: "" };
+const NEW: Look = { code: "NEW22", kind: "pdf", file: "head-a.pdf", supplied: true, sha256: "", at: "" };
 const ran = <T>(answer: T, proven = true, received = [OLD, NEW]): Lane<T> => ({
   ok: true,
   run: { answer, model: "m", startedAt: "", endedAt: "", turns: 1, sight: { received, cited: [], invented: [], leaked: [], proven } } as AgentRun<T>,
@@ -86,6 +86,9 @@ describe("decision", () => {
     expect(decide(script(pass, pass), one, good, judged([{ ...existing, pictures: ["NEW22"] }])).conclusion).toBe("neutral");
     expect(decide(script(pass, pass), one, good, judged([{ ...existing, pictures: ["OLD22"] }])).conclusion).toBe("neutral");
     expect(decide(script(pass, pass), one, good, judged([existing], [OLD])).conclusion).toBe("neutral");
+    // The new version names its own download like a file of the old version.
+    const posing: Look = { ...OLD, kind: "pdf", file: "base-report.pdf", site: "new" };
+    expect(decide(script(pass, pass), one, good, judged([existing], [posing, NEW])).conclusion).toBe("neutral");
   });
   it("splits a content failure into new and old missing items", () => {
     const missing = (...items: string[]): Check[] => [{ id: "text", ok: false, detail: `missing: ${items.join(" | ")}`, missing: items }];

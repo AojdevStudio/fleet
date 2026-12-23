@@ -14,10 +14,14 @@ const [dir, ...siteArgs] = process.argv.slice(2);
 const sites = Object.fromEntries(siteArgs.map((site) => site.split(/=(.*)/s).slice(0, 2)));
 const files = join(dir, "files");
 mkdirSync(files, { recursive: true });
+// Files the host put here before the tester started. An app can choose a download's name, but not join this list.
+const supplied = new Set(readdirSync(files));
+const cameFrom = new Map();
+const siteOf = (url) => Object.keys(sites).find((name) => new URL(sites[name]).origin === new URL(url).origin);
 
 const browser = await chromium.launch({ executablePath: "/usr/bin/google-chrome-stable", chromiumSandbox: true });
 const size = { width: 1280, height: 900 };
-const context = await browser.newContext({ viewport: size, acceptDownloads: true, recordVideo: { dir: join(dir, "video"), size } });
+const context = await browser.newContext({ viewport: size, acceptDownloads: true, serviceWorkers: "block", recordVideo: { dir: join(dir, "video"), size } });
 const allowed = new Set(Object.values(sites).map((site) => new URL(site).origin));
 await context.route("**/*", (route) => {
   const { protocol, origin } = new URL(route.request().url());
@@ -31,6 +35,7 @@ const watch = (opened) => {
   opened.on("download", async (download) => {
     let name = basename(download.suggestedFilename());
     for (let n = 2; existsSync(join(files, name)); n += 1) name = `${n}-${basename(download.suggestedFilename())}`;
+    cameFrom.set(name, siteOf(opened.url()));
     await download.saveAs(join(files, name));
   });
 };
@@ -54,7 +59,6 @@ async function picture(png, about) {
   return stamped;
 }
 
-const siteOf = (url) => Object.keys(sites).find((name) => new URL(sites[name]).origin === new URL(url).origin);
 const text = (value) => [{ type: "text", text: value }];
 const snapshot = async () => {
   await page.waitForTimeout(400);
@@ -93,7 +97,7 @@ const tools = {
     async (a) => {
       if (!(Number.isInteger(a.page) && a.page >= 1 && a.page <= pages(a.file))) throw new Error("No such page.");
       const png = execFileSync("pdftoppm", ["-r", "120", "-f", String(a.page), "-l", String(a.page), "-png", local(a.file)], { maxBuffer: 5e7 });
-      return [{ type: "image", mimeType: "image/png", data: (await picture(png, { kind: "pdf", file: basename(a.file), page: a.page, of: pages(a.file) })).toString("base64") }];
+      return [{ type: "image", mimeType: "image/png", data: (await picture(png, { kind: "pdf", file: basename(a.file), page: a.page, of: pages(a.file), supplied: supplied.has(basename(a.file)), site: cameFrom.get(basename(a.file)) })).toString("base64") }];
     },
   ],
 };
