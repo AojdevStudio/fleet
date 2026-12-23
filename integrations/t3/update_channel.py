@@ -18,12 +18,13 @@ from urllib.parse import unquote, urlsplit
 
 from desktop_feed import desktop_response
 from update_core import (
-    DEFAULT_PATCH_PATH, DEFAULT_REPO_URL, REPO_ROOT, PlatformSpec, UpdateError,
-    archive_file_name, inspect_archive_executable, parse_nightly_version, sha256_file,
+    DEFAULT_REPO_URL, REPO_ROOT, T3_DIR, PlatformSpec, UpdateError, archive_file_name, fleet_version,
+    inspect_archive_executable, parse_nightly_version, parse_release, sha256_bytes, sha256_file,
 )
 
 
-PATCHES = (DEFAULT_PATCH_PATH, DEFAULT_PATCH_PATH.with_name("nightly.patch"))
+
+PATCHES = ("automatic.patch", "nightly.patch")
 CLONE_ATTEMPTS = 3
 CLONE_RETRY_DELAYS = (2, 5)
 CLONE_TIMEOUT_SECONDS = 300
@@ -61,7 +62,7 @@ def clone_upstream(
     raise UpdateError("clone", f"Could not clone upstream {url} after {attempts} attempts: {last_error}") from last_error
 
 
-def prove_and_build(source: Path, commit: str, version: str, spec: PlatformSpec, archive: Path) -> None:
+def prove_and_build(fleet: Path, source: Path, commit: str, version: str, spec: PlatformSpec, archive: Path) -> None:
     env = dict(os.environ, T3_SOURCE=str(source), T3_EXPECTED_COMMIT=commit,
                APP_VERSION=version, TMPDIR=str(source.parent))
     env["PATH"] = str(source / "node_modules/.bin") + os.pathsep + env["PATH"]
@@ -75,8 +76,8 @@ def prove_and_build(source: Path, commit: str, version: str, spec: PlatformSpec,
         subprocess.run(args, cwd=cwd, env=env, check=True)
 
     run("pnpm", "install", "--frozen-lockfile")
-    run("cargo", "build", "-p", "fleet-sched", cwd=REPO_ROOT)
-    run("sh", "integrations/t3/verify.sh", cwd=REPO_ROOT)
+    run("cargo", "build", "-p", "fleet-sched", cwd=fleet)
+    run("sh", "integrations/t3/verify.sh", cwd=fleet)
     (source / "apps/server/src/peer/FleetProof.test.ts").unlink()
     run("vp", "test", "run", "apps/server/src/serviceLauncher.test.ts",
         "apps/server/src/cloud/bootService.test.ts",
@@ -122,6 +123,9 @@ def verify_release(root: Path, spec: PlatformSpec) -> dict:
     parsed = parse_nightly_version(version)
     if not parsed or parsed.version != version or info["platform"] != spec.key:
         raise UpdateError("verify", "Unexpected version or platform.")
+    # Releases from before Fleet revisions name no upstream version. Theirs is the same.
+    if "upstream" in info and fleet_version(info["upstream"], info["revision"]) != version:
+        raise UpdateError("verify", "The version does not match its upstream nightly and revision.")
     folder = root / f"v{version}"
     name = archive_file_name(version, spec)
     digest = sha256_file(folder / name)
@@ -134,6 +138,31 @@ def verify_release(root: Path, spec: PlatformSpec) -> dict:
     return info
 
 
+def fleet_release() -> dict:
+    """The release that the checked-out Fleet commit names. Uncommitted edits play no part."""
+    def git(*args: str) -> bytes:
+        return subprocess.check_output(["git", *args], cwd=REPO_ROOT)
+
+    fleet, pin = git("rev-parse", "HEAD").decode().strip(), f"{T3_DIR}/release.json"
+    release = parse_release(git("show", f"{fleet}:{pin}"))
+    if release["patches"] != {name: sha256_bytes(git("show", f"{fleet}:{T3_DIR}/{name}")) for name in PATCHES}:
+        raise UpdateError("release", f"{release['version']} has other patches than release.json names. Raise revision.")
+    # One builder can miss a revision that the other published. Both read the same history,
+    # so both refuse a revision that was reused for something else.
+    if git("rev-parse", "--is-shallow-repository").strip() != b"false":
+        raise UpdateError("checkout", f"{release['version']} needs a Fleet checkout with its full Git history.")
+    # Skip commits that deleted the file. Git 2.43 lists nothing for the shorter `--diff-filter=d`.
+    history = git("log", "--first-parent", "--diff-filter=AMT", "--format=%H", fleet, "--", pin).decode()
+    for commit in history.splitlines():
+        try:
+            earlier = parse_release(git("show", f"{commit}:{pin}"))
+        except (UpdateError, KeyError, ValueError, TypeError):
+            continue  # No builder could publish a release it could not read.
+        if earlier["version"] == release["version"] and earlier != release:
+            raise UpdateError("release", f"{commit[:7]} used {release['version']} for another release. Raise revision.")
+    return release | {"fleetCommit": fleet}
+
+
 def switch(channel: Path, release: Path) -> None:
     # Publish the index, checksum and archive together. A stopped writer leaves the old link intact.
     with tempfile.TemporaryDirectory(dir=channel) as tmp:
@@ -143,46 +172,53 @@ def switch(channel: Path, release: Path) -> None:
 
 
 def promote(channel: Path, spec: PlatformSpec, release: dict) -> str:
+    """Build and publish one release from `fleet_release`."""
     channel.mkdir(parents=True, exist_ok=True)
     with (channel / ".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        version, tag, commit = release["version"], release["tag"], release["commit"]
-        if not commit:
-            raise UpdateError("commit", f"{tag} does not identify an exact upstream commit.")
-        digests = {p.name: sha256_file(p) for p in PATCHES}
+        version, commit = release["version"], release["commit"]
+        tag, upstream_tag = f"v{version}", f"v{release['upstream']}"
         current = channel / "current"
         active = verify_release(current, spec) if os.path.lexists(current) else None
         if active:
             if active["version"] == version:
-                if active["commit"] != commit:
+                if (active["commit"], active["patches"]) != (commit, release["patches"]):
                     raise UpdateError("publish", "A published version cannot change in place.")
-                # Updated Fleet patches apply to the next nightly; never mutate a published version.
                 return "up-to-date"
-            if parse_nightly_version(version).sort_key < parse_nightly_version(active["version"]).sort_key:
-                raise UpdateError("publish", "Refusing to downgrade from a stale release index.")
         destination = channel / tag
         if destination.exists():
             raise UpdateError("publish", "This version was withdrawn or interrupted. Keep the last good build.")
+        # A server can still run a withdrawn release, and T3 installs only a higher version.
+        for folder in channel.glob("v*"):
+            info = json.loads((folder / "manifest.json").read_text())
+            for field, ours in (("version", version), ("upstream", release["upstream"])):
+                theirs = info.get(field, info["version"])
+                if parse_nightly_version(ours).sort_key < parse_nightly_version(theirs).sort_key:
+                    raise UpdateError("publish", f"Refusing to downgrade {field} from {theirs} to {ours}.")
         with tempfile.TemporaryDirectory(dir=channel) as tmp:
+            # Build from a private copy of the named commit, so a checkout that moves changes nothing.
+            fleet = Path(tmp) / "fleet"
+            subprocess.run(["git", "clone", "--quiet", "--shared", "--no-checkout", REPO_ROOT, fleet], check=True)
+            subprocess.run(["git", "checkout", "--quiet", "--detach", release["fleetCommit"]], cwd=fleet, check=True)
             source = Path(tmp) / "source"
-            clone_upstream(DEFAULT_REPO_URL, source, branch=tag)
+            clone_upstream(DEFAULT_REPO_URL, source, branch=upstream_tag)
             actual = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=source, text=True).strip()
             if actual != commit:
-                raise UpdateError("commit", f"Tag {tag} resolved to {actual}, expected {commit}.")
+                raise UpdateError("commit", f"Tag {upstream_tag} resolved to {actual}, expected {commit}.")
             for patch in PATCHES:
-                applied = subprocess.run(["git", "apply", patch], cwd=source, text=True, stderr=subprocess.PIPE)
+                applied = subprocess.run(["git", "apply", fleet / T3_DIR / patch], cwd=source, text=True, stderr=subprocess.PIPE)
                 if applied.returncode:
-                    raise UpdateError("patch", f"{patch.name}: {applied.stderr.strip()}")
+                    raise UpdateError("patch", f"{patch}: {applied.stderr.strip()}")
             root = Path(tmp) / "feed"
             folder = root / tag
             folder.mkdir(parents=True)
             name = archive_file_name(version, spec)
             archive = folder / name
-            prove_and_build(source, commit, version, spec, archive)
-            if digests != {p.name: sha256_file(p) for p in PATCHES}:
-                raise UpdateError("patch", "Fleet patch changed during this build.")
+            prove_and_build(fleet, source, commit, version, spec, archive)
             info = {
-                "version": version, "platform": spec.key, "commit": commit, "patches": digests,
+                "version": version, "platform": spec.key, "commit": commit, "patches": release["patches"],
+                "upstream": release["upstream"], "revision": release["revision"],
+                "fleetCommit": release["fleetCommit"],
                 "previous": active["version"] if active else None,
                 "executableSha256": inspect_archive_executable(archive, version, spec),
                 "archiveSha256": sha256_file(archive),

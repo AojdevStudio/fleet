@@ -222,7 +222,8 @@ require a provider account.
 ```sh
 export T3_SOURCE="$(mktemp -d)/t3"
 git init -q "$T3_SOURCE"
-git -C "$T3_SOURCE" fetch -q --depth 1 https://github.com/pingdotgg/t3code.git 5af8b66ed9dac8aebff33296b86fed2af09971b7
+commit=$(python3 -c 'import json; print(json.load(open("integrations/t3/release.json"))["commit"])')
+git -C "$T3_SOURCE" fetch -q --depth 1 https://github.com/pingdotgg/t3code.git "$commit"
 git -C "$T3_SOURCE" checkout -q FETCH_HEAD
 git -C "$T3_SOURCE" apply --check "$PWD/integrations/t3/automatic.patch"
 git -C "$T3_SOURCE" apply "$PWD/integrations/t3/automatic.patch"
@@ -496,6 +497,40 @@ updater. It never writes a machine's service state, CLI, database or policy.
 T3 owns the update, including its compatibility check, database backup and
 trial restart. Fleet still chooses the machine for an eligible delegate.
 
+### Choose what to release
+
+[`release.json`](release.json) names what both builders publish: one upstream
+nightly, its exact commit, a Fleet revision and the SHA-256 of each patch. A
+merge that changes it is a release. Nothing else is, so a new T3 nightly
+changes nothing here.
+
+| Goal | Change |
+| --- | --- |
+| Ship a Fleet fix | Change the patches and raise `revision` by 1 |
+| Undo a Fleet fix | Restore the earlier patches and raise `revision` by 1 |
+| Move to a newer T3 | Rebase the patches, update `upstream` and `commit`, and return `revision` to 0 |
+
+Then copy the new digests into `patches`. The offline tests fail until they match.
+
+```sh
+shasum -a 256 integrations/t3/*.patch
+```
+
+Revision 0 has the upstream version, such as `0.1.18-nightly.20261223.6670`.
+Later revisions put three digits after its last number, so revision 1 is
+`0.1.18-nightly.20261223.6670001`. T3 accepts no other form as a nightly, and
+it installs only a higher version. That is why an undo is a new release.
+
+A nightly from the same date as the current one ranks below its revisions. Start
+such a move at revision 1. Desktops then stay on the earlier nightly, so prefer
+a later date. Both builders refuse:
+
+- a version or an upstream nightly older than any they published, including a
+  withdrawn one, because a server can still run it
+- a revision that `main` used before for other patches or another commit
+- patches that `release.json` does not name
+- a shallow checkout, which cannot show that history
+
 ### Build and publish
 
 Use a native builder per platform (Apple silicon macOS or Linux x64/arm64).
@@ -518,30 +553,28 @@ It also sends one alert through `~/.local/bin/t3route ping --bot homelab`,
 naming the machine, the version and the failed step, such as `patch`. The
 alert repeats only when the version or the step changes, or after a good
 build. A failed delivery is logged as `ALERT DELIVERY FAILED` and sent again
-on the next check. A failed read of the release index only logs, and a build
-that hangs sends no alert.
+on the next check. A build that hangs sends no alert.
 
 `drift` checks that the Fleet patches still apply, in order, to the tip of
 upstream's default branch. `watch` runs it once per check, after `promote`.
 When a patch stops applying, it sends one `Fleet T3 patch drift` alert that
-names the patch and the file, before a nightly is blocked at the patch step.
+names the patch and the file. Releases on the pinned nightly are not affected.
 It alerts again only when the patch or the file changes, or after a clean check.
 
 ```sh
 python3 -B integrations/t3/update.py watch --channel-dir /path/to/private/builds
 ```
 
-Each check runs `promote`.
-It reads the public GitHub releases index and selects the newest published
-nightly by version. An unchanged release needs no rebuild. Updated Fleet
-patches take effect on the next nightly instead of changing or alerting on an
-already-published one. Missing commit
-IDs, tag mismatches, patch conflicts, failed proofs and broken packages stop
+Each check runs `promote`. It builds the release that the checked-out Fleet
+commit names, from a private copy of that commit. Uncommitted edits, and a
+checkout that moves during the build, have no effect. An unchanged release
+needs no rebuild. `detect` prints the newest upstream nightly and changes nothing.
+Tag mismatches, patch conflicts, failed proofs and broken packages stop
 the update. If the patch no longer applies, review it against the new source
 before retrying. Never change the bytes of a published version.
 
 Promotion applies both `automatic.patch` and `nightly.patch`. It runs the linked Fleet proof, T3's update and recovery tests, the
-native build and T3's archive smoke test. It sets the exact nightly version
+native build and T3's archive smoke test. It sets the exact release version
 before packaging, checks the archive and writes its SHA-256 checksum.
 One atomic link change exposes the complete release. Concurrent runs on
 one builder serialize. Give each platform one local writer.
@@ -557,11 +590,14 @@ python3 -B integrations/t3/update.py serve --channel-dir /path/to/private/builds
 ```
 
 The feed contains the platform's `nightly-*.yml`, a manifest and
-`v<version>/SHA256SUMS` beside the native archive. Compare each platform's
-manifest commit and patch digests before enabling an update across machines.
+`v<version>/SHA256SUMS` beside the native archive. The manifest records the
+upstream version and commit, the Fleet revision and commit, and the patch,
+archive and executable digests. Compare each platform's manifest commit and
+patch digests before enabling an update across machines.
 Each snapshot links earlier validated versions so a download already in
 progress can finish. T3's **Update server** button requests the desktop's
-exact version. That version must still be available in the feed.
+exact version, so it works only for a nightly that Fleet published at revision
+0. A server on a later revision is newer than the desktop and gets no prompt.
 
 ### Let T3 install and recover
 
@@ -646,10 +682,15 @@ T3's **Update server** button asks each server for the desktop's own version.
 A stock desktop takes a new nightly the moment upstream ships it, before any
 builder has published it, so that request fails. The Apple silicon builder's
 feed server therefore also answers under `/desktop/`. That feed offers the
-desktop the newest nightly that both the macOS and the Linux x64 builder
-serve, built from the same upstream commit and the same patch digests. The
+desktop the newest nightly that both the macOS and the Linux x64 builder serve
+at revision 0, built from the same upstream commit and the same patch digests.
+Fleet revisions are for servers only. The
 desktop still downloads the official signed app from GitHub. The feed only
 chooses the version.
+
+`serve` runs the code it started with. After you update its checkout, restart
+it before you publish a release that needs the new code. A feed server from
+before Fleet revisions would offer the desktop an app that does not exist.
 
 1. On the Apple silicon builder, write the full HTTPS address of the Linux
    x64 feed, such as `https://updates.example.test/t3/linux-x64`, to
@@ -690,8 +731,12 @@ python3 -B integrations/t3/update.py channel-rollback --channel-dir /path/to/pri
 
 This switches the feed back to its validated predecessor. The next scheduled
 check refuses to republish the withdrawn build. A newer release can proceed.
-This command leaves installed servers alone. T3's service launcher backs up
-the database before a trial and restores it if the trial fails. After a
+This command leaves installed servers alone. To bring them back too, publish
+the earlier patches as [the next revision](#choose-what-to-release), above the
+withdrawn one. It has the same upstream commit, so it crosses no T3 database migration.
+
+T3's service launcher backs up the database before a trial and restores it if
+the trial fails. After a
 successful migration an older binary may refuse the database. For example,
 nightly 6171 cannot open migration 137 written by 6183. Preserve any newer
 work and roll forward with a corrected build in that case. Never swap a live

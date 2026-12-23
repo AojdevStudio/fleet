@@ -14,9 +14,9 @@ import unittest
 import urllib.error
 import urllib.request
 
-from offline_fixture import build_offline_repo_and_patch
+from offline_fixture import FleetCheckout, build_offline_repo_and_patch
 from update_core import PLATFORMS, UpdateError, archive_stem, select_newest_nightly
-from update_channel import make_feed_server, promote, rollback, verify_release
+from update_channel import fleet_release, make_feed_server, promote, rollback, verify_release
 import update_channel
 from unittest.mock import patch
 
@@ -66,7 +66,7 @@ class TestT3ChannelPromotion(unittest.TestCase):
                 self.assertEqual(picked["tag"], f"v{expected_version}")
 
     def test_only_a_verified_release_can_replace_the_feed(self):
-        def build(source, commit, version, spec, archive):
+        def build(_fleet, source, commit, version, spec, archive):
             self.assertIn("return 'fleet'", (source / "src/delegation.ts").read_text())
             if (source / "FAIL_PROOF").exists():
                 raise subprocess.CalledProcessError(1, "proof")
@@ -85,12 +85,14 @@ class TestT3ChannelPromotion(unittest.TestCase):
             spec = PLATFORMS["darwin-arm64"]
             first, second, proof_error, build_error, conflict = commits
 
+            fleet = FleetCheckout(root, commits, diff)
+
             def publish(version, sha=None):
-                release = dict(version=version, tag="v" + version, commit=sha or commits[version])
-                return promote(channel, spec, release)
+                fleet.release(version, sha)
+                return promote(channel, spec, fleet_release())
 
             with patch.multiple(update_channel, DEFAULT_REPO_URL=repo.as_uri(),
-                                PATCHES=(diff,), prove_and_build=build):
+                                prove_and_build=build, **fleet.settings):
                 self.assertEqual(publish(first), "promoted")
                 self.assertEqual(publish(second), "promoted")
                 self.assertEqual(publish(second), "up-to-date")
@@ -127,7 +129,7 @@ class TestT3ChannelPromotion(unittest.TestCase):
                 self.assertEqual(verify_release(current, spec)["version"], first)
 
     def test_feed_server_follows_current_and_hides_withdrawn_or_parent_files(self):
-        def build(source, commit, version, spec, archive):
+        def build(_fleet, source, commit, version, spec, archive):
             member = tarfile.TarInfo(archive_stem(version, spec) + "/t3")
             member.size = len(commit)
             with tarfile.open(archive, "w:gz") as bundle:
@@ -145,6 +147,7 @@ class TestT3ChannelPromotion(unittest.TestCase):
             for bad_port in (-1, 65536, 99999):
                 with self.assertRaises(UpdateError):
                     make_feed_server(channel, "127.0.0.1", bad_port)
+            fleet = FleetCheckout(root, commits, diff)
             server = make_feed_server(channel, "127.0.0.1", 0)
             port = server.server_address[1]
             self.assertGreater(port, 0)
@@ -161,9 +164,11 @@ class TestT3ChannelPromotion(unittest.TestCase):
                 assert_not_found("/manifest.json")
 
                 with patch.multiple(update_channel, DEFAULT_REPO_URL=repo.as_uri(),
-                                    PATCHES=(diff,), prove_and_build=build):
-                    promote(channel, spec, dict(version=first, tag="v" + first, commit=commits[first]))
-                    promote(channel, spec, dict(version=second, tag="v" + second, commit=commits[second]))
+                                    prove_and_build=build, **fleet.settings):
+                    fleet.release(first)
+                    promote(channel, spec, fleet_release())
+                    fleet.release(second)
+                    promote(channel, spec, fleet_release())
 
                     with urllib.request.urlopen(f"{base}/manifest.json") as resp:
                         self.assertEqual(json.loads(resp.read())["version"], second)

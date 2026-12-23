@@ -1,5 +1,7 @@
-"""A local tagged Git repository for update tests."""
-import os, pathlib, subprocess
+"""Local Git repositories for update tests."""
+from __future__ import annotations
+
+import hashlib, json, os, pathlib, subprocess
 
 
 def build_offline_repo_and_patch(root: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path, dict[str, str]]:
@@ -69,3 +71,32 @@ def build_offline_repo_and_patch(root: pathlib.Path) -> tuple[pathlib.Path, path
 
     git("checkout", "-q", "main")
     return repo, patch_path, commits
+
+
+class FleetCheckout:
+    """A real Fleet Git checkout with the files a release reads. Point REPO_ROOT and PATCHES at it."""
+
+    def __init__(self, root: pathlib.Path, commits: dict[str, str], patch_path: pathlib.Path) -> None:
+        self.root, self.commits = root / "fleet", commits
+        self.patch = self.root / "integrations/t3/fleet.patch"
+        self.pin = self.patch.with_name("release.json")
+        self.patch.parent.mkdir(parents=True)
+        self.patch.write_bytes(patch_path.read_bytes())
+        self.git("init", "-q", "-b", "main")
+        self.settings = dict(REPO_ROOT=self.root, PATCHES=(self.patch.name,))
+
+    def git(self, *args: str) -> str:
+        identity = ("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid")
+        return subprocess.check_output(["git", *identity, *args], cwd=self.root, text=True).strip()
+
+    def commit(self) -> str:
+        self.git("add", "-A")
+        self.git("commit", "-q", "--allow-empty", "-m", "change")
+        return self.git("rev-parse", "HEAD")
+
+    def release(self, version: str, commit: str | None = None, revision: int = 0) -> str:
+        """Commit a release.json for one upstream nightly and the patch as it is now."""
+        patches = {self.patch.name: hashlib.sha256(self.patch.read_bytes()).hexdigest()}
+        self.pin.write_text(json.dumps(dict(upstream=version, commit=commit or self.commits[version],
+                                            revision=revision, patches=patches)))
+        return self.commit()
