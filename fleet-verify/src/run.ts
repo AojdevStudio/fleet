@@ -193,12 +193,9 @@ async function verify(
     await say("Comparing findings with the old version");
     triage = await timed("Comparison", async () => {
       const sites = { old: await start("base", "triage", 3021), new: await start("head", "triage", 3022) };
-      await shell.run(
-        `cd ${REMOTE}/sessions && mkdir -p triage/files; for f in explore/files/*.pdf; do test -f "$f" && cp "$f" "triage/files/explorer-$(basename "$f")"; done; true`,
-      );
       const prompt = `Two testers reported problems in a new version of a web app. Decide for each report whether the problem is new.
 
-The old version runs at ${sites.old} and the new version at ${sites.new}. Files named base-* were made by the old version and head-* by the new version, from identical input. Files named explorer-* are what the explorer downloaded from the new version.
+The old version runs at ${sites.old} and the new version at ${sites.new}. Files named base-* were made by the old version and head-* by the new version, from identical input.
 
 For every report, look at the matching picture or repeat the steps in both versions, then answer with its id in \`finding\`:
 - regression: the new version has it and the old version does not.

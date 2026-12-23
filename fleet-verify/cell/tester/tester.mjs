@@ -34,7 +34,8 @@ const watch = (opened) => {
   opened.on("dialog", (dialog) => dialog.accept());
   opened.on("download", async (download) => {
     let name = basename(download.suggestedFilename());
-    for (let n = 2; existsSync(join(files, name)); n += 1) name = `${n}-${basename(download.suggestedFilename())}`;
+    // cameFrom reserves the name at once, so two downloads that overlap never share a file.
+    for (let n = 2; cameFrom.has(name) || existsSync(join(files, name)); n += 1) name = `${n}-${basename(download.suggestedFilename())}`;
     cameFrom.set(name, siteOf(download.url())); // not the page: a page can start a download from another site
     await download.saveAs(join(files, name));
   });
@@ -84,7 +85,13 @@ const tools = {
   look: [
     "See the screen as a picture. A code is drawn above the picture.",
     {},
-    async () => [{ type: "image", mimeType: "image/png", data: (await picture(await page.screenshot(), { kind: "screen", url: page.url(), site: siteOf(page.url()) })).toString("base64") }],
+    async () => {
+      const shown = page;
+      const url = shown.url();
+      const png = await shown.screenshot();
+      if (page !== shown || shown.url() !== url) throw new Error("The page changed while the picture was taken. Look again.");
+      return [{ type: "image", mimeType: "image/png", data: (await picture(png, { kind: "screen", url, site: siteOf(url) })).toString("base64") }];
+    },
   ],
   files: [
     "List the files you downloaded.",

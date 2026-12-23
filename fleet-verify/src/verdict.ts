@@ -52,7 +52,7 @@ function judgeScript(script: Script, checks: Outcome["checks"], blocked: string[
  */
 function versionIn(look: Look): "old" | "new" | undefined {
   if (!look.supplied) return look.site === "old" || look.site === "new" ? look.site : undefined;
-  return look.file?.startsWith("base-") ? "old" : /^(head|explorer)-/.test(look.file ?? "") ? "new" : undefined;
+  return look.file?.startsWith("base-") ? "old" : look.file?.startsWith("head-") ? "new" : undefined;
 }
 
 const NEEDS: Record<Verdict["verdict"], readonly ("old" | "new")[]> = {
