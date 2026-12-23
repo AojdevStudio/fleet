@@ -218,11 +218,6 @@ fn parse_host(raw: &Value, environ: &HashMap<String, String>) -> Result<Host> {
                     Some(_) => return err("invalid inventory structure: 'replaces'"),
                 };
                 let decommission = optional_bool(raw, "decommission", false, "decommission must be true or false")?;
-                let system_service = match raw.get("system_service") {
-                    None => None,
-                    Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
-                    Some(_) => return err("system_service must be a non-empty string"),
-                };
                 runners.push(Runner {
                     name: required_string(raw, "name")?,
                     directory: required_string(raw, "directory")?,
@@ -230,7 +225,7 @@ fn parse_host(raw: &Value, environ: &HashMap<String, String>) -> Result<Host> {
                     exclude_labels: strings(raw, "exclude_labels")?,
                     replaces,
                     decommission,
-                    system_service,
+                    system_service: optional_string(raw, "system_service")?,
                 });
             }
         }
@@ -335,6 +330,8 @@ struct Declared<'a> {
     names: HashSet<&'a str>,
     /// Inventory and legacy runner directories, normalized, per host.
     paths: HashSet<(&'a str, String)>,
+    /// Watched system services, per host.
+    services: HashSet<(&'a str, &'a str)>,
 }
 
 fn validate_inventory(inventory: &Inventory) -> Result<()> {
@@ -486,7 +483,12 @@ fn validate_runner<'a>(host: &'a Host, runner: &'a Runner, declared: &mut Declar
         return err(format!("duplicate runner name: {}", runner.name));
     }
     match &runner.system_service {
-        Some(label) => validate_system_service(host, runner, label)?,
+        Some(label) => {
+            validate_system_service(host, runner, label)?;
+            if !declared.services.insert((&host.id, label)) {
+                return err(format!("duplicate system_service on {}: {label}", host.id));
+            }
+        }
         None => validate_relative_directory(host, &runner.directory)?,
     }
     let normalized = normalized_path(host, &host.runner_path(runner));

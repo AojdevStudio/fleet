@@ -682,7 +682,7 @@ fn a_system_service_runner_is_an_absolute_lane_of_a_mac_and_declares_no_change()
             format!("{lane}, system_service = \"x; reboot\""),
             "invalid test-01 system_service",
         ),
-        (format!("{lane}, system_service = 1"), "must be a non-empty string"),
+        (format!("{lane}, system_service = 1"), "system_service"),
         (
             format!("{lane}, system_service = \"com.example.cad\", decommission = true"),
             "only watched",
@@ -697,6 +697,12 @@ fn a_system_service_runner_is_an_absolute_lane_of_a_mac_and_declares_no_change()
         let error = load_err(&runner(&fields));
         assert!(error.contains(expected), "{fields}: {error}");
     }
+    let twice = base().replace(
+        "directory = \"runner-01\" },",
+        "directory = \"/Users/ci/actions-runners/a/actions-runner\", system_service = \"com.example.cad\" },\n  \
+         { name = \"b\", directory = \"/Users/ci/actions-runners/b/actions-runner\", system_service = \"com.example.cad\" },",
+    );
+    assert_eq!(load_err(&twice), "duplicate system_service on test: com.example.cad");
     let linux = runner(&format!("{lane}, system_service = \"com.example.cad\""))
         .replace("darwin-arm64", "linux-x64")
         .replace("launchagent", "systemd")

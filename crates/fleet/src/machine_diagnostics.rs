@@ -466,6 +466,10 @@ impl<'a> Checks<'a> {
 
     fn runners(&mut self, host: &Host) {
         let (value, detail) = match host.service_mode {
+            ServiceMode::Launchagent if host.only_watched() => (
+                "System services",
+                "Fleet only watches these runners' system services. Service state is checked separately below.".into(),
+            ),
             ServiceMode::Launchagent => (
                 "User login required",
                 format!(
@@ -486,6 +490,7 @@ impl<'a> Checks<'a> {
         for runner in host.runners.iter().filter(|r| !r.decommission) {
             let local = self.report.runners.get(&runner.name);
             let (status, value) = match local {
+                Some(r) if !r.configured && runner.system_service.is_some() => (Warn, "Not loaded"),
                 Some(r) if !r.configured => (Warn, "Not configured"),
                 Some(r) if is_active(&r.service_state) => (Pass, "Running"),
                 Some(r) if r.service_state == "unknown" => (Unknown, "Unknown"),

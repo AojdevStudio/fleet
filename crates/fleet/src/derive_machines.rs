@@ -10,7 +10,7 @@ use crate::machine::{MachineReport, OsFamily};
 use chrono::{DateTime, Utc};
 
 use super::{GhEntry, GithubIndex, connection, runner_view};
-use crate::desired::model::{FleetPlanAction, Host, Inventory, PlanItem, Platform, SshTransport, StatusRow};
+use crate::desired::model::{FleetPlanAction, Host, Inventory, PlanItem, Platform, SshTransport, StatusRow, is_active};
 use crate::desired::plan::generate_plan;
 use crate::desired::state::build_status_rows;
 use crate::fleet_plan::{
@@ -522,6 +522,9 @@ fn inventory_runners(
         let mut view = runner_view(key, Some(slot.id.as_str()), gh_entry, local(&name), gh);
         view.name = name;
         view.org.get_or_insert_with(|| org.clone());
+        if desired.watched {
+            describe_watched(&mut view);
+        }
         view.desired = Some(desired);
         runners.push(view);
     }
@@ -549,6 +552,25 @@ fn inventory_runners(
         runners.push(view);
     }
     runners
+}
+
+/// Fleet reads a watched runner's system service and never its directory, so its row says only that.
+/// The wording also selects the advice (`issues::rules::runner_warnings`), which never says to start it.
+fn describe_watched(view: &mut RunnerView) {
+    let Some(local) = view.local.as_ref().filter(|l| !l.stale) else {
+        return;
+    };
+    let problem = if !local.configured {
+        "is not loaded"
+    } else if local.service_state == "unknown" {
+        view.installed = Tri::Unknown;
+        "couldn't be read"
+    } else if is_active(&local.service_state) {
+        return;
+    } else {
+        "is not running"
+    };
+    view.warnings = vec![format!("{} {problem} on the machine.", crate::issues::WATCHED_WARNING)];
 }
 
 /// A GitHub entry from the last desired-state check, for a runner the live

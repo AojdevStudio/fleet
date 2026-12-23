@@ -313,6 +313,11 @@ impl Host {
         self.runners.iter().filter(|r| !r.decommission)
     }
 
+    /// Every runner here is a system service Fleet only watches, so none needs a login.
+    pub fn only_watched(&self) -> bool {
+        !self.runners.is_empty() && self.runners.iter().all(|r| r.system_service.is_some())
+    }
+
     /// Every inventory runner's name, each followed by the legacy runner it replaces.
     pub fn runner_names(&self) -> impl Iterator<Item = &str> {
         self.runners

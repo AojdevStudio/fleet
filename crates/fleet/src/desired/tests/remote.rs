@@ -1632,12 +1632,15 @@ fn a_system_service_probe_reads_launchd_and_not_the_directory() {
         ("\tstate = running\n\t\tstate = active", 0, (true, "active")),
         ("\tstate = not running\n\t\tstate = running", 0, (true, "inactive")),
         ("\tstate = spawn scheduled", 0, (true, "inactive")),
+        ("no state line", 0, (true, "unknown")),
+        ("", 1, (true, "unknown")),
+        ("", 127, (true, "unknown")),
         ("", 113, (false, "missing")),
     ] {
         std::fs::write(
             &launchctl,
             format!(
-                "#!/bin/sh\n[ \"$1 $2\" = 'print system/com.example.cad' ] || exit 113\nprintf '%s\\n' '{printed}'\nexit {code}\n"
+                "#!/bin/sh\n[ \"$1 $2\" = 'print system/com.example.cad' ] || exit 99\nprintf '%s\\n' '{printed}'\nexit {code}\n"
             ),
         )
         .unwrap();
@@ -1645,6 +1648,7 @@ fn a_system_service_probe_reads_launchd_and_not_the_directory() {
         let output = std::process::Command::new("/bin/bash")
             .args(["-c", &probe_script(&host)])
             .env("PATH", &path)
+            .env("HOME", directory.path())
             .output()
             .unwrap();
         let rows = parse_posix_probe(&String::from_utf8(output.stdout).unwrap()).unwrap();

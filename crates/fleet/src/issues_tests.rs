@@ -784,21 +784,61 @@ fn only_an_openssh_target_takes_its_jump_host_from_the_ssh_configuration() {
     );
 }
 
-/// A watched system service must not be started or restarted from Fleet, so no finding says to.
+/// Starting or restarting a watched system service from Fleet is unsafe, so nothing derived from a
+/// problem with one says to, and nothing claims to have read its directory.
 #[test]
-fn a_stopped_watched_service_is_never_advised_to_start_or_restart() {
-    use crate::desired::model::{CheckStatus, WATCHED_SERVICE};
+fn no_finding_about_a_watched_service_says_to_start_or_restart_it() {
+    use crate::desired::model::Host;
+    use chrono::TimeZone;
 
-    let detail = format!("Service: inactive · version: unknown · /Users/ci/x · {WATCHED_SERVICE}");
-    for value in ["Not running", "Not configured"] {
-        let mut check = warn("runner:ci-01");
-        check.value = value.into();
-        check.detail = detail.clone();
-        let advice = rules::diagnostic(None, &check);
-        assert!(advice.contains("only watches it"), "{advice}");
-    }
-    for status in [CheckStatus::Fail, CheckStatus::Warn] {
-        let advice = rules::doctor(&DoctorCheck::new("mini", "runner:ci-01", status, &detail), None);
-        assert!(advice.action.contains("only watches it"), "{}", advice.action);
+    let now = Utc.with_ymd_and_hms(2026, 10, 3, 12, 0, 0).unwrap();
+    let watch = |host: &mut Host| {
+        let runner = host.runners.iter_mut().find(|r| r.name == "studio-1").unwrap();
+        runner.system_service = Some("com.example.studio".into());
+        runner.directory = "/Users/ci/actions-runners/studio/actions-runner".into();
+    };
+    for (configured, state, expected) in [
+        (true, "inactive", "is not running"),
+        (true, "unknown", "couldn't be read"),
+        (false, "missing", "is not loaded"),
+    ] {
+        let (config, mut obs) = crate::demo::dataset(now);
+        let machine = obs.machines.get_mut("inv:studio").unwrap();
+        watch(&mut machine.target);
+        let local = machine
+            .report
+            .last_good_mut()
+            .unwrap()
+            .value
+            .runners
+            .get_mut("studio-1")
+            .unwrap();
+        local.configured = configured;
+        local.service_state = state.into();
+        let local = local.clone();
+        let mut plan = crate::demo_desired::plan_inputs(now);
+        let inventory = plan.inventory.as_mut().unwrap().as_mut().unwrap();
+        watch(inventory.hosts.iter_mut().find(|h| h.id == "studio").unwrap());
+        plan.snapshot.as_mut().unwrap().local.insert("studio-1".into(), local);
+
+        let view = crate::derive::derive(&config, &obs, &plan, now, DataSource::Live);
+        let findings: Vec<_> = view
+            .issues
+            .iter()
+            .filter(|i| i.title == "studio-1" || i.detail.contains("studio-1"))
+            .collect();
+        let row = findings.iter().find(|i| i.category == Runner).unwrap();
+        assert!(row.detail.contains(expected), "{}", row.detail);
+        assert!(row.action.contains("only watches it"), "{}", row.action);
+        for finding in findings {
+            for line in finding
+                .action
+                .lines()
+                .filter(|l| !l.contains(": ") || l.starts_with("studio-1"))
+            {
+                assert!(!line.contains("Start ") && !line.contains("restart it"), "{line}");
+            }
+            assert!(!finding.detail.contains(".runner file"), "{}", finding.detail);
+        }
     }
 }

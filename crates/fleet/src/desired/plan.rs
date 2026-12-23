@@ -178,7 +178,9 @@ fn watched_plan(
 ) -> PlanItem {
     let mut issues = Vec::new();
     match local.filter(|l| l.configured) {
-        None => issues.push(format!("system service {service} is not installed")),
+        None if local.is_some() => issues.push(format!("system service {service} is not loaded")),
+        None => issues.push(format!("system service {service} couldn't be read")),
+        Some(l) if l.service_state == "unknown" => issues.push(format!("system service {service} couldn't be read")),
         Some(l) if !l.service_active() => issues.push(format!("system service {service} is {}", l.service_state)),
         Some(_) => {}
     }

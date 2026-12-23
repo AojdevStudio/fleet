@@ -12,6 +12,9 @@ use FleetIssueCategory::{
 };
 use rules::Advice;
 
+/// Starts the warning of a runner whose system service Fleet only watches.
+pub(crate) const WATCHED_WARNING: &str = "Its system service";
+
 #[path = "issues_cleared.rs"]
 pub(crate) mod cleared;
 
@@ -670,7 +673,7 @@ pub(crate) mod rules {
         advice(lines.join("\n"), ids.join(","))
     }
 
-    pub(super) fn diagnostic(os: Option<OsFamily>, check: &MachineDiagnostic) -> String {
+    fn diagnostic(os: Option<OsFamily>, check: &MachineDiagnostic) -> String {
         let windows = os == Some(OsFamily::Windows);
         let id = check.id.as_str();
         match id {
@@ -862,6 +865,8 @@ pub(crate) mod rules {
                         "Select Check now, then configure it as its step under Changes says.",
                         "not-configured",
                     )
+                } else if w.starts_with(super::WATCHED_WARNING) {
+                    (WATCHED_ADVICE, w.as_str())
                 } else if w.starts_with("Runner service is") {
                     ("Start its service, or restart it from the runner pane.", "not-running")
                 } else {

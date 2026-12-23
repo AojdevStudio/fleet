@@ -67,7 +67,7 @@ export function RunnerDetail({ runner: r, view }: { runner: RunnerView; view: Fl
       <ChangePanel change={change} busy={busy} />
 
       <div className="mt-8"><StatStrip cols={3}>
-        <Fact label="Installed" value={r.installed} detail={local ? local.stale ? `Last read ${timeAgo(local.asOf, now)} (stale)` : local.configured ? "configured on the machine" : "not configured at its inventory path" : placeDetail ?? "No SSH read yet"} />
+        <Fact label="Installed" value={r.installed} detail={local ? local.stale ? `Last read ${timeAgo(local.asOf, now)} (stale)` : r.desired?.watched ? `System service ${local.configured ? local.serviceState : "not loaded"}` : local.configured ? "configured on the machine" : "not configured at its inventory path" : placeDetail ?? "No SSH read yet"} />
         <Fact label="Connected to GitHub" value={r.connected} detail={gh ? `${gh.status}${gh.stale ? `, as of ${timeAgo(gh.asOf, now)} · stale` : ""}` : "Not in GitHub's list"} />
         <Stat
           label="Doing work"
@@ -98,7 +98,9 @@ export function RunnerDetail({ runner: r, view }: { runner: RunnerView; view: Fl
             ["Ephemeral", gh.ephemeral == null ? place ? "One job per runner (runner-up)" : "—" : gh.ephemeral ? "Yes" : "No"],
           ] : []} footer={gh ? <span className={`flex items-center gap-1.5 ${gh.stale ? "text-warn" : ""}`}>{gh.stale && <Icon name="alert" size={12} />}As of {timeAgo(gh.asOf, now)}{gh.stale ? " (stale)" : ""}</span> : r.org ? `Not in ${r.org}'s runner list.` : "Not registered to an organization added to the dashboard."} />
           <KeyValuePanel title="On the machine" rows={local ? [
-            ["Configured", local.configured ? "Yes" : "No .runner file"],
+            r.desired?.watched
+              ? ["System service", local.configured ? "Watched only" : "Not loaded"]
+              : ["Configured", local.configured ? "Yes" : "No .runner file"],
             ["Service", local.serviceState],
             ["Version", local.version ?? "—"],
             ["Install directory", <span className="font-mono text-[12px]">{local.installDir}</span>, local.installDir],

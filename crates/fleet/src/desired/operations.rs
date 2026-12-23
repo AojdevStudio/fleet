@@ -672,18 +672,18 @@ fn runner_checks(host: &Host, runner: &Runner, local: &LocalRunners, organizatio
         }];
     }
     let check = format!("runner:{}", runner.name);
-    let watched = if runner.system_service.is_some() {
-        format!("; {WATCHED_SERVICE}")
-    } else {
-        String::new()
-    };
+    if runner.system_service.is_some() {
+        let (status, service) = match state {
+            Some(s) if !s.configured => (CheckStatus::Fail, "not loaded"),
+            Some(s) if s.service_active() => (CheckStatus::Pass, "active"),
+            Some(s) if s.service_state != "unknown" => (CheckStatus::Fail, s.service_state.as_str()),
+            Some(_) | None => (CheckStatus::Warn, "could not be read"),
+        };
+        let detail = format!("service {service}; {path}; {WATCHED_SERVICE}");
+        return vec![DoctorCheck::new(&host.id, &check, status, detail)];
+    }
     let mut checks = vec![match state.filter(|s| s.configured) {
-        None => DoctorCheck::new(
-            &host.id,
-            &check,
-            CheckStatus::Warn,
-            format!("not configured at {path}{watched}"),
-        ),
+        None => DoctorCheck::new(&host.id, &check, CheckStatus::Warn, format!("not configured at {path}")),
         Some(s) => DoctorCheck::new(
             &host.id,
             &check,
@@ -692,7 +692,7 @@ fn runner_checks(host: &Host, runner: &Runner, local: &LocalRunners, organizatio
             } else {
                 CheckStatus::Fail
             },
-            format!("{}{watched}", service_detail(s)),
+            service_detail(s),
         ),
     }];
     if let Some(legacy) = &runner.replaces

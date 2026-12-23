@@ -93,6 +93,13 @@ pub fn build_status_rows(
             version: version(local),
             drift: if runner.decommission {
                 decommission_drift(github, local, host, snapshot)
+            } else if runner.system_service.is_some()
+                && error.is_none()
+                && !snapshot.host_errors.contains_key(&host.id)
+                && !local.is_some_and(|l| l.configured)
+            {
+                let missing = if github.is_none() { "; missing on GitHub" } else { "" };
+                format!("service not loaded{missing}")
             } else {
                 desired_drift(&host.labels_for(runner), group, github, local, host, snapshot)
             },
