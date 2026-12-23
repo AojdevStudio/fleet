@@ -51,6 +51,8 @@ let forkPeer: string | undefined;
 /** Adds a second project on the fork peer, which has this repository as its canonical key. */
 let forkAlsoCanonical = false;
 let machineReads = 0;
+/** Runs inside each lookup of the laptop's repository. */
+let identityHook: Effect.Effect<void> = Effect.void;
 // CPU in use on every peer and on the laptop, as a fraction. Each test sets both.
 let peerCpu = 0.1;
 let laptopCpu = 0.1;
@@ -178,6 +180,7 @@ replace('ProviderRegistryMock.layer([boxClaude])', '''
     models:[{...boxClaude.models[0]!,slug:modelSelection.model}]}])''')
 replace('layerFromAdapters([boxClaudeAdapter])',
         'layerFromAdapters([boxClaudeAdapter, {...boxClaudeAdapter, instanceId, driver}])')
+replace('? laptopRepoIdentity : null),', '? laptopRepoIdentity : null).pipe(Effect.tap(() => identityHook)),')
 replace('    McpHttpServer.layerProjectRegistration,', '''
     McpHttpServer.layerProjectRegistration,
     (McpHttpServer.layerEnvironmentToolkit ?? Layer.empty).pipe(
@@ -235,7 +238,7 @@ replace("Ref.get(thread.runless).pipe(",
         "(lastLaunch = {projectId: input.projectId, workspaceStrategy: input.workspaceStrategy}, Ref.get(thread.runless)).pipe(")
 replace('      commandId: CommandId.make("command:create:laptop-parent"),\n',
         '      ...parentStamp,\n      commandId: CommandId.make("command:create:laptop-parent"),\n')
-cases = (root / 'placement.inc').read_text() + (root / 'commit.inc').read_text() + (root / 'linked.inc').read_text() + (root / 'decide.inc').read_text()
+cases = (root / 'placement.inc').read_text() + (root / 'commit.inc').read_text() + (root / 'linked.inc').read_text() + (root / 'hint.inc').read_text() + (root / 'decide.inc').read_text()
 # Planted mutants of the decision, one per condition, which the property must catch.
 launched = 'input.reply?.state === "launch" ? input.reply.target : undefined'
 mutant = {

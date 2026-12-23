@@ -162,6 +162,15 @@ machine, stops there. The third machine sees an agent's thread and keeps the wor
 A thread that a person opens on this machine from another device is not a linked
 parent. It places as before.
 
+The person can ask in plain words, such as "Have another machine review this
+code and tell me what it found." With placement on for the thread's project,
+`t3_environment_links` tells the agent to leave the machine, the project
+and `isolation` out of `delegate_task`, so Fleet chooses. Without that hint an
+agent follows T3's general advice, picks a linked machine itself, and Fleet is
+never asked. The finished task says where the child ran: `remoteChild` names the
+other machine, and a `childThreadId` means it ran here. The agent tells the
+person which.
+
 ## What a peer needs
 
 A peer qualifies when its repository holds the parent's commit. Its own
