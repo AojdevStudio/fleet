@@ -13,10 +13,11 @@ lines that name it in `tsconfig.json` and `vite.config.ts`.
    repository allowlist, that a person wrote exactly `/verify`, and that this person can write to the repository.
 2. It pins the pull request's head commit and the commit it branched from. The pull request must come from the
    same repository and target its default branch.
-3. It creates a Factory Cell with the homelab's own script and proves that the Cell cannot reach the private
-   network. Only then does source code go in.
-4. The Cell builds both commits. The apps run as a user that has no sudo and cannot read the tester's files. Every
-   tester gets its own copy with an empty database.
+3. It creates a Factory Cell with the homelab's own script. It checks that the firewall is on and that the Cell cannot
+   reach private services which are up at that moment. Only then does source code go in.
+4. The Cell builds the two commits as two separate users, then hands the files to root. Each running app gets a
+   throwaway identity and one writable folder. It cannot change either version, read the tester's files, or connect to
+   another app. Every tester gets its own app with an empty database.
 5. Two testers work at the same time and cannot see each other:
    - **Guided.** The recipe's script does the same task in both versions and checks the content, the preview and the
      downloads. A model then looks at the results with the recipe's guide. When the old version has a verification
@@ -24,10 +25,15 @@ lines that name it in `tsconfig.json` and `vite.config.ts`.
    - **Explorer.** A model with a normal user's goal and a browser. It gets no diff, no guide and no hint.
 6. The explorer's report is frozen with a hash. After that, a third fresh model compares every finding with the
    old version: regression, existing problem, test setup, or not reproduced.
-7. The Cell is stopped. The check gets the result and a link to the private evidence page and recordings.
+7. The Cell turns itself off, through a key that only this Cell trusts. The check gets the result and a link to the
+   private evidence page and recordings.
 
-One comment starts at most one job, and one commit has at most one unfinished job. Jobs run one at a time. After a
-restart, an interrupted job ends as blocked and its Cell is stopped.
+One comment makes at most one job, and one commit has at most one unfinished job. Jobs run one at a time. The command is
+saved before GitHub gets its answer, and the result is saved until GitHub takes it, so an outage or a restart loses
+neither. A run that a restart interrupted ends as blocked and its Cell is stopped.
+
+A part that failed, was not seen, was not judged, was not uploaded or was not cleaned up makes the result blocked, never
+passed.
 
 ## How a tester proves that it looked
 
@@ -48,7 +54,8 @@ the report also says what each tester missed.
 | Model | Browser tools in the Cell only. No shell, files, settings or memory. |
 
 The source of a pull request can still print misleading text to a tester or attack its own Cell. That is why the
-result is advisory.
+result is advisory. Text from the Cell is escaped and cleaned of private details before it leaves the host. Pictures and
+recordings are not edited. They can show only the app under test with sample data, and they go only to private storage.
 
 ## Set up
 
@@ -71,4 +78,4 @@ command for each stopped Cell, and a person approves it. Stopped Cells hold thei
 
 ## Tests
 
-`pnpm exec vitest run fleet-verify`, also part of `scripts/verify.sh`. They contact no host and no GitHub.
+`pnpm exec vitest run fleet-verify`, also part of `scripts/verify.sh`. They contact no host. The service tests talk to a fake GitHub on the local machine.
