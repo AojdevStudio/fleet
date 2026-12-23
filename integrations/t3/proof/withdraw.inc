@@ -5,7 +5,7 @@ it.live("Fleet retries an unused permit after cancellation and a transient refus
     peerCpu = 0.1; laptopCpu = 1;
     const peer = yield* makeBoxThread;
     const east = yield* servePeer(descriptorOf("environment-east","east",{runScopedThreadWait:true}),
-      boxToolkitLayer(peer,"environment-east"));
+      boxToolkitLayer(peer,undefined,"environment-east"));
     const offers = yield* SubscriptionRef.make<ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>>([]);
     const db = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
     const gate = yield* Deferred.make<void>();

@@ -100,7 +100,7 @@ const peers = (names: ReadonlyArray<string>) => Effect.forEach(names, name => Ef
   const thread = yield* makeBoxThread;
   const id = "environment-" + name;
   const ctx = yield* Layer.build(Layer.fresh(NodeHttpServer.layerTest));
-  const peer = yield* servePeer(descriptorOf(id, name, {runScopedThreadWait:true}), boxToolkitLayer(thread, id)).pipe(Effect.provide(ctx));
+  const peer = yield* servePeer(descriptorOf(id, name, {runScopedThreadWait:true}), boxToolkitLayer(thread, undefined, id)).pipe(Effect.provide(ctx));
   return { name, thread, peer };
 }));
 const newLaptop = (home?: string) => Effect.gen(function* () {
@@ -966,7 +966,7 @@ it.live("Fleet spreads a burst, starts the overflow here, and resumes an older q
     failReply=process.env.FLEET_LOST_REPLY==="1";
     const second = yield* makeBoxThread;
     const worker = (id: string, thread: BoxThread) =>
-      Layer.build(Layer.fresh(NodeHttpServer.layerTest)).pipe(Effect.flatMap(ctx => servePeer(descriptorOf(id, id, {runScopedThreadWait:true}), boxToolkitLayer(thread,id)).pipe(Effect.provide(ctx))));
+      Layer.build(Layer.fresh(NodeHttpServer.layerTest)).pipe(Effect.flatMap(ctx => servePeer(descriptorOf(id, id, {runScopedThreadWait:true}), boxToolkitLayer(thread,undefined,id)).pipe(Effect.provide(ctx))));
     const east = yield* worker("environment-east",first);
     const west = yield* worker("environment-west",second);
     const launches = yield* Queue.unbounded<string>();

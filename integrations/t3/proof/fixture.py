@@ -154,8 +154,8 @@ replace("""      Layer.provide(McpToolkitSupport.layerMcpToolkitSupport),
 """)
 replace('"/home/me/app"', 'process.env.FLEET_FIXTURE!', -1)
 replace('"/srv/app"', 'process.env.FLEET_PEER!')
-replace('const boxToolkitLayer = (thread: BoxThread) => {', """
-const boxToolkitLayer = (thread: BoxThread, id?:string) => {
+replace('const boxToolkitLayer = (thread: BoxThread, options?: BoxOptions) => {', """
+const boxToolkitLayer = (thread: BoxThread, options?: BoxOptions, id?:string) => {
   const fork = { canonicalKey: "github.com/upstream/app", locator: { source: "git-remote" as const, remoteName: "upstream",
     remoteUrl: "git@github.com:upstream/app.git" }, origin: { canonicalKey: "github.com/acme/app", remoteUrl: "git@github.com:acme/app.git" } };
   const forked = forkPeer !== undefined && id === forkPeer;
@@ -165,8 +165,9 @@ const boxToolkitLayer = (thread: BoxThread, id?:string) => {
     .concat(forked && forkAlsoCanonical
       ? [{...boxProjects.at(-1)!, id: ProjectId.make("project:box-fork"), title: "fork", repositoryIdentity: fork}] : []);
 """)
-for op in ["find", "slice", "length"]:
-    replace("boxProjects." + op, "registered." + op, -1)
+replace('''      ? boxProjects
+      : boxProjects.map((project) =>''', '''      ? registered
+      : registered.map((project) =>''')
 # A later run must never replace the launch run during recovery.
 replace('...liveThreadShell(threadId, { runtimeMode: "full-access" }),',
         '...liveThreadShell(threadId, { runtimeMode: "full-access" }), latestRunId: boxLaterRunId,')

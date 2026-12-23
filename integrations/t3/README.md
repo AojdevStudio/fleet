@@ -8,7 +8,7 @@ one machine and holds one slot. The agent uses its normal tool.
 ```
 
 This is a source patch for an isolated experiment. It does nothing to installed
-T3 servers. It targets [T3 at b61591cd](https://github.com/pingdotgg/t3code/tree/b61591cda425a885d403279425d66daaad05a34a).
+T3 servers. It targets [T3 at b4d7803b](https://github.com/pingdotgg/t3code/tree/b4d7803bd99c8c2dd02486a647f0b4beb6a23d18).
 The upstream MIT notice is in [LICENSE](LICENSE).
 
 ## What happens on a call
@@ -211,7 +211,7 @@ require a provider account.
 ```sh
 export T3_SOURCE="$(mktemp -d)/t3"
 git init -q "$T3_SOURCE"
-git -C "$T3_SOURCE" fetch -q --depth 1 https://github.com/pingdotgg/t3code.git b61591cda425a885d403279425d66daaad05a34a
+git -C "$T3_SOURCE" fetch -q --depth 1 https://github.com/pingdotgg/t3code.git b4d7803bd99c8c2dd02486a647f0b4beb6a23d18
 git -C "$T3_SOURCE" checkout -q FETCH_HEAD
 git -C "$T3_SOURCE" apply --check "$PWD/integrations/t3/automatic.patch"
 git -C "$T3_SOURCE" apply "$PWD/integrations/t3/automatic.patch"
@@ -595,8 +595,9 @@ at build time or in `service.env` before switching. Those settings are
    The Fleet installer uses the managed policy mirror first, then
    `T3CODE_RELEASE_BASE_URL` in the process environment or in `service.env`.
    The stock installer can fetch stock T3 even when a policy is set.
-   On Linux, an install started inside T3 can move to a separate systemd
-   process. Set the mirror in policy or save the matching URL in `service.env`
+   An install started inside T3 can move to a separate process, through
+   systemd on Linux and launchd on macOS. Set the mirror in policy or save the
+   matching URL in `service.env`
    so that process can find the same feed without inheriting the shell.
 3. Put the literal values in `<T3CODE_HOME>/service.env` before the first
    start. On parents include the three `T3_FLEET_*` settings from
