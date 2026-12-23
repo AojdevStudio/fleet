@@ -899,7 +899,7 @@ index 00000000..19dd6bda
 +  "Leave out the rest of target too, unless the child needs another provider. Then give both providerInstanceId and model.",
 +  "Do not compare or pick machines yourself.",
 +  "When the child ends, say where it ran from its task_status. remoteChild names the other machine. A childThreadId means it ran on this machine, so say in one sentence that Fleet kept it here.",
-+  "With neither, it did not start: report its status and name no machine. Start no other child to replace it.",
++  "With neither, the launch is unconfirmed: report the task's status and name no machine. Start no other child to replace it.",
 +].join(" ");
 +
 +// Git never asks for credentials here, so a fetch with none fails at once.
