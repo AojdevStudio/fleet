@@ -7,6 +7,7 @@ export function sanitize(text: string): string {
     .replace(/-----BEGIN [^-]+-----[\s\S]*?(-----END [^-]+-----|$)/g, "[removed key]")
     .replace(/\b(gh[a-z]_|github_pat_|sk-|xox[a-z]-|AKIA|eyJ)[\w.-]{8,}/g, "[removed token]")
     .replace(/\b(authorization|token|secret|password|api[-_]?key)(["']?\s*[:=]\s*["']?)(?:bearer\s+)?[^\s"',;]{6,}/gi, "$1$2[removed]")
+    .replace(/https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?/g, "the app")
     .replace(/\b(?:10|127|192\.168|172\.(?:1[6-9]|2\d|3[01])|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7]))(?:\.\d{1,3}){2,3}\b/g, "[private address]")
     .replace(/\b[\w.-]+\.(?:ts\.net|internal|local|lan)\b/gi, "[private host]")
     .replace(/(?:\/Users|\/home|\/Volumes|\/root|\/srv)\/[^\s"'`<>)]*/g, "[private path]")

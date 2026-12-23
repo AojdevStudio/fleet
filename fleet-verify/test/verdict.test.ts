@@ -133,6 +133,9 @@ describe("sanitizer", () => {
       }),
     );
   });
+  it("names no local address of the app", () => {
+    expect(sanitize("Open http://localhost:3012/ and click")).toBe("Open the app/ and click");
+  });
   it("removes a whole private key", () => {
     const edge = (word: string) => `-----${word} PRIVATE KEY-----`;
     expect(sanitize(`a ${edge("BEGIN")}

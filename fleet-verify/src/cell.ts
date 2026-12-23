@@ -113,6 +113,13 @@ export async function createCell(config: Config, runId: string, keyDir: string, 
   return shell;
 }
 
+/** Prints the number of every target that accepts a connection, then a last line that shows the script ran to its end. */
+export const probeScript = (targets: readonly string[]) =>
+  [...targets.map((target, index) => `if timeout 4 bash -c '</dev/tcp/${target.replace(":", "/")}' 2>/dev/null; then echo ${index}; fi`), "echo probed"].join("; ");
+
+/** True only when exactly these targets answered. Any other output, such as a login message, proves nothing. */
+export const probeSays = (output: Buffer | string, open: readonly number[]) => output.toString().trimEnd() === [...open, "probed"].join("\n");
+
 /**
  * Untrusted code only enters a Cell whose firewall is on and that cannot reach private services which are up right
  * now. The control host connects to each one first, because a service that is down also refuses a connection.
@@ -124,18 +131,13 @@ async function proveIsolated(config: Config, vmid: number, shell: CellShell): Pr
   );
   const targets = config.cell.liveTargets;
   if (!targets.length) throw new Error("The config names no live private service to test the isolation with.");
-  // Prints the number of every target that accepts a connection.
-  const probe = targets
-    .map((target, index) => `if timeout 4 bash -c '</dev/tcp/${target.replace(":", "/")}' 2>/dev/null; then echo ${index}; fi`)
-    .join("; ");
-  const open = (output: Buffer) => output.toString().split("\n").filter(Boolean).length;
+  const script = probeScript(targets);
   // One lost packet must not end a run, so the control host gets three tries. The Cell gets one, and all must fail.
-  let up = 0;
-  for (let attempt = 0; attempt < 3 && up < targets.length; attempt += 1)
-    up = open(await exec("ssh", ["-o", "BatchMode=yes", config.cell.jump, probe]));
-  if (up < targets.length)
-    throw new Error(`${targets.length - up} of ${targets.length} private test services did not answer, so the Cell's isolation cannot be proven.`);
-  if (open(await shell.run(probe))) throw new Error("The Cell can reach the private network. No code was sent to it.");
+  let up = false;
+  for (let attempt = 0; attempt < 3 && !up; attempt += 1)
+    up = probeSays(await exec("ssh", ["-o", "BatchMode=yes", config.cell.jump, script]), targets.map((_, index) => index));
+  if (!up) throw new Error("A private test service did not answer, so the Cell's isolation cannot be proven.");
+  if (!probeSays(await shell.run(script), [])) throw new Error("The Cell did not prove that it is cut off from the private network. No code was sent to it.");
   await shell.run("curl -sS -o /dev/null -m 20 https://registry.npmjs.org/");
 }
 
