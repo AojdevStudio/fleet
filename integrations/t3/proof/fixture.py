@@ -235,7 +235,7 @@ replace("Ref.get(thread.runless).pipe(",
         "(lastLaunch = {projectId: input.projectId, workspaceStrategy: input.workspaceStrategy}, Ref.get(thread.runless)).pipe(")
 replace('      commandId: CommandId.make("command:create:laptop-parent"),\n',
         '      ...parentStamp,\n      commandId: CommandId.make("command:create:laptop-parent"),\n')
-cases = (root / 'placement.inc').read_text() + (root / 'commit.inc').read_text() + (root / 'linked.inc').read_text() + (root / 'decide.inc').read_text()
+cases = (root / 'placement.inc').read_text() + (root / 'commit.inc').read_text() + (root / 'linked.inc').read_text() + (root / 'hint.inc').read_text() + (root / 'decide.inc').read_text()
 # Planted mutants of the decision, one per condition, which the property must catch.
 launched = 'input.reply?.state === "launch" ? input.reply.target : undefined'
 mutant = {
