@@ -59,26 +59,32 @@ it.live("Fleet gives a parent no hint when its link is below full access: T3 ref
   }).pipe(Effect.provide(NodeHttpServer.layerTest))), 30000,
 );
 
+// Both machines have one free place, and a tie goes to the first name, "laptop". So only the flag changes the winner.
 for (const anotherMachine of [true, false])
-  it.live(`Fleet ${anotherMachine ? "leaves this machine out" : "compares this machine too"} when the hint's anotherMachine is ${anotherMachine}`, () =>
+  it.live(`Fleet ${anotherMachine ? "places the child on west" : "keeps the child here"} when the hint's anotherMachine is ${anotherMachine} and this machine would win`, () =>
     Effect.scoped(Effect.gen(function* () {
-      peerCpu = 0.1; laptopCpu = 0.1;
-      yield* Effect.addFinalizer(() => Effect.sync(() => { laptopCpu = 1; }));
-      const list = yield* peers(["east"]);
+      peerCpu = 0.7; laptopCpu = 0.1;
+      yield* Effect.addFinalizer(() => Effect.sync(() => { peerCpu = 0.1; laptopCpu = 1; }));
+      const list = yield* peers(["west"]);
       const { a, launches } = yield* laptopWith(list);
       const key = crypto.randomUUID();
       const reply = yield* a.call("delegate_task", { task: "Review this code.", role: "review", anotherMachine, clientRequestId: key });
       expect(reply.isError, JSON.stringify(reply.content)).toBe(false);
-      yield* Queue.take(launches).pipe(Effect.timeout("5 seconds"));
+      const { taskId, childThreadId } = reply.structuredContent as { taskId: NodeId; childThreadId: string | null };
       const { verdicts } = (yield* stateOf(key)).body.evidence.decision;
-      expect(verdicts["environment-east"].free).toBeGreaterThan(0);
-      if (anotherMachine) expect(verdicts["environment-laptop"]).toBe("missing");
-      else expect(verdicts["environment-laptop"].free).toBeGreaterThan(0);
-      const east = list[0]!.thread;
-      yield* Ref.set(east.reply, "Confirmed terminal result");
-      yield* Ref.set(east.status, "completed");
-      yield* Deferred.succeed(east.finished, undefined);
-      expect(yield* taskResult(a, (reply.structuredContent as { taskId: NodeId }).taskId)).toMatchObject({ status: "completed" });
+      expect(verdicts["environment-west"]).toEqual({ free: 1 });
+      expect(verdicts["environment-laptop"]).toEqual(anotherMachine ? "missing" : { free: 1 });
+      if (!anotherMachine) {
+        expect(childThreadId).not.toBeNull();
+        return;
+      }
+      yield* Queue.take(launches).pipe(Effect.timeout("5 seconds"));
+      const west = list[0]!.thread;
+      yield* Ref.set(west.reply, "Confirmed terminal result");
+      yield* Ref.set(west.status, "completed");
+      yield* Deferred.succeed(west.finished, undefined);
+      expect(yield* taskResult(a, taskId)).toMatchObject({ status: "completed" });
+      expect((yield* taskOf(a, taskId)).remoteChild?.environmentId).toBe("environment-west");
       expect((yield* settleTo(key, ["finished"])).body.state).toBe("finished");
     }).pipe(Effect.provide(NodeHttpServer.layerTest))), 30000,
   );

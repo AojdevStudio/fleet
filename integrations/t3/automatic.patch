@@ -897,7 +897,7 @@ index d3440d1c..8177c7c5 100644
            task.result === null
 diff --git a/apps/server/src/peer/FleetPlacement.ts b/apps/server/src/peer/FleetPlacement.ts
 new file mode 100644
-index 00000000..3f90809f
+index 00000000..16cae381
 --- /dev/null
 +++ b/apps/server/src/peer/FleetPlacement.ts
 @@ -0,0 +1,320 @@
@@ -937,7 +937,7 @@ index 00000000..3f90809f
 +  "When the user wants another machine and names none, let Fleet choose: call delegate_task with role 'review' or 'research' and anotherMachine true, and leave out isolation, target.environmentId and target.projectId.",
 +  "Leave out the rest of target too, unless the child needs another provider. Then give both providerInstanceId and model.",
 +  "Do not compare or pick machines yourself.",
-+  "When the child ends, say where it ran from its task_status. remoteChild names the other machine. A childThreadId means it ran on this machine, so say in one sentence that no other machine could take it.",
++  "When the child ends, say where it ran from its task_status. remoteChild names the other machine. A childThreadId means it ran on this machine and not on another one: say so in one sentence, and give no reason.",
 +  "With neither, the launch is unconfirmed: report the task's status and name no machine. Start no other child to replace it.",
 +].join(" ");
 +
