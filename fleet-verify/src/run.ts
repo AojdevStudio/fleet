@@ -1,0 +1,255 @@
+import { createHash } from "node:crypto";
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { basename, join } from "node:path";
+import { type AgentRun, type Model, type Report, runTester, SCHEMAS, type Triage } from "./agent";
+import { type CellShell, createCell, stopCell } from "./cell";
+import type { Config } from "./config";
+import { exec } from "./exec";
+import type { Repo } from "./github";
+import type { Job } from "./jobs";
+import { type LaneView, page, sanitize, summary, type View } from "./report";
+import { picturesIn, type Seen } from "./sight";
+import { decide, type Lane, numbered, type Script } from "./verdict";
+
+const CELL_FILES = join(import.meta.dirname, "..", "cell");
+const REMOTE = "/home/agent/fleet-verify";
+const MINUTE = 60_000;
+const reason = (error: unknown) => (error instanceof Error ? error.message : String(error));
+const lane = async <T>(work: Promise<AgentRun<T>>): Promise<Lane<T>> =>
+  work.then(
+    (run) => ({ ok: true, run }),
+    (error) => ({ ok: false, why: reason(error).split("\n")[0]?.slice(0, 300) ?? "failed" }),
+  );
+
+/** Runs one job from an empty Cell to a finished check. It never throws: a failure becomes a blocked result. */
+export async function runJob(
+  config: Config,
+  model: Model,
+  job: Job,
+  repo: Repo,
+  update: (change: Partial<Job>) => void,
+  log: (message: string) => void,
+): Promise<void> {
+  const dir = join(config.stateDir, "evidence", job.id);
+  const keyDir = join(dir, "key");
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const timings: [string, string][] = [];
+  const timed = async <T>(what: string, work: () => Promise<T>): Promise<T> => {
+    const start = Date.now();
+    try {
+      return await work();
+    } finally {
+      timings.push([what, `${Math.round((Date.now() - start) / 1000)} s`]);
+      log(`job ${job.id}: ${what} took ${timings.at(-1)?.[1]}`);
+    }
+  };
+  const say = (title: string) =>
+    repo
+      .updateCheck(job.checkId as number, { status: "in_progress", title, summary: `Advisory run for \`${job.head}\`.` })
+      .catch((error) => log(`job ${job.id}: ${reason(error)}`));
+
+  let result: Awaited<ReturnType<typeof verify>> | undefined;
+  let failure: string | undefined;
+  try {
+    await say("Preparing a disposable machine");
+    const shell = await timed("Create the Cell", () => createCell(config, job.id, keyDir, (cell) => update({ cell })));
+    result = await verify(config, model, job, repo, shell, dir, timed, say);
+  } catch (error) {
+    failure = sanitize(reason(error)).slice(0, 1000);
+    log(`job ${job.id} blocked: ${failure}`);
+  }
+
+  let cell = "No Cell was created.";
+  if (job.cell) {
+    try {
+      const { cell: made } = job;
+      const stopped = await timed("Stop the Cell", () => stopCell(config, made));
+      update({ cell: stopped });
+      cell = `${stopped.name} is stopped. Its disk waits for a person to approve its removal.`;
+    } catch (error) {
+      cell = `${job.cell.name} was not confirmed stopped, so a person must check it. The expiry job also stops it.`;
+      log(`job ${job.id}: ${reason(error)}`);
+    }
+  }
+  rmSync(keyDir, { recursive: true, force: true });
+
+  try {
+    if (!result) {
+      const title = "Blocked: nothing was verified";
+      update({ conclusion: "neutral", title });
+      await repo.updateCheck(job.checkId as number, {
+        status: "completed",
+        conclusion: "neutral",
+        title,
+        summary: `The run for \`${job.head}\` stopped early.\n\n\`\`\`\n${failure}\n\`\`\`\n\n${cell}`,
+      });
+      return;
+    }
+    const view: View = { ...result, repo: job.repo, pr: job.pr, head: job.head, base: job.base, jobId: job.id, timings, cell, videos: [] };
+    update({ conclusion: view.outcome.conclusion, title: view.outcome.title });
+    const link = await publish(config, view, dir).catch((error) => {
+      log(`job ${job.id}: evidence was not uploaded: ${reason(error)}`);
+      return undefined;
+    });
+    await repo.updateCheck(job.checkId as number, {
+      status: "completed",
+      conclusion: view.outcome.conclusion,
+      title: view.outcome.title,
+      summary: summary(view, link),
+      detailsUrl: link,
+    });
+  } catch (error) {
+    log(`job ${job.id}: the check was not updated: ${reason(error)}`);
+  }
+}
+
+async function verify(
+  config: Config,
+  model: Model,
+  job: Job,
+  repo: Repo,
+  shell: CellShell,
+  dir: string,
+  timed: <T>(what: string, work: () => Promise<T>) => Promise<T>,
+  say: (title: string) => Promise<void>,
+) {
+  const target = config.targets[job.repo];
+  if (!target) throw new Error("The repository has no recipe.");
+  // Only the commit the PR branched from can supply test guidance. The PR's own copy is never read.
+  const skill = await repo.fileAt(job.base, `${target.skill}/SKILL.md`);
+  const recipe = `${basename(target.recipe)}${skill ? `, with the verification skill at ${job.base.slice(0, 8)}` : " (the old version has no verification skill)"}`;
+
+  await timed("Build both versions", async () => {
+    const stage = join(dir, "stage");
+    cpSync(CELL_FILES, stage, { recursive: true, filter: (path) => basename(path) !== "node_modules" });
+    cpSync(target.recipe, join(stage, "tester", "recipe"), { recursive: true });
+    const files = await exec("tar", ["--no-xattrs", "--no-mac-metadata", "-C", stage, "-cf", "-", "."]);
+    rmSync(stage, { recursive: true });
+    await shell.run(`mkdir ${REMOTE} && tar -xf - -C ${REMOTE} && ${REMOTE}/cell.sh prepare`, { input: files, timeoutMs: 5 * MINUTE });
+    for (const [name, sha] of [["base", job.base], ["head", job.head]] as const) {
+      const unpacked = await shell.run(`${REMOTE}/cell.sh build ${name}`, { input: await repo.tarball(sha), timeoutMs: 10 * MINUTE });
+      if (unpacked.toString().trim() !== sha) throw new Error(`The Cell unpacked another commit than ${sha}.`);
+    }
+  });
+
+  // Each tester gets its own copy of the app with an empty database, so no one sees another's work.
+  const start = async (build: "base" | "head", session: string, port: number) => {
+    await shell.run(`${REMOTE}/cell.sh start ${build} ${session} ${port}`, { timeoutMs: 2 * MINUTE });
+    return `http://localhost:${port}`;
+  };
+  const read = (name: string) => readFileSync(join(target.recipe, name), "utf8");
+  const tester = <T extends { observations: Seen[] }>(session: string, sites: Record<string, string>, prompt: string, schema: object, minutes: number) =>
+    lane(runTester<T>({ shell, model, session, sites, prompt, schema, outDir: join(dir, session), timeoutMs: minutes * MINUTE }));
+
+  await say("Testing: scripted checks and independent exploration");
+  const explore = async (): Promise<Lane<Report>> => {
+    const site = await start("head", "explore", 3001);
+    return tester("explore", { app: site }, read("goal.md").replaceAll("{{SITE}}", site), SCHEMAS.explore, 30);
+  };
+  const guided = async (): Promise<{ script: Script | string; guide: Lane<Report> }> => {
+    const base = await start("base", "guided", 3011);
+    const head = await start("head", "guided", 3012);
+    let script: Script | string;
+    try {
+      await timed("Scripted checks", () =>
+        shell.run(`cd ${REMOTE}/tester && node recipe/guided.mjs recipe/goal.md ${REMOTE}/sessions/guided ${base} ${head}`, { timeoutMs: 8 * MINUTE }),
+      );
+      script = JSON.parse((await shell.run(`cat ${REMOTE}/sessions/guided/results.json`)).toString()) as Script;
+    } catch (error) {
+      script = sanitize(reason(error)).slice(0, 500);
+    }
+    const prompt = [
+      read("guide.md").replaceAll("{{HEAD}}", head).replaceAll("{{BASE}}", base),
+      skill ? `The project's own verification notes, from the old version:\n\n${skill}` : "",
+      `The script's results:\n\n${JSON.stringify(script, null, 1)}`,
+    ].join("\n\n");
+    return { script, guide: await tester("guided", { base, head }, prompt, SCHEMAS.guided, 20) };
+  };
+  const [explorer, { script, guide }] = await Promise.all([
+    timed("Independent exploration", explore),
+    timed("Guided testing", guided),
+  ]);
+
+  // Freeze the explorer's report before anything compares it with the guided results.
+  let frozen: View["frozen"];
+  if (explorer.ok) {
+    const bytes = JSON.stringify(explorer.run.answer, null, 1);
+    frozen = { sha256: createHash("sha256").update(bytes).digest("hex"), at: new Date().toISOString() };
+    writeFileSync(join(dir, "explorer-frozen.json"), bytes, { mode: 0o400 });
+    writeFileSync(join(dir, "explorer-frozen.sha256"), `${frozen.sha256}  explorer-frozen.json\n${frozen.at}\n`, { mode: 0o400 });
+  }
+
+  const findings = numbered(explorer.ok ? explorer.run.answer : undefined, guide.ok ? guide.run.answer : undefined);
+  let triage: Lane<Triage> | undefined;
+  if (findings.length) {
+    await say("Comparing findings with the old version");
+    triage = await timed("Comparison", async () => {
+      const sites = { old: await start("base", "triage", 3021), new: await start("head", "triage", 3022) };
+      await shell.run(
+        `cd ${REMOTE}/sessions && mkdir -p triage/files && cp guided/files/*.pdf triage/files/ 2>/dev/null; for f in explore/files/*.pdf; do test -f "$f" && cp "$f" "triage/files/explorer-$(basename "$f")"; done; true`,
+      );
+      const prompt = `Two testers reported problems in a new version of a web app. Decide for each report whether the problem is new.
+
+The old version runs at ${sites.old} and the new version at ${sites.new}. Files named base-* were made by the old version and head-* by the new version, from identical input. Files named explorer-* are what the explorer downloaded from the new version.
+
+For every report, look at the matching picture or repeat the steps in both versions, then answer with its id in \`finding\`:
+- regression: the new version has it and the old version does not.
+- existing: both versions have it.
+- test_setup: it comes from the sample data or this test machine, not from the app.
+- not_reproduced: you could not see it in the new version.
+Set also_found_by_other_tester to true only when the other tester reported the same problem. Judge only from what you see, never from how sure the report sounds.
+
+${JSON.stringify(findings, null, 1)}`;
+      return tester<Triage>("triage", sites, prompt, SCHEMAS.triage, 30);
+    });
+  }
+
+  await shell.pull(`${REMOTE}/sessions`, join(dir, "sessions")).catch(() => {});
+  const lanes: LaneView[] = [];
+  const add = (name: string, session: string, from: Lane<Report> | Lane<Triage> | undefined) => {
+    if (!from?.ok) return;
+    const { run } = from;
+    const pictures = picturesIn(readFileSync(join(dir, session, "transcript.jsonl"), "utf8"));
+    const cited = new Set(run.sight.cited);
+    lanes.push({
+      name,
+      model: run.model,
+      minutes: ((Date.parse(run.endedAt) - Date.parse(run.startedAt)) / MINUTE).toFixed(1),
+      turns: run.turns,
+      summary: "summary" in run.answer ? run.answer.summary : "",
+      sight: run.sight,
+      observations: run.answer.observations,
+      pictures: new Map(run.sight.received.filter((look) => cited.has(look.code)).map((look) => [look.code, pictures.get(look.sha256) as Buffer])),
+    });
+  };
+  add("Independent explorer", "explore", explorer);
+  add("Guided tester", "guided", guide);
+  add("Comparison", "triage", triage);
+  return { outcome: decide(script, explorer, guide, triage), script, recipe, lanes, frozen };
+}
+
+/** Uploads the recordings and the page to private storage. Raw transcripts stay on this machine. */
+async function publish(config: Config, view: View, dir: string): Promise<string | undefined> {
+  const [program, ...args] = config.publish;
+  if (!program) return undefined;
+  const upload = async (path: string) => {
+    const url = /https:\/\/\S+/.exec((await exec(program, [...args, path], { timeoutMs: 5 * MINUTE })).toString())?.[0];
+    if (!url) throw new Error("The upload printed no address.");
+    return url;
+  };
+  const short = view.head.slice(0, 12);
+  const out = join(dir, "publish");
+  mkdirSync(out, { recursive: true });
+  for (const [session, folder] of [["explorer", "explore/video"], ["guided tester", "guided/video"], ["guided script, new version", "guided/video-head"], ["guided script, old version", "guided/video-base"], ["comparison", "triage/video"]] as const) {
+    const from = join(dir, "sessions", folder);
+    if (!existsSync(from)) continue;
+    for (const [index, file] of readdirSync(from).filter((name) => name.endsWith(".webm")).entries()) {
+      const name = join(out, `${short}-${session.replace(/\W+/g, "-")}-${index + 1}.webm`);
+      cpSync(join(from, file), name);
+      view.videos.push({ name: session, url: await upload(name) });
+    }
+  }
+  const report = join(out, `fleet-verify-${short}.html`);
+  writeFileSync(report, page(view));
+  return upload(report);
+}
