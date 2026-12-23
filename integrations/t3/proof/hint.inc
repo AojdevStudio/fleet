@@ -13,8 +13,8 @@ it.live("Fleet places a delegate that follows the hint, and the finished task na
     const { a, launches } = yield* laptopWith(list);
     const hint = yield* hintOf(a);
     const key = crypto.randomUUID();
-    for (const field of ["isolation", "target.environmentId", "target.projectId", "'review'", "remoteChild", "childThreadId"]) expect(hint).toContain(field);
-    const reply = yield* a.call("delegate_task", { task: "Review this code. Change nothing.", role: "review", title: "Review", clientRequestId: key });
+    for (const field of ["anotherMachine", "isolation", "target.environmentId", "target.projectId", "'review'", "remoteChild", "childThreadId"]) expect(hint).toContain(field);
+    const reply = yield* a.call("delegate_task", { task: "Review this code. Change nothing.", role: "review", anotherMachine: true, title: "Review", clientRequestId: key });
     expect(reply.isError, JSON.stringify(reply.content)).toBe(false);
     const { taskId } = reply.structuredContent as { taskId: NodeId };
     yield* Queue.take(launches).pipe(Effect.timeout("5 seconds"));
@@ -29,17 +29,21 @@ it.live("Fleet places a delegate that follows the hint, and the finished task na
   }).pipe(Effect.provide(NodeHttpServer.layerTest))), 30000,
 );
 
-it.live("Fleet keeps a delegate that follows the hint here when this machine has more room, and the task says so", () =>
+it.live("Fleet keeps a delegate that follows the hint here when no other machine has room, and the task says so", () =>
   Effect.scoped(Effect.gen(function* () {
     peerCpu = 1; laptopCpu = 0.1;
     yield* Effect.addFinalizer(() => Effect.sync(() => { peerCpu = 0.1; laptopCpu = 1; }));
     const { a } = yield* laptopWith(yield* peers(["east"]));
     expect(yield* hintOf(a)).toBeDefined();
-    const reply = yield* a.call("delegate_task", { task: "Review this code. Change nothing.", role: "review", clientRequestId: crypto.randomUUID() });
+    const key = crypto.randomUUID();
+    const reply = yield* a.call("delegate_task", { task: "Review this code. Change nothing.", role: "review", anotherMachine: true, clientRequestId: key });
     expect(reply.isError, JSON.stringify(reply.content)).toBe(false);
     const kept = reply.structuredContent as { childThreadId: string | null; remoteChild?: object };
     expect(kept.childThreadId).not.toBeNull();
     expect(kept.remoteChild).toBeUndefined();
+    const decided = (yield* stateOf(key)).body;
+    expect(decided).toMatchObject({ state: "ran_locally", environment: "environment-laptop" });
+    expect(decided.evidence.decision.verdicts["environment-laptop"]).toBe("missing");
   }).pipe(Effect.provide(NodeHttpServer.layerTest))), 30000,
 );
 
@@ -54,6 +58,36 @@ it.live("Fleet gives a parent no hint when its link is below full access: T3 ref
     expect(JSON.stringify(reply.content)).not.toContain("Fleet can choose");
   }).pipe(Effect.provide(NodeHttpServer.layerTest))), 30000,
 );
+
+// Both machines have one free place, and a tie goes to the first name, "laptop". So only the flag changes the winner.
+for (const anotherMachine of [true, false])
+  it.live(`Fleet ${anotherMachine ? "places the child on west" : "keeps the child here"} when the hint's anotherMachine is ${anotherMachine} and this machine would win`, () =>
+    Effect.scoped(Effect.gen(function* () {
+      peerCpu = 0.7; laptopCpu = 0.1;
+      yield* Effect.addFinalizer(() => Effect.sync(() => { peerCpu = 0.1; laptopCpu = 1; }));
+      const list = yield* peers(["west"]);
+      const { a, launches } = yield* laptopWith(list);
+      const key = crypto.randomUUID();
+      const reply = yield* a.call("delegate_task", { task: "Review this code.", role: "review", anotherMachine, clientRequestId: key });
+      expect(reply.isError, JSON.stringify(reply.content)).toBe(false);
+      const { taskId, childThreadId } = reply.structuredContent as { taskId: NodeId; childThreadId: string | null };
+      const { verdicts } = (yield* stateOf(key)).body.evidence.decision;
+      expect(verdicts["environment-west"]).toEqual({ free: 1 });
+      expect(verdicts["environment-laptop"]).toEqual(anotherMachine ? "missing" : { free: 1 });
+      if (!anotherMachine) {
+        expect(childThreadId).not.toBeNull();
+        return;
+      }
+      yield* Queue.take(launches).pipe(Effect.timeout("5 seconds"));
+      const west = list[0]!.thread;
+      yield* Ref.set(west.reply, "Confirmed terminal result");
+      yield* Ref.set(west.status, "completed");
+      yield* Deferred.succeed(west.finished, undefined);
+      expect(yield* taskResult(a, taskId)).toMatchObject({ status: "completed" });
+      expect((yield* taskOf(a, taskId)).remoteChild?.environmentId).toBe("environment-west");
+      expect((yield* settleTo(key, ["finished"])).body.state).toBe("finished");
+    }).pipe(Effect.provide(NodeHttpServer.layerTest))), 30000,
+  );
 
 /** Whether the stalled lookup was told to stop. Its cleanup then takes 5 more seconds, as a stuck Git process can. */
 let lookupStopped = false;
