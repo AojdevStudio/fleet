@@ -4,7 +4,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use crate::desired::model::{Host, ServiceMode, is_active};
+use crate::desired::model::{Host, ServiceMode, WATCHED_SERVICE, is_active};
 use crate::machine::{LOW_DISK_FREE_PERCENT, MachineReport, OsFamily, disk_gb, free_percent};
 use DiagnosticGroup::{Network, Power, Runners, System};
 use DiagnosticStatus::{Info, Pass, Unknown, Warn};
@@ -501,8 +501,13 @@ impl<'a> Checks<'a> {
                 local.map_or_else(
                     || "No local runner facts were returned.".into(),
                     |r| {
+                        let watched = if runner.system_service.is_some() {
+                            format!(" · {WATCHED_SERVICE}")
+                        } else {
+                            String::new()
+                        };
                         format!(
-                            "Service: {} · version: {} · {}",
+                            "Service: {} · version: {} · {}{watched}",
                             r.service_state,
                             r.version.as_deref().unwrap_or("unknown"),
                             r.path

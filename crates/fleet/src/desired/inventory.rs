@@ -218,6 +218,11 @@ fn parse_host(raw: &Value, environ: &HashMap<String, String>) -> Result<Host> {
                     Some(_) => return err("invalid inventory structure: 'replaces'"),
                 };
                 let decommission = optional_bool(raw, "decommission", false, "decommission must be true or false")?;
+                let system_service = match raw.get("system_service") {
+                    None => None,
+                    Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+                    Some(_) => return err("system_service must be a non-empty string"),
+                };
                 runners.push(Runner {
                     name: required_string(raw, "name")?,
                     directory: required_string(raw, "directory")?,
@@ -225,6 +230,7 @@ fn parse_host(raw: &Value, environ: &HashMap<String, String>) -> Result<Host> {
                     exclude_labels: strings(raw, "exclude_labels")?,
                     replaces,
                     decommission,
+                    system_service,
                 });
             }
         }
@@ -479,7 +485,10 @@ fn validate_runner<'a>(host: &'a Host, runner: &'a Runner, declared: &mut Declar
     if !declared.names.insert(&runner.name) {
         return err(format!("duplicate runner name: {}", runner.name));
     }
-    validate_relative_directory(host, &runner.directory)?;
+    match &runner.system_service {
+        Some(label) => validate_system_service(host, runner, label)?,
+        None => validate_relative_directory(host, &runner.directory)?,
+    }
     let normalized = normalized_path(host, &host.runner_path(runner));
     if !declared.paths.insert((&host.id, normalized.clone())) {
         return err(format!("duplicate runner path on {}: {normalized}", host.id));
@@ -500,6 +509,34 @@ fn validate_runner<'a>(host: &'a Host, runner: &'a Runner, declared: &mut Declar
         }
     }
     Ok(())
+}
+
+/// A watched runner is a macOS LaunchDaemon in some account's lane layout. Fleet never changes it,
+/// so it can't be declared for a change.
+fn validate_system_service(host: &Host, runner: &Runner, label: &str) -> Result<()> {
+    if host.platform != Platform::DarwinArm64 {
+        return err(format!("{}: system_service is supported only on macOS", runner.name));
+    }
+    validate_name(label, &format!("{} system_service", runner.name))?;
+    if runner.decommission || runner.replaces.is_some() {
+        return err(format!(
+            "{}: a system_service runner is only watched, so it cannot declare decommission or replaces",
+            runner.name
+        ));
+    }
+    let parts: Vec<&str> = runner.directory.split('/').collect();
+    match parts.as_slice() {
+        ["", "Users", user, root, lane, leaf]
+            if *root == LANE_ROOT && *leaf == LANE_RUNNER && safe_name(user) && safe_name(lane) =>
+        {
+            Ok(())
+        }
+        _ => err(format!(
+            "{}: a system_service runner's directory must be /Users/<user>/{LANE_ROOT}/<lane>/{LANE_RUNNER}: {}",
+            runner.name,
+            repr(&runner.directory)
+        )),
+    }
 }
 
 fn validate_legacy<'a>(

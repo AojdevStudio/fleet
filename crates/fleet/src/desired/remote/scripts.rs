@@ -339,10 +339,29 @@ tail -n {lines} \"$log\"\n",
     }
 }
 
-/// Every inventory runner and the legacy runner it replaces.
+/// One watched macOS system service. Its runner's directory belongs to another account, so launchd
+/// answers instead: any account may read a system service. `launchctl print` lists the service's own
+/// state first, before those of its endpoints. An installed service that isn't loaded has only its
+/// property list. Prints the same row as the directory probe, without a version.
+fn system_service_probe(name: &str, path: &str, label: &str) -> String {
+    format!(
+        "label={label}; configured=false; service=missing\n\
+if printed=\"$(launchctl print \"system/$label\" 2>/dev/null)\"; then\n\
+  configured=true; service=inactive\n\
+  state=\"$(printf '%s\\n' \"$printed\" | awk '$1 == \"state\" && $2 == \"=\" {{ print $3; exit }}')\"\n\
+  if [ \"$state\" = running ]; then service=active; fi\n\
+elif [ -f \"/Library/LaunchDaemons/$label.plist\" ]; then configured=true; service=inactive; fi\n\
+printf 'RF1\\t%s\\t%s\\t%s\\t%s\\t\\n' {name} {path} \"$configured\" \"$service\"\n",
+        label = sh_quote(label),
+        name = sh_quote(name),
+        path = sh_quote(path),
+    )
+}
+
+/// Every inventory runner whose directory this account reads, and the legacy runner it replaces.
 fn probe_targets(host: &Host) -> Vec<(String, String)> {
     let mut targets = Vec::new();
-    for runner in &host.runners {
+    for runner in host.runners.iter().filter(|r| r.system_service.is_none()) {
         targets.push((runner.name.clone(), host.runner_path(runner)));
         if let Some(old) = &runner.replaces {
             targets.push((old.name.clone(), old.directory.clone()));
@@ -390,6 +409,11 @@ printf 'RF1\\t%s\\t%s\\t%s\\t%s\\t%s\\n' {name} \"$path\" \"$configured\" \"$ser
             path = sh_remote_path(&path),
             name = sh_quote(&name),
         ));
+    }
+    for runner in &host.runners {
+        if let Some(label) = &runner.system_service {
+            blocks.push(system_service_probe(&runner.name, &host.runner_path(runner), label));
+        }
     }
     blocks.join("\n")
 }

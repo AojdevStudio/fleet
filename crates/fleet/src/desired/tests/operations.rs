@@ -299,3 +299,50 @@ fn doctor_checks_keep_the_original_json_keys() {
         serde_json::json!([{ "host": "win", "check": "ssh", "status": "warn", "detail": "slow" }])
     );
 }
+
+#[test]
+fn a_watched_system_service_is_never_changed() {
+    let inventory = watched_inventory();
+    let labels = ["fleet", "macos-build"];
+    let fleet = FakeFleet::new(
+        vec![
+            gr("test-01", "online", false, &labels, Some(true)),
+            gr("ci-01", "online", false, &["fleet"], Some(false)),
+        ],
+        vec![
+            LocalRunner::new("test-01", "~/gh-runners/acme/runner-01", true, "active", None),
+            LocalRunner::new(
+                "ci-01",
+                "/Users/ci/actions-runners/cad/actions-runner",
+                true,
+                "inactive",
+                None,
+            ),
+        ],
+    );
+    let ops = ops(&inventory, &fleet, Secrets::default());
+    for refused in [
+        ops.apply_host("test", Some("ci-01")).unwrap_err(),
+        ops.restart_runner("ci-01").unwrap_err(),
+    ] {
+        assert_eq!(
+            refused.0,
+            "ci-01 runs as a system service that Fleet only watches; refusing to change it"
+        );
+    }
+    assert!(ops.decommission_runner("test", "ci-01").is_err());
+    assert!(ops.retire_legacy("test", "ci-01").is_err());
+    assert!(
+        ops.runner_logs("ci-01", 10)
+            .unwrap_err()
+            .0
+            .contains("can't read its logs")
+    );
+    // Applying the whole host reconciles its own runner and leaves the watched one alone.
+    assert_eq!(
+        ops.apply_host("test", None).unwrap(),
+        ["test-01 already satisfies desired state"]
+    );
+    assert!(fleet.world().calls.is_empty(), "{:?}", fleet.world().calls);
+    assert!(fleet.world().tokens.is_empty());
+}

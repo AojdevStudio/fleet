@@ -656,3 +656,50 @@ fn slopalytics_url_must_be_an_http_url() {
     }
     assert_eq!(load(&base()).unwrap().slopalytics_url, None);
 }
+
+#[test]
+fn a_system_service_runner_is_an_absolute_lane_of_a_mac_and_declares_no_change() {
+    let inventory = watched_inventory();
+    let host = inventory.find_host("test").unwrap();
+    assert_eq!(
+        host.runner_path(&host.runners[1]),
+        "/Users/ci/actions-runners/cad/actions-runner"
+    );
+
+    let runner = |fields: &str| base().replace("directory = \"runner-01\"", fields);
+    let lane = "directory = \"/Users/ci/actions-runners/cad/actions-runner\"";
+    for (fields, expected) in [
+        (lane.to_string(), "must be one safe path component"),
+        (
+            "directory = \"runner-01\", system_service = \"com.example.cad\"".into(),
+            "must be /Users/<user>/actions-runners/<lane>/actions-runner",
+        ),
+        (
+            "directory = \"/Users/../actions-runners/cad/actions-runner\", system_service = \"com.example.cad\"".into(),
+            "must be /Users/<user>/actions-runners/<lane>/actions-runner",
+        ),
+        (
+            format!("{lane}, system_service = \"x; reboot\""),
+            "invalid test-01 system_service",
+        ),
+        (format!("{lane}, system_service = 1"), "must be a non-empty string"),
+        (
+            format!("{lane}, system_service = \"com.example.cad\", decommission = true"),
+            "only watched",
+        ),
+        (
+            format!(
+                "{lane}, system_service = \"com.example.cad\", replaces = {{ name = \"old\", directory = \"~/old\" }}"
+            ),
+            "only watched",
+        ),
+    ] {
+        let error = load_err(&runner(&fields));
+        assert!(error.contains(expected), "{fields}: {error}");
+    }
+    let linux = runner(&format!("{lane}, system_service = \"com.example.cad\""))
+        .replace("darwin-arm64", "linux-x64")
+        .replace("launchagent", "systemd")
+        .replace("macos-build", "linux-build");
+    assert_eq!(load_err(&linux), "test-01: system_service is supported only on macOS");
+}

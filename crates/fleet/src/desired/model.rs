@@ -31,7 +31,15 @@ pub struct Runner {
     pub replaces: Option<LegacyRunner>,
     /// Declared for removal: never installed or started, only deregistered.
     pub decommission: bool,
+    /// The label of the macOS system service (a LaunchDaemon) that runs this runner, often under
+    /// another account. Fleet only watches such a runner: it never installs, starts, restarts or
+    /// removes it, and `directory` is its absolute path.
+    #[serde(default)]
+    pub system_service: Option<String>,
 }
+
+/// Ends the check details of a [`Runner::system_service`] runner, so their advice never says to start it.
+pub const WATCHED_SERVICE: &str = "system service, watched only";
 
 /// The OS and CPU architecture a host's runners are installed for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, schemars::JsonSchema)]
@@ -295,6 +303,9 @@ impl Host {
     }
 
     pub fn runner_path(&self, runner: &Runner) -> String {
+        if runner.system_service.is_some() {
+            return runner.directory.clone();
+        }
         PurePath::new(&self.root, self.path_style()).join(&runner.directory)
     }
 

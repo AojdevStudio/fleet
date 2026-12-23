@@ -783,3 +783,22 @@ fn only_an_openssh_target_takes_its_jump_host_from_the_ssh_configuration() {
         "build-linux-01 connects with tailscale ssh"
     );
 }
+
+/// A watched system service must not be started or restarted from Fleet, so no finding says to.
+#[test]
+fn a_stopped_watched_service_is_never_advised_to_start_or_restart() {
+    use crate::desired::model::{CheckStatus, WATCHED_SERVICE};
+
+    let detail = format!("Service: inactive · version: unknown · /Users/ci/x · {WATCHED_SERVICE}");
+    for value in ["Not running", "Not configured"] {
+        let mut check = warn("runner:ci-01");
+        check.value = value.into();
+        check.detail = detail.clone();
+        let advice = rules::diagnostic(None, &check);
+        assert!(advice.contains("only watches it"), "{advice}");
+    }
+    for status in [CheckStatus::Fail, CheckStatus::Warn] {
+        let advice = rules::doctor(&DoctorCheck::new("mini", "runner:ci-01", status, &detail), None);
+        assert!(advice.action.contains("only watches it"), "{}", advice.action);
+    }
+}

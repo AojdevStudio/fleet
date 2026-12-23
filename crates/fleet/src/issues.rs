@@ -506,7 +506,7 @@ fn operation_issues(view: &FleetView) -> Vec<FleetIssue> {
 /// - Github, Tailnet, Storage: the error text. Operation: the error text and the start
 ///   time, so a retry that fails the same way is a new problem.
 pub(crate) mod rules {
-    use crate::desired::model::{DoctorCheck, FleetPlanAction, PlanItem};
+    use crate::desired::model::{DoctorCheck, FleetPlanAction, PlanItem, WATCHED_SERVICE};
     use crate::machine::OsFamily;
     use crate::machine_diagnostics::MachineDiagnostic;
     use crate::model::{MachineConnection, QueueStuckReason};
@@ -670,7 +670,7 @@ pub(crate) mod rules {
         advice(lines.join("\n"), ids.join(","))
     }
 
-    fn diagnostic(os: Option<OsFamily>, check: &MachineDiagnostic) -> String {
+    pub(super) fn diagnostic(os: Option<OsFamily>, check: &MachineDiagnostic) -> String {
         let windows = os == Some(OsFamily::Windows);
         let id = check.id.as_str();
         match id {
@@ -690,6 +690,7 @@ pub(crate) mod rules {
                     .into()
             }
             "disk-space" => "Free space on the fullest disk, or grow it.".into(),
+            _ if check.detail.ends_with(WATCHED_SERVICE) => WATCHED_ADVICE.into(),
             _ if id.starts_with("runner:") && check.value == "Not configured" => {
                 "Select Check now, then configure it as its step under Changes says.".into()
             }
@@ -697,6 +698,9 @@ pub(crate) mod rules {
             _ => "Fix this on the machine. The Diagnostics section shows what was read.".into(),
         }
     }
+
+    const WATCHED_ADVICE: &str =
+        "Check this system service on the machine. Fleet only watches it, so it has no start or restart here.";
 
     /// One line per runner, each led by the runner's name.
     pub(super) fn plan_steps(steps: &[&PlanItem]) -> Advice {
@@ -802,6 +806,7 @@ pub(crate) mod rules {
             "service-identity" => "Check that the service account's profile and certificates are in place.".into(),
             "autologon" => "Set up automatic logon for the runner user with Sysinternals Autologon.".into(),
             "session" => format!("Sign in as {name} on the machine so its logon-task runners start."),
+            "runner" if check.detail.ends_with(WATCHED_SERVICE) => WATCHED_ADVICE.into(),
             "runner" if check.status == crate::desired::model::CheckStatus::Warn => {
                 format!("Select Check now, then configure {name} as its step under Changes says.")
             }

@@ -594,6 +594,10 @@ fn runner_desired(
         host_id: host.id.clone(),
         role,
         desired_labels,
+        watched: host
+            .runners
+            .iter()
+            .any(|r| r.system_service.is_some() && r.name.eq_ignore_ascii_case(name)),
         status: checked.and_then(|c| c.rows.get(&name.to_lowercase()).cloned()),
         plan: checked
             .map(|c| {

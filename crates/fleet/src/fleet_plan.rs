@@ -112,6 +112,9 @@ pub struct RunnerDesired {
     pub role: DesiredRunnerRole,
     /// Labels the inventory gives it (empty unless declared).
     pub desired_labels: Vec<String>,
+    /// It runs as a system service that Fleet only watches, so no change or log read is offered.
+    #[serde(default)]
+    pub watched: bool,
     /// Its row from the last check.
     pub status: Option<StatusRow>,
     /// Plan items for this runner from the last check.
