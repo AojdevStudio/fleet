@@ -10,10 +10,13 @@ accepting feature requests, but you're welcome to fork it and make it your own.
 ![Runner Dashboard fleet overview](docs/screenshot.png)
 
 - **Mac app** (Tauri 2 + React). The `[[hosts]]` entries in the inventory define the fleet. The
-  sidebar lists each machine with its runners nested under it, below a fleet overview. A
+  sidebar lists each machine with its runners nested under it, below the overviews. A
   machine's pane shows its status, SSH health, its Recording row, diagnostics, inventory
   configuration, runner checks and pending changes. A runner's pane shows its GitHub and service state, its jobs,
   and how it compares with the inventory.
+- **Fleet overview** shows health and configuration drift from the last saved answer of the
+  [read checks](integrations/read-checks/README.md), with its age, beside thread placement, runner
+  capacity, recent activity and approved projects. It never starts a check.
 - **SSH monitoring** reads CPU, load, memory, free disk, uptime and runner configuration from
   the machines. Nothing is installed on the machines.
 - **Event history and alerts** keep observed connections, reboots and runner service changes
@@ -96,7 +99,7 @@ can't be collected shows as unknown. Busy/idle and job details come from GitHub.
 
 **Machine diagnostics** on each machine pane covers Tailscale, SSH and startup, power settings,
 SSH identity, disk capacity and runner services. It runs with the minute-by-minute check,
-including on machines without runners, and current warnings appear in the fleet overview. macOS
+including on machines without runners, and current warnings appear in the runner overview. macOS
 checks AC sleep and power recovery; Linux checks systemd sleep masks and logind idle settings;
 Windows checks AC and battery power plans and Tailscale unattended mode. The app never changes
 these settings. **Runner checks** (**Run checks**) are the deeper, on-demand inventory and
@@ -118,7 +121,7 @@ With demo data on, the app reads Slopalytics only when `slopalyticsUrl` is set.
 name and description, saved in this Mac's app settings. The sidebar filter searches names,
 descriptions, hosts, runners, labels and current jobs.
 
-**Check now** on the overview (or **Check** on a machine) compares the fleet with the inventory.
+**Check now** on the runner overview (or **Check** on a machine) compares the fleet with the inventory.
 Every change opens a review first; the [operating guide](docs/FLEET.md#using-the-app) covers
 them.
 
@@ -130,7 +133,7 @@ cargo run -q -p fleet --example fleet -- health mini
 
 ## Event history and alerts
 
-The fleet overview and each machine show observed events, kept on this Mac while the app runs.
+The runner overview and each machine show observed events, kept on this Mac while the app runs.
 Desktop notifications are off by default: turn them on in Settings ▸ General and use **Test
 notification** to check delivery. **Maintenance for 1 hour** on a machine pauses its
 notifications but keeps history and in-app alerts. Thresholds and retention are in

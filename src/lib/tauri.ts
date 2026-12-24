@@ -16,8 +16,9 @@ import type { OrgAuth } from "../bindings/OrgAuth";
 import type { RepoScope } from "../bindings/RepoScope";
 import type { T3Handoff } from "../bindings/T3Handoff";
 import type { T3Status } from "../bindings/T3Status";
+import type { FleetChecksRead } from "../bindings/FleetChecksRead";
 import type { FleetProjectsRead } from "../bindings/FleetProjectsRead";
-import { previewFleet, previewProjects } from "./preview";
+import { previewChecks, previewFleet, previewProjects } from "./preview";
 
 const previewConfigEvents = new EventTarget();
 
@@ -46,6 +47,8 @@ export const commands = {
   getConfig: (): Promise<AppConfig> =>
     isTauri ? invoke("get_config") : Promise.resolve({ orgs: [], machinePreferences: {}, demoMode: true, localApi: false, desktopNotifications: false, seeThrough: 50, inventoryPath: null, slopalyticsUrl: null, t3Project: null, broker: null }),
   readProjects: (): Promise<FleetProjectsRead> => (isTauri ? invoke("read_projects") : Promise.resolve({ settingsRevision: previewFleet().settingsRevision, view: previewProjects() })),
+  /** The last saved health and drift answer. Reads one local file and asks no machine. */
+  readChecks: async (): Promise<FleetChecksRead> => (isTauri ? invoke("read_checks") : { settingsRevision: previewFleet().settingsRevision, view: await previewChecks() }),
   refreshNow: () => invoke<void>("refresh_now"),
   addOrg: (login: string, auth: OrgAuth, token: string | null, repoScope: RepoScope) =>
     updateConfig("add_org", { login, auth, token, repoScope }),

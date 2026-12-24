@@ -8,19 +8,19 @@
  * is macOS vibrancy (`html.vibrancy`, set in index.html); in a browser it is a soft painted wash.
  */
 :root {
-  --backdrop: oklch(0.955 0.008 250);
-  --wash-1: oklch(0.86 0.06 235 / 0.55);
-  --wash-2: oklch(0.9 0.05 175 / 0.45);
-  --bg: oklch(0.99 0.002 260 / 0.74);
-  --sidebar: oklch(0.975 0.004 260 / 0.55);
+  --backdrop: #f8f5ef;
+  --wash-1: transparent;
+  --wash-2: transparent;
+  --bg: rgb(252 250 246 / 0.74);
+  --sidebar: rgb(246 242 234 / 0.55);
   --card: oklch(1 0 0 / 0.62);
-  --card-sunken: oklch(0.955 0.004 260 / 0.6);
+  --card-sunken: rgb(120 100 60 / 0.09);
   --edge: oklch(1 0 0 / 0.7);
   --blur: blur(24px) saturate(170%);
-  --hover: oklch(0.955 0.004 260 / 0.6);
-  --selected: oklch(0.935 0.006 260);
-  --border: oklch(0.915 0.005 260);
-  --border-strong: oklch(0.85 0.008 260);
+  --hover: rgb(120 100 60 / 0.06);
+  --selected: rgb(120 100 60 / 0.11);
+  --border: #e9e4da;
+  --border-strong: #d6cfc1;
   --text: oklch(0.21 0.012 265);
   --text-2: oklch(0.52 0.014 262);
   --text-3: oklch(0.60 0.012 262);
@@ -79,7 +79,7 @@
 
 /* Main window (`html.glass`, set in index.html): cards and the pane header are a brighter frosted layer. */
 html.glass {
-  --card: rgb(255 255 255 / 0.5);
+  --card: rgb(255 255 255 / 0.88);
   --card-warn: rgb(255 240 210 / 0.58);
   --card-border: rgb(0 0 0 / 0.08);
   --edge: rgb(255 255 255 / 0.85);
@@ -107,11 +107,11 @@ html.glass {
 html.vibrancy {
   --see-through: 50;
   --s: calc(var(--see-through) / 100);
-  --backdrop: rgb(246 247 250 / max(1 - 1.3 * var(--s), 0.45 - 0.35 * var(--s)));
+  --backdrop: rgb(248 245 239 / max(1 - 1.3 * var(--s), 0.45 - 0.35 * var(--s)));
   --wash-1: transparent;
   --wash-2: transparent;
   --sidebar: transparent;
-  --bg: rgb(255 255 255 / calc(0.68 * (1 - var(--s))));
+  --bg: rgb(252 250 246 / calc(0.68 * (1 - var(--s))));
   background: transparent;
 }
 @media (prefers-color-scheme: dark) {
@@ -241,7 +241,7 @@ button:focus-visible {
   .panel {
     position: relative;
     border: 1px solid var(--card-border);
-    border-radius: 10px;
+    border-radius: 12px;
     background: var(--card);
     box-shadow: var(--shadow), inset 0 1px 0 var(--edge);
     -webkit-backdrop-filter: var(--blur);

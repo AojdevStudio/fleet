@@ -16,7 +16,7 @@ has a `Default T3 project` field for findings that name no repository.
 
 ## How to get to it (user POV)
 
-- Choose `Fix in T3 Code` on a row under `Needs attention` or `Active alerts` on the overview.
+- Choose `Fix in T3 Code` on a row under `Needs attention` or `Active alerts` on the runner overview.
 - Choose it on a machine's `Needs attention` row or `Monitoring` alert.
 - Choose it on a connection, inventory or history-storage callout.
 
@@ -28,7 +28,7 @@ Preconditions:
 - Never drive this button in a desktop app that has live data and a working `t3`: the click
   starts a real thread. See Gotchas for the safe desktop path.
 
-- **Refusal in the preview.** Run `$V browser click '[data-nav="overview"]'` and
+- **Refusal in the preview.** Run `$V browser click '[data-nav="runners"]'` and
   `$V browser click '[data-section="Active alerts"] button[title^="Start a T3 Code thread"]'`.
   Then `$V browser get text '[data-section="Active alerts"]'` has `Fleet starts T3 Code threads
   only from live data in the desktop app. Copy the brief instead.`, `Try again` and
@@ -46,7 +46,7 @@ Preconditions:
 
 ## Gotchas
 
-- The overview has five `Fix in T3 Code` buttons. `find text "Fix in T3 Code"` hits the first
+- The runner overview has five `Fix in T3 Code` buttons. `find text "Fix in T3 Code"` hits the first
   `Needs attention` row. Scope by `data-section`.
 - A headless clipboard may fail on `Copy brief` ("Couldn't copy…"). Read its `title` instead.
 - The brief's `Fleet sent this brief at …` line changes on every click. Don't compare it.

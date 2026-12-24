@@ -3,13 +3,13 @@
 While the app runs, it writes each change it sees on a machine as an event: monitoring started,
 went offline, back online, SSH unavailable or recovered, reboot, runner service changed, offline
 alert, low or recovered disk space, maintenance start or end, alert after maintenance. Events are
-kept on this Mac for 30 days, at most 5,000. The overview has a folded fleet-wide `Event history`
+kept on this Mac for 30 days, at most 5,000. The runner overview has a folded fleet-wide `Event history`
 whose rows name their machine. Each machine pane has its own, open. Both show 8 rows at first, and
 `Show older events` shows more, newest first.
 
 ## Sub-features
 
-- `history-fleet` lists the latest events of every machine on the overview, each naming its
+- `history-fleet` lists the latest events of every machine on the runner overview, each naming its
   machine as a button.
 - `history-machine` lists one machine's events on its pane.
 - `history-older` shows older events with `Show older events`, and pages through saved history
@@ -19,7 +19,7 @@ whose rows name their machine. Each machine pane has its own, open. Both show 8 
 
 ## How to get to it (user POV)
 
-- On the overview, open the folded `Event history` section.
+- On the runner overview, open the folded `Event history` section.
 - Choose a machine. Its pane has `Event history` under `Monitoring`.
 - Desktop only: the local API answers `GET /v1/events` on port 47622.
 

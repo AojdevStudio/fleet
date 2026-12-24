@@ -10,15 +10,15 @@ wait over 30 minutes, no runner has its labels, or every match is offline.
 - `queue-list` lists each job with its name, workflow, repository and requested labels.
 - `queue-stuck-reasons` shows one sentence for each stuck reason.
 - `queue-waiting` shows a waiting job that is not stuck.
-- `queue-send-to-t3` offers `Send to T3` on each stuck job. The overview's `Stuck` column has it too.
+- `queue-send-to-t3` offers `Send to T3` on each stuck job. The runner overview's `Stuck` column has it too.
 - `queue-prioritize` shows a `Prioritize` toggle on each job from an open pull request, pressed
-  (`Prioritized`) when the pull request has the `fleet-priority` label. The overview's columns,
+  (`Prioritized`) when the pull request has the `fleet-priority` label. The runner overview's columns,
   `Running now` included, have it too.
 
 ## How to get to it (user POV)
 
 - Choose `Queued jobs` at the top of the sidebar. Its count is the number of queued jobs.
-- Press `ArrowDown` once from the Fleet overview.
+- Press `ArrowDown` once from the Runner overview.
 
 ## Driving it with verify.sh
 
@@ -31,7 +31,7 @@ Preconditions:
 - **Sidebar entry.** Run `$V browser click '[data-nav="queue"]'`. The breadcrumb reads
   `Fleet` › `Queued jobs`, the snapshot has `heading "Queued jobs"`, and the sidebar row reads
   `Queued jobs 6`.
-- **Keyboard entry.** Run `$V browser click '[data-nav="overview"]'` and
+- **Keyboard entry.** Run `$V browser click '[data-nav="runners"]'` and
   `$V browser press ArrowDown`. The breadcrumb reads `Fleet` › `Queued jobs`.
 - **Stuck reasons.** Run `$V browser get text main`. It contains each sentence:
   - `Dependabot`: `Only runners registered to other repositories have its labels.`
@@ -56,7 +56,7 @@ Preconditions:
 - Waiting times grow from page load. Assert the job names and reason sentences, not times.
 - Each job links to GitHub. Never choose a job name that is a link, or an `Open … on GitHub`
   button.
-- The overview's `Stuck` column shows the same four jobs. A pass there does not prove this page.
+- The runner overview's `Stuck` column shows the same four jobs. A pass there does not prove this page.
 - A send in the desktop app runs `t3 thread start` on this Mac. The preview never reaches it.
   The Rust test `crates/fleet/tests/t3_send.rs` proves that path with a fake `t3`.
 - Prioritize writes a GitHub label only in the desktop app with live data. The preview never

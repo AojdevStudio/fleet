@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo } from "react";
 import { DetailPane } from "./components/DetailPane";
 import { Sidebar } from "./components/Sidebar";
+import { TopBar } from "./components/TopBar";
 import { ErrorText } from "./components/ui";
 import { useConfig, useFleet } from "./hooks";
 import { HOST_KIND_META } from "./lib/hosts";
@@ -100,9 +101,12 @@ function Main() {
   }
   if (!view || !filtered) return <div className="h-full bg-bg" />;
   return (
-    <div className="flex h-full">
-      <Sidebar view={view} filtered={filtered} selection={selection} />
-      <DetailPane view={view} selection={selection} />
+    <div className="flex h-full flex-col">
+      <TopBar view={view} selection={selection} />
+      <div className="flex min-h-0 flex-1">
+        <Sidebar view={view} filtered={filtered} selection={selection} />
+        <DetailPane view={view} selection={selection} />
+      </div>
     </div>
   );
 }

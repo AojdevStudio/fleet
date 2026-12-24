@@ -1,6 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
 import type { FleetProjectReadiness } from "../../bindings/FleetProjectReadiness";
-import type { FleetProjects } from "../../bindings/FleetProjects";
 import type { FleetView } from "../../bindings/FleetView";
 import { STEP_TEXT, projectGroups, readinessLabel, setupCommand } from "../../lib/projects";
 import { commands } from "../../lib/tauri";
@@ -10,29 +9,33 @@ import { Button, Callout, EmptyLine, Pill, Section, TimeAgo } from "../ui";
 import { List, PageHeader } from "./shared";
 
 /** One read, refused when the app answers for other settings than the page shows. */
-export async function readFor(revision: number, read = commands.readProjects): Promise<FleetProjects> {
+export async function readFor<T>(revision: number, read: () => Promise<{ settingsRevision: number; view: T }>): Promise<T> {
   const answer = await read();
   if (answer.settingsRevision !== revision) throw new Error("The settings changed during the check. Check again.");
   return answer.view;
 }
 
-/** Which machines can take placed work for each approved project, and why not. A first version: the layout will change. */
-export function ProjectsDetail({ view }: { view: FleetView }) {
-  // Each read signs in to every machine, so it runs when the page opens or someone asks, never on a timer.
+/** The app's one projects answer. Each read signs in to every machine, so with `auto` off only `refetch` starts one. */
+export function useProjectsRead(revision: number, auto: boolean) {
   // The view's number names the settings on screen, so an answer read under any others never shows. It comes with the
   // same update as the demo banner.
-  const revision = view.settingsRevision;
-  const read = useQuery({
-    queryKey: ["projects", revision], queryFn: () => readFor(revision),
-    staleTime: 5 * 60_000, retry: false, refetchOnWindowFocus: false,
+  return useQuery({
+    queryKey: ["projects", revision], queryFn: () => readFor(revision, commands.readProjects), enabled: auto,
+    staleTime: 5 * 60_000, gcTime: Infinity, retry: false, refetchOnWindowFocus: false,
   });
+}
+
+/** Which machines can take placed work for each approved project, and why not. A first version: the layout will change. */
+export function ProjectsDetail({ view }: { view: FleetView }) {
+  // It reads when the page opens or someone asks, never on a timer.
+  const read = useProjectsRead(view.settingsRevision, true);
   const shown = read.data;
   const checking = read.isFetching;
   return (
     <div>
       <PageHeader
         title="Projects"
-        icon={<Icon name="grid" size={18} />}
+        icon={<Icon name="layers" size={18} />}
         subtitle={
           checking ? "Checking every machine…"
           : shown?.state === "read" ? <>Last checked <TimeAgo iso={shown.readAt} /></>

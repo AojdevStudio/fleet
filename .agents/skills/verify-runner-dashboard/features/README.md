@@ -69,7 +69,9 @@ state, commands, and observable proof.
 
 ## Features
 
-- [Fleet overview](./fleet-overview.md) covers the overview page, its job board, attention
+- [Fleet overview](./fleet-overview.md) covers the home page: health and drift from the last saved
+  answer, placement, runner capacity, activity and projects.
+- [Runner overview](./runner-overview.md) covers the CI page, its job board, attention
   list, alerts and machine table.
 - [Sidebar navigation](./sidebar-navigation.md) covers row selection, the filter, keyboard
   movement, and collapsing machines and runner groups.
@@ -86,7 +88,7 @@ state, commands, and observable proof.
 - [Fix in T3 Code](./fix-in-t3.md) covers the brief a finding sends to T3 Code, and how to read
   it without starting a thread.
 - [Event history](./event-history.md) covers the fleet-wide and per-machine history and paging.
-- [Source health](./source-health.md) covers the overview's line of data sources and their ages.
+- [Source health](./source-health.md) covers the runner overview's line of data sources and their ages.
 - [Pool places](./pool-places.md) covers the pool table, place headings, their machines and pool
   runner panes.
 - [Machine recording](./machine-recording.md) covers the `Recording` section: Cirro and PR

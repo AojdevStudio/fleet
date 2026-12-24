@@ -137,8 +137,9 @@ Stable handles, in order of preference:
 
 | Handle | Where |
 | --- | --- |
-| `[data-nav="<selection id>"]` | Every sidebar row: `overview`, `queue`, `load-balancing`, `moving`, `retiring`, `add-machine`, `machine:<machine id>`, `runner:<runner key>` |
-| `aria-label` | `Fleet navigation`, the sidebar groups `Fleet`, `Machines`, `Nodes`, `VPS`, `Storage` and `Runners`, `Machines and runners`, `Breadcrumb`, `Clear filter`, `Settings`, `Jobs`, `Collapse <machine>` / `Expand <machine>` |
+| `[data-nav="<selection id>"]` | Every sidebar row: `overview`, `load-balancing`, `projects`, `runners`, `queue`, `moving`, `retiring`, `add-machine`, `machine:<machine id>`, `runner:<runner key>` |
+| `[data-machine="<name>"]`, `[data-tile]`, `[data-state]` | The fleet overview's machine cards, its other cards (`placement`, `runners`, `activity`, `projects`), and each health or configuration state |
+| `aria-label` | `Fleet navigation`, the sidebar groups `Fleet`, `CI`, `Machines`, `Nodes`, `VPS`, `Storage` and `Runners`, `Machines and runners`, `Breadcrumb`, `Clear filter`, `Settings`, `Jobs`, `Collapse <machine>` / `Expand <machine>` |
 | `[role=region][aria-label="<column>"]` | Job board columns `Running now`, `Up next`, `Stuck` |
 | `aria-current="page"` | The selected sidebar row and the last breadcrumb |
 | Headings | Pane title (`h1`) and its sections (`h2`), read from `snapshot -s main` |

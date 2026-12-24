@@ -28,7 +28,6 @@ export function Sidebar({ view, filtered, selection }: { view: FleetView; filter
   const searching = !!query.trim();
   const open = searching ? ALL_OPEN : stored;
   const fold = (group: keyof OpenGroups) => searching ? undefined : () => setOpen(group, !stored[group]);
-  const orgs = view.orgs.map((o) => o.login).join(", ") || view.plan.organization?.name;
   const isSelected = (sel: Selection) => selectionId(sel) === selectedId;
   const moving = movingRepos(view.rollout).length;
   const retiring = retiringRepos(view.rollout).length;
@@ -50,15 +49,8 @@ export function Sidebar({ view, filtered, selection }: { view: FleetView; filter
   });
 
   return (
-    <aside aria-label="Fleet navigation" className="flex h-full w-[256px] shrink-0 flex-col border-r border-line bg-sidebar">
-      <div data-tauri-drag-region="deep" className="flex h-[52px] shrink-0 items-center gap-2 pr-3 pl-[92px]">
-        <span className="flex size-6 shrink-0 items-center justify-center rounded-md bg-ink text-bg shadow-sm"><Icon name="server" /></span>
-        <div className="min-w-0 leading-tight">
-          <div className="text-[13px] font-semibold">Runner Dashboard</div>
-          <div className="mt-0.5 truncate text-[11px] text-ink-2" title={orgs}>{orgs ? `${orgs} · self-hosted` : "Self-hosted runners"}</div>
-        </div>
-      </div>
-      <div className="px-2.5 pt-1 pb-2">
+    <aside aria-label="Fleet navigation" className="flex h-full w-[218px] shrink-0 flex-col border-r border-line bg-sidebar">
+      <div className="px-2.5 pt-3 pb-2">
         <label className="relative block">
           <span className="sr-only">Filter machines and runners</span>
           <span className="pointer-events-none absolute top-1/2 left-2 -translate-y-1/2 text-ink-2"><Icon name="search" /></span>
@@ -73,11 +65,14 @@ export function Sidebar({ view, filtered, selection }: { view: FleetView; filter
         {query && <button aria-label="Clear filter" className="float-right relative -mt-7 flex h-7 w-7 items-center justify-center text-ink-2 hover:text-ink" onClick={() => setQuery("")}><Icon name="x" size={12} /></button>}
       </div>
       <nav ref={scrollRef} className="scroll min-h-0 flex-1 px-2.5 pb-3" aria-label="Machines and runners">
-        <Group label="Fleet" icon="pulse">
-          <Row sel={{ kind: "overview" }} selected={isSelected({ kind: "overview" })} icon={<Icon name="grid" />} label="Fleet overview" />
-          <Row sel={{ kind: "queue" }} selected={isSelected({ kind: "queue" })} icon={<Icon name="queue" />} label="Queued jobs" trailing={view.queue.jobs.length || undefined} />
+        <Group label="Fleet">
+          <Row sel={{ kind: "overview" }} selected={isSelected({ kind: "overview" })} icon={<Icon name="grid" />} label="Overview" />
           <Row sel={{ kind: "load-balancing" }} selected={isSelected({ kind: "load-balancing" })} icon={<Icon name="balance" />} label={LB_TEXT.title} trailing={sidebarText(view.broker)} />
-          <Row sel={{ kind: "projects" }} selected={isSelected({ kind: "projects" })} icon={<Icon name="grid" />} label="Projects" />
+          <Row sel={{ kind: "projects" }} selected={isSelected({ kind: "projects" })} icon={<Icon name="layers" />} label="Projects" />
+        </Group>
+        <Group label="CI">
+          <Row sel={{ kind: "runners" }} selected={isSelected({ kind: "runners" })} icon={<Icon name="server" />} label="Runner overview" />
+          <Row sel={{ kind: "queue" }} selected={isSelected({ kind: "queue" })} icon={<Icon name="queue" />} label="Queued jobs" trailing={view.queue.jobs.length || undefined} />
           {view.rollout.length > 0 && <>
             <FoldRow icon="move" label="Rollout" count={moving + retiring} open={open.rollout} onToggle={fold("rollout")} />
             {open.rollout && <div className="tree-child">
@@ -92,14 +87,14 @@ export function Sidebar({ view, filtered, selection }: { view: FleetView; filter
           const emptyFleet = kind === "machine" && view.machines.length === 0 && !searching;
           if (byKind[kind].length === 0 && !emptyFleet) return null;
           return (
-            <Group key={kind} label={meta.plural} icon={meta.icon} count={byKind[kind].length} open={open[meta.group]} onToggle={fold(meta.group)}>
+            <Group key={kind} label={meta.plural} count={byKind[kind].length} open={open[meta.group]} onToggle={fold(meta.group)}>
               {emptyFleet && <EmptyLine>{view.plan.inventoryError ? "The inventory couldn't be loaded. The overview says why." : "Add hosts to the inventory to see them here."}</EmptyLine>}
               {machineRows(byKind[kind])}
             </Group>
           );
         })}
 
-        {showRunnersGroup && <Group label={HOST_KIND_META.runner.plural} icon={HOST_KIND_META.runner.icon} count={byKind.runner.length || undefined} open={open.runners} onToggle={fold("runners")}>
+        {showRunnersGroup && <Group label={HOST_KIND_META.runner.plural} count={byKind.runner.length || undefined} open={open.runners} onToggle={fold("runners")}>
           {machineRows(byKind.runner)}
           {byKind.runner.length > 0 && hasRunnerGroups && <div className="my-1 border-t border-line" />}
           {filtered.poolRunners.length > 0 && <>
@@ -133,16 +128,15 @@ function busyText(runners: RunnerView[]): string | undefined {
 }
 
 /** A labelled sidebar group. With `onToggle` its label folds the group. */
-function Group({ label, icon, count, open = true, onToggle, children }: {
-  label: string; icon: IconName; count?: number; open?: boolean; onToggle?: () => void; children: React.ReactNode;
+function Group({ label, count, open = true, onToggle, children }: {
+  label: string; count?: number; open?: boolean; onToggle?: () => void; children: React.ReactNode;
 }) {
   const content = <>
-    <Icon name={icon} size={12} />
     <span className="truncate">{label}</span>
     {count !== undefined && <span className="ml-auto font-normal tabular">{count}</span>}
     {onToggle && <span className={`text-ink-3 transition-transform ${count === undefined ? "ml-auto" : ""}`} style={{ transform: open ? "rotate(90deg)" : undefined }}><Icon name="chevron" size={11} /></span>}
   </>;
-  const className = "flex h-7 w-full items-center gap-1.5 rounded-md px-2 text-left text-[11px] font-semibold tracking-[0.04em] text-ink-2 uppercase";
+  const className = "flex h-7 w-full items-center gap-1.5 rounded-md px-2 text-left text-[10px] font-semibold tracking-[0.07em] text-ink-2 uppercase";
   return (
     <section className="mt-3 first:mt-0" aria-label={label}>
       {onToggle
@@ -223,13 +217,17 @@ function Row({ sel, selected, icon, label, trailing, indent, warn, disclosure, t
 }) {
   const select = useUi((s) => s.select);
   return (
-    <div className={`group flex items-center rounded-md ${indent ? "ml-[22px] h-6" : "h-7"} ${selected ? "bg-selected shadow-[inset_0_0_0_1px_var(--border)]" : "hover:bg-hover"}`}>
-      <button data-nav={selectionId(sel)} type="button" title={title} aria-current={selected ? "page" : undefined} onClick={() => select(sel)}
+    <div className={`group flex items-center rounded-md ${indent ? "ml-[22px] h-6" : "h-7"} ${selected ? "bg-selected" : "hover:bg-hover"}`}>
+      <button data-nav={selectionId(sel)} type="button" title={typeof trailing === "string" ? [title ?? label, trailing].join("\n") : title} aria-current={selected ? "page" : undefined} onClick={() => select(sel)}
         className={`flex h-full min-w-0 flex-1 items-center gap-2 pl-2 text-left ${disclosure ? "pr-1" : "pr-2"} ${selected ? "font-medium" : ""} ${muted && !selected ? "text-ink-2" : ""}`}>
         {icon && <span className={`flex size-4 shrink-0 items-center justify-center ${selected ? "text-ink" : "text-ink-2"}`}>{icon}</span>}
-        <span className={`min-w-0 flex-1 truncate ${indent ? "text-[12px]" : "text-[13px]"}`}>{label}</span>
+        {/* The side text wraps out of sight when the name leaves no room, so it shows whole or not at all. */}
+        <span className="flex h-5 min-w-0 flex-1 flex-wrap items-center justify-between gap-x-2 overflow-hidden leading-5">
+          <span className={`max-w-full truncate ${indent ? "text-[12px]" : "text-[13px]"}`}>{label}</span>
+          {typeof trailing === "string" && <span className="text-[11px] whitespace-nowrap text-ink-2 tabular">{trailing}</span>}
+        </span>
         {warn && <span className="text-warn" title="Needs attention"><Icon name="alert" size={12} /></span>}
-        {trailing != null && <span className="shrink-0 text-[11px] text-ink-2 tabular">{trailing}</span>}
+        {trailing != null && typeof trailing !== "string" && <span className="shrink-0 text-[11px] text-ink-2 tabular">{trailing}</span>}
       </button>
       {disclosure && <button type="button" aria-label={`${disclosure.open ? "Collapse" : "Expand"} ${label}`} aria-expanded={disclosure.open} onClick={disclosure.onToggle}
         className={`flex h-full w-6 shrink-0 items-center justify-center rounded-md text-ink-3 hover:text-ink focus-visible:opacity-100 group-hover:opacity-100 ${disclosure.open ? "" : "opacity-0"}`}>
