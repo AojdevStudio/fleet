@@ -58,6 +58,29 @@ impl Engine {
         })
     }
 
+    /// The last saved health and drift answer, for the Overview. Reads one file beside the inventory
+    /// and asks no machine. Demo data reads nothing.
+    ///
+    /// # Errors
+    ///
+    /// A sentence when the file is there and can't be used, or a setting was saved during the read.
+    pub fn read_checks(&self) -> Result<crate::read_checks::ChecksRead, String> {
+        use crate::read_checks::{ChecksRead, FILE_NAME, read_view};
+        let (config, settings_revision) = self.config_and_revision();
+        let view = if config.demo_mode {
+            crate::demo_checks::view(chrono::Utc::now())
+        } else {
+            read_view(&self.inventory_path().with_file_name(FILE_NAME))?
+        };
+        if self.config_and_revision().1 != settings_revision {
+            return Err("The settings changed during the read. Refresh again.".into());
+        }
+        Ok(ChecksRead {
+            settings_revision,
+            view,
+        })
+    }
+
     /// The board, only when the latest read of it worked.
     fn current_board(&self) -> Result<crate::broker::view::FleetBoard, String> {
         use crate::broker::view::BrokerView;

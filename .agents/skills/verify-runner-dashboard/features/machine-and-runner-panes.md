@@ -26,8 +26,8 @@ The breadcrumb links a runner back to its machine and the fleet.
 
 - Choose a machine row in the sidebar, or a runner row once its machine is unfolded with the
   chevron beside it.
-- Choose a machine row in the overview's `Machines` table.
-- Choose a job card on the overview's job board, which opens the runner doing it.
+- Choose a machine row in the runner overview's `Machines` table.
+- Choose a job card on the runner overview's job board, which opens the runner doing it.
 - Choose the machine name in a runner's breadcrumb.
 
 ## Driving it with verify.sh
@@ -51,8 +51,8 @@ Preconditions:
   `build (macOS)` in `acme-demo/ios-app`.
 - **Inventory comparison.** In the same pane, the `State` section reads `In the inventory`,
   host `studio`, state `In sync`. The snapshot has `heading "Labels"`.
-- **From a job card.** Choose `Fleet overview`, then the `Release · build (macOS)` card. Run
-  `$V browser click '[data-nav="overview"]'` and
+- **From a job card.** Choose `Runner overview`, then the `Release · build (macOS)` card. Run
+  `$V browser click '[data-nav="runners"]'` and
   `$V browser find text "Release · build (macOS)" click`. The breadcrumb reads `Fleet` › `studio`
   › `studio-1`.
 - **Back to the machine.** Choose `studio` in the breadcrumb. Run

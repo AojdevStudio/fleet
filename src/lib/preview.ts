@@ -1,4 +1,6 @@
+import type { FleetChecks } from "../bindings/FleetChecks";
 import type { FleetProjects } from "../bindings/FleetProjects";
+import checks from "../fixtures/demo-checks.json";
 import projects from "../fixtures/demo-projects.json";
 import type { FleetView } from "../bindings/FleetView";
 import fixture from "../fixtures/demo-fleet.json";
@@ -22,6 +24,15 @@ export function previewProjects(): FleetProjects {
   const asked = typeof location === "undefined" ? null : new URLSearchParams(location.search).get("projects");
   if (asked === "notSetUp") return { state: "notSetUp", path: "/Users/you/fleet/inventory/projects.toml" };
   return { ...(projects as FleetProjects), readAt: new Date().toISOString() } as FleetProjects;
+}
+
+/** Browser-only preview of the saved answer. `?checks=missing` or `?checks=failed` in the URL shows that state. */
+export async function previewChecks(): Promise<FleetChecks> {
+  const asked = typeof location === "undefined" ? null : new URLSearchParams(location.search).get("checks");
+  const path = "/Users/you/fleet/inventory/fleet-read.json";
+  if (asked === "missing") return { state: "missing", path };
+  if (asked === "failed") throw new Error(`${path} can't be used: it isn't a complete fleet-read-answer/v1 answer (line 1).`);
+  return shiftTimestamps(checks as FleetChecks, Date.now() - Date.parse(fixture.generatedAt));
 }
 
 /** Browser-only preview: the demo fixture with timestamps moved to now. */

@@ -19,7 +19,7 @@ attention` and its alerts inside `Monitoring`.
 
 ## How to get to it (user POV)
 
-- Open the app. `Needs attention` and `Active alerts` are the first sections of the overview.
+- Open the app. `Needs attention` and `Active alerts` are the first sections of the runner overview.
 - Choose a machine in the sidebar. Its pane has `Needs attention` and `Monitoring`.
 - On a desktop with notifications on, a notification about an alert names the machine to open.
 
@@ -30,7 +30,7 @@ Preconditions:
 - Baseline from the map README, with doctor passing.
 - The fixture has 4 open findings, 1 cleared finding and 1 low-disk alert on `mac-mini-02`.
 
-- **Rows and action text.** Run `$V browser click '[data-nav="overview"]'` and
+- **Rows and action text.** Run `$V browser click '[data-nav="runners"]'` and
   `$V browser get text '[data-section="Needs attention"]'`. It lists:
   - `build-linux-01 couldn't be checked` with `Check that the machine is on and its SSH server is
     running.`
@@ -50,10 +50,10 @@ Preconditions:
 - **Machine alert.** Run `$V browser click '[data-nav="machine:ts:nMini"]'` and
   `$V browser get text '[data-section="Monitoring"]'`. The low-disk alert shows with the same
   detail and action text.
-- **Cleared.** On the overview, run `$V browser click 'main details > summary'` (the first
+- **Cleared.** On the runner overview, run `$V browser click 'main details > summary'` (the first
   fold on the page is `Cleared 1`). It shows `win-builder couldn't be checked` with `Host
   unreachable.` and `Bring back`.
-- **Proof.** `$V capture alerts-and-attention overview` on the overview,
+- **Proof.** `$V capture alerts-and-attention overview` on the runner overview,
   `$V capture alerts-and-attention machine-mini` on `mac-mini-02` and
   `$V capture alerts-and-attention cleared-open` after opening `Cleared`.
 

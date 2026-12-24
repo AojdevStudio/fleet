@@ -35,7 +35,7 @@ limit they share.
 ## How to get to it (user POV)
 
 - Choose `Load balancing` in the Fleet group of the sidebar.
-- Press `ArrowDown` twice from the Fleet overview.
+- Press `ArrowDown` once from the Fleet overview.
 - Choose `studio` or `mac-mini-02` in the sidebar to see a machine's line, then choose the line.
 - Add `?broker=failed` or `?broker=notConfigured` to the preview URL to see those states.
 - Open Settings with the gear in the sidebar footer for the Fleet service setting.
@@ -51,7 +51,8 @@ Preconditions:
 
 - **Sidebar entry.** Run `$V browser click '[data-nav="load-balancing"]'`. The breadcrumb reads
   `Fleet` › `Load balancing`, the snapshot has `heading "Load balancing"`, and the sidebar row
-  reads `Load balancing 2 held, 1 waiting`.
+  reads `Load balancing 2 held, 1 waiting` in the accessibility tree and its tooltip. The row is too
+  narrow to show the counts, and the fleet overview's placement card shows them.
 - **Status.** `$V browser get text main` has `Read https://fleet.demo.example:7480 at`.
 - **Requests.** The same text has `newest 6 of 6`, the line that starts `Broker totals: Waiting 1,
   Held 2, Finished 1, Withdrawn 1, Left to caller 1`, and the six states in this order: `Waiting`,

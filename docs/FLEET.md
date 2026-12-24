@@ -159,7 +159,7 @@ Windows:     C:\gh-runners\acme\runner-01
 
 ## Using the app
 
-Machines are the inventory's hosts. The sidebar and the overview group them by `kind`:
+Machines are the inventory's hosts. The sidebar and the runner overview group them by `kind`:
 `Machines`, `Nodes`, `VPS`, `Storage`, and the runner VMs under `Runners` beside the central
 pools and unlinked runners. Each host is matched to its tailnet machine (as `ssh -G`
 resolves its target) and listed with its runners: declared runners, legacy runners
@@ -196,7 +196,7 @@ added by hand. It can still offer a device that the inventory holds under an unr
 example behind an alias that resolves to a LAN address. So check that a device isn't already in
 the inventory under another name before you paste its entry.
 
-- **Check now** (overview) or **Check** (a machine) reads GitHub with `gh` and probes hosts over
+- **Check now** (runner overview) or **Check** (a machine) reads GitHub with `gh` and probes hosts over
   SSH (`tailscale ssh` for `ssh_transport = "tailscale"`). The app checks once at launch, then
   on demand; health and local runner facts are also read over SSH every minute. An unreachable
   GitHub or host shows as *unknown*, never as missing, and one failure doesn't hide the other
@@ -518,7 +518,7 @@ pools = ["central-linux", "central-linux-kvm", "central-macos"]  # optional; all
 
 Write `[runner_up]` before the first `[[hosts]]` entry. The coordinator host can have no
 runners. Every minute the app runs `runner-up status --config <config>` and reads the config
-file over the host's SSH path. On a Mac it also runs `tart list`. The overview shows each
+file over the host's SSH path. On a Mac it also runs `tart list`. The runner overview shows each
 pool's places and how many are free, busy or unavailable, the waiting jobs and the running
 tart VMs. `GET /v1/pools` on the local API returns the same data. Nothing here changes the
 coordinator.

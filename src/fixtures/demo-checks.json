@@ -1,0 +1,127 @@
+{
+  "state": "read",
+  "path": "/Users/you/fleet/inventory/fleet-read.json",
+  "at": "2026-10-03T11:55:00Z",
+  "machines": [
+    {
+      "name": "dev-box",
+      "health": {
+        "state": "clean",
+        "detail": "",
+        "at": "2026-10-03T09:00:00Z",
+        "unread": 0
+      },
+      "config": {
+        "state": "clean",
+        "detail": "",
+        "at": "2026-10-03T09:00:00Z",
+        "unread": 0
+      }
+    },
+    {
+      "name": "dev-laptop",
+      "health": {
+        "state": "clean",
+        "detail": "",
+        "at": "2026-10-03T11:54:00Z",
+        "unread": 0
+      },
+      "config": {
+        "state": "found",
+        "detail": "drift shell-settings: 2 files differ from main",
+        "at": "2026-10-03T11:54:00Z",
+        "unread": 0
+      }
+    },
+    {
+      "name": "mac-mini-02",
+      "health": {
+        "state": "found",
+        "detail": "disk / is 93% full",
+        "at": "2026-10-03T11:54:00Z",
+        "unread": 0
+      },
+      "config": {
+        "state": "partlyRead",
+        "detail": "unknown github ssh push not read: this run may not use ssh",
+        "at": "2026-10-03T11:54:00Z",
+        "unread": 1
+      }
+    },
+    {
+      "name": "mac-mini-03",
+      "health": {
+        "state": "denied",
+        "detail": "T3 refused: this project does not allow the check",
+        "at": "2026-10-03T11:53:00Z",
+        "unread": 0
+      },
+      "config": {
+        "state": "denied",
+        "detail": "T3 refused: this project does not allow the check",
+        "at": "2026-10-03T11:53:00Z",
+        "unread": 0
+      }
+    },
+    {
+      "name": "pve-01",
+      "health": {
+        "state": "unknown",
+        "detail": "journal missing: this account cannot read the system journal",
+        "at": "2026-10-03T11:54:00Z",
+        "unread": 0
+      },
+      "config": {
+        "state": "partlyRead",
+        "detail": "unknown github ssh push not read: this run may not use ssh",
+        "at": "2026-10-03T11:54:00Z",
+        "unread": 1
+      }
+    },
+    {
+      "name": "spare-laptop",
+      "health": {
+        "state": "clean",
+        "detail": "",
+        "at": "2026-10-03T11:54:00Z",
+        "unread": 0
+      },
+      "config": {
+        "state": "partlyRead",
+        "detail": "unknown github ssh push not read: this run may not use ssh",
+        "at": "2026-10-03T11:54:00Z",
+        "unread": 1
+      }
+    },
+    {
+      "name": "studio",
+      "health": {
+        "state": "clean",
+        "detail": "",
+        "at": "2026-10-03T11:54:00Z",
+        "unread": 0
+      },
+      "config": {
+        "state": "clean",
+        "detail": "",
+        "at": "2026-10-03T11:54:00Z",
+        "unread": 0
+      }
+    },
+    {
+      "name": "win-builder",
+      "health": {
+        "state": "unavailable",
+        "detail": "no reply within 9 minutes",
+        "at": "2026-10-03T11:53:00Z",
+        "unread": 0
+      },
+      "config": {
+        "state": "unavailable",
+        "detail": "no reply within 9 minutes",
+        "at": "2026-10-03T11:53:00Z",
+        "unread": 0
+      }
+    }
+  ]
+}

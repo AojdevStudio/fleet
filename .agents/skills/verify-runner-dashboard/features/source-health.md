@@ -1,6 +1,6 @@
-# Source health on the overview
+# Source health on the runner overview
 
-Under the overview's heading, one line names each data source and how old its latest good read
+Under the runner overview's heading, one line names each data source and how old its latest good read
 is: `Tailscale`, `GitHub <login> runners` and `GitHub <login> jobs` for each account, and `Pools`
 when a coordinator is set. Every source has its own deadline, so a slow or dead source never
 blocks or blanks the others (#39). A failing source turns red and reads `<Source> failing, last
@@ -17,7 +17,7 @@ Slopalytics are not on this line: SSH shows per machine, and Slopalytics on the 
 
 ## How to get to it (user POV)
 
-- Open the overview. The line sits under `Fleet overview` and the counts.
+- Open the runner overview. The line sits under `Runner overview` and the counts.
 
 ## Driving it with verify.sh
 
@@ -26,7 +26,7 @@ Preconditions:
 - Baseline from the map README, with doctor passing.
 - No source fails in the fixture.
 
-- **The line.** Run `$V browser click '[data-nav="overview"]'` and `$V browser get text main`.
+- **The line.** Run `$V browser click '[data-nav="runners"]'` and `$V browser get text main`.
   It has `Tailscale`, `GitHub acme-demo runners`, `GitHub acme-demo jobs` and `Pools`, each
   followed by `just now` or an age, joined by ` · `.
 - **Nothing failing.** Run `$V browser get count 'main p .text-bad'`. It prints `0`.

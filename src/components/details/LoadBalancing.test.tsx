@@ -123,7 +123,7 @@ describe("no part of this view writes its own words", () => {
       view: readFileSync("src/components/details/LoadBalancing.tsx", "utf8"),
       model: readFileSync("src/lib/loadBalancing.ts", "utf8"),
       sidebar: section("src/components/Sidebar.tsx", 'kind: "load-balancing"', "\n"),
-      breadcrumb: section("src/components/DetailPane.tsx", 'selection.kind === "load-balancing"', "\n"),
+      breadcrumb: section("src/components/TopBar.tsx", '"load-balancing":', "\n"),
       settings: readFileSync("src/settings/BrokerSetting.tsx", "utf8"),
     };
     for (const [name, source] of Object.entries(sources)) expect(prose(source), name).toEqual([]);

@@ -11,6 +11,7 @@
 //! - `this_mac`: the inventory host this app runs on, read without SSH
 //! - `local_api`: the read-only loopback HTTP API
 //! - `add_machine`: inventory entries for tailnet devices outside the inventory
+//! - `read_checks`: the last saved health and drift answer, read from one local file
 //! - `recording`: the Recording row, from Cirro on each machine and the Slopalytics API
 //! - `t3`: hands a stuck job or a finding to a T3 Code thread through the local `t3` CLI
 //! - `demo`, `demo_desired`: a fictional dataset run through the same `derive`
@@ -20,6 +21,7 @@ mod atomic_write;
 pub mod broker;
 mod cli;
 pub mod demo;
+pub mod demo_checks;
 pub mod demo_desired;
 pub mod demo_projects;
 pub mod derive;
@@ -36,6 +38,7 @@ pub mod machine_diagnostics;
 pub mod model;
 pub mod monitoring;
 pub mod projects;
+pub mod read_checks;
 pub mod recording;
 pub mod rollout;
 pub mod runner_up;

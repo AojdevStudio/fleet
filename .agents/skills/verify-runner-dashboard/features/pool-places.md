@@ -20,7 +20,7 @@ the coordinator did not report are under `Not linked to a machine`.
 
 ## How to get to it (user POV)
 
-- On the overview, open `Central pools` or `Not linked to a machine`.
+- On the runner overview, open `Central pools` or `Not linked to a machine`.
 - In the sidebar, open `Runners` › `Central pools` and choose a place row.
 
 ## Driving it with verify.sh
@@ -43,7 +43,7 @@ Preconditions:
   `runner-up runs it in a place, so no SSH read covers it.`, and the `Labels` section reads
   `place pools vs GitHub` with `pools as of`. `Ephemeral` reads `One job per runner
   (runner-up)` only when GitHub doesn't say. In the fixture GitHub says `No`.
-- **Unlinked.** Go back to the overview with `$V browser click '[data-nav="overview"]'`, then
+- **Unlinked.** Go back to the runner overview with `$V browser click '[data-nav="runners"]'`, then
   open `[data-section="Not linked to a machine"] button[aria-expanded]`. It lists
   `cloud-gpu-1`.
 - **Proof.** `$V capture pool-places central-pools` and `$V capture pool-places runner-602`.
@@ -58,7 +58,7 @@ have no runners in the scanned repositories show only in the table, so check the
 
 ## Gotchas
 
-- `Central pools` is also a sidebar row. Use the `data-section` handle for the overview section.
+- `Central pools` is also a sidebar row. Use the `data-section` handle for the runner overview section.
 - A place links only from the coordinator's current read. When the pools read fails, the runner
   says `pools read failed`, not that it has no machine.
 - A place is shown only while it has runners. An idle linked place appears only in the table.

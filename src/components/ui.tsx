@@ -165,10 +165,10 @@ export function Stat({
   );
 }
 
-/** Horizontal usage bar: amber from 70% used, red from 85%. Callers show no bar for missing data. */
-export function Meter({ fraction, stale }: { fraction: number; stale?: boolean }) {
+/** Horizontal usage bar: amber from 70% used, red from 85%, or one color with `plain`. Callers show no bar for missing data. */
+export function Meter({ fraction, stale, plain }: { fraction: number; stale?: boolean; plain?: boolean }) {
   const pct = Math.max(0, Math.min(1, fraction)) * 100;
-  const color = pct >= 85 ? "var(--bad)" : pct >= 70 ? "var(--warn)" : "var(--meter)";
+  const color = plain ? "var(--meter)" : pct >= 85 ? "var(--bad)" : pct >= 70 ? "var(--warn)" : "var(--meter)";
   return (
     <div className="h-1 w-full overflow-hidden rounded-full bg-sunken" style={{ opacity: stale ? 0.45 : 1 }}>
       <div className="h-full rounded-full" style={{ width: `${pct}%`, background: color }} />

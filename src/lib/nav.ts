@@ -6,6 +6,7 @@ import { HOST_KIND_META, HOST_KINDS, hostsByKind } from "./hosts";
 /** What the detail pane shows. Keys are stable across refreshes. */
 export type Selection =
   | { kind: "overview" }
+  | { kind: "runners" }
   | { kind: "queue" }
   | { kind: "load-balancing" }
   | { kind: "projects" }
@@ -18,6 +19,7 @@ export type Selection =
 export function selectionId(s: Selection): string {
   switch (s.kind) {
     case "overview":
+    case "runners":
     case "queue":
     case "load-balancing":
     case "projects":
@@ -111,7 +113,7 @@ export function showsAddMachine(view: FleetView): boolean {
  * runner VMs, then Add host.
  */
 export function flattenNav(view: FleetView, collapsed: ReadonlySet<string>, open: OpenGroups): NavItem[] {
-  const items: NavItem[] = [{ selection: { kind: "overview" } }, { selection: { kind: "queue" } }, { selection: { kind: "load-balancing" } }, { selection: { kind: "projects" } }];
+  const items: NavItem[] = (["overview", "load-balancing", "projects", "runners", "queue"] as const).map((kind) => ({ selection: { kind } }));
   if (view.rollout.length > 0 && open.rollout) items.push({ selection: { kind: "moving" } }, { selection: { kind: "retiring" } });
   const byKind = hostsByKind(view.machines);
   for (const kind of HOST_KINDS) {

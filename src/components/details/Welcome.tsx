@@ -5,6 +5,11 @@ import { Button, Card, ErrorText } from "../ui";
 import { InventoryProblem } from "./shared";
 import { ClearedList } from "./Attention";
 
+/** Nothing is set up, so no page has anything to show. */
+export function needsWelcome(view: FleetView): boolean {
+  return view.orgs.length === 0 && view.machines.length === 0 && view.source === "live";
+}
+
 /** First run: no organization and no machines yet. */
 export function Welcome({ view }: { view: FleetView }) {
   const demo = useMutation({ mutationFn: () => commands.setDemoMode(true) });
