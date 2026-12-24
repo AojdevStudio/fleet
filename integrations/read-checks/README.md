@@ -39,7 +39,9 @@ the provider, model and options for every agent, and the time limit in `seconds`
    target. A route with `via` goes through that machine, which starts the one child.
 3. Save each reply unchanged in a run folder. Add one entry per dispatch, in order, to
    `attempts.json`: `{"machine", "at", "outcome", "detail", "receipt"}`. Add `"run"` when the task named a run id, and
-   `"tips"` (`{"<source>": "<commit>"}`) when it named branch tips.
+   `"tips"` (`{"<source>": "<commit>"}`) when it named branch tips. After the last reply, look each
+   tip up again and add `"moved"`: `{}` when none changed, or `{"<source>": "<what changed>"}`. Without it,
+   `drift` from that source reads `unknown`.
 4. Run `python3 report.py answer plan.json <run folder>`.
 
 `outcome` is `answered` (with the saved reply as `receipt`), `denied` when the machine, T3 or a

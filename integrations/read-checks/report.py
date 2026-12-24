@@ -103,7 +103,8 @@ def settled(plan, name, row, last, tips):
         return row
     if last.get("tips", {}) != tips:
         return {"state": "unknown", "detail": "this machine was asked about other commits than the first one"}
-    for source, reason in last.get("moved", {}).items():
+    moved = last.get("moved", {source: "nobody looked at the branch again after the run" for source in tips})
+    for source, reason in moved.items():
         used = any(f"{{src_{source.replace('-', '_')}}}" in arg for arg in plan["checks"][name]["argv"])
         if used and row["state"] == "drift":  # against the commit before, or against the one after: nobody can tell
             return row | {"state": "unknown", "detail": f"{reason}. It had read drift: {row['detail']}", "only_unread": False}

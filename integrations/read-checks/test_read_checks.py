@@ -441,7 +441,10 @@ class Followed(unittest.TestCase):
 
     def test_drift_beside_a_branch_that_moved_is_unknown_and_nothing_else_changes(self):
         drift, moved = {"config": ("drift", ["drift a"])}, {"moved": {"live-settings": "the branch moved"}}
-        self.assertEqual(self.states(self.report(("east", self.A, drift, {})))["east"], ("healthy", "drift"))
+        self.assertEqual(self.states(self.report(("east", self.A, drift, {"moved": {}})))["east"], ("healthy", "drift"))
+        unchecked = self.report(("east", self.A, drift, {}))
+        self.assertEqual(self.states(unchecked)["east"], ("healthy", "unknown"), "no word about the branch is not a branch that stood still")
+        self.assertIn("nobody looked", unchecked["machines"]["east"]["config"]["detail"])
         answer = self.report(("east", self.A, drift, moved), ("west", self.A, {"health": ("fault", ["oom x1"])}, moved))
         self.assertEqual(self.states(answer), {"east": ("healthy", "unknown"), "west": ("fault", "match")})
         self.assertEqual(answer["machines"]["east"]["config"]["detail"], "the branch moved. It had read drift: drift a")

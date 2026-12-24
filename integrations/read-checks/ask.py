@@ -193,8 +193,7 @@ def ask(plan_file, plan_url, commit, folder):
     thread, replies, problem = dispatch(plan, dispatcher_text(plan, others, commit, plan_url, run, tips), schema_file)
     attempts = local + record(others, replies, problem, asked, save)
     moved = moves(plan, tips)
-    if moved:
-        attempts = [attempt | {"moved": moved} for attempt in attempts]
+    attempts = [attempt | {"moved": moved} for attempt in attempts]
     (folder / "attempts.json").write_text(json.dumps(attempts, indent=1) + "\n")
     answer = build_answer(plan_file.read_bytes(), attempts, lambda name: (folder / name).read_text(), now())
     texts = {a["receipt"]: (folder / a["receipt"]).read_text() for a in attempts if "receipt" in a}
