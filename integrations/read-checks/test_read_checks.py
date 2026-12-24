@@ -333,13 +333,18 @@ class Answers(unittest.TestCase):
         def text(receipt):
             return f"{json.dumps(receipt)}\nreceipt-sha256: {collect.digest(receipt)}"
 
-        old = AT - datetime.timedelta(hours=2)
-        replies = {"denied": text(self.receipt(old, health=("denied", ["it refused"]))), "good": text(self.receipt())}
         first = {"machine": "east", "at": "t", "outcome": "answered", "receipt": "denied"}
-        for later, config in (({"outcome": "answered", "receipt": "good"}, "match"), ({"outcome": "unavailable", "detail": "gone"}, "unavailable"), ({"outcome": "answered", "receipt": "lost"}, "unknown")):
-            entries = [first, {"machine": "east", "at": "t", **later}]
-            rows = report.build_answer(self.BYTES, entries, replies.__getitem__, AT)["machines"]["east"]
-            self.assertEqual((rows["health"]["state"], rows["config"]["state"]), ("denied", config), later)
+        for minutes in (-120, 0, 3, 600):  # an old receipt, a fresh one, and two from a machine whose clock is ahead
+            denied = self.receipt(AT + datetime.timedelta(minutes=minutes), health=("denied", ["the first refusal"]))
+            denied["checks"]["health"]["baseline"] = self.receipt()["checks"]["health"]["baseline"]
+            replies = {"denied": text(denied), "good": text(self.receipt()), "again": text(self.receipt(health=("denied", ["another refusal"])))}
+            for later, config in (({"outcome": "answered", "receipt": "good"}, "match"), ({"outcome": "answered", "receipt": "again"}, "match"),
+                                  ({"outcome": "unavailable", "detail": "gone"}, "unavailable"), ({"outcome": "answered", "receipt": "lost"}, "unknown")):
+                last = {"machine": "east", "at": "t", **later}
+                for entries in ([first, last], [first, last, last]):
+                    rows = report.build_answer(self.BYTES, entries, replies.__getitem__, AT)["machines"]["east"]
+                    self.assertEqual((rows["health"]["state"], rows["config"]["state"]), ("denied", config), (minutes, later))
+                    self.assertEqual((rows["health"]["detail"], rows["health"]["baseline"]), ("the first refusal. A later attempt was ignored.", "healthy"))
 
     def test_a_missing_reply_is_unknown_there_and_leaves_other_machines_and_denials_alone(self):
         def missing(name):

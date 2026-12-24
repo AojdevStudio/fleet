@@ -21,6 +21,7 @@ OUTCOMES = ("answered", "denied", "unavailable")
 CLEAN = {"healthy", "match"}
 STATES = CLEAN | {"fault", "drift", "unknown", "denied"}
 FUTURE_SECONDS = 120
+LATER = ". A later attempt was ignored."
 # What reading a field of a damaged receipt can raise.
 DAMAGE = (AttributeError, IndexError, KeyError, TypeError, ValueError)
 MARK = "receipt-sha256: "
@@ -82,10 +83,10 @@ def machine_answer(plan, plan_sha256, machine, attempts, receipts, at):
         return every("denied", denied["detail"] + later, asked=denied["at"])
     rows = [attempt_rows(plan, plan_sha256, machine, attempt, receipts, at, every) for attempt in attempts]
     answer = rows[-1]
-    for earlier in rows[:-1]:
+    for earlier in reversed(rows[:-1]):  # so the first denial is the one that stays
         for name, row in earlier.items():
-            if row["state"] == "denied" and answer[name]["state"] != "denied":
-                answer[name] = row | {"detail": row["detail"] + ". A later attempt was ignored."}
+            if row["state"] == "denied":
+                answer[name] = row | {"detail": row["detail"].removesuffix(LATER) + LATER}
     return answer
 
 
@@ -138,9 +139,11 @@ def current_row(plan, receipt, name, at):
         "only_unread": check["state"] == "unknown" and finished_unread and 0 < check["unread"] == check["findings_total"],
         "same_as_baseline": all(check[key] == baseline[key] for key in ("state", "findings_sha256")),
     }
+    if check["state"] == "denied":
+        return row  # Neither age nor a wrong clock undoes a refusal.
     if age < -FUTURE_SECONDS:
         row |= {"state": "unknown", "detail": "the receipt is from the future", "only_unread": False}
-    elif check["state"] != "denied" and age > plan["max_age_minutes"] * 60:
+    elif age > plan["max_age_minutes"] * 60:
         row |= {"state": "stale", "detail": f"was {check['state']} {int(age // 60)} minutes ago"}
     elif check["ssh_attempts"] and check["state"] in CLEAN:
         row |= {"state": "unknown", "detail": f"the check tried SSH {len(check['ssh_attempts'])} times"}
