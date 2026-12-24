@@ -366,5 +366,36 @@ class Answers(unittest.TestCase):
                 report.build_answer(self.BYTES, [entry], None, AT)
 
 
+class Task(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.home = Path(folder.name).resolve()
+        (self.home / ".bun/bin").mkdir(parents=True)
+        for name in ("gh", "python3"):  # stand-ins, first on the PATH the task sets
+            stub = self.home / ".bun/bin" / name
+            stub.write_text(f"#!/bin/sh\nfor a in {name} \"$@\"; do printf '%s\\n' \"$a\" >> \"$HOME/calls\"; done\n")
+            stub.chmod(0o755)
+
+    def test_the_task_passes_every_value_as_plain_text(self):
+        hostile = "a b'; touch \"$HOME/ran\"; $(touch $HOME/ran) `touch $HOME/ran` #"
+        workdir = self.home / hostile.replace("/", "_")
+        workdir.mkdir()
+        text = report.task({"machines": {hostile: {"workdir": str(workdir)}}}, hostile, hostile, hostile)
+        script = text.split("<<'EOS'\n")[1].split("\nEOS\n")[0]
+        subprocess.run(["/bin/sh"], input=script, text=True, check=True, env={"HOME": str(self.home), "PATH": "/usr/bin:/bin"})
+        self.assertFalse((self.home / "ran").exists())
+        calls = (self.home / "calls").read_text().splitlines()
+        self.assertEqual(calls.count(hostile), 2, "the plan address and the machine name")
+        self.assertTrue(any(call.endswith(f"?ref={hostile}") for call in calls))
+        self.assertEqual(list(workdir.iterdir()), [])
+
+    def test_a_value_that_could_end_the_script_early_is_refused(self):
+        plan = {"machines": {"east": {}, "ea\nst": {}, "west": {"workdir": "/tmp\nEOS\nid"}}}
+        for args in (("ea\nst", COMMIT, "url"), ("east", "a\nEOS", "url"), ("east", COMMIT, "url\nEOS\nid"), ("west", COMMIT, "url")):
+            with self.assertRaises(ValueError):
+                report.task(plan, *args)
+
+
 if __name__ == "__main__":
     unittest.main()

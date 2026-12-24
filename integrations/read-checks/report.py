@@ -12,6 +12,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import shlex
 import sys
 
 from collect import MAX_FINDINGS, SCHEMA, digest, is_unread, now, stamp
@@ -192,18 +193,21 @@ def markdown(answer):
 
 def task(plan, machine, commit, plan_url):
     """The whole task text for one machine. Both downloads name a commit and use GitHub's HTTPS API."""
-    workdir = plan["machines"][machine].get("workdir", "${TMPDIR:-/tmp}")
+    workdir = plan["machines"][machine].get("workdir")
     collector = f"repos/AojdevStudio/fleet/contents/integrations/read-checks/collect.py?ref={commit}"
+    if any(not value.isprintable() for value in (machine, collector, plan_url, workdir or "")):
+        raise ValueError("a plan value or address holds a line break or control character")
+    folder = shlex.quote(workdir) if workdir else '"${TMPDIR:-/tmp}"'
     return f"""Read-only machine check. Start no agent, never use ssh, and change nothing. Run this as one shell command. It can take 3 minutes.
 
 sh <<'EOS'
 set -eu
 PATH="$HOME/.bun/bin:/opt/homebrew/bin:$HOME/.local/bin:$HOME/.local/share/mise/shims:$PATH"
-d=$(mktemp -d "{workdir}/fleet-read-task.XXXXXX")
+d=$(mktemp -d {folder}/fleet-read-task.XXXXXX)
 trap 'rm -rf "$d"' EXIT
-gh api -H 'Accept: application/vnd.github.raw' '{collector}' > "$d/collect.py"
-gh api -H 'Accept: application/vnd.github.raw' '{plan_url}' > "$d/plan.json"
-python3 -I "$d/collect.py" "$d/plan.json" {machine}
+gh api -H 'Accept: application/vnd.github.raw' {shlex.quote(collector)} > "$d/collect.py"
+gh api -H 'Accept: application/vnd.github.raw' {shlex.quote(plan_url)} > "$d/plan.json"
+python3 -I "$d/collect.py" "$d/plan.json" {shlex.quote(machine)}
 EOS
 
 Return its complete output exactly, in one code block, and nothing else. If it is denied or fails, return that exact text. Do not try again and do not try another way."""
