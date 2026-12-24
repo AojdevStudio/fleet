@@ -466,7 +466,9 @@ class Ask(unittest.TestCase):
             self.assertEqual(self.states(reply), {"east": "healthy", "west": expected[0], "far": expected[1]}, reply)
         self.assertEqual(self.states("server is down", 1), {"east": "healthy", "west": "unavailable", "far": "unavailable"})
         # A failed dispatcher's answers are not used, but a refusal in any of its replies is.
-        for refusal in (self.entry("far", "denied", "refused"), self.entry("far", text="FLEET-READ-DENIED\nno"), self.entry("far", "denied") | {"text": None},
+        for refusal in (self.entry("far", "denied", "refused"), self.entry("far", text="FLEET-READ-DENIED\nno"), self.entry("far", text="```\nFLEET-READ-DENIED\nno\n```"),
+                        self.entry("far", "unavailable", "FLEET-READ-DENIED\nPermission denied"), self.entry("far", "unavailable", "Error: permission denied"),
+                        self.entry("far", text=f"FLEET-READ-DENIED\n{self.receipt('far')}"), self.entry("far", "denied") | {"text": None},
                         self.entry("far", text=self.receipt("far", health=("denied", ["it refused"])))):
             self.assertEqual(self.states([west, refusal], 1), {"east": "healthy", "west": "unavailable", "far": "denied"}, refusal)
             self.assertEqual(self.states([west, refusal, self.entry("far")]), {"east": "healthy", "west": "healthy", "far": "denied"}, refusal)
