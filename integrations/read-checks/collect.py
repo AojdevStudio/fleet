@@ -251,6 +251,15 @@ def run_group(command, folder, env):
     return child.returncode, output, errors
 
 
+def interpret(reader, exit_code, output, errors, asked):
+    """Output of the wrong shape is unknown for this check. It never costs the other checks their answers."""
+    try:
+        # The config check prints drift on stderr. A verdict is JSON on stdout alone.
+        return READERS[reader](exit_code, output + (errors if reader == "config-sync" else ""), asked)
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError) as error:
+        return "unknown", [f"the output has the wrong shape ({type(error).__name__}, exit {exit_code})"]
+
+
 def run_check(name, check, values, work, guard):
     """One command, guarded or as the unguarded baseline (guard None)."""
     argv = [arg.format_map(values) for arg in (check["argv"] if guard else check.get("baseline_argv", check["argv"]))]
@@ -271,20 +280,18 @@ def run_check(name, check, values, work, guard):
         if guard and exit_code == GUARD_FAILED:
             state, findings = "unknown", [f"not run: {errors.strip()}"]
         else:
-            # The config check prints drift on stderr. A verdict is JSON on stdout alone.
-            state, findings = READERS[reader](exit_code, output + (errors if reader == "config-sync" else ""), values)
+            state, findings = interpret(reader, exit_code, output, errors, values)
     except subprocess.TimeoutExpired:
         exit_code, output, errors, state, findings = None, "", "", "unknown", [f"no answer in {CHECK_SECONDS} seconds"]
     except OSError as error:
         exit_code, output, errors, state, findings = None, "", "", "unknown", [f"could not start: {error}"]
     findings = [finding.replace(str(work), "<work>") for finding in findings]
-    facts = sorted(finding for finding in findings if not is_unread(finding))
     result = {
         "state": state,
         "findings": [finding[:240] for finding in findings[:MAX_FINDINGS]],
         "findings_total": len(findings),
-        "unread": len(findings) - len(facts),
-        "facts_sha256": hashlib.sha256("\n".join(facts).encode()).hexdigest(),
+        "unread": sum(map(is_unread, findings)),
+        "findings_sha256": hashlib.sha256("\n".join(sorted(findings)).encode()).hexdigest(),
         "argv": [arg.replace(str(work), "<work>") for arg in argv],
         "exit": exit_code,
         "started": stamp(started),
@@ -361,7 +368,7 @@ def collect(plan_bytes, machine):
                 runs[name] = (pool.submit(run_check, name, check, values, work, guard), pool.submit(run_check, name, check, values, work, None))
             for name, (guarded, baseline) in runs.items():
                 known = baseline.result()
-                keep = ("state", "findings", "findings_total", "unread", "facts_sha256", "argv", "exit", "ended")
+                keep = ("state", "findings", "findings_total", "unread", "findings_sha256", "argv", "exit", "ended")
                 receipt["checks"][name] = {**guarded.result(), "baseline": {key: known[key] for key in keep}}
     receipt["ended"] = stamp(now())
     return receipt

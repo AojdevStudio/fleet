@@ -50,6 +50,19 @@ class Readers(unittest.TestCase):
                        {"window": {"since": "2025-11-30T11:54:00.000000Z", "until": "2025-11-30T11:59:00.000000Z"}}, {"collected": {}}, {"window": {}}):
             self.assertEqual(collect.read_host_diagnose(0, json.dumps(good | change), ASKED)[0], "unknown", change)
 
+    def test_output_of_the_wrong_shape_is_unknown_for_every_reader(self):
+        good = json.loads(verdict("ok"))
+        shapes = [good | {key: value} for key in good for value in (None, [], "x", 1, {"sources": [1]})] + [None, 1, [], {"jobs": None}, {"jobs": [None]}]
+        for reader, shape, code in itertools.product(("host-diagnose", "swamp-host-diagnose"), shapes, (0, 1)):
+            wrapped = {"jobs": [{"steps": [{"name": "diagnose", "outputs": {"exitCode": code, "stdout": json.dumps(shape)}}]}]}
+            for output in (shape, wrapped):
+                state, findings = collect.interpret(reader, code, json.dumps(output), "", ASKED)
+                if state == "healthy":  # only when the damaged field is one the verdict does not rest on
+                    self.assertEqual({key for key in good if shape[key] != good[key]} - {"faults", "counts"}, set())
+                else:
+                    self.assertEqual(state, "unknown", (reader, output))
+                    self.assertTrue(findings)
+
     def test_a_workflow_run_without_a_verdict_is_unknown(self):
         step = {"name": "diagnose", "outputs": {"exitCode": 0, "stdout": verdict("ok")}}
         self.assertEqual(collect.read_swamp_host_diagnose(0, json.dumps({"jobs": [{"steps": [step]}]}), ASKED)[0], "healthy")
@@ -115,8 +128,13 @@ class Guard(unittest.TestCase):
         lines = "; ".join(f"echo 'drift {n}'" for n in range(collect.MAX_FINDINGS))
         runs = [self.run_guarded(f"echo 'ok a'; {lines}; echo '{last}'; exit 1", "path", name) for name, last in (("a", "drift x"), ("b", "drift y"), ("c", "unknown z"))]
         self.assertEqual(runs[0]["findings"], runs[1]["findings"])
-        self.assertEqual(len({run["facts_sha256"] for run in runs}), 3)
+        self.assertEqual(len({run["findings_sha256"] for run in runs}), 3)
         self.assertEqual([run["unread"] for run in runs], [0, 0, 1])
+
+    def test_leaving_another_fact_unread_is_a_difference(self):
+        a, b = (self.run_guarded(f"echo 'ok {read}'; echo 'unknown {unread}'; exit 3", "path", read) for read, unread in ("ab", "ba"))
+        self.assertEqual((a["state"], a["unread"]), (b["state"], b["unread"]))
+        self.assertNotEqual(a["findings_sha256"], b["findings_sha256"])
 
     def test_a_check_does_not_run_when_the_guard_does_not_hold(self):
         ran = self.work / "ran"
@@ -182,7 +200,7 @@ class Answers(unittest.TestCase):
 
     def receipt(self, ended=AT, **checks):
         def check(state, findings=(), attempts=()):
-            run = {"state": state, "findings": list(findings), "findings_total": len(findings), "unread": 0, "facts_sha256": "f",
+            run = {"state": state, "findings": list(findings), "findings_total": len(findings), "unread": 0, "findings_sha256": "f" * 64,
                    "argv": ["check"], "exit": 1 if findings else 0, "ended": collect.stamp(ended)}
             return {**run, "guard": "kernel", "ssh_attempts": list(attempts), "baseline": dict(run)}
 
@@ -228,28 +246,44 @@ class Answers(unittest.TestCase):
         good = self.receipt()
         text = f"{json.dumps(good)}\nreceipt-sha256: {collect.digest(good)}"
         self.assertEqual(self.states(text=text.replace(", ", ",\n"))["health"], "healthy")
-        for changed in (text.replace('"healthy"', '"fault"', 1), text.split("receipt-sha256")[0], "I could not run it.", "receipt-sha256: "):
+        for changed in (text.replace('["check"]', '["other"]', 1), text.split("receipt-sha256")[0], "I could not run it.", "receipt-sha256: "):
             self.assertEqual(set(self.states(text=changed).values()), {"unknown"}, changed)
         for key, value in {"machine": "west", "hostname": "west", "plan_sha256": "0", "sources": {"settings": "b" * 40}, "checks": {}, "schema": "other"}.items():
             foreign = copy.deepcopy(good) | {key: value}
             self.assertEqual(set(self.states(foreign).values()), {"unknown"}, key)
 
-    def test_a_clean_state_with_findings_or_a_failing_exit_is_unknown(self):
-        for key, value in (("exit", 3), ("findings_total", 1)):
+    def test_a_run_that_contradicts_itself_is_unknown_in_the_check_and_in_its_baseline(self):
+        changes = [{"exit": 3}, {"findings_total": 1}, {"findings": ["drift a"]}, {"findings": ["drift a"], "findings_total": 1}, {"unread": 1}, {"state": "perfect"}, {"state": "drift"}]
+        for change, baseline in itertools.product(changes, (False, True)):
             receipt = self.receipt()
-            receipt["checks"]["config"][key] = value
-            self.assertEqual(self.states(receipt)["config"], "unknown", key)
+            check = receipt["checks"]["config"]
+            (check["baseline"] if baseline else check).update(change)
+            self.assertEqual(self.states(receipt)["config"], "unknown", (change, baseline))
+
+    def test_a_receipt_with_any_field_missing_or_emptied_is_unknown_and_never_stops_the_report(self):
+        fields = [(key,) for key in self.receipt() if key != "collector"]
+        fields += [("checks", "config", key) for key in self.receipt()["checks"]["config"]] + [("checks", "config", "baseline", key) for key in ("state", "findings", "exit", "unread")]
+        for path, damage in itertools.product(fields, ("drop", None)):
+            receipt = self.receipt()
+            parent = receipt
+            for key in path[:-1]:
+                parent = parent[key]
+            if damage == "drop":
+                del parent[path[-1]]
+            else:
+                parent[path[-1]] = None
+            self.assertEqual(self.states(receipt)["config"], "unknown", (path, damage))
 
     def test_the_table_says_when_facts_were_only_left_unread(self):
         for total, text in ((1, "| **healthy** | **unknown**, nothing found, 1 not read |"), (2, "| **healthy** | **unknown** |")):
-            receipt = self.receipt(config=("unknown", ["unknown push not read"]))
-            receipt["checks"]["config"] |= {"unread": 1, "findings_total": total}
+            receipt = self.receipt(config=("unknown", ["unknown push not read", "the check did not finish"][:total]))
+            receipt["checks"]["config"]["unread"] = 1
             answer = {"at": "t", "plan_sha256": "p", "machines": self.ask(receipt)}
             self.assertIn(f"| east {text}", report.markdown(answer))
 
     def test_any_difference_from_the_baseline_is_named(self):
         self.assertTrue(self.ask(self.receipt())["east"]["config"]["same_as_baseline"])
-        for key, value in (("state", "drift"), ("unread", 1), ("facts_sha256", "g")):
+        for key, value in (("state", "healthy"), ("findings_sha256", "e" * 64)):
             receipt = self.receipt()
             receipt["checks"]["config"]["baseline"][key] = value
             self.assertFalse(self.ask(receipt)["east"]["config"]["same_as_baseline"], key)

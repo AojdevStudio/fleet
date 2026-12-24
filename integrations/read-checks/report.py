@@ -14,11 +14,12 @@ from pathlib import Path
 import re
 import sys
 
-from collect import SCHEMA, digest, now, stamp
+from collect import MAX_FINDINGS, SCHEMA, digest, now, stamp
 
 # An attempt ends in one of these. Only "answered" can carry a receipt.
 OUTCOMES = ("answered", "denied", "unavailable")
 CLEAN = {"healthy", "match"}
+STATES = CLEAN | {"fault", "drift", "unknown"}
 FUTURE_SECONDS = 120
 MARK = "receipt-sha256: "
 
@@ -38,6 +39,15 @@ def read_receipt(text):
     return receipt
 
 
+def consistent(run):
+    """A clean run exited 0 and found nothing. Any other run names what it found."""
+    total = run["findings_total"]
+    shown = len(run["findings"]) == min(total, MAX_FINDINGS) and 0 <= run["unread"] <= total
+    clean = run["state"] in CLEAN
+    hashed = re.fullmatch("[0-9a-f]{64}", run["findings_sha256"])
+    return run["state"] in STATES and shown and hashed and clean == (total == 0) and (not clean or run["exit"] == 0)
+
+
 def refuse(plan, plan_sha256, machine, receipt):
     """Why this receipt does not answer for this machine and plan, or None."""
     if receipt.get("schema") != SCHEMA:
@@ -53,8 +63,10 @@ def refuse(plan, plan_sha256, machine, receipt):
     if set(receipt["checks"]) != set(plan["checks"]):
         return "the receipt does not hold the planned checks"
     for name, check in receipt["checks"].items():
-        if check["state"] in CLEAN and (check["exit"] != 0 or check["findings_total"] != 0):
+        if not consistent(check) or not consistent(check["baseline"]):
             return f"the {name} result contradicts itself"
+        if check["guard"] not in ("kernel", "path") or not isinstance(check["ssh_attempts"], list):
+            return f"the {name} result does not say how SSH was blocked"
     return None
 
 
@@ -77,38 +89,39 @@ def machine_answer(plan, plan_sha256, machine, attempts, receipts, at):
     try:
         receipt = read_receipt(receipts(last["receipt"]))
         problem = refuse(plan, plan_sha256, machine, receipt)
+        if not problem:
+            return {name: check_answer(plan, receipt, check, at) for name, check in receipt["checks"].items()}
     except OSError:
         problem = "the saved reply is missing"
     except (KeyError, ValueError, IndexError, TypeError, AttributeError) as error:
         problem = f"the receipt cannot be read: {error}"
-    if problem:
-        return every("unknown", problem, asked=last["at"])
+    return every("unknown", problem, asked=last["at"])
 
-    answer = {}
-    for name, check in receipt["checks"].items():
-        age = (at - when(check["ended"])).total_seconds()
-        baseline = check["baseline"]
-        row = {
-            "state": check["state"],
-            "detail": "; ".join(check["findings"]),
-            "ran": " ".join(check["argv"]),
-            "on": receipt["hostname"],
-            "at": check["ended"],
-            "guard": check["guard"],
-            "ssh_attempts": check["ssh_attempts"],
-            "baseline": baseline["state"],
-            "unread": check["unread"],
-            "findings_total": check["findings_total"],
-            "same_as_baseline": all(check[key] == baseline[key] for key in ("state", "unread", "facts_sha256")),
-        }
-        if age < -FUTURE_SECONDS:
-            row |= {"state": "unknown", "detail": "the receipt is from the future"}
-        elif age > plan["max_age_minutes"] * 60:
-            row |= {"state": "stale", "detail": f"was {check['state']} {int(age // 60)} minutes ago"}
-        elif check["ssh_attempts"] and check["state"] in CLEAN:
-            row |= {"state": "unknown", "detail": f"the check tried SSH {len(check['ssh_attempts'])} times"}
-        answer[name] = row
-    return answer
+
+def check_answer(plan, receipt, check, at):
+    """One check's state now, from a receipt that passed `refuse`."""
+    age = (at - when(check["ended"])).total_seconds()
+    baseline = check["baseline"]
+    row = {
+        "state": check["state"],
+        "detail": "; ".join(check["findings"]),
+        "ran": " ".join(check["argv"]),
+        "on": receipt["hostname"],
+        "at": check["ended"],
+        "guard": check["guard"],
+        "ssh_attempts": check["ssh_attempts"],
+        "baseline": baseline["state"],
+        "unread": check["unread"],
+        "findings_total": check["findings_total"],
+        "same_as_baseline": all(check[key] == baseline[key] for key in ("state", "findings_sha256")),
+    }
+    if age < -FUTURE_SECONDS:
+        row |= {"state": "unknown", "detail": "the receipt is from the future"}
+    elif age > plan["max_age_minutes"] * 60:
+        row |= {"state": "stale", "detail": f"was {check['state']} {int(age // 60)} minutes ago"}
+    elif check["ssh_attempts"] and check["state"] in CLEAN:
+        row |= {"state": "unknown", "detail": f"the check tried SSH {len(check['ssh_attempts'])} times"}
+    return row
 
 
 def build_answer(plan_bytes, attempts, receipts, at):
@@ -140,7 +153,7 @@ def markdown(answer):
     for machine, checks in answer["machines"].items():
         for name, row in checks.items():
             proof = f" Ran `{row['ran']}` on {row['on']}, ended {row['at']}, SSH guard {row['guard']}, {len(row['ssh_attempts'])} SSH attempts." if "ran" in row else ""
-            parity = f" Unguarded baseline: {row['baseline']}{', same facts' if row['same_as_baseline'] else ', facts differ'}{', ' + str(row['unread']) + ' left unread' if row['unread'] else ''}." if "ran" in row else ""
+            parity = f" Unguarded baseline: {row['baseline']}{', same findings' if row['same_as_baseline'] else ', findings differ'}{', ' + str(row['unread']) + ' left unread' if row['unread'] else ''}." if "ran" in row else ""
             lines.append(f"- {machine} {name}: {row['state']}. {row['detail'].rstrip('.') + '.' if row['detail'] else ''}{proof}{parity}")
     return "\n".join(lines)
 
