@@ -19,6 +19,7 @@ import re
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -140,16 +141,6 @@ def landlock(binaries):
     create, add, restrict = 444, 445, 446
     execute, connect = 1, 2
 
-    class Ruleset(ctypes.Structure):
-        _fields_ = [("fs", ctypes.c_uint64), ("net", ctypes.c_uint64)]
-
-    class PathRule(ctypes.Structure):
-        _pack_ = 1
-        _fields_ = [("access", ctypes.c_uint64), ("fd", ctypes.c_int32)]
-
-    class PortRule(ctypes.Structure):
-        _fields_ = [("access", ctypes.c_uint64), ("port", ctypes.c_uint64)]
-
     def call(*args):
         result = libc.syscall(*args)
         if result < 0:
@@ -158,12 +149,12 @@ def landlock(binaries):
 
     if call(create, None, ctypes.c_size_t(0), 1) < 4:
         raise OSError(errno.ENOSYS, "this kernel's landlock cannot block a port")
-    rules = call(create, ctypes.byref(Ruleset(execute, connect)), ctypes.c_size_t(16), 0)
+    rules = call(create, struct.pack("=QQ", execute, connect), ctypes.c_size_t(16), 0)
 
     def allow(path):
         fd = os.open(path, os.O_PATH | os.O_CLOEXEC)
         try:
-            call(add, rules, 1, ctypes.byref(PathRule(execute, fd)), 0)
+            call(add, rules, 1, struct.pack("=Qi", execute, fd), 0)
         finally:
             os.close(fd)
 
@@ -181,7 +172,7 @@ def landlock(binaries):
     allow_below("/")
     for port in range(65536):
         if port != 22:
-            call(add, rules, 2, ctypes.byref(PortRule(connect, port)), 0)
+            call(add, rules, 2, struct.pack("=QQ", connect, port), 0)
     if libc.prctl(38, 1, 0, 0, 0) != 0:  # PR_SET_NO_NEW_PRIVS
         raise OSError(ctypes.get_errno(), "no_new_privs")
     call(restrict, rules, 0)
