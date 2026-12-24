@@ -1,0 +1,222 @@
+"""The real guard, collector and report on this machine. Machines, hosts and repositories are fictional."""
+
+import copy
+import datetime
+import hashlib
+import itertools
+import json
+from pathlib import Path
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import collect
+import report
+
+AT = datetime.datetime(2026, 1, 2, 12, 0, tzinfo=datetime.timezone.utc)
+COMMIT = "a" * 40
+
+
+def verdict(status, coverage="full", **more):
+    sources = [] if coverage == "full" else [{"name": "journal", "state": "missing", "detail": "not readable"}]
+    return json.dumps({"schema": "host-diagnose/v1", "status": status, "faults": [], "counts": {}, "coverage": {"state": coverage, "sources": sources}, **more})
+
+
+class Readers(unittest.TestCase):
+    def test_health_is_clean_only_with_full_coverage_and_a_matching_exit(self):
+        read = collect.read_host_diagnose
+        self.assertEqual(read(0, verdict("ok")), ("healthy", []))
+        self.assertEqual(read(1, verdict("fault", faults=["oom"], counts={"oom": 2})), ("fault", ["oom x2"]))
+        for exit_code, output in [(0, verdict("unknown", "none")), (0, verdict("ok", "partial")), (1, verdict("ok")), (0, ""), (255, "ssh: denied"), (0, "[]"),
+                                  (2, json.dumps({"schema": "host-diagnose/v1", "status": "error", "error": "wrong machine"}))]:
+            state, findings = read(exit_code, output)
+            self.assertEqual(state, "unknown", output)
+            self.assertTrue(findings)
+
+    def test_a_workflow_run_without_a_verdict_is_unknown(self):
+        step = {"name": "diagnose", "outputs": {"exitCode": 0, "stdout": verdict("ok")}}
+        self.assertEqual(collect.read_swamp_host_diagnose(0, json.dumps({"jobs": [{"steps": [step]}]}))[0], "healthy")
+        for output in ["", "{}", json.dumps({"jobs": [{"steps": []}]}), json.dumps({"jobs": [{"steps": [{"name": "diagnose"}]}]})]:
+            self.assertEqual(collect.read_swamp_host_diagnose(0, output)[0], "unknown", output)
+
+    def test_config_states_need_an_exit_code_that_fits_the_lines(self):
+        ok, unread, drift = "ok      a @ east", "unknown b not read @ east", "drift   c @ east"
+        expected = {(True, False, False, 0): "match", (True, True, False, 3): "unknown", (True, False, True, 1): "drift", (True, True, True, 1): "drift"}
+        for has_ok, has_unread, has_drift, code in itertools.product([True, False], [True, False], [True, False], [0, 1, 2, 3, 97, 255]):
+            output = "\n".join(line for line, on in [(ok, has_ok), (unread, has_unread), (drift, has_drift)] if on)
+            state, findings = collect.read_config_sync(code, output)
+            self.assertEqual(state, expected.get((has_ok, has_unread, has_drift, code), "unknown"), (output, code))
+            self.assertTrue(findings or state == "match")
+            if has_drift:
+                self.assertIn(drift, findings)
+
+
+class Guard(unittest.TestCase):
+    """Uses this machine's own ssh client, and connects only to a port on this machine."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.work = Path(folder.name).resolve()
+
+    def run_guarded(self, script, guard="kernel", name="check"):
+        check = {"argv": ["/bin/sh", "-c", script], "reader": "config-sync", "cwd": "/"}
+        return collect.run_check(name, check, {"home": "/"}, self.work, guard)
+
+    def test_an_ssh_call_hidden_in_a_nested_script_is_refused_and_recorded(self):
+        nested = self.work / "nested.sh"
+        nested.write_text("ssh -T git@example.test || echo 'unknown inner ssh failed'\ngit ls-remote git@example.test:a/b.git\nexit 3\n")
+        for guard in ("path", "kernel"):
+            result = self.run_guarded(f"echo 'ok a'; sh {nested}", guard, guard)
+            self.assertEqual([line.split()[0] for line in result["ssh_attempts"]], ["ssh", "ssh"], result)
+            self.assertEqual(result["state"], "unknown")
+
+    def test_the_kernel_guard_stops_an_absolute_path_and_port_22(self):
+        ssh = shutil.which("ssh")
+        if not ssh:
+            self.skipTest("this machine has no ssh client")
+        dial = f"{sys.executable} -c 'import socket;s=socket.socket();s.settimeout(5);print(\"unknown dial\", s.connect_ex((\"127.0.0.1\", 22)))'"
+        result = self.run_guarded(f"echo 'ok a'; {ssh} -V || echo 'unknown ssh refused'; {dial}; exit 3")
+        self.assertIn("unknown ssh refused", result["findings"])
+        self.assertTrue({"unknown dial 1", "unknown dial 13"} & set(result["findings"]), result["findings"])
+
+    def test_other_programs_and_ports_still_work(self):
+        with socket.create_server(("127.0.0.1", 0)) as server:
+            port = server.getsockname()[1]
+            dial = f"{sys.executable} -c 'import socket;socket.create_connection((\"127.0.0.1\", {port}), 5);print(\"ok dial\")'"
+            self.assertEqual(self.run_guarded(dial)["state"], "match")
+
+    def test_a_check_does_not_run_when_the_guard_does_not_hold(self):
+        ran = self.work / "ran"
+        shims = self.work / "shims"
+        collect.write_shims(shims)
+        (shims / "ssh").unlink()
+        env = collect.base_env()
+        env["PATH"] = f"{shims}:{env['PATH']}"
+        done = subprocess.run([sys.executable, collect.__file__, "--guarded", "path", str(shims), "/usr/bin/touch", str(ran)], env=env, capture_output=True, text=True)
+        self.assertEqual(done.returncode, collect.GUARD_FAILED)
+        self.assertFalse(ran.exists())
+
+
+class Collector(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name).resolve()
+        repo = self.root / "repo"
+        repo.mkdir()
+        (repo / "check.sh").write_text('echo "ok      file @ $1"\nexit 0\n')
+        git = ["git", "-C", str(repo), "-c", "user.name=T", "-c", "user.email=t@example.test"]
+        for args in (["init", "-q"], ["add", "."], ["commit", "-qm", "check"]):
+            subprocess.run([*git, *args], check=True, capture_output=True)
+        commit = subprocess.run([*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+        self.plan = {
+            "window_minutes": 5, "max_age_minutes": 30,
+            "sources": {"settings": {"url": f"file://{repo}", "commit": commit}},
+            "machines": {"east": {"hostname": socket.gethostname().split(".")[0], "workdir": str(self.root)}, "west": {"hostname": "west"}},
+            "checks": {"config": {"reader": "config-sync", "argv": ["sh", "{src_settings}/check.sh", "{machine}"]}},
+        }
+
+    def test_a_run_leaves_a_receipt_the_report_accepts_and_no_files(self):
+        plan = json.dumps(self.plan).encode()
+        before = set(self.root.iterdir())
+        receipt = collect.collect(plan, "east")
+        self.assertEqual(set(self.root.iterdir()), before)
+        text = f"```\n{json.dumps(receipt, indent=1)}\nreceipt-sha256: {collect.digest(receipt)}\n```"
+        attempts = [{"machine": "east", "at": receipt["started"], "outcome": "answered", "receipt": "r"}]
+        row = report.build_answer(plan, attempts, {"r": text}, collect.now())["machines"]["east"]["config"]
+        self.assertEqual((row["state"], row["ssh_attempts"], row["same_as_baseline"]), ("match", [], True))
+        self.assertEqual(row["ran"], "sh <work>/settings/check.sh east")
+
+    def test_the_wrong_machine_runs_nothing(self):
+        with patch.object(collect, "fetch") as fetch, self.assertRaises(SystemExit):
+            collect.collect(json.dumps(self.plan).encode(), "west")
+        fetch.assert_not_called()
+
+    def test_a_source_over_ssh_is_refused(self):
+        for url in ("git@example.test:a/b.git", "ssh://example.test/a"):
+            with self.assertRaises(ValueError):
+                collect.fetch("settings", {"url": url, "commit": COMMIT}, self.root)
+
+
+class Answers(unittest.TestCase):
+    PLAN = {
+        "window_minutes": 5, "max_age_minutes": 30,
+        "sources": {"settings": {"url": "https://example.test/a", "commit": COMMIT}},
+        "machines": {"east": {"hostname": "east"}, "west": {"hostname": "west"}},
+        "checks": {"health": {}, "config": {}},
+    }
+    BYTES = json.dumps(PLAN).encode()
+
+    def receipt(self, ended=AT, **checks):
+        def check(state, findings=(), attempts=()):
+            run = {"state": state, "findings": list(findings), "argv": ["check"], "exit": 0, "ended": collect.stamp(ended)}
+            return {**run, "guard": "kernel", "ssh_attempts": list(attempts), "baseline": dict(run)}
+
+        states = {"health": check("healthy"), "config": check("match")} | {name: check(*value) for name, value in checks.items()}
+        return {"schema": collect.SCHEMA, "machine": "east", "hostname": "east", "plan_sha256": hashlib.sha256(self.BYTES).hexdigest(),
+                "sources": {"settings": COMMIT}, "checks": states}
+
+    def ask(self, receipt=None, text=None, before=(), after=()):
+        text = text or f"{json.dumps(receipt)}\nreceipt-sha256: {collect.digest(receipt)}\n"
+        answered = {"machine": "east", "at": "2026-01-02T11:59:00Z", "outcome": "answered", "receipt": "r"}
+        return report.build_answer(self.BYTES, [*before, answered, *after], {"r": text}, AT)["machines"]
+
+    def states(self, *args, **kwargs):
+        return {name: row["state"] for name, row in self.ask(*args, **kwargs)["east"].items()}
+
+    def test_a_good_receipt_answers_and_a_machine_never_asked_is_unknown(self):
+        machines = self.ask(self.receipt(config=("drift", ["drift a"])))
+        self.assertEqual([row["state"] for row in machines["east"].values()], ["healthy", "drift"])
+        self.assertEqual({row["state"] for row in machines["west"].values()}, {"unknown"})
+
+    def test_a_denial_is_final_in_any_order(self):
+        denied = {"machine": "east", "at": "2026-01-02T11:58:00Z", "outcome": "denied", "detail": "the machine refused"}
+        for where in ({"before": [denied]}, {"after": [denied]}):
+            self.assertEqual(self.states(self.receipt(), **where), {"health": "denied", "config": "denied"})
+
+    def test_a_machine_that_did_not_answer_last_is_unavailable_not_its_old_answer(self):
+        gone = {"machine": "east", "at": "2026-01-02T12:00:00Z", "outcome": "unavailable", "detail": "no reply"}
+        self.assertEqual(set(self.states(self.receipt(), after=[gone]).values()), {"unavailable"})
+
+    def test_age_is_checked_at_the_edge_and_the_old_state_is_named(self):
+        limit = datetime.timedelta(minutes=30)
+        second = datetime.timedelta(seconds=1)
+        self.assertEqual(self.states(self.receipt(AT - limit))["health"], "healthy")
+        row = self.ask(self.receipt(AT - limit - second))["east"]["health"]
+        self.assertEqual((row["state"], row["detail"]), ("stale", "was healthy 30 minutes ago"))
+        self.assertEqual(self.states(self.receipt(AT + datetime.timedelta(minutes=5)))["health"], "unknown")
+
+    def test_a_clean_result_that_tried_ssh_is_not_clean(self):
+        self.assertEqual(self.states(self.receipt(health=("healthy", [], ["ssh west"])))["health"], "unknown")
+        self.assertEqual(self.states(self.receipt(config=("drift", ["drift a"], ["ssh west"])))["config"], "drift")
+
+    def test_a_changed_or_foreign_receipt_is_unknown(self):
+        good = self.receipt()
+        text = f"{json.dumps(good)}\nreceipt-sha256: {collect.digest(good)}"
+        self.assertEqual(self.states(text=text.replace(", ", ",\n"))["health"], "healthy")
+        for changed in (text.replace('"healthy"', '"fault"', 1), text.split("receipt-sha256")[0], "I could not run it.", "receipt-sha256: "):
+            self.assertEqual(set(self.states(text=changed).values()), {"unknown"}, changed)
+        for key, value in {"machine": "west", "plan_sha256": "0", "sources": {"settings": "b" * 40}, "checks": {}, "schema": "other"}.items():
+            foreign = copy.deepcopy(good) | {key: value}
+            self.assertEqual(set(self.states(foreign).values()), {"unknown"}, key)
+
+    def test_facts_left_unread_do_not_hide_a_difference_from_the_baseline(self):
+        receipt = self.receipt(config=("unknown", ["unknown push not read"]))
+        receipt["checks"]["config"]["baseline"] = {"state": "match", "findings": []}
+        self.assertTrue(self.ask(receipt)["east"]["config"]["same_as_baseline"])
+        receipt["checks"]["config"]["baseline"] = {"state": "drift", "findings": ["drift a"]}
+        self.assertFalse(self.ask(receipt)["east"]["config"]["same_as_baseline"])
+
+    def test_an_unplanned_machine_or_outcome_stops_the_report(self):
+        for entry in ({"machine": "north", "outcome": "denied"}, {"machine": "east", "outcome": "retried over ssh"}):
+            with self.assertRaises(ValueError):
+                report.build_answer(self.BYTES, [entry], {}, AT)
+
+
+if __name__ == "__main__":
+    unittest.main()

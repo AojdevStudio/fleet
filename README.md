@@ -25,6 +25,8 @@ plans against your inventory, `inventory/fleet.toml`.
 
 The separate [T3 Code integration](integrations/t3/README.md) covers automatic
 machine selection for delegates and [verified nightly server updates](integrations/t3/README.md#nightly-updates-for-participating-t3-servers).
+The [read checks](integrations/read-checks/README.md) answer which machines are healthy and which have
+drifted, without SSH.
 
 ## Requirements
 
