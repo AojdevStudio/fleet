@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Publish validated T3 server nightlies for T3's own managed updater."""
+"""Publish Fleet's validated T3 server releases for T3's own managed updater."""
 
 import argparse
 import json
@@ -13,8 +13,10 @@ import time
 import urllib.request
 
 import update_channel
-from update_channel import make_feed_server, promote, rollback, verify_release
-from update_core import DEFAULT_RELEASES_URL, UpdateError, get_platform_spec, select_newest_nightly
+from update_channel import fleet_release, make_feed_server, promote, rollback, verify_release
+from update_core import (
+    DEFAULT_RELEASES_URL, REPO_ROOT, T3_DIR, UpdateError, get_platform_spec, select_newest_nightly,
+)
 
 
 def alert_once(marker: Path, key: str, title: str, message: str) -> None:
@@ -28,7 +30,7 @@ def alert_once(marker: Path, key: str, title: str, message: str) -> None:
 
 
 def drift(channel: Path) -> int:
-    """Apply the Fleet patches to the tip of upstream's default branch, before a nightly carries it."""
+    """Apply the Fleet patches to the tip of upstream's default branch, before Fleet moves to a newer nightly."""
     with tempfile.TemporaryDirectory() as tmp:
         source = Path(tmp) / "source"
         try:
@@ -39,7 +41,7 @@ def drift(channel: Path) -> int:
             print(f"Drift check could not read upstream: {exc}", file=sys.stderr)
             return 1
         for patch in update_channel.PATCHES:
-            applied = subprocess.run(["git", "apply", patch], cwd=source, text=True, stderr=subprocess.PIPE)
+            applied = subprocess.run(["git", "apply", REPO_ROOT / T3_DIR / patch], cwd=source, text=True, stderr=subprocess.PIPE)
             if applied.returncode:
                 break
         else:
@@ -47,12 +49,13 @@ def drift(channel: Path) -> int:
             print(f"Upstream {head} takes the Fleet patches.")
             return 0
     error = (applied.stderr.strip().splitlines() or ["git apply failed with no message."])[0]
-    print(f"Upstream {head} does not take {patch.name}: {error}", file=sys.stderr)
-    message = (f"{socket.gethostname()} found that upstream T3 {head} does not take {patch.name}. "
+    print(f"Upstream {head} does not take {patch}: {error}", file=sys.stderr)
+    message = (f"{socket.gethostname()} found that upstream T3 {head} does not take {patch}. "
                f"Git said: {error}. "
-               "The next nightly will stop at the patch step until the patches are rebased.")
+               "Releases on the pinned nightly are not affected. "
+               "Rebase the patches before moving release.json to a newer one.")
     # The line number moves with every upstream edit, so the marker keeps only the patch and the file.
-    key = f"{patch.name} {re.sub(r':[0-9]+$', '', error)}"
+    key = f"{patch} {re.sub(r':[0-9]+$', '', error)}"
     try:
         channel.mkdir(parents=True, exist_ok=True)
         alert_once(channel / ".drift", key, "Fleet T3 patch drift", message)
@@ -85,7 +88,7 @@ def main() -> int:
         channel = args.channel_dir.resolve() / spec.key if args.channel_dir else None
         if args.command == "drift":
             return drift(channel)
-        if args.command in ("detect", "promote"):
+        if args.command == "detect":
             with urllib.request.urlopen(DEFAULT_RELEASES_URL, timeout=30) as response:
                 releases = json.load(response)
             if not isinstance(releases, list) or not all(isinstance(r, dict) for r in releases):
@@ -93,10 +96,8 @@ def main() -> int:
             picked = select_newest_nightly(releases)
             if not picked:
                 raise UpdateError("detect", "No published nightly found.")
-            if args.command == "detect":
-                print(json.dumps(picked))
-                return 0
-            version = picked["version"]
+            print(json.dumps(picked))
+            return 0
         if args.command == "serve":
             server = make_feed_server(channel, args.host, args.port)
             bound_host, bound_port = server.server_address[:2]
@@ -112,21 +113,27 @@ def main() -> int:
         if args.command == "channel-rollback":
             print("Restored feed", rollback(channel, spec))
         elif args.command == "promote":
-            print(promote(channel, spec, picked))
+            version = "release.json"
+            release = fleet_release()
+            version = release["version"]
+            print(promote(channel, spec, release))
         print(json.dumps(verify_release(channel / "current", spec), indent=2))
         if args.command == "promote":
             (channel / ".alerted").unlink(missing_ok=True)
         return 0
     except (UpdateError, OSError, KeyError, ValueError, TypeError, subprocess.SubprocessError) as exc:
-        print(f"Nightly update failed: {exc}", file=sys.stderr)
-        # A failed read of the release index blocks no build, so it only logs.
+        print(f"Fleet T3 release failed: {exc}", file=sys.stderr)
         if args.command == "promote" and version:
             stage = exc.step if isinstance(exc, UpdateError) else "build"
+            # A refusal names its own release. A build error can hold a new temporary path every hour.
+            refused = version == "release.json"
             message = (f"{socket.gethostname()} could not publish T3 {version} for {channel.name}. "
-                       f"Failed step: {stage}. Check the Fleet T3 nightly builder log. "
-                       "The desktop needs verified builds from both platforms.")
+                       f"{exc if refused else f'Failed step: {stage}.'} Check the Fleet T3 nightly builder log. "
+                       "Servers keep the last good release.")
+            key = str(exc) if refused else f"{version} {stage}"
             try:
-                alert_once(channel / ".alerted", f"{version} {stage}", "Fleet T3 nightly blocked", message)
+                channel.mkdir(parents=True, exist_ok=True)
+                alert_once(channel / ".alerted", key, "Fleet T3 nightly blocked", message)
             except (OSError, subprocess.SubprocessError) as alert_error:
                 print(f"ALERT DELIVERY FAILED: {alert_error}", file=sys.stderr)
         return 1

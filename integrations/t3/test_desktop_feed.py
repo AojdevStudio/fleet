@@ -16,11 +16,11 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 import desktop_feed
-from offline_fixture import build_offline_repo_and_patch
+from offline_fixture import FleetCheckout, build_offline_repo_and_patch
 import update
 import update_channel
-from update_channel import make_feed_server, promote, rollback
-from update_core import PLATFORMS, archive_file_name, archive_stem
+from update_channel import fleet_release, make_feed_server, promote, rollback
+from update_core import PLATFORMS, archive_file_name, archive_stem, fleet_version
 
 
 class DesktopFeed(unittest.TestCase):
@@ -29,22 +29,24 @@ class DesktopFeed(unittest.TestCase):
         self.addCleanup(stack.close)
         self.root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
         repo, diff, self.commits = build_offline_repo_and_patch(self.root)
+        self.fleet = FleetCheckout(self.root, self.commits, diff)
         self.first, self.second, self.third, self.fourth, self.conflict = self.commits
         self.mac = self.root / "darwin-arm64"
         self.linux = self.root / "linux-x64"
 
-        def build(source, commit, version, spec, archive):
+        def build(_fleet, source, commit, version, spec, archive):
             member = tarfile.TarInfo(archive_stem(version, spec) + "/t3")
             member.size = len(commit)
             with tarfile.open(archive, "w:gz") as bundle:
                 bundle.addfile(member, io.BytesIO(commit.encode()))
 
         stack.enter_context(patch.multiple(update_channel, DEFAULT_REPO_URL=repo.as_uri(),
-                                           PATCHES=(diff,), prove_and_build=build))
+                                           prove_and_build=build, **self.fleet.settings))
+        stack.enter_context(patch.object(update, "REPO_ROOT", self.fleet.root))
 
     def publish(self, channel, version):
-        promote(channel, PLATFORMS[channel.name],
-                dict(version=version, tag="v" + version, commit=self.commits[version]))
+        self.fleet.release(version)
+        promote(channel, PLATFORMS[channel.name], fleet_release())
 
     def serve(self, channel):
         server = make_feed_server(channel, "127.0.0.1", 0)
@@ -142,19 +144,13 @@ class DesktopFeed(unittest.TestCase):
 
     def test_patch_failure_alert_retries_until_delivered(self):
         self.publish(self.mac, self.first)
-        releases = self.root / "index.json"
 
-        def upstream(version):
-            releases.write_text(json.dumps([dict(tag_name="v" + version, draft=False,
-                                                 target_commitish=self.commits[version])]))
-
-        upstream(self.conflict)
+        self.fleet.release(self.conflict)
         sender = self.root / ".local/bin/t3route"
         sender.parent.mkdir(parents=True)
         sender.write_text('#!/bin/sh\necho "$@" >> "$0.log"\ntest -f "$0.ready"\n')
         sender.chmod(0o700)
         with patch.object(Path, "home", return_value=self.root), \
-                patch.object(update, "DEFAULT_RELEASES_URL", releases.as_uri()), \
                 patch.object(update, "get_platform_spec", return_value=PLATFORMS[self.mac.name]), \
                 patch("sys.argv", ["update.py", "promote", "--channel-dir", str(self.root)]):
             self.assertEqual(update.main(), 1)
@@ -163,15 +159,17 @@ class DesktopFeed(unittest.TestCase):
             self.assertEqual(update.main(), 1)
             self.assertEqual(json.loads((self.mac / "current/manifest.json").read_bytes())["version"], self.first)
             # A good build ends the incident, so the same failure later alerts again.
-            upstream(self.second)
+            self.fleet.release(self.second)
             self.assertEqual(update.main(), 0)
-            upstream(self.conflict)
+            self.fleet.release(self.conflict)
             self.assertEqual(update.main(), 1)
-            # A failed read of the release index blocks no build.
-            releases.unlink()
+            # A missing pin blocks every release, so it alerts too.
+            self.fleet.pin.unlink()
+            self.fleet.commit()
             self.assertEqual(update.main(), 1)
         messages = Path(str(sender) + ".log").read_text().splitlines()
-        self.assertEqual(len(messages), 3)
+        self.assertEqual(len(messages), 4)
+        self.assertIn("could not publish T3 release.json", messages.pop())
         for message in messages:
             self.assertIn(self.conflict, message)
             self.assertIn("Failed step: patch", message)
@@ -216,27 +214,24 @@ class DesktopFeed(unittest.TestCase):
             self.assertIn("--title Fleet T3 patch drift", message)
             self.assertIn(f"upstream T3 {conflict_commit} does not take fleet.patch", message)
             self.assertIn("src/delegation.ts", message)
-            self.assertIn("The next nightly will stop at the patch step until the patches are rebased.", message)
+            self.assertIn("Rebase the patches before moving release.json to a newer one.", message)
 
-    def test_updated_patch_keeps_published_version_without_alerting(self):
+    def test_updated_patch_needs_a_new_revision_of_the_same_nightly(self):
         self.publish(self.mac, self.first)
         manifest_path = self.mac / "current/manifest.json"
         before_bytes = manifest_path.read_bytes()
         before_patches = json.loads(before_bytes)["patches"]
 
-        # Fleet's local patch advances for the next nightly while upstream still serves self.first.
-        patch_file = self.root / "fleet.patch"
+        # The patch changes while Fleet stays on the same nightly.
+        patch_file = self.fleet.patch
         patch_file.write_text(
             patch_file.read_text().replace("// fleet placement enabled", "// fleet placement rebased")
         )
         rebased_digest = update_channel.sha256_file(patch_file)
         self.assertNotEqual(before_patches["fleet.patch"], rebased_digest)
 
-        releases = self.root / "index.json"
 
-        def upstream(version, commit=None):
-            releases.write_text(json.dumps([dict(tag_name="v" + version, draft=False,
-                                                 target_commitish=commit or self.commits[version])]))
+        upstream = self.fleet.release
 
         sender = self.root / ".local/bin/t3route"
         sender.parent.mkdir(parents=True)
@@ -248,32 +243,61 @@ class DesktopFeed(unittest.TestCase):
             return log.read_text().splitlines() if log.exists() else []
 
         with patch.object(Path, "home", return_value=self.root), \
-                patch.object(update, "DEFAULT_RELEASES_URL", releases.as_uri()), \
                 patch.object(update, "get_platform_spec", return_value=PLATFORMS[self.mac.name]), \
                 patch("sys.argv", ["update.py", "promote", "--channel-dir", str(self.root)]):
-            upstream(self.first)
-            self.assertEqual((update.main(), sent()), (0, []))
-            self.assertEqual(manifest_path.read_bytes(), before_bytes)
-            self.assertFalse((self.mac / ".alerted").exists())
+            # Neither the patch nor the upstream commit of a published version may change. Each mistake alerts.
+            for count, commit in enumerate((None, "0" * 40), 1):
+                upstream(self.first, commit)
+                self.assertEqual((update.main(), len(sent())), (1, count))
+                self.assertIn("for another release", sent()[-1])
+                self.assertEqual(manifest_path.read_bytes(), before_bytes)
 
-            # A changed upstream commit for the same published version must still fail and alert.
-            upstream(self.first, commit="0" * 40)
-            self.assertEqual((update.main(), len(sent())), (1, 1))
-            self.assertIn("Failed step: publish", sent()[-1])
-            self.assertEqual(manifest_path.read_bytes(), before_bytes)
-
-            # The next nightly picks up the updated patch and clears the alert marker.
-            upstream(self.second)
-            self.assertEqual((update.main(), len(sent())), (0, 1))
+            # A new revision publishes the updated patch on the same nightly and clears the alert marker.
+            upstream(self.first, revision=1)
+            self.assertEqual((update.main(), len(sent())), (0, 2))
             self.assertFalse((self.mac / ".alerted").exists())
             after = json.loads(manifest_path.read_bytes())
-            self.assertEqual(after["version"], self.second)
+            self.assertEqual((after["upstream"], after["commit"]), (self.first, self.commits[self.first]))
             self.assertEqual(after["patches"]["fleet.patch"], rebased_digest)
 
             # A damaged published archive must still fail verification and alert.
-            next((self.mac / "current" / ("v" + self.second)).glob("*.tar.gz")).write_bytes(b"damaged")
-            self.assertEqual((update.main(), len(sent())), (1, 2))
+            next((self.mac / "current" / ("v" + after["version"])).glob("*.tar.gz")).write_bytes(b"damaged")
+            self.assertEqual((update.main(), len(sent())), (1, 3))
             self.assertIn("Failed step: verify", sent()[-1])
+
+    def test_each_refused_release_alerts_once(self):
+        """Also on a new builder, which has no channel folder yet."""
+        sender = self.root / ".local/bin/t3route"
+        sender.parent.mkdir(parents=True)
+        sender.write_text('#!/bin/sh\necho "$@" >> "$0.log"\n')
+        sender.chmod(0o700)
+        original = self.fleet.patch.read_text()
+        self.fleet.release(self.first, revision=0)
+        self.fleet.release(self.first, revision=1)
+
+        def reused(revision):
+            self.fleet.patch.write_text(original.replace("fleet placement enabled", "reused"))
+            self.fleet.release(self.first, revision=revision)
+
+        def patch_only(revision):
+            self.fleet.release(self.first, revision=revision)
+            self.fleet.patch.write_text(original.replace("fleet placement enabled", f"patch only {revision}"))
+            self.fleet.commit()
+
+        def short_commit(revision):
+            self.fleet.release(self.first, "abc1234", revision)
+
+        refusals = [(mistake, revision) for mistake in (reused, patch_only, short_commit) for revision in (0, 1)]
+        with patch.object(Path, "home", return_value=self.root), \
+                patch.object(update, "get_platform_spec", return_value=PLATFORMS[self.mac.name]), \
+                patch("sys.argv", ["update.py", "promote", "--channel-dir", str(self.root / "new")]):
+            for sent, (mistake, revision) in enumerate(refusals, 1):
+                mistake(revision)
+                for _ in range(2):
+                    self.assertEqual(update.main(), 1)
+                messages = Path(str(sender) + ".log").read_text().splitlines()
+                self.assertEqual(len(messages), sent, mistake.__name__)
+                self.assertIn(fleet_version(self.first, revision) + " ", messages[-1])
 
     def test_clone_retries_transient_disconnect_and_timeout_for_both_platforms(self):
         real_run = subprocess.run
@@ -282,11 +306,6 @@ class DesktopFeed(unittest.TestCase):
                 case_root = self.root / f"retry-{platform_key}"
                 channel = case_root / platform_key
                 self.publish(channel, self.first)
-                releases = case_root / "index.json"
-
-                def upstream(version):
-                    releases.write_text(json.dumps([dict(tag_name="v" + version, draft=False,
-                                                         target_commitish=self.commits[version])]))
 
                 sender = case_root / ".local/bin/t3route"
                 sender.parent.mkdir(parents=True)
@@ -298,7 +317,7 @@ class DesktopFeed(unittest.TestCase):
                     clone_calls = []
 
                     def wrapped_run(cmd, *args, **kwargs):
-                        if isinstance(cmd, (list, tuple)) and cmd and cmd[0] == "git" and "clone" in cmd:
+                        if isinstance(cmd, (list, tuple)) and cmd and cmd[0] == "git" and "--depth" in cmd:
                             clone_calls.append((list(cmd), kwargs.get("timeout")))
                             if len(clone_calls) == 1:
                                 dest = Path(cmd[-1])
@@ -312,9 +331,8 @@ class DesktopFeed(unittest.TestCase):
                                 raise subprocess.TimeoutExpired(cmd, kwargs.get("timeout") or 1)
                         return real_run(cmd, *args, **kwargs)
 
-                    upstream(version)
+                    self.fleet.release(version)
                     with patch.object(Path, "home", return_value=case_root), \
-                            patch.object(update, "DEFAULT_RELEASES_URL", releases.as_uri()), \
                             patch.object(update, "get_platform_spec", return_value=PLATFORMS[platform_key]), \
                             patch.object(update_channel.subprocess, "run", side_effect=wrapped_run), \
                             patch("time.sleep"), \
@@ -345,9 +363,7 @@ class DesktopFeed(unittest.TestCase):
                 channel = case_root / platform_key
                 self.publish(channel, self.first)
                 before_bytes = (channel / "current/manifest.json").read_bytes()
-                releases = case_root / "index.json"
-                releases.write_text(json.dumps([dict(tag_name="v" + self.second, draft=False,
-                                                     target_commitish=self.commits[self.second])]))
+                self.fleet.release(self.second)
 
                 sender = case_root / ".local/bin/t3route"
                 sender.parent.mkdir(parents=True)
@@ -359,7 +375,7 @@ class DesktopFeed(unittest.TestCase):
 
                 def always_fail_clone(cmd, *args, **kwargs):
                     nonlocal clone_calls
-                    if isinstance(cmd, (list, tuple)) and cmd and cmd[0] == "git" and "clone" in cmd:
+                    if isinstance(cmd, (list, tuple)) and cmd and cmd[0] == "git" and "--depth" in cmd:
                         clone_calls += 1
                         raise subprocess.CalledProcessError(
                             128, cmd,
@@ -368,7 +384,6 @@ class DesktopFeed(unittest.TestCase):
                     return real_run(cmd, *args, **kwargs)
 
                 with patch.object(Path, "home", return_value=case_root), \
-                        patch.object(update, "DEFAULT_RELEASES_URL", releases.as_uri()), \
                         patch.object(update, "get_platform_spec", return_value=PLATFORMS[platform_key]), \
                         patch.object(update_channel.subprocess, "run", side_effect=always_fail_clone), \
                         patch("time.sleep"), \

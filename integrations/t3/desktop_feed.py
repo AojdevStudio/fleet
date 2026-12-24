@@ -28,6 +28,9 @@ def identity(info: dict, version: str, platform: str) -> tuple[str, dict]:
             or not all(re.fullmatch("[0-9a-f]{64}", digest) for digest in
                        [*info["patches"].values(), info["archiveSha256"], info["executableSha256"]])):
         raise UpdateError("desktop", "Invalid Fleet build identity.")
+    # GitHub has no app for a Fleet revision, and a desktop asks each server for its own exact version.
+    if info.get("upstream", version) != version:
+        raise UpdateError("desktop", "A Fleet revision is for servers only.")
     return info["commit"], info["patches"]
 
 

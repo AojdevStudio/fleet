@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
+import json
 import pathlib
 import platform as py_platform
 import re
@@ -14,7 +15,7 @@ from typing import Any
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 DEFAULT_RELEASES_URL = "https://api.github.com/repos/pingdotgg/t3code/releases?per_page=100"
 DEFAULT_REPO_URL = "https://github.com/pingdotgg/t3code.git"
-DEFAULT_PATCH_PATH = REPO_ROOT / "integrations" / "t3" / "automatic.patch"
+T3_DIR = "integrations/t3"
 
 NIGHTLY_RE = re.compile(
     r"^v?(?P<major>0|[1-9]\d*)\.(?P<minor>0|[1-9]\d*)\.(?P<patch>0|[1-9]\d*)"
@@ -69,6 +70,34 @@ def parse_nightly_version(raw: str) -> NightlyVersion | None:
         int(match.group("build")),
     )
     return NightlyVersion(version=version, tag=f"v{version}", sort_key=sort_key)
+
+
+def fleet_version(upstream: str, revision: int) -> str:
+    """The version of a Fleet revision of an upstream nightly.
+
+    T3 reads only `nightly.<date>.<number>` as a nightly and installs only a higher
+    version, so the revision goes in the last digits of the number. Revision 0 keeps the
+    upstream version, which the desktop's Update server button requests.
+    """
+    parsed = parse_nightly_version(upstream)
+    if not parsed or parsed.version != upstream or type(revision) is not int or not 0 <= revision <= 999:
+        raise UpdateError("release", f"Expected a nightly and a revision from 0 to 999, got {upstream}, {revision}.")
+    if revision == 0:
+        return upstream
+    prefix, build = upstream.rsplit(".", 1)
+    return f"{prefix}.{int(build) * 1000 + revision}"
+
+
+def parse_release(text: bytes) -> dict[str, Any]:
+    """Read the upstream nightly, the Fleet revision and the patches that both builders publish."""
+    pin = json.loads(text)
+    upstream, commit, revision, patches = pin["upstream"], pin["commit"], pin["revision"], pin["patches"]
+    if not isinstance(upstream, str):
+        raise UpdateError("release", "release.json does not name an upstream nightly.")
+    version = fleet_version(upstream, revision)
+    if not isinstance(commit, str) or not re.fullmatch("[0-9a-f]{40}", commit) or not isinstance(patches, dict):
+        raise UpdateError("release", f"{version} needs a full upstream commit and the patch digests in release.json.")
+    return {"version": version, "upstream": upstream, "commit": commit, "revision": revision, "patches": patches}
 
 
 def detect_host_platform_key() -> str:

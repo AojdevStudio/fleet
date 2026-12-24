@@ -1,0 +1,9 @@
+{
+  "upstream": "0.1.18-nightly.20261223.6683",
+  "commit": "2a1be26af11892c2cd896117d46f34f7967fba1b",
+  "revision": 0,
+  "patches": {
+    "automatic.patch": "73b0d28549f0c362eaa18517bc1f955649ed81ddad01a3412ceab2d6e92230f5",
+    "nightly.patch": "11a913591f329626adabe2139092945b1eef8afd445d1b7a28efba5f9315873a"
+  }
+}
