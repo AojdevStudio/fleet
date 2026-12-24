@@ -33,11 +33,13 @@ the provider, model and options for every agent, and the time limit in `seconds`
 ## Ask by hand
 
 1. Print the task for each machine in the plan:
-   `python3 report.py task plan.json <machine> <collector commit> <plan URL>`.
+   `python3 report.py task plan.json <machine> <collector commit> <plan URL>`. When a source follows a
+   branch, add `<source>=<commit>` with the tip you looked up, the same one for every machine.
 2. Start one `delegate_task` per machine with that text as `task` and the plan's `route` as the
    target. A route with `via` goes through that machine, which starts the one child.
 3. Save each reply unchanged in a run folder. Add one entry per dispatch, in order, to
-   `attempts.json`: `{"machine", "at", "outcome", "detail", "receipt"}`. Add `"run"` when the task named a run id.
+   `attempts.json`: `{"machine", "at", "outcome", "detail", "receipt"}`. Add `"run"` when the task named a run id, and
+   `"tips"` (`{"<source>": "<commit>"}`) when it named branch tips.
 4. Run `python3 report.py answer plan.json <run folder>`.
 
 `outcome` is `answered` (with the saved reply as `receipt`), `denied` when the machine, T3 or a
@@ -107,7 +109,18 @@ Keep the plan and the receipts private. They name real machines, and findings ca
 ```
 
 `hostname` is a pattern for the machine's short hostname. The collector refuses to run anywhere
-else. Each source is fetched over HTTPS at its exact commit into a temporary folder, which is
+else.
+
+A source names an exact `commit`, or a `branch` to follow. Pin code with `commit`. Use `branch` for a
+source that says how machines should look today, because a pinned one goes stale: once the machines get
+a newer version, every one of them reads `drift`. The asker looks up the branch tip once, all machines
+of that run use that commit, and the answer and every receipt name it. After the run it looks again. If
+the branch moved meanwhile, `drift` becomes `unknown` with that reason, because a machine may already
+have the newer version. Ask again then. A report holds one set of commits: a machine asked about others
+reads `unknown`. Follow only a branch whose code
+the machines already trust, because the check runs it.
+
+Each source is fetched over HTTPS at its exact commit into a temporary folder, which is
 removed at the end. `{since}` and `{until}` bound a window that ends one minute before the start.
 The readers are in `collect.py`: `host-diagnose`, `swamp-host-diagnose` and `config-sync`.
 

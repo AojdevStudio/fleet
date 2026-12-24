@@ -199,6 +199,36 @@ class Collector(unittest.TestCase):
         self.assertEqual((row["state"], row["ssh_attempts"], row["same_as_baseline"]), ("match", [], True))
         self.assertEqual(row["ran"], "sh <work>/settings/check.sh east")
 
+    def test_a_followed_branch_is_read_once_and_every_part_agrees_on_its_commit(self):
+        source = self.plan["sources"]["settings"]
+        pinned = source.pop("commit")
+        branch = subprocess.run(["git", "-C", source["url"].removeprefix("file://"), "branch", "--show-current"], check=True, capture_output=True, text=True).stdout.strip()
+        source["branch"] = branch
+        plan = json.dumps(self.plan).encode()
+        tips = collect.branch_tips(self.plan)
+        self.assertEqual(tips, {"settings": pinned})
+        receipt = collect.collect(plan, "east", "r1", tips)
+        self.assertEqual(receipt["sources"], tips)
+        text = f"{json.dumps(receipt)}\nreceipt-sha256: {collect.digest(receipt)}"
+        for named, state in ((tips, "match"), ({"settings": "b" * 40}, "unknown"), ({}, "unknown"), (tips | {"other": COMMIT}, "unknown"), ({"settings": None}, "unknown")):
+            entry = {"machine": "east", "at": "t", "run": "r1", "tips": named, "outcome": "answered", "receipt": "r"}
+            self.assertEqual(report.build_answer(plan, [entry], {"r": text}.__getitem__, collect.now())["machines"]["east"]["config"]["state"], state, named)
+        source["branch"] = "gone"
+        with self.assertRaisesRegex(RuntimeError, "could not be read"):
+            collect.branch_tips(self.plan)
+
+    def test_a_source_named_twice_is_refused(self):
+        self.assertEqual(collect.named_tips(["a=1", "b=2"]), {"a": "1", "b": "2"})
+        with self.assertRaises(ValueError):
+            collect.named_tips(["a=1", "a=2"])
+
+    def test_a_run_never_picks_its_own_commit(self):
+        for source, tips in (({"branch": "main"}, None), ({"branch": "main"}, {"settings": "main"}), ({"branch": "main", "commit": COMMIT}, {"settings": COMMIT}), ({"commit": COMMIT}, {"settings": "b" * 40})):
+            plan = self.plan | {"sources": {"settings": {"url": "https://example.test/a", **source}}}
+            with patch.object(collect, "fetch") as fetch, self.assertRaises(ValueError):
+                collect.collect(json.dumps(plan).encode(), "east", "r1", tips)
+            fetch.assert_not_called()
+
     def test_the_wrong_machine_runs_nothing(self):
         with patch.object(collect, "fetch") as fetch, self.assertRaises(SystemExit):
             collect.collect(json.dumps(self.plan).encode(), "west")
@@ -213,7 +243,9 @@ class Collector(unittest.TestCase):
     def test_a_source_over_ssh_is_refused(self):
         for url in ("git@example.test:a/b.git", "ssh://example.test/a"):
             with self.assertRaises(ValueError):
-                collect.fetch("settings", {"url": url, "commit": COMMIT}, self.root)
+                collect.fetch("settings", {"url": url}, COMMIT, self.root)
+            with self.assertRaises(ValueError):
+                collect.branch_tips({"sources": {"settings": {"url": url, "branch": "main"}}})
 
 
 class Answers(unittest.TestCase):
@@ -377,6 +409,51 @@ class Answers(unittest.TestCase):
                 report.build_answer(self.BYTES, [entry], None, AT)
 
 
+class Followed(unittest.TestCase):
+    """Reports about a source that follows a branch."""
+
+    A, B = "a" * 40, "b" * 40
+    PLAN = Answers.PLAN | {
+        "sources": {"live-settings": {"url": "https://example.test/a", "branch": "main"}},
+        "checks": {"health": {"reader": "host-diagnose", "argv": ["health"]}, "config": {"reader": "config-sync", "argv": ["{src_live_settings}/check"]}},
+    }
+    BYTES = json.dumps(PLAN).encode()
+
+    def report(self, *asked):
+        """Each `asked` is (machine, tip, checks, extra attempt fields)."""
+        texts, attempts = {}, []
+        for n, (machine, tip, checks, extra) in enumerate(asked):
+            receipt = Answers.receipt(Answers(), **checks) | {"machine": machine, "hostname": machine, "plan_sha256": hashlib.sha256(self.BYTES).hexdigest(), "sources": {"live-settings": tip}}
+            texts[str(n)] = f"{json.dumps(receipt)}\nreceipt-sha256: {collect.digest(receipt)}"
+            attempts.append({"machine": machine, "at": "t", "tips": {"live-settings": tip}, "outcome": "answered", "receipt": str(n), **extra})
+        return report.build_answer(self.BYTES, attempts, texts.__getitem__, AT)
+
+    def states(self, answer):
+        return {machine: tuple(row["state"] for row in checks.values()) for machine, checks in answer["machines"].items()}
+
+    def test_one_report_holds_one_commit_and_names_it(self):
+        answer = self.report(("east", self.A, {}, {}), ("west", self.B, {}, {}))
+        self.assertEqual(self.states(answer), {"east": ("healthy", "match"), "west": ("unknown", "unknown")})
+        self.assertEqual(answer["sources"], {"live-settings": self.A})
+        self.assertIn("compared with live-settings aaaaaaaa.", report.markdown(answer))
+        denied = self.report(("east", self.A, {}, {}), ("west", self.B, {"health": ("denied", ["it refused"])}, {}))
+        self.assertEqual(self.states(denied)["west"], ("denied", "unknown"))
+
+    def test_drift_beside_a_branch_that_moved_is_unknown_and_nothing_else_changes(self):
+        drift, moved = {"config": ("drift", ["drift a"])}, {"moved": {"live-settings": "the branch moved"}}
+        self.assertEqual(self.states(self.report(("east", self.A, drift, {})))["east"], ("healthy", "drift"))
+        answer = self.report(("east", self.A, drift, moved), ("west", self.A, {"health": ("fault", ["oom x1"])}, moved))
+        self.assertEqual(self.states(answer), {"east": ("healthy", "unknown"), "west": ("fault", "match")})
+        self.assertEqual(answer["machines"]["east"]["config"]["detail"], "the branch moved. It had read drift: drift a")
+
+    def test_the_asker_looks_again_after_the_run(self):
+        for later, reason in (([{"s": self.A}], None), ([{"s": self.B}], "moved from aaaaaaaa to bbbbbbbb"), (RuntimeError("gone"), "could not be read again")):
+            with patch.object(ask, "branch_tips", side_effect=later):
+                moved = ask.moves({}, {"s": self.A})
+            self.assertEqual(set(moved), {"s"} if reason else set())
+            self.assertIn(reason or "", moved.get("s", ""))
+
+
 class Ask(unittest.TestCase):
     """A stand-in `t3` plays the dispatcher. Nothing leaves this machine."""
 
@@ -405,7 +482,7 @@ class Ask(unittest.TestCase):
         stub.write_text(f"#!/bin/sh\necho call >> '{self.root}/calls'\nfor a in \"$@\"; do printf '%s\\0' \"$a\"; done > '{self.root}/args'\ncat '{self.root}/reply'\nexit {exit_code}\n")
         stub.chmod(0o755)
         run = Path(tempfile.mkdtemp(dir=self.root))
-        here = lambda plan_file, machine, run_id: self.entry(machine, text=self.receipt(machine, run_id))
+        here = lambda plan_file, machine, run_id, tips: self.entry(machine, text=self.receipt(machine, run_id))
         with patch.dict("os.environ", {"PATH": f"{self.root}/bin:/usr/bin:/bin"}), patch.object(ask, "read_here", here), patch.object(ask, "build_answer", self.with_fixed_run):
             answer = ask.ask(self.root / "plan.json", "plan-url", COMMIT, run)
         self.assertEqual((self.root / "calls").read_text(), "call\n", "one dispatcher, never a second")
@@ -479,6 +556,34 @@ class Ask(unittest.TestCase):
         answer = self.run_ask([self.entry("west"), self.entry("far", text=self.receipt("far", health=("denied", ["it refused"]))), self.entry("far")])
         self.assertEqual({name: row["state"] for name, row in answer["machines"]["far"].items()}, {"health": "denied", "config": "unavailable"})
 
+    def test_every_machine_is_told_the_same_branch_tip(self):
+        plan = self.PLAN | {"sources": {"settings": {"url": "https://example.test/a", "branch": "main"}}}
+        (self.root / "follow.json").write_text(json.dumps(plan))
+        told = []
+        with (patch.object(ask, "branch_tips", return_value={"settings": COMMIT}) as look_up, patch.object(ask, "dispatch", return_value=("", [], None)) as dispatch,
+              patch.object(ask, "read_here", side_effect=lambda plan_file, machine, run, tips: told.append(tips) or self.entry(machine))):
+            answer = ask.ask(self.root / "follow.json", "plan-url", COMMIT, Path(tempfile.mkdtemp(dir=self.root)))
+        self.assertEqual(look_up.call_count, 2, "before the run and after it")
+        self.assertEqual((told, answer["sources"]), ([{"settings": COMMIT}], {"settings": COMMIT}))
+        self.assertEqual(dispatch.call_args.args[1].count(f" settings={COMMIT}\nEOS"), 2)
+        self.assertEqual({a["tips"]["settings"] for a in answer["attempts"]}, {COMMIT})
+
+    def test_a_branch_that_moves_during_the_run_reaches_the_answer(self):
+        plan = self.PLAN | {"sources": {"settings": {"url": "https://example.test/a", "branch": "main"}}, "checks": {"health": {"reader": "host-diagnose", "argv": ["h"]}, "config": {"reader": "config-sync", "argv": ["{src_settings}/x"]}}}
+        plan["machines"] = {"east": plan["machines"]["east"]}
+        (self.root / "follow.json").write_text(json.dumps(plan))
+        sha = hashlib.sha256((self.root / "follow.json").read_bytes()).hexdigest()
+
+        def here(plan_file, machine, run, tips):
+            receipt = Answers.receipt(Answers(), ended=collect.now(), config=("drift", ["drift a"])) | {"run": run, "hostname": plan["machines"]["east"]["hostname"], "plan_sha256": sha, "sources": tips}
+            return self.entry(machine, text=f"{json.dumps(receipt)}\nreceipt-sha256: {collect.digest(receipt)}")
+
+        for later, state in ((COMMIT, "drift"), ("b" * 40, "unknown")):
+            with (patch.object(ask, "branch_tips", side_effect=[{"settings": COMMIT}, {"settings": later}]), patch.object(ask, "dispatch", return_value=("", [], None)),
+                  patch.object(ask, "read_here", side_effect=here)):
+                answer = ask.ask(self.root / "follow.json", "plan-url", COMMIT, Path(tempfile.mkdtemp(dir=self.root)))
+            self.assertEqual({name: row["state"] for name, row in answer["machines"]["east"].items()}, {"health": "healthy", "config": state})
+
     def test_two_runs_never_share_an_id(self):
         with patch.object(ask, "now", return_value=AT):  # not even in the same second
             self.assertNotEqual(self.run_ask([])["run"], self.run_ask([])["run"])
@@ -492,7 +597,7 @@ class Ask(unittest.TestCase):
         read_here.assert_not_called()
 
     def test_this_machines_own_failure_is_unavailable(self):
-        reply = ask.read_here(self.root / "plan.json", "west", "RUN")
+        reply = ask.read_here(self.root / "plan.json", "west", "RUN", {})
         self.assertEqual(reply["outcome"], "unavailable")
         self.assertIn("Nothing ran", reply["text"])
 
@@ -500,7 +605,7 @@ class Ask(unittest.TestCase):
         for error in (subprocess.TimeoutExpired("t3", 1), FileNotFoundError("t3")):
             with patch.object(ask.subprocess, "run", side_effect=error):
                 thread, replies, problem = ask.dispatch(self.PLAN, "text", self.root / "schema")
-            attempts = ask.record(["west"], replies, problem, "t", "r", None)
+            attempts = ask.record(["west"], replies, problem, {"at": "t", "run": "r", "tips": {}}, None)
             self.assertEqual((attempts[0]["outcome"], attempts[0]["detail"]), ("unavailable", problem))
 
     def test_a_used_run_folder_or_an_odd_machine_name_sends_nothing(self):
@@ -530,7 +635,7 @@ class Task(unittest.TestCase):
         hostile = "a b'; touch \"$HOME/ran\"; $(touch $HOME/ran) `touch $HOME/ran` #"
         workdir = self.home / hostile.replace("/", "_")
         workdir.mkdir()
-        text = report.task({"machines": {hostile: {"workdir": str(workdir)}}}, hostile, hostile, hostile, hostile)
+        text = report.task({"sources": {}, "machines": {hostile: {"workdir": str(workdir)}}}, hostile, hostile, hostile, hostile)
         script = text.split("<<'EOS'\n")[1].split("\nEOS\n")[0]
         subprocess.run(["/bin/sh"], input=script, text=True, check=True, env={"HOME": str(self.home), "PATH": "/usr/bin:/bin"})
         self.assertFalse((self.home / "ran").exists())
@@ -540,7 +645,7 @@ class Task(unittest.TestCase):
         self.assertEqual(list(workdir.iterdir()), [])
 
     def test_a_value_that_could_end_the_script_early_is_refused(self):
-        plan = {"machines": {"east": {}, "ea\nst": {}, "west": {"workdir": "/tmp\nEOS\nid"}}}
+        plan = {"sources": {}, "machines": {"east": {}, "ea\nst": {}, "west": {"workdir": "/tmp\nEOS\nid"}}}
         for args in (("ea\nst", COMMIT, "url"), ("east", "a\nEOS", "url"), ("east", COMMIT, "url\nEOS\nid"), ("west", COMMIT, "url"), ("east", COMMIT, "url", "r\nEOS")):
             with self.assertRaises(ValueError):
                 report.task(plan, *args)

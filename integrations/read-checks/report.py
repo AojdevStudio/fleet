@@ -1,6 +1,6 @@
 """Answer "which machines are healthy, and which have drifted?" from receipts.
 
-    python3 report.py task plan.json <machine> <collector commit> <plan url>   print the task for that machine
+    python3 report.py task plan.json <machine> <collector commit> <plan url> [<source>=<commit> ...]   print the task for that machine
     python3 report.py answer plan.json <run folder> [--now <time>] [--json]    print the answer
 
 A run folder holds `attempts.json`, one entry per dispatch in order, and the receipts it names.
@@ -16,7 +16,7 @@ import shlex
 import sys
 
 import collect
-from collect import MAX_FINDINGS, SCHEMA, digest, is_unread, now, stamp
+from collect import MAX_FINDINGS, SCHEMA, digest, is_unread, named_tips, now, planned_commits, stamp
 
 # An attempt ends in one of these. Only "answered" can carry a receipt.
 OUTCOMES = ("answered", "denied", "unavailable")
@@ -54,7 +54,7 @@ def consistent(run):
     return run["state"] in STATES and shown and hashed and clean == (total == 0) and (not clean or run["exit"] == 0)
 
 
-def refuse(plan, plan_sha256, machine, receipt, run):
+def refuse(plan, plan_sha256, machine, receipt, run, tips):
     """Why this receipt does not answer for this machine and plan, or None."""
     if receipt.get("schema") != SCHEMA:
         return "the receipt has another format"
@@ -68,14 +68,14 @@ def refuse(plan, plan_sha256, machine, receipt, run):
         return "the receipt is for another plan"
     if receipt["collector_sha256"] != hashlib.sha256(Path(collect.__file__).read_bytes()).hexdigest():
         return "the receipt came from another collector"
-    if receipt["sources"] != {name: source["commit"] for name, source in plan["sources"].items()}:
+    if receipt["sources"] != planned_commits(plan, tips):
         return "the receipt ran other source commits"
     if set(receipt["checks"]) != set(plan["checks"]):
         return "the receipt does not hold the planned checks"
     return None
 
 
-def machine_answer(plan, plan_sha256, machine, attempts, receipts, at):
+def machine_answer(plan, plan_sha256, machine, attempts, receipts, at, tips):
     """One machine's state per check. Every way of not knowing keeps its own name."""
 
     def every(state, detail, **extra):
@@ -88,7 +88,7 @@ def machine_answer(plan, plan_sha256, machine, attempts, receipts, at):
     if denied:
         later = " A later attempt was ignored." if denied is not attempts[-1] else ""
         return every("denied", denied["detail"] + later, asked=denied["at"])
-    rows = [attempt_rows(plan, plan_sha256, machine, attempt, receipts, at, every) for attempt in attempts]
+    rows = [attempt_rows(plan, plan_sha256, machine, attempt, receipts, at, every, tips) for attempt in attempts]
     answer = rows[-1]
     for earlier in reversed(rows[:-1]):  # so the first denial is the one that stays
         for name, row in earlier.items():
@@ -97,15 +97,28 @@ def machine_answer(plan, plan_sha256, machine, attempts, receipts, at):
     return answer
 
 
-def attempt_rows(plan, plan_sha256, machine, last, receipts, at, every):
+def settled(plan, name, row, last, tips):
+    """What one row is worth beside the rest of the report. A refusal stays in every case."""
+    if row["state"] == "denied":
+        return row
+    if last.get("tips", {}) != tips:
+        return {"state": "unknown", "detail": "this machine was asked about other commits than the first one"}
+    for source, reason in last.get("moved", {}).items():
+        used = any(f"{{src_{source.replace('-', '_')}}}" in arg for arg in plan["checks"][name]["argv"])
+        if used and row["state"] == "drift":  # against the commit before, or against the one after: nobody can tell
+            return row | {"state": "unknown", "detail": f"{reason}. It had read drift: {row['detail']}", "only_unread": False}
+    return row
+
+
+def attempt_rows(plan, plan_sha256, machine, last, receipts, at, every, tips):
     """What one attempt says about each check."""
     if last["outcome"] != "answered":
         return every("unavailable", last["detail"], asked=last["at"])
     try:
         receipt = read_receipt(receipts(last["receipt"]))
-        problem = refuse(plan, plan_sha256, machine, receipt, last.get("run"))
+        problem = refuse(plan, plan_sha256, machine, receipt, last.get("run"), last.get("tips", {}))
         if not problem:
-            return {name: check_answer(plan, receipt, name, at) for name in plan["checks"]}
+            return {name: settled(plan, name, check_answer(plan, receipt, name, at), last, tips) for name in plan["checks"]}
     except OSError:
         problem = "the saved reply is missing"
     except DAMAGE as error:
@@ -164,11 +177,17 @@ def build_answer(plan_bytes, attempts, receipts, at):
         if attempt["outcome"] not in OUTCOMES or attempt["machine"] not in plan["machines"]:
             raise ValueError(f"attempts.json has an entry the plan does not allow: {attempt}")
     plan_sha256 = hashlib.sha256(plan_bytes).hexdigest()
+    # One report is about one set of commits, the first one asked about.
+    tips = next((attempt["tips"] for attempt in attempts if "tips" in attempt), {})
+    try:
+        sources = planned_commits(plan, tips)
+    except DAMAGE:
+        sources = None  # and then no receipt fits
     machines = {
-        machine: machine_answer(plan, plan_sha256, machine, [a for a in attempts if a["machine"] == machine], receipts, at)
+        machine: machine_answer(plan, plan_sha256, machine, [a for a in attempts if a["machine"] == machine], receipts, at, tips)
         for machine in plan["machines"]
     }
-    return {"schema": "fleet-read-answer/v1", "at": stamp(at), "plan_sha256": plan_sha256, "machines": machines}
+    return {"schema": "fleet-read-answer/v1", "at": stamp(at), "plan_sha256": plan_sha256, "sources": sources, "machines": machines}
 
 
 def ssh_calls(names):
@@ -185,7 +204,8 @@ def cell(row):
 
 def markdown(answer):
     names = list(next(iter(answer["machines"].values())))
-    lines = [f"Answered {answer['at']}, plan {answer['plan_sha256'][:12]}.", "", f"| Machine | {' | '.join(names)} |", "| --- |" + " --- |" * len(names)]
+    commits = ", ".join(f"{name} {commit[:8]}" for name, commit in (answer.get("sources") or {}).items()) or "no commits that fit the plan"
+    lines = [f"Answered {answer['at']}, plan {answer['plan_sha256'][:12]}, compared with {commits}.", "", f"| Machine | {' | '.join(names)} |", "| --- |" + " --- |" * len(names)]
     for machine, checks in answer["machines"].items():
         lines.append(f"| {machine} | " + " | ".join(cell(checks[name]) for name in names) + " |")
     lines.append("")
@@ -197,11 +217,13 @@ def markdown(answer):
     return "\n".join(lines)
 
 
-def task(plan, machine, commit, plan_url, run=""):
+def task(plan, machine, commit, plan_url, run="", tips=None):
     """The whole task text for one machine. Both downloads name a commit and use GitHub's HTTPS API."""
+    planned_commits(plan, tips or {})
+    named = [f"{name}={tip}" for name, tip in (tips or {}).items()]
     workdir = plan["machines"][machine].get("workdir")
     collector = f"repos/AojdevStudio/fleet/contents/integrations/read-checks/collect.py?ref={commit}"
-    if any(not value.isprintable() for value in (machine, collector, plan_url, run, workdir or "")):
+    if any(not value.isprintable() for value in (machine, collector, plan_url, run, workdir or "", *named)):
         raise ValueError("a plan value or address holds a line break or control character")
     folder = shlex.quote(workdir) if workdir else '"${TMPDIR:-/tmp}"'
     return f"""Read-only machine check. Start no agent, never use ssh, and change nothing. Run this as one shell command. It can take 3 minutes.
@@ -213,7 +235,7 @@ d=$(mktemp -d {folder}/fleet-read-task.XXXXXX)
 trap 'rm -rf "$d"' EXIT
 gh api -H 'Accept: application/vnd.github.raw' {shlex.quote(collector)} > "$d/collect.py"
 gh api -H 'Accept: application/vnd.github.raw' {shlex.quote(plan_url)} > "$d/plan.json"
-python3 -I "$d/collect.py" "$d/plan.json" {shlex.quote(machine)} {shlex.quote(run)}
+python3 -I "$d/collect.py" "$d/plan.json" {shlex.join([machine, run, *named])}
 EOS
 
 Return its complete output exactly, in one code block, and nothing else. If it is denied, return a first line `{DENIED}` and then that exact text. If it fails, return that exact text. Do not try again and do not try another way."""
@@ -222,7 +244,7 @@ Return its complete output exactly, in one code block, and nothing else. If it i
 if __name__ == "__main__":
     plan_file = Path(sys.argv[2]).read_bytes()
     if sys.argv[1] == "task":
-        print(task(json.loads(plan_file), *sys.argv[3:6]))
+        print(task(json.loads(plan_file), *sys.argv[3:6], tips=named_tips(sys.argv[6:])))
     else:
         folder = Path(sys.argv[3])
         entries = json.loads((folder / "attempts.json").read_text())

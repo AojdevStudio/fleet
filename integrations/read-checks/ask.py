@@ -15,7 +15,7 @@ import socket
 import subprocess
 import sys
 
-from collect import now, stamp
+from collect import branch_tips, now, stamp
 from report import DENIED, MARK, build_answer, markdown, task
 
 HERE = Path(__file__).resolve().parent
@@ -52,9 +52,9 @@ def target(plan, route):
     return keep | {"providerInstanceId": dispatch["provider"], "model": dispatch["model"], "options": dispatch.get("options", {})}
 
 
-def delegate_text(plan, machine, commit, plan_url, run):
+def delegate_text(plan, machine, commit, plan_url, run, tips):
     """The task for one machine, wrapped for the machine that relays it when the route has `via`."""
-    text = task(plan, machine, commit, plan_url, run)
+    text = task(plan, machine, commit, plan_url, run, tips)
     route = plan["machines"][machine]["route"]
     if "via" not in route:
         return route, text
@@ -71,10 +71,10 @@ If the tool or the machine refuses, return a first line `{DENIED}` and then the 
     return plan["machines"][route["via"]]["route"], relay
 
 
-def dispatcher_text(plan, machines, commit, plan_url, run):
+def dispatcher_text(plan, machines, commit, plan_url, run, tips):
     parts = []
     for machine in machines:
-        route, text = delegate_text(plan, machine, commit, plan_url, run)
+        route, text = delegate_text(plan, machine, commit, plan_url, run, tips)
         parts.append(f"""{LINE} BEGIN {machine}
 title: Fleet read {machine}
 clientRequestId: {run}-{machine}
@@ -97,9 +97,9 @@ Never start a task a second time. Never reach a machine another way. Never fill 
 {chr(10).join(parts)}"""
 
 
-def read_here(plan_file, machine, run):
+def read_here(plan_file, machine, run, tips):
     """This machine's own reply, in the shape the dispatcher returns."""
-    done = subprocess.run([sys.executable, "-I", str(HERE / "collect.py"), str(plan_file), machine, run], capture_output=True, text=True, errors="replace")
+    done = subprocess.run([sys.executable, "-I", str(HERE / "collect.py"), str(plan_file), machine, run, *(f"{name}={tip}" for name, tip in tips.items())], capture_output=True, text=True, errors="replace")
     return {"machine": machine, "outcome": "answered" if done.returncode == 0 else "unavailable", "thread": "", "text": done.stdout + done.stderr}
 
 
@@ -125,11 +125,12 @@ def dispatch(plan, text, schema_file):
     return thread, replies, problem if done.returncode != 0 else None
 
 
-def record(machines, replies, problem, at, run, save):
+def record(machines, replies, problem, asked, save):
     """Every reply becomes an attempt, in order, so a refusal in any of them stays final.
 
     A machine needs exactly one usable reply from a dispatcher that did not fail. Otherwise the last
-    attempt is `unavailable`, and only a refusal survives from the replies.
+    attempt is `unavailable`, and only a refusal survives from the replies. `asked` is what every attempt
+    of this run shares: when, the run id, and the branch tips.
     """
     attempts = []
     for machine in machines:
@@ -141,7 +142,7 @@ def record(machines, replies, problem, at, run, save):
             if reply.get("machine") != machine or not isinstance(outcome, str) or outcome not in OUTCOMES or not isinstance(text, str):
                 continue
             used += 1
-            attempt = {"machine": machine, "at": at, "run": run, "thread": str(reply.get("thread", ""))}
+            attempt = {"machine": machine, **asked, "thread": str(reply.get("thread", ""))}
             # A refusal in the reply's own words counts, whatever the dispatcher called it.
             if DENIED in text or (MARK not in text and REFUSED.search(text)):
                 outcome = "denied"
@@ -151,8 +152,17 @@ def record(machines, replies, problem, at, run, save):
                 attempts.append(attempt | {"outcome": outcome, "detail": text.replace(DENIED, "").strip()[:300] or "no reason given"})
         if used != 1 or problem:
             detail = problem or f"the dispatcher returned {used} usable replies for this machine, not 1"
-            attempts.append({"machine": machine, "at": at, "run": run, "thread": "", "outcome": "unavailable", "detail": detail})
+            attempts.append({"machine": machine, **asked, "thread": "", "outcome": "unavailable", "detail": detail})
     return attempts
+
+
+def moves(plan, tips):
+    """Followed branches that are not where they were when the run began, each with the reason."""
+    try:
+        later = branch_tips(plan)
+    except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired):
+        return {name: "the branch could not be read again after the run" for name in tips}
+    return {name: f"the branch moved from {tip[:8]} to {later[name][:8]} during the run" for name, tip in tips.items() if later[name] != tip}
 
 
 def ask(plan_file, plan_url, commit, folder):
@@ -172,14 +182,19 @@ def ask(plan_file, plan_url, commit, folder):
         return f"{name}.txt"
 
     others = [machine for machine in plan["machines"] if machine != here]
+    tips = branch_tips(plan)
     started = now()
     schema_file = folder / "replies.schema.json"
     schema_file.write_text(json.dumps(REPLIES))
     # Each receipt must carry this id, so a reply from an earlier run cannot pass for this one.
     run = f"fleet-read-{started.strftime('%Y%m%dT%H%M%SZ')}-{secrets.token_hex(8)}"
-    local = record([here], [read_here(plan_file, here, run)], None, stamp(started), run, save)
-    thread, replies, problem = dispatch(plan, dispatcher_text(plan, others, commit, plan_url, run), schema_file)
-    attempts = local + record(others, replies, problem, stamp(started), run, save)
+    asked = {"at": stamp(started), "run": run, "tips": tips}
+    local = record([here], [read_here(plan_file, here, run, tips)], None, asked, save)
+    thread, replies, problem = dispatch(plan, dispatcher_text(plan, others, commit, plan_url, run, tips), schema_file)
+    attempts = local + record(others, replies, problem, asked, save)
+    moved = moves(plan, tips)
+    if moved:
+        attempts = [attempt | {"moved": moved} for attempt in attempts]
     (folder / "attempts.json").write_text(json.dumps(attempts, indent=1) + "\n")
     answer = build_answer(plan_file.read_bytes(), attempts, lambda name: (folder / name).read_text(), now())
     texts = {a["receipt"]: (folder / a["receipt"]).read_text() for a in attempts if "receipt" in a}
