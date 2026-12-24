@@ -98,6 +98,7 @@ def machine_answer(plan, plan_sha256, machine, attempts, receipts, at):
             "ssh_attempts": check["ssh_attempts"],
             "baseline": baseline["state"],
             "unread": check["unread"],
+            "findings_total": check["findings_total"],
             "same_as_baseline": all(check[key] == baseline[key] for key in ("state", "unread", "facts_sha256")),
         }
         if age < -FUTURE_SECONDS:
@@ -124,11 +125,17 @@ def build_answer(plan_bytes, attempts, receipts, at):
     return {"schema": "fleet-read-answer/v1", "at": stamp(at), "plan_sha256": plan_sha256, "machines": machines}
 
 
+def cell(row):
+    """The state, and for a check that only left facts unread, how many, so it does not look like a failure."""
+    only_unread = row["state"] == "unknown" and row.get("unread") and row["unread"] == row["findings_total"]
+    return f"**{row['state']}**" + (f", nothing found, {row['unread']} not read" if only_unread else "")
+
+
 def markdown(answer):
     names = list(next(iter(answer["machines"].values())))
     lines = [f"Answered {answer['at']}, plan {answer['plan_sha256'][:12]}.", "", f"| Machine | {' | '.join(names)} |", "| --- |" + " --- |" * len(names)]
     for machine, checks in answer["machines"].items():
-        lines.append(f"| {machine} | " + " | ".join(f"**{checks[name]['state']}**" for name in names) + " |")
+        lines.append(f"| {machine} | " + " | ".join(cell(checks[name]) for name in names) + " |")
     lines.append("")
     for machine, checks in answer["machines"].items():
         for name, row in checks.items():

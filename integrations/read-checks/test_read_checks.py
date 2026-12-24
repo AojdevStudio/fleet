@@ -240,6 +240,13 @@ class Answers(unittest.TestCase):
             receipt["checks"]["config"][key] = value
             self.assertEqual(self.states(receipt)["config"], "unknown", key)
 
+    def test_the_table_says_when_facts_were_only_left_unread(self):
+        for total, text in ((1, "| **healthy** | **unknown**, nothing found, 1 not read |"), (2, "| **healthy** | **unknown** |")):
+            receipt = self.receipt(config=("unknown", ["unknown push not read"]))
+            receipt["checks"]["config"] |= {"unread": 1, "findings_total": total}
+            answer = {"at": "t", "plan_sha256": "p", "machines": self.ask(receipt)}
+            self.assertIn(f"| east {text}", report.markdown(answer))
+
     def test_any_difference_from_the_baseline_is_named(self):
         self.assertTrue(self.ask(self.receipt())["east"]["config"]["same_as_baseline"])
         for key, value in (("state", "drift"), ("unread", 1), ("facts_sha256", "g")):
