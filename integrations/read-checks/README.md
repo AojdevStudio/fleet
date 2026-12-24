@@ -16,7 +16,14 @@ plan once and prints the answer. Add `--json` for the full record with every rep
 The machine you run it on reads itself. For the others it starts one T3 thread on that machine,
 the dispatcher. The dispatcher starts one delegate per machine over links that already exist, waits,
 and returns the replies. It is an agent, so it can fail or garble a reply. The script then says
-`unavailable` or `unknown`. It never asks twice. A scheduler such as Swamp can run this one command
+`unavailable` or `unknown`. The script starts one dispatcher and never a second.
+
+What holds the dispatcher to its job: every receipt must carry this run's random id, the plan's hash
+and the collector's hash, so an old, invented or altered reply does not pass. What does not: that it
+starts one delegate per machine, over the named route, is an instruction to an agent. T3 keeps the
+dispatcher's thread and each delegate's thread, where you can check it.
+
+A scheduler such as Swamp can run this one command
 in one place, and no other machine needs an account for it.
 
 The plan's `dispatch` block names the asking machine (`here`), the T3 project for the dispatcher,
@@ -29,7 +36,7 @@ the provider, model and options for every agent, and the time limit in `seconds`
 2. Start one `delegate_task` per machine with that text as `task` and the plan's `route` as the
    target. A route with `via` goes through that machine, which starts the one child.
 3. Save each reply unchanged in a run folder. Add one entry per dispatch, in order, to
-   `attempts.json`: `{"machine", "at", "outcome", "detail", "receipt"}`.
+   `attempts.json`: `{"machine", "at", "outcome", "detail", "receipt"}`. Add `"run"` when the task named a run id.
 4. Run `python3 report.py answer plan.json <run folder>`.
 
 `outcome` is `answered` (with the saved reply as `receipt`), `denied` when the machine, T3 or a
@@ -42,7 +49,7 @@ that machine again by another route. The report uses no answer that came with or
 | --- | --- |
 | `healthy`, `match` | The check finished, covered everything it should, and found nothing |
 | `fault`, `drift` | The check found something. The findings name it |
-| `unknown` | It could not tell: partial coverage, a fact only SSH can read, an unfinished check, or a receipt that is missing, changed, or for another plan, commit, collector or machine |
+| `unknown` | It could not tell: partial coverage, a fact only SSH can read, an unfinished check, or a receipt that is missing, changed, or for another run, plan, commit, collector or machine |
 | `stale` | The receipt is older than the plan's `max_age_minutes`. The old state is named |
 | `denied` | The machine, T3, a permission rule, or a program the check needs refused. Final for this run. The baseline is shown beside it, and never replaces it |
 | `unavailable` | The machine did not answer |

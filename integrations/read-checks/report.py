@@ -27,6 +27,7 @@ LATER = ". A later attempt was ignored."
 # What reading a field of a damaged receipt can raise.
 DAMAGE = (AttributeError, IndexError, KeyError, TypeError, ValueError)
 MARK = "receipt-sha256: "
+DENIED = "FLEET-READ-DENIED"
 
 
 def when(text):
@@ -53,10 +54,12 @@ def consistent(run):
     return run["state"] in STATES and shown and hashed and clean == (total == 0) and (not clean or run["exit"] == 0)
 
 
-def refuse(plan, plan_sha256, machine, receipt):
+def refuse(plan, plan_sha256, machine, receipt, run):
     """Why this receipt does not answer for this machine and plan, or None."""
     if receipt.get("schema") != SCHEMA:
         return "the receipt has another format"
+    if run is not None and receipt["run"] != run:
+        return "the receipt is from another run"
     if receipt["machine"] != machine:
         return f"the receipt is for {receipt['machine']}"
     if not re.fullmatch(plan["machines"][machine]["hostname"], receipt["hostname"]):
@@ -100,7 +103,7 @@ def attempt_rows(plan, plan_sha256, machine, last, receipts, at, every):
         return every("unavailable", last["detail"], asked=last["at"])
     try:
         receipt = read_receipt(receipts(last["receipt"]))
-        problem = refuse(plan, plan_sha256, machine, receipt)
+        problem = refuse(plan, plan_sha256, machine, receipt, last.get("run"))
         if not problem:
             return {name: check_answer(plan, receipt, name, at) for name in plan["checks"]}
     except OSError:
@@ -194,11 +197,11 @@ def markdown(answer):
     return "\n".join(lines)
 
 
-def task(plan, machine, commit, plan_url):
+def task(plan, machine, commit, plan_url, run=""):
     """The whole task text for one machine. Both downloads name a commit and use GitHub's HTTPS API."""
     workdir = plan["machines"][machine].get("workdir")
     collector = f"repos/AojdevStudio/fleet/contents/integrations/read-checks/collect.py?ref={commit}"
-    if any(not value.isprintable() for value in (machine, collector, plan_url, workdir or "")):
+    if any(not value.isprintable() for value in (machine, collector, plan_url, run, workdir or "")):
         raise ValueError("a plan value or address holds a line break or control character")
     folder = shlex.quote(workdir) if workdir else '"${TMPDIR:-/tmp}"'
     return f"""Read-only machine check. Start no agent, never use ssh, and change nothing. Run this as one shell command. It can take 3 minutes.
@@ -210,10 +213,10 @@ d=$(mktemp -d {folder}/fleet-read-task.XXXXXX)
 trap 'rm -rf "$d"' EXIT
 gh api -H 'Accept: application/vnd.github.raw' {shlex.quote(collector)} > "$d/collect.py"
 gh api -H 'Accept: application/vnd.github.raw' {shlex.quote(plan_url)} > "$d/plan.json"
-python3 -I "$d/collect.py" "$d/plan.json" {shlex.quote(machine)}
+python3 -I "$d/collect.py" "$d/plan.json" {shlex.quote(machine)} {shlex.quote(run)}
 EOS
 
-Return its complete output exactly, in one code block, and nothing else. If it is denied or fails, return that exact text. Do not try again and do not try another way."""
+Return its complete output exactly, in one code block, and nothing else. If it is denied, return a first line `{DENIED}` and then that exact text. If it fails, return that exact text. Do not try again and do not try another way."""
 
 
 if __name__ == "__main__":
