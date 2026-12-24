@@ -143,7 +143,8 @@ def record(machines, replies, problem, at, run, save):
             used += 1
             attempt = {"machine": machine, "at": at, "run": run, "thread": str(reply.get("thread", ""))}
             # A refusal in the reply's own words counts, whatever the dispatcher called it.
-            if text.lstrip("` \n").startswith(DENIED) or (MARK not in text and REFUSED.search(text)):
+            marked = any(line.strip("`*> \t").startswith(DENIED) for line in text.splitlines())
+            if marked or (MARK not in text and REFUSED.search(text)):
                 outcome = "denied"
             if outcome == "answered":
                 attempts.append(attempt | {"outcome": outcome, "receipt": save(f"{machine}-{used}", text)})

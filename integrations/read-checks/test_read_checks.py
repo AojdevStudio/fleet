@@ -466,7 +466,8 @@ class Ask(unittest.TestCase):
             self.assertEqual(self.states(reply), {"east": "healthy", "west": expected[0], "far": expected[1]}, reply)
         self.assertEqual(self.states("server is down", 1), {"east": "healthy", "west": "unavailable", "far": "unavailable"})
         # A failed dispatcher's answers are not used, but a refusal in any of its replies is.
-        for refusal in (self.entry("far", "denied", "refused"), self.entry("far", text="FLEET-READ-DENIED\nno"), self.entry("far", text="```\nFLEET-READ-DENIED\nno\n```"),
+        for refusal in (self.entry("far", "denied", "refused"), self.entry("far", text="FLEET-READ-DENIED\nno"), self.entry("far", text="```text\nFLEET-READ-DENIED\nno\n```"),
+                        self.entry("far", text=f"The machine said:\n\n```text\n**FLEET-READ-DENIED**\n```\n{self.receipt('far')}"),
                         self.entry("far", "unavailable", "FLEET-READ-DENIED\nPermission denied"), self.entry("far", "unavailable", "Error: permission denied"),
                         self.entry("far", text=f"FLEET-READ-DENIED\n{self.receipt('far')}"), self.entry("far", "denied") | {"text": None},
                         self.entry("far", text=self.receipt("far", health=("denied", ["it refused"])))):
@@ -478,7 +479,8 @@ class Ask(unittest.TestCase):
         self.assertEqual({name: row["state"] for name, row in answer["machines"]["far"].items()}, {"health": "denied", "config": "unavailable"})
 
     def test_two_runs_never_share_an_id(self):
-        self.assertNotEqual(self.run_ask([])["run"], self.run_ask([])["run"])
+        with patch.object(ask, "now", return_value=AT):  # not even in the same second
+            self.assertNotEqual(self.run_ask([])["run"], self.run_ask([])["run"])
 
     def test_the_wrong_asking_machine_asks_nobody(self):
         plan = self.PLAN | {"machines": self.PLAN["machines"] | {"east": {"hostname": "somewhere-else"}}}
