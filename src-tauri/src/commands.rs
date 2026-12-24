@@ -58,6 +58,12 @@ pub async fn read_projects(engine: EngineState<'_>) -> Result<fleet::projects::P
         .map_err(AppError::Invalid)
 }
 
+/// Reads the last saved health and drift answer. Asks no machine.
+#[tauri::command(async)]
+pub fn read_checks(engine: EngineState) -> Result<fleet::read_checks::ChecksRead> {
+    engine.read_checks().map_err(AppError::Invalid)
+}
+
 #[tauri::command]
 pub fn get_fleet(engine: EngineState) -> FleetView {
     engine.view()

@@ -61,6 +61,21 @@ that machine again by another route. The report uses no answer that came with or
 
 A clean result from a check that tried SSH is `unknown`.
 
+## Show it in Fleet
+
+The app's Overview shows the last saved answer. It reads `fleet-read.json` in the inventory's folder
+(`inventory/fleet-read.json` here, which Git ignores) and nothing else. It never starts a check. So
+save each answer after you ask:
+
+```sh
+python3 ask.py plan.json <plan URL> <collector commit> <empty folder> --json > <inventory folder>/fleet-read.tmp && mv <inventory folder>/fleet-read.tmp <inventory folder>/fleet-read.json
+```
+
+`mv` keeps the app from reading half a file. Any other way to save the same JSON works too. The app reads
+the checks named `health` and `config`, and matches a machine by its inventory ID, its
+`slopalytics` name or its short tailnet name. A name that fits no inventory host gets its own card. The app shows a result older than 30 minutes as
+`stale`, with what it was, except a refusal.
+
 ## The SSH guard
 
 Each check runs twice at the same time. One run is guarded. The other is the baseline, without the

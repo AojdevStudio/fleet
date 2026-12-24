@@ -166,6 +166,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::get_fleet,
             commands::read_projects,
+            commands::read_checks,
             commands::get_config,
             commands::refresh_now,
             commands::add_org,
