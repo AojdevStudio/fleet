@@ -203,6 +203,12 @@ class Collector(unittest.TestCase):
             collect.collect(json.dumps(self.plan).encode(), "west")
         fetch.assert_not_called()
 
+    def test_a_source_that_cannot_be_fetched_runs_no_check_and_says_so(self):
+        self.plan["sources"]["settings"]["commit"] = COMMIT
+        with patch.object(collect, "run_check") as run_check, self.assertRaisesRegex(SystemExit, "settings failed.*No check ran"):
+            collect.collect(json.dumps(self.plan).encode(), "east")
+        run_check.assert_not_called()
+
     def test_a_source_over_ssh_is_refused(self):
         for url in ("git@example.test:a/b.git", "ssh://example.test/a"):
             with self.assertRaises(ValueError):

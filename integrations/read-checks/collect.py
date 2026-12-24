@@ -349,7 +349,11 @@ def collect(plan_bytes, machine):
         work = Path(folder).resolve()
         with ThreadPoolExecutor() as pool:
             fetched = {name: pool.submit(fetch, name, source, work) for name, source in plan["sources"].items()}
-            receipt["sources"] = {name: job.result() for name, job in fetched.items()}
+            try:
+                receipt["sources"] = {name: job.result() for name, job in fetched.items()}
+            except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as error:
+                reason = "git ran out of time" if isinstance(error, subprocess.TimeoutExpired) else error
+                raise SystemExit(f"a source could not be fetched: {reason}. No check ran.") from None
             until = started - datetime.timedelta(minutes=1)
             values = {
                 **spec.get("vars", {}),
