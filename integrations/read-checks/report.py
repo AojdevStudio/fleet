@@ -11,6 +11,7 @@ import datetime
 import hashlib
 import json
 from pathlib import Path
+import re
 import sys
 
 from collect import SCHEMA, digest, now, stamp
@@ -43,25 +44,18 @@ def refuse(plan, plan_sha256, machine, receipt):
         return "the receipt has another format"
     if receipt["machine"] != machine:
         return f"the receipt is for {receipt['machine']}"
+    if not re.fullmatch(plan["machines"][machine]["hostname"], receipt["hostname"]):
+        return f"the receipt ran on {receipt['hostname']}"
     if receipt["plan_sha256"] != plan_sha256:
         return "the receipt is for another plan"
     if receipt["sources"] != {name: source["commit"] for name, source in plan["sources"].items()}:
         return "the receipt ran other source commits"
     if set(receipt["checks"]) != set(plan["checks"]):
         return "the receipt does not hold the planned checks"
+    for name, check in receipt["checks"].items():
+        if check["state"] in CLEAN and (check["exit"] != 0 or check["findings_total"] != 0):
+            return f"the {name} result contradicts itself"
     return None
-
-
-def is_unread(finding):
-    """A fact the check says it could not read without SSH."""
-    return finding.startswith("unknown ")
-
-
-def same_facts(check, baseline):
-    """The guarded run found what the unguarded one did, apart from the facts it names as unread."""
-    found, known = ([f for f in run["findings"] if not is_unread(f)] for run in (check, baseline))
-    only_unread = check["state"] == "unknown" and bool(check["findings"]) and not found
-    return found == known and (check["state"] == baseline["state"] or only_unread)
 
 
 def machine_answer(plan, plan_sha256, machine, attempts, receipts, at):
@@ -81,10 +75,12 @@ def machine_answer(plan, plan_sha256, machine, attempts, receipts, at):
     if last["outcome"] != "answered":
         return every("unavailable", last["detail"], asked=last["at"])
     try:
-        receipt = read_receipt(receipts[last["receipt"]])
+        receipt = read_receipt(receipts(last["receipt"]))
         problem = refuse(plan, plan_sha256, machine, receipt)
-    except (KeyError, ValueError, IndexError, TypeError) as error:
-        problem = str(error)
+    except OSError:
+        problem = "the saved reply is missing"
+    except (KeyError, ValueError, IndexError, TypeError, AttributeError) as error:
+        problem = f"the receipt cannot be read: {error}"
     if problem:
         return every("unknown", problem, asked=last["at"])
 
@@ -101,8 +97,8 @@ def machine_answer(plan, plan_sha256, machine, attempts, receipts, at):
             "guard": check["guard"],
             "ssh_attempts": check["ssh_attempts"],
             "baseline": baseline["state"],
-            "unread": sum(map(is_unread, check["findings"])),
-            "same_as_baseline": same_facts(check, baseline),
+            "unread": check["unread"],
+            "same_as_baseline": all(check[key] == baseline[key] for key in ("state", "unread", "facts_sha256")),
         }
         if age < -FUTURE_SECONDS:
             row |= {"state": "unknown", "detail": "the receipt is from the future"}
@@ -115,6 +111,7 @@ def machine_answer(plan, plan_sha256, machine, attempts, receipts, at):
 
 
 def build_answer(plan_bytes, attempts, receipts, at):
+    """`receipts` reads one saved reply by name. It is called only for a machine whose last word was an answer."""
     plan = json.loads(plan_bytes)
     for attempt in attempts:
         if attempt["outcome"] not in OUTCOMES or attempt["machine"] not in plan["machines"]:
@@ -167,7 +164,6 @@ if __name__ == "__main__":
     else:
         folder = Path(sys.argv[3])
         entries = json.loads((folder / "attempts.json").read_text())
-        saved = {a["receipt"]: (folder / a["receipt"]).read_text() for a in entries if "receipt" in a}
         moment = when(sys.argv[sys.argv.index("--now") + 1]) if "--now" in sys.argv else now()
-        result = build_answer(plan_file, entries, saved, moment)
+        result = build_answer(plan_file, entries, lambda name: (folder / name).read_text(), moment)
         print(json.dumps(result, indent=1) if "--json" in sys.argv else markdown(result))

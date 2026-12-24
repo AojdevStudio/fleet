@@ -17,6 +17,7 @@ from pathlib import Path
 import platform
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -45,16 +46,28 @@ def digest(receipt):
 
 
 # Readers turn one command's exit code and output into (state, findings). Output a reader does not
-# recognize is unknown. A clean state needs positive evidence.
+# recognize is unknown. A clean state needs positive evidence. `asked` holds this run's hostname and window.
 
 
-def read_host_diagnose(exit_code, output):
+def answers(verdict, asked):
+    """The verdict was read locally, on this machine, for the window this run asked about."""
+    collected, window = verdict.get("collected", {}), verdict.get("window", {})
+    return (
+        collected.get("route") == "local"
+        and collected.get("runner", "").split(".")[0] == asked["hostname"]
+        and [str(window.get(edge)).replace(".000000Z", "Z") for edge in ("since", "until")] == [asked["since"], asked["until"]]
+    )
+
+
+def read_host_diagnose(exit_code, output, asked):
     try:
         verdict = json.loads(output)
     except ValueError:
         return "unknown", [f"no verdict (exit {exit_code})"]
     if not isinstance(verdict, dict) or verdict.get("schema") != "host-diagnose/v1":
         return "unknown", [f"no host-diagnose verdict (exit {exit_code})"]
+    if exit_code in (0, 1) and not answers(verdict, asked):
+        return "unknown", ["the verdict is for another machine, window or route"]
     coverage = verdict.get("coverage", {})
     gaps = [f"{s['name']} {s['state']}: {s['detail']}" for s in coverage.get("sources", []) if s["state"] != "ok"]
     status = verdict.get("status")
@@ -65,17 +78,17 @@ def read_host_diagnose(exit_code, output):
     return "unknown", gaps or [str(verdict.get("error", f"status {status}, exit {exit_code}"))]
 
 
-def read_swamp_host_diagnose(exit_code, output):
+def read_swamp_host_diagnose(exit_code, output, asked):
     """The same verdict, as `swamp workflow run host-diagnose --json` records it."""
     try:
         steps = [step for job in json.loads(output)["jobs"] for step in job["steps"]]
         found = next(step["outputs"] for step in steps if step.get("name", step.get("stepName")) == "diagnose")
-        return read_host_diagnose(found["exitCode"], found["stdout"])
+        return read_host_diagnose(found["exitCode"], found["stdout"], asked)
     except (ValueError, KeyError, TypeError, StopIteration):
         return "unknown", [f"the workflow recorded no verdict (exit {exit_code})"]
 
 
-def read_config_sync(exit_code, output):
+def read_config_sync(exit_code, output, asked):
     """`sync.ts --check`: `ok` lines, `unknown` lines for unread facts, and anything else is drift."""
     lines = [line.strip() for line in output.splitlines() if line.strip()]
     good = [line for line in lines if re.match(r"ok\s", line)]
@@ -97,6 +110,11 @@ READERS = {
     "swamp-host-diagnose": read_swamp_host_diagnose,
     "config-sync": read_config_sync,
 }
+
+
+def is_unread(finding):
+    """A fact the check says it could not read without SSH."""
+    return finding.startswith("unknown ")
 
 
 # The guard. "kernel" stops the whole process tree from running an SSH program by any path and from
@@ -206,7 +224,7 @@ def write_shims(folder):
     attempts = folder.parent / f"{folder.name}.attempts"
     for name in SSH_PROGRAMS:
         shim = folder / name
-        shim.write_text(f"#!/bin/sh\nprintf '%s\\n' \"{name} $*\" >> '{attempts}'\necho 'SSH is blocked for this check' >&2\nexit 255\n")
+        shim.write_text(f"#!/bin/sh\nprintf '%s\\n' \"{name}\" >> '{attempts}'\necho 'SSH is blocked for this check' >&2\nexit 255\n")
         shim.chmod(0o755)
     return attempts
 
@@ -218,6 +236,19 @@ def base_env():
     if sys.platform == "linux":
         env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
     return env
+
+
+def run_group(command, folder, env):
+    """Run to the end or to the limit. At the limit, stop everything the command started."""
+    child = subprocess.Popen(command, cwd=folder, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, text=True, errors="replace", start_new_session=True)
+    try:
+        output, errors = child.communicate(timeout=CHECK_SECONDS)
+    except subprocess.TimeoutExpired:
+        os.killpg(child.pid, signal.SIGKILL)
+        child.communicate()
+        raise
+    return child.returncode, output, errors
 
 
 def run_check(name, check, values, work, guard):
@@ -236,23 +267,24 @@ def run_check(name, check, values, work, guard):
             command = ["/usr/bin/sandbox-exec", "-p", sandbox_profile(ssh_binaries(base_env()["PATH"])), *command]
     started = now()
     try:
-        done = subprocess.run(command, cwd=check.get("cwd", "{home}").format_map(values), env=env, stdin=subprocess.DEVNULL,
-                              capture_output=True, text=True, errors="replace", timeout=CHECK_SECONDS)
-        exit_code, output, errors = done.returncode, done.stdout, done.stderr
+        exit_code, output, errors = run_group(command, check.get("cwd", "{home}").format_map(values), env)
         if guard and exit_code == GUARD_FAILED:
             state, findings = "unknown", [f"not run: {errors.strip()}"]
         else:
             # The config check prints drift on stderr. A verdict is JSON on stdout alone.
-            state, findings = READERS[reader](exit_code, output + (errors if reader == "config-sync" else ""))
+            state, findings = READERS[reader](exit_code, output + (errors if reader == "config-sync" else ""), values)
     except subprocess.TimeoutExpired:
         exit_code, output, errors, state, findings = None, "", "", "unknown", [f"no answer in {CHECK_SECONDS} seconds"]
     except OSError as error:
         exit_code, output, errors, state, findings = None, "", "", "unknown", [f"could not start: {error}"]
-    findings = [finding.replace(str(work), "<work>")[:240] for finding in findings]
+    findings = [finding.replace(str(work), "<work>") for finding in findings]
+    facts = sorted(finding for finding in findings if not is_unread(finding))
     result = {
         "state": state,
-        "findings": findings[:MAX_FINDINGS],
+        "findings": [finding[:240] for finding in findings[:MAX_FINDINGS]],
         "findings_total": len(findings),
+        "unread": len(findings) - len(facts),
+        "facts_sha256": hashlib.sha256("\n".join(facts).encode()).hexdigest(),
         "argv": [arg.replace(str(work), "<work>") for arg in argv],
         "exit": exit_code,
         "started": stamp(started),
@@ -317,6 +349,7 @@ def collect(plan_bytes, machine):
             values = {
                 **spec.get("vars", {}),
                 "machine": machine,
+                "hostname": host,
                 "home": str(Path.home()),
                 "since": stamp(until - datetime.timedelta(minutes=plan["window_minutes"])),
                 "until": stamp(until),
@@ -328,7 +361,7 @@ def collect(plan_bytes, machine):
                 runs[name] = (pool.submit(run_check, name, check, values, work, guard), pool.submit(run_check, name, check, values, work, None))
             for name, (guarded, baseline) in runs.items():
                 known = baseline.result()
-                keep = ("state", "findings", "findings_total", "argv", "exit", "ended")
+                keep = ("state", "findings", "findings_total", "unread", "facts_sha256", "argv", "exit", "ended")
                 receipt["checks"][name] = {**guarded.result(), "baseline": {key: known[key] for key in keep}}
     receipt["ended"] = stamp(now())
     return receipt

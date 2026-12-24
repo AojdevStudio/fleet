@@ -37,9 +37,10 @@ A clean result from a check that tried SSH is `unknown`.
 
 ## The SSH guard
 
-Each check runs twice at the same time. One run is guarded. The other is the baseline, unguarded,
-on the same machine: the same check, or the plan's `baseline_argv` and `baseline_reader`. The
-report says when they differ.
+Each check runs twice at the same time. One run is guarded. The other is the baseline, without the
+guard, on the same machine: the same check, or the plan's `baseline_argv` and `baseline_reader`.
+The report says when they differ, so it shows whether the guard itself changed a result. Do not
+plan a baseline that uses SSH. Compare with an SSH reading in a separate step.
 
 | Guard | What it does |
 | --- | --- |
@@ -47,7 +48,8 @@ report says when they differ.
 | `path` | Only puts refusing stand-ins first on `PATH`. For a check that will not run in a sandbox, such as macOS `log show` |
 
 Before a check starts, the guard tries to break itself. If it can, the check does not run and the
-answer is `unknown`. Both guards record each SSH call that goes through `PATH`, with its arguments.
+answer is `unknown`. Both guards record the name of each SSH program called through `PATH`,
+never its arguments.
 
 Limits:
 
@@ -59,7 +61,7 @@ Limits:
 
 ## The plan
 
-Keep the plan private, because it names real machines. This one is fictional:
+Keep the plan and the receipts private. They name real machines, and findings can hold local paths. This one is fictional:
 
 ```json
 {
@@ -74,7 +76,7 @@ Keep the plan private, because it names real machines. This one is fictional:
   },
   "checks": {
     "health": {"reader": "host-diagnose", "argv": ["bun", "{src_settings}/checks/health.ts", "--since", "{since}", "--until", "{until}"], "guard": {"Darwin": "path"}},
-    "config": {"reader": "config-sync", "argv": ["bun", "{src_settings}/checks/sync.ts", "--check", "{machine}", "--no-ssh"], "baseline_argv": ["bun", "{src_settings}/checks/sync.ts", "--check", "{machine}"]}
+    "config": {"reader": "config-sync", "argv": ["bun", "{src_settings}/checks/sync.ts", "--check", "{machine}", "--no-ssh"]}
   }
 }
 ```
