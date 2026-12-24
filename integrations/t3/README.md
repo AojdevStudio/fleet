@@ -690,7 +690,8 @@ chooses the version.
 
 `serve` runs the code it started with. After you update its checkout, restart
 it before you publish a release that needs the new code. A feed server from
-before Fleet revisions would offer the desktop an app that does not exist.
+before Fleet revisions answers every desktop update check with 503 once
+revision 1 is out, until it restarts.
 
 1. On the Apple silicon builder, write the full HTTPS address of the Linux
    x64 feed, such as `https://updates.example.test/t3/linux-x64`, to
