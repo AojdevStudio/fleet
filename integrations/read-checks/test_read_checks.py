@@ -268,6 +268,11 @@ class Answers(unittest.TestCase):
         self.assertEqual(self.states(self.receipt(health=("healthy", [], ["ssh west"])))["health"], "unknown")
         self.assertEqual(self.states(self.receipt(config=("drift", ["drift a"], ["ssh west"])))["config"], "drift")
 
+    def test_the_answer_says_which_ssh_calls_its_count_covers(self):
+        for count, text in ((0, "0 SSH calls recorded through PATH."), (19, "19 SSH calls recorded"), (collect.MAX_FINDINGS, "20 or more SSH calls recorded")):
+            answer = {"at": "t", "plan_sha256": "p", "machines": self.ask(self.receipt(config=("drift", ["drift a"], ["ssh"] * count)))}
+            self.assertIn(text, report.markdown(answer))
+
     def test_a_changed_or_foreign_receipt_is_unknown(self):
         good = self.receipt()
         text = f"{json.dumps(good)}\nreceipt-sha256: {collect.digest(good)}"

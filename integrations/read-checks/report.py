@@ -146,7 +146,7 @@ def current_row(plan, receipt, name, at):
     elif age > plan["max_age_minutes"] * 60:
         row |= {"state": "stale", "detail": f"was {check['state']} {int(age // 60)} minutes ago"}
     elif check["ssh_attempts"] and check["state"] in CLEAN:
-        row |= {"state": "unknown", "detail": f"the check tried SSH {len(check['ssh_attempts'])} times"}
+        row |= {"state": "unknown", "detail": ssh_calls(check["ssh_attempts"])}
     return row
 
 
@@ -164,6 +164,12 @@ def build_answer(plan_bytes, attempts, receipts, at):
     return {"schema": "fleet-read-answer/v1", "at": stamp(at), "plan_sha256": plan_sha256, "machines": machines}
 
 
+def ssh_calls(names):
+    """What the stand-ins on PATH recorded. A receipt holds at most MAX_FINDINGS, and blocked absolute paths and dials are not in it."""
+    more = " or more" if len(names) >= MAX_FINDINGS else ""
+    return f"{len(names)}{more} SSH calls recorded through PATH"
+
+
 def cell(row):
     """The state, and for a check that only left facts unread, how many, so it does not look like a failure."""
     only_unread = row["state"] == "unknown" and row.get("only_unread")
@@ -178,7 +184,7 @@ def markdown(answer):
     lines.append("")
     for machine, checks in answer["machines"].items():
         for name, row in checks.items():
-            proof = f" Ran `{row['ran']}` on {row['on']}, ended {row['at']}, SSH guard {row['guard']}, {len(row['ssh_attempts'])} SSH attempts." if "ran" in row else ""
+            proof = f" Ran `{row['ran']}` on {row['on']}, ended {row['at']}, SSH guard {row['guard']}, {ssh_calls(row['ssh_attempts'])}." if "ran" in row else ""
             parity = f" Unguarded baseline: {row['baseline']}{', same findings' if row['same_as_baseline'] else ', findings differ'}{', ' + str(row['unread']) + ' left unread' if row['unread'] else ''}." if "ran" in row else ""
             lines.append(f"- {machine} {name}: {row['state']}. {row['detail'].rstrip('.') + '.' if row['detail'] else ''}{proof}{parity}")
     return "\n".join(lines)

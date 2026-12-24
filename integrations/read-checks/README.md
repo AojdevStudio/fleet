@@ -53,7 +53,9 @@ never its arguments.
 
 Limits:
 
-- `kernel` refuses a call by absolute path but does not record it. The check's own output shows it.
+- "SSH calls recorded through PATH" counts only calls the stand-ins saw. `kernel` also refuses an
+  absolute path and a dial to port 22, but does not record them. Zero recorded calls is not proof
+  that a check never tried. Only the check's own output can show such a try.
 - `path` does not stop an absolute path or port 22.
 - A copy of an SSH program under another name is stopped only at port 22.
 - The receipt's hash shows a change on the way back. It is not a signature, so it does not prove
