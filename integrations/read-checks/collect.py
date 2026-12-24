@@ -1,6 +1,6 @@
 """Run a plan's read-only checks on this machine with SSH blocked, and print one receipt.
 
-    python3 collect.py plan.json <machine>
+    python3 collect.py plan.json <machine> [<run id>]
 
 The receipt says what ran, where and when, and ends with its own SHA-256. It needs only the
 standard library, so a machine needs no install. README.md describes the plan and the limits.
@@ -328,7 +328,7 @@ def fetch(name, source, work):
     return head
 
 
-def collect(plan_bytes, machine):
+def collect(plan_bytes, machine, run=""):
     plan = json.loads(plan_bytes)
     spec = plan["machines"][machine]
     host = socket.gethostname().split(".")[0]
@@ -337,6 +337,7 @@ def collect(plan_bytes, machine):
     started = now()
     receipt = {
         "schema": SCHEMA,
+        "run": run,
         "machine": machine,
         "hostname": host,
         "system": f"{platform.system()} {platform.release()}",
@@ -379,6 +380,6 @@ def collect(plan_bytes, machine):
 if __name__ == "__main__":
     if sys.argv[1] == "--guarded":
         sys.exit(enter_guard(sys.argv[2], sys.argv[3], sys.argv[4:]))
-    answer = collect(Path(sys.argv[1]).read_bytes(), sys.argv[2])
-    print(json.dumps(answer, indent=1))
+    answer = collect(Path(sys.argv[1]).read_bytes(), *sys.argv[2:4])
+    print(json.dumps(answer))
     print(f"receipt-sha256: {digest(answer)}")
