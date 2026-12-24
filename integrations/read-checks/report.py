@@ -21,6 +21,8 @@ OUTCOMES = ("answered", "denied", "unavailable")
 CLEAN = {"healthy", "match"}
 STATES = CLEAN | {"fault", "drift", "unknown"}
 FUTURE_SECONDS = 120
+# What reading a field of a damaged receipt can raise.
+DAMAGE = (AttributeError, IndexError, KeyError, TypeError, ValueError)
 MARK = "receipt-sha256: "
 
 
@@ -62,11 +64,6 @@ def refuse(plan, plan_sha256, machine, receipt):
         return "the receipt ran other source commits"
     if set(receipt["checks"]) != set(plan["checks"]):
         return "the receipt does not hold the planned checks"
-    for name, check in receipt["checks"].items():
-        if not consistent(check) or not consistent(check["baseline"]):
-            return f"the {name} result contradicts itself"
-        if check["guard"] not in ("kernel", "path") or not isinstance(check["ssh_attempts"], list):
-            return f"the {name} result does not say how SSH was blocked"
     return None
 
 
@@ -93,13 +90,25 @@ def machine_answer(plan, plan_sha256, machine, attempts, receipts, at):
             return {name: check_answer(plan, receipt, check, at) for name, check in receipt["checks"].items()}
     except OSError:
         problem = "the saved reply is missing"
-    except (KeyError, ValueError, IndexError, TypeError, AttributeError) as error:
+    except DAMAGE as error:
         problem = f"the receipt cannot be read: {error}"
     return every("unknown", problem, asked=last["at"])
 
 
 def check_answer(plan, receipt, check, at):
-    """One check's state now, from a receipt that passed `refuse`."""
+    """One check's answer. A damaged result costs only its own check."""
+    try:
+        if not consistent(check) or not consistent(check["baseline"]):
+            return {"state": "unknown", "detail": "the result or its baseline contradicts itself"}
+        if check["guard"] not in ("kernel", "path") or not isinstance(check["ssh_attempts"], list):
+            return {"state": "unknown", "detail": "the result does not say how SSH was blocked"}
+        return current_row(plan, receipt, check, at)
+    except DAMAGE as error:
+        return {"state": "unknown", "detail": f"the result cannot be read: {error}"}
+
+
+def current_row(plan, receipt, check, at):
+    """One consistent check's state now."""
     age = (at - when(check["ended"])).total_seconds()
     baseline = check["baseline"]
     row = {
@@ -112,11 +121,11 @@ def check_answer(plan, receipt, check, at):
         "ssh_attempts": check["ssh_attempts"],
         "baseline": baseline["state"],
         "unread": check["unread"],
-        "findings_total": check["findings_total"],
+        "only_unread": check["state"] == "unknown" and 0 < check["unread"] == check["findings_total"],
         "same_as_baseline": all(check[key] == baseline[key] for key in ("state", "findings_sha256")),
     }
     if age < -FUTURE_SECONDS:
-        row |= {"state": "unknown", "detail": "the receipt is from the future"}
+        row |= {"state": "unknown", "detail": "the receipt is from the future", "only_unread": False}
     elif age > plan["max_age_minutes"] * 60:
         row |= {"state": "stale", "detail": f"was {check['state']} {int(age // 60)} minutes ago"}
     elif check["ssh_attempts"] and check["state"] in CLEAN:
@@ -140,7 +149,7 @@ def build_answer(plan_bytes, attempts, receipts, at):
 
 def cell(row):
     """The state, and for a check that only left facts unread, how many, so it does not look like a failure."""
-    only_unread = row["state"] == "unknown" and row.get("unread") and row["unread"] == row["findings_total"]
+    only_unread = row["state"] == "unknown" and row.get("only_unread")
     return f"**{row['state']}**" + (f", nothing found, {row['unread']} not read" if only_unread else "")
 
 

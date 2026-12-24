@@ -71,9 +71,9 @@ def read_host_diagnose(exit_code, output, asked):
     coverage = verdict.get("coverage", {})
     gaps = [f"{s['name']} {s['state']}: {s['detail']}" for s in coverage.get("sources", []) if s["state"] != "ok"]
     status = verdict.get("status")
-    if status == "fault" and exit_code == 1:
+    if status == "fault" and exit_code == 1 and verdict["faults"]:
         return "fault", [f"{name} x{verdict['counts'][name]}" for name in verdict["faults"]] + gaps
-    if status == "ok" and exit_code == 0 and coverage.get("state") == "full":
+    if status == "ok" and exit_code == 0 and coverage.get("state") == "full" and coverage.get("sources") and not gaps:
         return "healthy", []
     return "unknown", gaps or [str(verdict.get("error", f"status {status}, exit {exit_code}"))]
 
@@ -285,12 +285,13 @@ def run_check(name, check, values, work, guard):
         exit_code, output, errors, state, findings = None, "", "", "unknown", [f"no answer in {CHECK_SECONDS} seconds"]
     except OSError as error:
         exit_code, output, errors, state, findings = None, "", "", "unknown", [f"could not start: {error}"]
-    findings = [finding.replace(str(work), "<work>") for finding in findings]
+    # A verdict can carry text that is not valid Unicode, and a receipt must always be printable.
+    findings = [finding.replace(str(work), "<work>").encode(errors="replace").decode() for finding in findings]
     result = {
         "state": state,
         "findings": [finding[:240] for finding in findings[:MAX_FINDINGS]],
         "findings_total": len(findings),
-        "unread": sum(map(is_unread, findings)),
+        "unread": sum(map(is_unread, findings)) if reader == "config-sync" else 0,
         "findings_sha256": hashlib.sha256("\n".join(sorted(findings)).encode()).hexdigest(),
         "argv": [arg.replace(str(work), "<work>") for arg in argv],
         "exit": exit_code,

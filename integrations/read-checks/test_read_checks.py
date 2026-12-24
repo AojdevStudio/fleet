@@ -26,7 +26,7 @@ ASKED = {"hostname": "east", "since": "2026-01-02T11:54:00Z", "until": "2026-01-
 
 
 def verdict(status, coverage="full", **more):
-    sources = [] if coverage == "full" else [{"name": "journal", "state": "missing", "detail": "not readable"}]
+    sources = [{"name": "journal", "state": "ok", "detail": "read"} if coverage == "full" else {"name": "journal", "state": "missing", "detail": "not readable"}]
     return json.dumps({"schema": "host-diagnose/v1", "status": status, "faults": [], "counts": {}, "coverage": {"state": coverage, "sources": sources},
                        "collected": {"route": "local", "runner": "east.example.test"}, "window": {"since": "2026-01-02T11:54:00.000000Z", "until": "2026-01-02T11:59:00.000000Z"}, **more})
 
@@ -38,11 +38,14 @@ class Readers(unittest.TestCase):
 
         self.assertEqual(read(0, verdict("ok")), ("healthy", []))
         self.assertEqual(read(1, verdict("fault", faults=["oom"], counts={"oom": 2})), ("fault", ["oom x2"]))
-        for exit_code, output in [(0, verdict("unknown", "none")), (0, verdict("ok", "partial")), (1, verdict("ok")), (0, ""), (255, "ssh: denied"), (0, "[]"),
+        for exit_code, output in [(0, verdict("unknown", "none")), (0, verdict("ok", "partial")), (1, verdict("ok")), (1, verdict("fault")),
                                   (2, json.dumps({"schema": "host-diagnose/v1", "status": "error", "error": "wrong machine"}))]:
             state, findings = read(exit_code, output)
             self.assertEqual(state, "unknown", output)
             self.assertTrue(findings)
+        good, gap = {"name": "journal", "state": "ok", "detail": "read"}, {"name": "journal", "state": "missing", "detail": "gone"}
+        for coverage in ({"state": "full", "sources": []}, {"state": "full", "sources": [good, gap]}, {"state": "partial", "sources": [good]}):
+            self.assertEqual(read(0, json.dumps(json.loads(verdict("ok")) | {"coverage": coverage}))[0], "unknown", coverage)
 
     def test_a_verdict_from_another_route_machine_or_window_is_unknown(self):
         good = json.loads(verdict("ok"))
@@ -130,6 +133,15 @@ class Guard(unittest.TestCase):
         self.assertEqual(runs[0]["findings"], runs[1]["findings"])
         self.assertEqual(len({run["findings_sha256"] for run in runs}), 3)
         self.assertEqual([run["unread"] for run in runs], [0, 0, 1])
+
+    def test_a_health_error_is_not_an_unread_fact_and_bad_text_still_leaves_a_result(self):
+        for error in ("unknown host", "unknown \ud800"):
+            output = self.work / "output.json"
+            output.write_text(json.dumps({"schema": "host-diagnose/v1", "status": "error", "error": error}))
+            check = {"argv": ["/bin/sh", "-c", f"cat {output}; exit 2"], "reader": "host-diagnose", "cwd": "/"}
+            result = collect.run_check(f"health{len(error)}", check, ASKED, self.work, "path")
+            self.assertEqual((result["state"], result["unread"], result["findings_total"]), ("unknown", 0, 1))
+            json.dumps(result, ensure_ascii=False).encode()
 
     def test_leaving_another_fact_unread_is_a_difference(self):
         a, b = (self.run_guarded(f"echo 'ok {read}'; echo 'unknown {unread}'; exit 3", "path", read) for read, unread in ("ab", "ba"))
@@ -258,7 +270,7 @@ class Answers(unittest.TestCase):
             receipt = self.receipt()
             check = receipt["checks"]["config"]
             (check["baseline"] if baseline else check).update(change)
-            self.assertEqual(self.states(receipt)["config"], "unknown", (change, baseline))
+            self.assertEqual(self.states(receipt), {"health": "healthy", "config": "unknown"}, (change, baseline))
 
     def test_a_receipt_with_any_field_missing_or_emptied_is_unknown_and_never_stops_the_report(self):
         fields = [(key,) for key in self.receipt() if key != "collector"]
@@ -272,7 +284,9 @@ class Answers(unittest.TestCase):
                 del parent[path[-1]]
             else:
                 parent[path[-1]] = None
-            self.assertEqual(self.states(receipt)["config"], "unknown", (path, damage))
+            states = self.states(receipt)
+            self.assertEqual(states["config"], "unknown", (path, damage))
+            self.assertEqual(states["health"], "healthy" if len(path) > 1 else "unknown", (path, damage))
 
     def test_the_table_says_when_facts_were_only_left_unread(self):
         for total, text in ((1, "| **healthy** | **unknown**, nothing found, 1 not read |"), (2, "| **healthy** | **unknown** |")):
@@ -280,6 +294,9 @@ class Answers(unittest.TestCase):
             receipt["checks"]["config"]["unread"] = 1
             answer = {"at": "t", "plan_sha256": "p", "machines": self.ask(receipt)}
             self.assertIn(f"| east {text}", report.markdown(answer))
+        receipt = self.receipt(AT + datetime.timedelta(minutes=10), config=("unknown", ["unknown push not read"]))
+        receipt["checks"]["config"]["unread"] = 1
+        self.assertNotIn("nothing found", report.markdown({"at": "t", "plan_sha256": "p", "machines": self.ask(receipt)}))
 
     def test_any_difference_from_the_baseline_is_named(self):
         self.assertTrue(self.ask(self.receipt())["east"]["config"]["same_as_baseline"])
