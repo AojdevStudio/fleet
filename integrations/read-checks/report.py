@@ -19,7 +19,7 @@ from collect import MAX_FINDINGS, SCHEMA, digest, now, stamp
 # An attempt ends in one of these. Only "answered" can carry a receipt.
 OUTCOMES = ("answered", "denied", "unavailable")
 CLEAN = {"healthy", "match"}
-STATES = CLEAN | {"fault", "drift", "unknown"}
+STATES = CLEAN | {"fault", "drift", "unknown", "denied"}
 FUTURE_SECONDS = 120
 # What reading a field of a damaged receipt can raise.
 DAMAGE = (AttributeError, IndexError, KeyError, TypeError, ValueError)

@@ -80,12 +80,15 @@ def read_host_diagnose(exit_code, output, asked):
 
 
 def read_swamp_host_diagnose(exit_code, output, asked):
-    """The same verdict, as `swamp workflow run host-diagnose --json` records it."""
+    """The same verdict, as `swamp workflow run host-diagnose --json` records it, or Swamp's own refusal."""
     try:
-        steps = [step for job in json.loads(output)["jobs"] for step in job["steps"]]
+        record = json.loads(output)
+        if exit_code != 0 and record.get("code") == "auth_gate_blocked":
+            return "denied", ["Swamp refused to run: it is not signed in here (auth_gate_blocked)"]
+        steps = [step for job in record["jobs"] for step in job["steps"]]
         found = next(step["outputs"] for step in steps if step.get("name", step.get("stepName")) == "diagnose")
         return read_host_diagnose(found["exitCode"], found["stdout"], asked)
-    except (ValueError, KeyError, TypeError, StopIteration):
+    except (AttributeError, ValueError, KeyError, TypeError, StopIteration):
         return "unknown", [f"the workflow recorded no verdict (exit {exit_code})"]
 
 
@@ -245,8 +248,11 @@ def run_group(command, folder, env):
 def interpret(reader, exit_code, output, errors, asked):
     """Output of the wrong shape is unknown for this check. It never costs the other checks their answers."""
     try:
-        # The config check prints drift on stderr. A verdict is JSON on stdout alone.
-        return READERS[reader](exit_code, output + (errors if reader == "config-sync" else ""), asked)
+        if reader == "config-sync":  # It prints drift on stderr.
+            output += errors
+        elif reader == "swamp-host-diagnose":  # It prints a refusal on stderr, and then nothing on stdout.
+            output = output or errors
+        return READERS[reader](exit_code, output, asked)
     except (AttributeError, IndexError, KeyError, TypeError, ValueError) as error:
         return "unknown", [f"the output has the wrong shape ({type(error).__name__}, exit {exit_code})"]
 

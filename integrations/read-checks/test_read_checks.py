@@ -72,6 +72,14 @@ class Readers(unittest.TestCase):
         for output in ["", "{}", json.dumps({"jobs": [{"steps": []}]}), json.dumps({"jobs": [{"steps": [{"name": "diagnose"}]}]})]:
             self.assertEqual(collect.read_swamp_host_diagnose(0, output, ASKED)[0], "unknown", output)
 
+    def test_a_program_that_refuses_to_run_is_denied_and_other_failures_are_not(self):
+        refusal = json.dumps({"error": "needs an account", "code": "auth_gate_blocked"}, indent=2)
+        self.assertEqual(collect.interpret("swamp-host-diagnose", 1, "", refusal, ASKED)[0], "denied")
+        finished = json.dumps({"jobs": [{"steps": [{"name": "diagnose", "outputs": {"exitCode": 0, "stdout": verdict("ok")}}]}]})
+        self.assertEqual(collect.interpret("swamp-host-diagnose", 0, finished, refusal, ASKED)[0], "healthy")
+        for code, output, errors in ((0, "", refusal), (1, "", json.dumps({"code": "timeout"})), (1, "", "auth_gate_blocked"), (1, "", ""), (1, "", "[]")):
+            self.assertEqual(collect.interpret("swamp-host-diagnose", code, output, errors, ASKED)[0], "unknown", (code, errors))
+
     def test_config_states_need_an_exit_code_that_fits_the_lines(self):
         ok, unread, drift = "ok      a @ east", "unknown b not read @ east", "drift   c @ east"
         expected = {(True, False, False, 0): "match", (True, True, False, 3): "unknown", (True, False, True, 1): "drift", (True, True, True, 1): "drift"}
@@ -304,6 +312,12 @@ class Answers(unittest.TestCase):
             receipt = self.receipt()
             receipt["checks"]["config"]["baseline"][key] = value
             self.assertFalse(self.ask(receipt)["east"]["config"]["same_as_baseline"], key)
+
+    def test_a_healthy_baseline_never_replaces_a_denied_check(self):
+        receipt = self.receipt(health=("denied", ["the program refused"]))
+        receipt["checks"]["health"]["baseline"] = self.receipt()["checks"]["health"]["baseline"]
+        row = self.ask(receipt)["east"]["health"]
+        self.assertEqual((row["state"], row["baseline"], row["same_as_baseline"]), ("denied", "healthy", False))
 
     def test_a_missing_reply_is_unknown_there_and_leaves_other_machines_and_denials_alone(self):
         def missing(name):

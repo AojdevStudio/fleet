@@ -30,7 +30,7 @@ that machine again by another route. The report uses no answer that came with or
 | `fault`, `drift` | The check found something. The findings name it |
 | `unknown` | It could not tell: partial coverage, a fact only SSH can read, an unfinished check, or a receipt that is missing, changed, or for another plan, commit or machine |
 | `stale` | The receipt is older than the plan's `max_age_minutes`. The old state is named |
-| `denied` | Something refused. Final for this run |
+| `denied` | The machine, T3, a permission rule, or a program the check needs refused. Final for this run. The baseline is shown beside it, and never replaces it |
 | `unavailable` | The machine did not answer |
 
 A clean result from a check that tried SSH is `unknown`.
