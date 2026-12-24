@@ -468,6 +468,7 @@ class Ask(unittest.TestCase):
         # A failed dispatcher's answers are not used, but a refusal in any of its replies is.
         for refusal in (self.entry("far", "denied", "refused"), self.entry("far", text="FLEET-READ-DENIED\nno"), self.entry("far", text="```text\nFLEET-READ-DENIED\nno\n```"),
                         self.entry("far", text=f"The machine said:\n\n```text\n**FLEET-READ-DENIED**\n```\n{self.receipt('far')}"),
+                        self.entry("far", text=f"- __FLEET-READ-DENIED__ by the machine\n{self.receipt('far')}"),
                         self.entry("far", "unavailable", "FLEET-READ-DENIED\nPermission denied"), self.entry("far", "unavailable", "Error: permission denied"),
                         self.entry("far", text=f"FLEET-READ-DENIED\n{self.receipt('far')}"), self.entry("far", "denied") | {"text": None},
                         self.entry("far", text=self.receipt("far", health=("denied", ["it refused"])))):
