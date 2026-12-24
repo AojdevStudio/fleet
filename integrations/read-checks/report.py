@@ -14,7 +14,7 @@ from pathlib import Path
 import re
 import sys
 
-from collect import MAX_FINDINGS, SCHEMA, digest, now, stamp
+from collect import MAX_FINDINGS, SCHEMA, digest, is_unread, now, stamp
 
 # An attempt ends in one of these. Only "answered" can carry a receipt.
 OUTCOMES = ("answered", "denied", "unavailable")
@@ -75,19 +75,29 @@ def machine_answer(plan, plan_sha256, machine, attempts, receipts, at):
 
     if not attempts:
         return every("unknown", "never asked")
-    # A denial is final. A later answer means someone went around it, so it is not used.
+    # A denial is final, for the machine or for one check. A later answer means someone went around it, so it is not used.
     denied = next((attempt for attempt in attempts if attempt["outcome"] == "denied"), None)
     if denied:
         later = " A later attempt was ignored." if denied is not attempts[-1] else ""
         return every("denied", denied["detail"] + later, asked=denied["at"])
-    last = attempts[-1]
+    rows = [attempt_rows(plan, plan_sha256, machine, attempt, receipts, at, every) for attempt in attempts]
+    answer = rows[-1]
+    for earlier in rows[:-1]:
+        for name, row in earlier.items():
+            if row["state"] == "denied" and answer[name]["state"] != "denied":
+                answer[name] = row | {"detail": row["detail"] + ". A later attempt was ignored."}
+    return answer
+
+
+def attempt_rows(plan, plan_sha256, machine, last, receipts, at, every):
+    """What one attempt says about each check."""
     if last["outcome"] != "answered":
         return every("unavailable", last["detail"], asked=last["at"])
     try:
         receipt = read_receipt(receipts(last["receipt"]))
         problem = refuse(plan, plan_sha256, machine, receipt)
         if not problem:
-            return {name: check_answer(plan, receipt, check, at) for name, check in receipt["checks"].items()}
+            return {name: check_answer(plan, receipt, name, at) for name in plan["checks"]}
     except OSError:
         problem = "the saved reply is missing"
     except DAMAGE as error:
@@ -95,20 +105,24 @@ def machine_answer(plan, plan_sha256, machine, attempts, receipts, at):
     return every("unknown", problem, asked=last["at"])
 
 
-def check_answer(plan, receipt, check, at):
+def check_answer(plan, receipt, name, at):
     """One check's answer. A damaged result costs only its own check."""
     try:
+        check = receipt["checks"][name]
         if not consistent(check) or not consistent(check["baseline"]):
             return {"state": "unknown", "detail": "the result or its baseline contradicts itself"}
         if check["guard"] not in ("kernel", "path") or not isinstance(check["ssh_attempts"], list):
             return {"state": "unknown", "detail": "the result does not say how SSH was blocked"}
-        return current_row(plan, receipt, check, at)
+        return current_row(plan, receipt, name, at)
     except DAMAGE as error:
         return {"state": "unknown", "detail": f"the result cannot be read: {error}"}
 
 
-def current_row(plan, receipt, check, at):
+def current_row(plan, receipt, name, at):
     """One consistent check's state now."""
+    check = receipt["checks"][name]
+    # Only the config check can finish with facts unread, and then it exits 3.
+    finished_unread = plan["checks"][name]["reader"] == "config-sync" and check["exit"] == 3 and all(map(is_unread, check["findings"]))
     age = (at - when(check["ended"])).total_seconds()
     baseline = check["baseline"]
     row = {
@@ -121,12 +135,12 @@ def current_row(plan, receipt, check, at):
         "ssh_attempts": check["ssh_attempts"],
         "baseline": baseline["state"],
         "unread": check["unread"],
-        "only_unread": check["state"] == "unknown" and 0 < check["unread"] == check["findings_total"],
+        "only_unread": check["state"] == "unknown" and finished_unread and 0 < check["unread"] == check["findings_total"],
         "same_as_baseline": all(check[key] == baseline[key] for key in ("state", "findings_sha256")),
     }
     if age < -FUTURE_SECONDS:
         row |= {"state": "unknown", "detail": "the receipt is from the future", "only_unread": False}
-    elif age > plan["max_age_minutes"] * 60:
+    elif check["state"] != "denied" and age > plan["max_age_minutes"] * 60:
         row |= {"state": "stale", "detail": f"was {check['state']} {int(age // 60)} minutes ago"}
     elif check["ssh_attempts"] and check["state"] in CLEAN:
         row |= {"state": "unknown", "detail": f"the check tried SSH {len(check['ssh_attempts'])} times"}
@@ -134,7 +148,7 @@ def current_row(plan, receipt, check, at):
 
 
 def build_answer(plan_bytes, attempts, receipts, at):
-    """`receipts` reads one saved reply by name. It is called only for a machine whose last word was an answer."""
+    """`receipts` reads one saved reply by name. It is not called for a machine that was denied."""
     plan = json.loads(plan_bytes)
     for attempt in attempts:
         if attempt["outcome"] not in OUTCOMES or attempt["machine"] not in plan["machines"]:

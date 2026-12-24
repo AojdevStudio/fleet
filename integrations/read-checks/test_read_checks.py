@@ -220,7 +220,7 @@ class Answers(unittest.TestCase):
         "window_minutes": 5, "max_age_minutes": 30,
         "sources": {"settings": {"url": "https://example.test/a", "commit": COMMIT}},
         "machines": {"east": {"hostname": "east"}, "west": {"hostname": "west"}},
-        "checks": {"health": {}, "config": {}},
+        "checks": {"health": {"reader": "swamp-host-diagnose"}, "config": {"reader": "config-sync"}},
     }
     BYTES = json.dumps(PLAN).encode()
 
@@ -305,12 +305,16 @@ class Answers(unittest.TestCase):
     def test_the_table_says_when_facts_were_only_left_unread(self):
         for total, text in ((1, "| **healthy** | **unknown**, nothing found, 1 not read |"), (2, "| **healthy** | **unknown** |")):
             receipt = self.receipt(config=("unknown", ["unknown push not read", "the check did not finish"][:total]))
-            receipt["checks"]["config"]["unread"] = 1
+            receipt["checks"]["config"] |= {"unread": 1, "exit": 3}
             answer = {"at": "t", "plan_sha256": "p", "machines": self.ask(receipt)}
             self.assertIn(f"| east {text}", report.markdown(answer))
         receipt = self.receipt(AT + datetime.timedelta(minutes=10), config=("unknown", ["unknown push not read"]))
-        receipt["checks"]["config"]["unread"] = 1
+        receipt["checks"]["config"] |= {"unread": 1, "exit": 3}
         self.assertNotIn("nothing found", report.markdown({"at": "t", "plan_sha256": "p", "machines": self.ask(receipt)}))
+        for name, finding, code in (("config", "unknown push not read", 2), ("config", "the check did not finish", 3), ("health", "unknown host", 3)):
+            receipt = self.receipt(**{name: ("unknown", [finding])})
+            receipt["checks"][name] |= {"unread": 1, "exit": code}
+            self.assertNotIn("nothing found", report.markdown({"at": "t", "plan_sha256": "p", "machines": self.ask(receipt)}), (name, finding, code))
 
     def test_any_difference_from_the_baseline_is_named(self):
         self.assertTrue(self.ask(self.receipt())["east"]["config"]["same_as_baseline"])
@@ -324,6 +328,18 @@ class Answers(unittest.TestCase):
         receipt["checks"]["health"]["baseline"] = self.receipt()["checks"]["health"]["baseline"]
         row = self.ask(receipt)["east"]["health"]
         self.assertEqual((row["state"], row["baseline"], row["same_as_baseline"]), ("denied", "healthy", False))
+
+    def test_a_denied_check_stays_denied_whatever_comes_later(self):
+        def text(receipt):
+            return f"{json.dumps(receipt)}\nreceipt-sha256: {collect.digest(receipt)}"
+
+        old = AT - datetime.timedelta(hours=2)
+        replies = {"denied": text(self.receipt(old, health=("denied", ["it refused"]))), "good": text(self.receipt())}
+        first = {"machine": "east", "at": "t", "outcome": "answered", "receipt": "denied"}
+        for later, config in (({"outcome": "answered", "receipt": "good"}, "match"), ({"outcome": "unavailable", "detail": "gone"}, "unavailable"), ({"outcome": "answered", "receipt": "lost"}, "unknown")):
+            entries = [first, {"machine": "east", "at": "t", **later}]
+            rows = report.build_answer(self.BYTES, entries, replies.__getitem__, AT)["machines"]["east"]
+            self.assertEqual((rows["health"]["state"], rows["config"]["state"]), ("denied", config), later)
 
     def test_a_missing_reply_is_unknown_there_and_leaves_other_machines_and_denials_alone(self):
         def missing(name):
