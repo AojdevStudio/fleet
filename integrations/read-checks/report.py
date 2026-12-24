@@ -15,6 +15,7 @@ import re
 import shlex
 import sys
 
+import collect
 from collect import MAX_FINDINGS, SCHEMA, digest, is_unread, now, stamp
 
 # An attempt ends in one of these. Only "answered" can carry a receipt.
@@ -62,6 +63,8 @@ def refuse(plan, plan_sha256, machine, receipt):
         return f"the receipt ran on {receipt['hostname']}"
     if receipt["plan_sha256"] != plan_sha256:
         return "the receipt is for another plan"
+    if receipt["collector_sha256"] != hashlib.sha256(Path(collect.__file__).read_bytes()).hexdigest():
+        return "the receipt came from another collector"
     if receipt["sources"] != {name: source["commit"] for name, source in plan["sources"].items()}:
         return "the receipt ran other source commits"
     if set(receipt["checks"]) != set(plan["checks"]):

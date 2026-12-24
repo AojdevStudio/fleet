@@ -380,5 +380,5 @@ if __name__ == "__main__":
     if sys.argv[1] == "--guarded":
         sys.exit(enter_guard(sys.argv[2], sys.argv[3], sys.argv[4:]))
     answer = collect(Path(sys.argv[1]).read_bytes(), sys.argv[2])
-    print(json.dumps(answer, indent=1))
+    print(json.dumps(answer))
     print(f"receipt-sha256: {digest(answer)}")

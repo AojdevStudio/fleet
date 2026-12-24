@@ -15,6 +15,7 @@ import time
 import unittest
 from unittest.mock import patch
 
+import ask
 import collect
 import report
 
@@ -231,7 +232,7 @@ class Answers(unittest.TestCase):
             return {**run, "guard": "kernel", "ssh_attempts": list(attempts), "baseline": dict(run)}
 
         states = {"health": check("healthy"), "config": check("match")} | {name: check(*value) for name, value in checks.items()}
-        return {"schema": collect.SCHEMA, "machine": "east", "hostname": "east", "plan_sha256": hashlib.sha256(self.BYTES).hexdigest(),
+        return {"schema": collect.SCHEMA, "machine": "east", "hostname": "east", "collector_sha256": hashlib.sha256(Path(collect.__file__).read_bytes()).hexdigest(), "plan_sha256": hashlib.sha256(self.BYTES).hexdigest(),
                 "sources": {"settings": COMMIT}, "checks": states}
 
     def ask(self, receipt=None, text=None, before=(), after=()):
@@ -273,13 +274,16 @@ class Answers(unittest.TestCase):
             answer = {"at": "t", "plan_sha256": "p", "machines": self.ask(self.receipt(config=("drift", ["drift a"], ["ssh"] * count)))}
             self.assertIn(text, report.markdown(answer))
 
+    def test_a_receipt_from_another_collector_is_unknown(self):
+        self.assertEqual(set(self.states(self.receipt() | {"collector_sha256": "0" * 64}).values()), {"unknown"})
+
     def test_a_changed_or_foreign_receipt_is_unknown(self):
         good = self.receipt()
         text = f"{json.dumps(good)}\nreceipt-sha256: {collect.digest(good)}"
         self.assertEqual(self.states(text=text.replace(", ", ",\n"))["health"], "healthy")
         for changed in (text.replace('["check"]', '["other"]', 1), text.split("receipt-sha256")[0], "I could not run it.", "receipt-sha256: "):
             self.assertEqual(set(self.states(text=changed).values()), {"unknown"}, changed)
-        for key, value in {"machine": "west", "hostname": "west", "plan_sha256": "0", "sources": {"settings": "b" * 40}, "checks": {}, "schema": "other"}.items():
+        for key, value in {"machine": "west", "hostname": "west", "plan_sha256": "0", "collector_sha256": "0", "sources": {"settings": "b" * 40}, "checks": {}, "schema": "other"}.items():
             foreign = copy.deepcopy(good) | {key: value}
             self.assertEqual(set(self.states(foreign).values()), {"unknown"}, key)
 
@@ -364,6 +368,97 @@ class Answers(unittest.TestCase):
         for entry in ({"machine": "north", "outcome": "denied"}, {"machine": "east", "outcome": "retried over ssh"}):
             with self.assertRaises(ValueError):
                 report.build_answer(self.BYTES, [entry], None, AT)
+
+
+class Ask(unittest.TestCase):
+    """A stand-in `t3` plays the dispatcher. Nothing leaves this machine."""
+
+    PLAN = Answers.PLAN | {
+        "machines": {"east": {"hostname": "east", "route": {"environmentId": "e1"}}, "west": {"hostname": "west", "route": {"environmentId": "e2", "projectId": "p2"}},
+                     "far": {"hostname": "far", "route": {"via": "west", "environmentId": "e3"}}},
+        "dispatch": {"here": "east", "project": "p", "provider": "x", "model": "m", "options": {"level": "low"}, "seconds": 90},
+    }
+    BYTES = json.dumps(PLAN).encode()
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        (self.root / "bin").mkdir()
+        (self.root / "plan.json").write_bytes(self.BYTES)
+
+    def receipt(self, machine):
+        receipt = Answers.receipt(Answers(), ended=collect.now()) | {"machine": machine, "hostname": machine, "plan_sha256": hashlib.sha256(self.BYTES).hexdigest()}
+        return f"{json.dumps(receipt)}\nreceipt-sha256: {collect.digest(receipt)}\n"
+
+    def run_ask(self, reply, exit_code=0):
+        (self.root / "reply").write_text(reply if isinstance(reply, str) else json.dumps({"threadId": "d1", "output": {"replies": reply}}))
+        stub = self.root / "bin/t3"
+        stub.write_text(f"#!/bin/sh\necho call >> '{self.root}/calls'\nfor a in \"$@\"; do printf '%s\\0' \"$a\"; done > '{self.root}/args'\ncat '{self.root}/reply'\nexit {exit_code}\n")
+        stub.chmod(0o755)
+        run = Path(tempfile.mkdtemp(dir=self.root))
+        with patch.dict("os.environ", {"PATH": f"{self.root}/bin:/usr/bin:/bin"}), patch.object(ask, "read_here", lambda plan_file, machine: self.receipt(machine)):
+            answer = ask.ask(self.root / "plan.json", "plan-url", COMMIT, run)
+        self.assertEqual((self.root / "calls").read_text(), "call\n", "one dispatcher, never a second")
+        (self.root / "calls").unlink()
+        return answer
+
+    def entry(self, machine, outcome="answered", text=None):
+        return {"machine": machine, "outcome": outcome, "thread": f"t-{machine}", "text": self.receipt(machine) if text is None else text}
+
+    def states(self, *args, **kwargs):
+        return {machine: checks["health"]["state"] for machine, checks in self.run_ask(*args, **kwargs)["machines"].items()}
+
+    def test_one_dispatcher_brings_back_every_machine_with_its_evidence(self):
+        answer = self.run_ask([self.entry("west"), self.entry("far")])
+        self.assertEqual({m: c["health"]["state"] for m, c in answer["machines"].items()}, {"east": "healthy", "west": "healthy", "far": "healthy"})
+        self.assertEqual((answer["dispatcher"], set(answer["replies"])), ("d1", {"east", "west", "far"}))
+        args = (self.root / "args").read_text().split("\0")
+        self.assertEqual((args[args.index("--option") + 1], args[args.index("--provider") + 1]), ("level=low", "x"))
+        text = args[-2]
+        self.assertEqual([line for line in text.splitlines() if " BEGIN " in line], [f"{ask.LINE} BEGIN west", f"{ask.LINE} BEGIN far"], "the asking machine is not sent to itself")
+        far = text.split("BEGIN far")[1]
+        self.assertLess(far.index('"e2"'), far.index("You are a relay"), "the relay machine is asked first")
+        self.assertIn('"e3"', far)
+
+    def test_every_way_the_dispatch_can_go_wrong_leaves_a_named_state(self):
+        west, far = self.entry("west"), self.entry("far")
+        changed = self.entry("far", text=self.receipt("far").replace('"healthy"', '"fault"', 1))
+        for reply, expected in (
+            ([west], ("healthy", "unavailable")),
+            ([west, self.entry("far", "denied", "refused")], ("healthy", "denied")),
+            ([west, self.entry("far", "unavailable", "offline")], ("healthy", "unavailable")),
+            ([west, far, far], ("healthy", "unavailable")),
+            ([west, self.entry("far", "denied", "refused"), far], ("healthy", "denied")),
+            ([west, changed], ("healthy", "unknown")),
+            ([west, self.entry("far", text="I could not run it.")], ("healthy", "unknown")),
+            ([west, self.entry("far", text=west["text"])], ("healthy", "unknown")),
+            ([west, self.entry("far", "fine")], ("healthy", "unavailable")),
+            ([west, self.entry("north"), None, 3], ("healthy", "unavailable")),
+            ([], ("unavailable", "unavailable")),
+            ("not json", ("unavailable", "unavailable")),
+            ('{"output": null}', ("unavailable", "unavailable")),
+        ):
+            self.assertEqual(self.states(reply), {"east": "healthy", "west": expected[0], "far": expected[1]}, reply)
+        self.assertEqual(self.states("server is down", 1), {"east": "healthy", "west": "unavailable", "far": "unavailable"})
+
+    def test_a_dispatcher_that_hangs_or_is_missing_is_unavailable(self):
+        for error in (subprocess.TimeoutExpired("t3", 1), FileNotFoundError("t3")):
+            with patch.object(ask.subprocess, "run", side_effect=error):
+                thread, replies, problem = ask.dispatch(self.PLAN, "text", self.root / "schema")
+            attempts = ask.record(["west"], replies, problem, "t", None)
+            self.assertEqual((attempts[0]["outcome"], attempts[0]["detail"]), ("unavailable", problem))
+
+    def test_a_used_run_folder_or_an_odd_machine_name_sends_nothing(self):
+        plan = self.PLAN | {"machines": self.PLAN["machines"] | {"we\nst": {}}}
+        (self.root / "odd.json").write_text(json.dumps(plan))
+        empty = Path(tempfile.mkdtemp(dir=self.root))
+        with patch.object(ask, "dispatch") as dispatch, patch.object(ask, "read_here") as read_here:
+            for plan_file, folder in ((self.root / "plan.json", self.root), (self.root / "odd.json", empty)):
+                with self.assertRaises(ValueError):
+                    ask.ask(plan_file, "plan-url", COMMIT, folder)
+        dispatch.assert_not_called()
+        read_here.assert_not_called()
 
 
 class Task(unittest.TestCase):

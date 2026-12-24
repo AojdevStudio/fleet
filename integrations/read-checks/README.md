@@ -10,6 +10,20 @@ Fleet's own SSH checks and your SSH access stay as they are, for bootstrap and r
 
 ## Ask
 
+`python3 ask.py plan.json <plan URL> <collector commit> <empty folder>` asks every machine in the
+plan once and prints the answer. Add `--json` for the full record with every reply.
+
+The machine you run it on reads itself. For the others it starts one T3 thread on that machine,
+the dispatcher. The dispatcher starts one delegate per machine over links that already exist, waits,
+and returns the replies. It is an agent, so it can fail or garble a reply. The script then says
+`unavailable` or `unknown`. It never asks twice. A scheduler such as Swamp can run this one command
+in one place, and no other machine needs an account for it.
+
+The plan's `dispatch` block names the asking machine (`here`), the T3 project for the dispatcher,
+the provider, model and options for every agent, and the time limit in `seconds`.
+
+## Ask by hand
+
 1. Print the task for each machine in the plan:
    `python3 report.py task plan.json <machine> <collector commit> <plan URL>`.
 2. Start one `delegate_task` per machine with that text as `task` and the plan's `route` as the
@@ -28,7 +42,7 @@ that machine again by another route. The report uses no answer that came with or
 | --- | --- |
 | `healthy`, `match` | The check finished, covered everything it should, and found nothing |
 | `fault`, `drift` | The check found something. The findings name it |
-| `unknown` | It could not tell: partial coverage, a fact only SSH can read, an unfinished check, or a receipt that is missing, changed, or for another plan, commit or machine |
+| `unknown` | It could not tell: partial coverage, a fact only SSH can read, an unfinished check, or a receipt that is missing, changed, or for another plan, commit, collector or machine |
 | `stale` | The receipt is older than the plan's `max_age_minutes`. The old state is named |
 | `denied` | The machine, T3, a permission rule, or a program the check needs refused. Final for this run. The baseline is shown beside it, and never replaces it |
 | `unavailable` | The machine did not answer |
@@ -69,6 +83,7 @@ Keep the plan and the receipts private. They name real machines, and findings ca
 {
   "window_minutes": 5,
   "max_age_minutes": 30,
+  "dispatch": {"here": "east", "project": "<T3 project>", "provider": "<provider>", "model": "<model>", "options": {}, "seconds": 540},
   "sources": {
     "settings": {"url": "https://github.com/example/settings.git", "commit": "<full commit>", "paths": ["/checks/"]}
   },
