@@ -1,6 +1,6 @@
 """Run a plan's read-only checks on this machine with SSH blocked, and print one receipt.
 
-    python3 collect.py plan.json <machine> [<run id>]
+    python3 collect.py plan.json <machine> [<run id> [<source>=<commit> ...]]
 
 The receipt says what ran, where and when, and ends with its own SHA-256. It needs only the
 standard library, so a machine needs no install. README.md describes the plan and the limits.
@@ -302,7 +302,42 @@ def run_check(name, check, values, work, guard):
     return result
 
 
-def fetch(name, source, work):
+def planned_commits(plan, tips):
+    """The exact commit of every source. A source names its `commit`, or a `branch` whose tip the asker looked up."""
+    follow = {name for name, source in plan["sources"].items() if "branch" in source}
+    if set(tips) != follow or any("commit" in plan["sources"][name] for name in follow):
+        raise ValueError(f"the plan follows a branch for {sorted(follow)}, and the run names {sorted(tips)}")
+    if not all(re.fullmatch("[0-9a-f]{40}", tip) for tip in tips.values()):
+        raise ValueError("a branch tip is not a full commit")
+    return {name: tips[name] if name in follow else source["commit"] for name, source in plan["sources"].items()}
+
+
+def named_tips(args):
+    """`<source>=<commit>` arguments, each source once."""
+    tips = dict(arg.split("=", 1) for arg in args)
+    if len(tips) != len(args):
+        raise ValueError("a source is named twice")
+    return tips
+
+
+def branch_tips(plan):
+    """Look up every followed branch once, so all machines of a run get the same commit."""
+    tips = {}
+    for name, source in plan["sources"].items():
+        if "branch" not in source:
+            continue
+        if not source["url"].startswith(("https://", "file://")):
+            raise ValueError(f"source {name} must use https")
+        env = base_env() | {"GIT_TERMINAL_PROMPT": "0", "GIT_SSH_COMMAND": "false"}
+        done = subprocess.run(["git", "ls-remote", source["url"], f"refs/heads/{source['branch']}"], env=env, capture_output=True, text=True, timeout=FETCH_SECONDS)
+        found = re.fullmatch(r"([0-9a-f]{40})\s+\S+", done.stdout.strip())
+        if done.returncode or not found:
+            raise RuntimeError(f"the tip of {source['branch']} for {name} could not be read (exit {done.returncode})")
+        tips[name] = found[1]
+    return tips
+
+
+def fetch(name, source, commit, work):
     """Materialize one source at its exact commit, over HTTPS (or a local file URL in tests)."""
     if not source["url"].startswith(("https://", "file://")):
         raise ValueError(f"source {name} must use https")
@@ -320,16 +355,17 @@ def fetch(name, source, work):
     git("remote", "add", "origin", source["url"])
     if source.get("paths"):
         git("sparse-checkout", "set", "--no-cone", *source["paths"])
-    git("fetch", "-q", "--depth", "1", "--filter=blob:none", "origin", source["commit"])
+    git("fetch", "-q", "--depth", "1", "--filter=blob:none", "origin", commit)
     git("checkout", "-q", "FETCH_HEAD")
     head = git("rev-parse", "HEAD")
-    if head != source["commit"]:
+    if head != commit:
         raise RuntimeError(f"{name} is at {head}, not the planned commit")
     return head
 
 
-def collect(plan_bytes, machine, run=""):
+def collect(plan_bytes, machine, run="", tips=None):
     plan = json.loads(plan_bytes)
+    commits = planned_commits(plan, tips or {})
     spec = plan["machines"][machine]
     host = socket.gethostname().split(".")[0]
     if not re.fullmatch(spec["hostname"], host):
@@ -349,7 +385,7 @@ def collect(plan_bytes, machine, run=""):
     with tempfile.TemporaryDirectory(prefix="fleet-read-", dir=spec.get("workdir")) as folder:
         work = Path(folder).resolve()
         with ThreadPoolExecutor() as pool:
-            fetched = {name: pool.submit(fetch, name, source, work) for name, source in plan["sources"].items()}
+            fetched = {name: pool.submit(fetch, name, source, commits[name], work) for name, source in plan["sources"].items()}
             try:
                 receipt["sources"] = {name: job.result() for name, job in fetched.items()}
             except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as error:
@@ -380,6 +416,6 @@ def collect(plan_bytes, machine, run=""):
 if __name__ == "__main__":
     if sys.argv[1] == "--guarded":
         sys.exit(enter_guard(sys.argv[2], sys.argv[3], sys.argv[4:]))
-    answer = collect(Path(sys.argv[1]).read_bytes(), *sys.argv[2:4])
+    answer = collect(Path(sys.argv[1]).read_bytes(), *sys.argv[2:4], tips=named_tips(sys.argv[4:]))
     print(json.dumps(answer))
     print(f"receipt-sha256: {digest(answer)}")
