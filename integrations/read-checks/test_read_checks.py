@@ -465,7 +465,11 @@ class Ask(unittest.TestCase):
         ):
             self.assertEqual(self.states(reply), {"east": "healthy", "west": expected[0], "far": expected[1]}, reply)
         self.assertEqual(self.states("server is down", 1), {"east": "healthy", "west": "unavailable", "far": "unavailable"})
-        self.assertEqual(self.states([west, self.entry("far", "denied", "refused")], 1), {"east": "healthy", "west": "unavailable", "far": "denied"})
+        # A failed dispatcher's answers are not used, but a refusal in any of its replies is.
+        for refusal in (self.entry("far", "denied", "refused"), self.entry("far", text="FLEET-READ-DENIED\nno"), self.entry("far", "denied") | {"text": None},
+                        self.entry("far", text=self.receipt("far", health=("denied", ["it refused"])))):
+            self.assertEqual(self.states([west, refusal], 1), {"east": "healthy", "west": "unavailable", "far": "denied"}, refusal)
+            self.assertEqual(self.states([west, refusal, self.entry("far")]), {"east": "healthy", "west": "healthy", "far": "denied"}, refusal)
 
     def test_two_replies_keep_a_checks_denial_and_nothing_else(self):
         answer = self.run_ask([self.entry("west"), self.entry("far", text=self.receipt("far", health=("denied", ["it refused"]))), self.entry("far")])

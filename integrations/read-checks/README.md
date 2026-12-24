@@ -19,8 +19,9 @@ and returns the replies. It is an agent, so it can fail or garble a reply. The s
 `unavailable` or `unknown`. The script starts one dispatcher and never a second.
 
 What holds the dispatcher to its job: every receipt must carry this run's random id, the plan's hash
-and the collector's hash, so an old, invented or altered reply does not pass. What does not: that it
-starts one delegate per machine, over the named route, is an instruction to an agent. T3 keeps the
+and the collector's hash, and match its own. So an old reply, a reply for another plan, and one garbled
+on the way do not pass. The hash is not a signature: an agent that set out to forge a receipt for this
+run could compute it. Nor does the script enforce the rest. That the dispatcher starts one delegate per machine, over the named route, is an instruction to an agent. T3 keeps the
 dispatcher's thread and each delegate's thread, where you can check it.
 
 A scheduler such as Swamp can run this one command

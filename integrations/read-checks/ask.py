@@ -122,21 +122,22 @@ def dispatch(plan, text, schema_file):
     except (AttributeError, KeyError, TypeError, ValueError):
         return "", [], problem
     replies = [r for r in replies if isinstance(r, dict)] if isinstance(replies, list) else []
-    if done.returncode != 0:  # A failed run's answers are not used. A refusal it reports still counts.
-        return thread, [r for r in replies if r.get("outcome") == "denied"], problem
-    return thread, replies, None
+    return thread, replies, problem if done.returncode != 0 else None
 
 
 def record(machines, replies, problem, at, run, save):
     """Every reply becomes an attempt, in order, so a refusal in any of them stays final.
 
-    A machine needs exactly one usable reply. With none, or with more, the last attempt says so.
+    A machine needs exactly one usable reply from a dispatcher that did not fail. Otherwise the last
+    attempt is `unavailable`, and only a refusal survives from the replies.
     """
     attempts = []
     for machine in machines:
         used = 0
         for reply in replies:
             outcome, text = reply.get("outcome"), reply.get("text")
+            if outcome == "denied" and not isinstance(text, str):
+                text = ""
             if reply.get("machine") != machine or not isinstance(outcome, str) or outcome not in OUTCOMES or not isinstance(text, str):
                 continue
             used += 1
@@ -147,7 +148,7 @@ def record(machines, replies, problem, at, run, save):
                 attempts.append(attempt | {"outcome": outcome, "receipt": save(f"{machine}-{used}", text)})
             else:
                 attempts.append(attempt | {"outcome": outcome, "detail": text.replace(DENIED, "").strip()[:300] or "no reason given"})
-        if used != 1:
+        if used != 1 or problem:
             detail = problem or f"the dispatcher returned {used} usable replies for this machine, not 1"
             attempts.append({"machine": machine, "at": at, "run": run, "thread": "", "outcome": "unavailable", "detail": detail})
     return attempts
