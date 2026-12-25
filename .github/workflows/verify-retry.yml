@@ -1,0 +1,43 @@
+name: verify retry
+
+# GitHub sometimes has no macOS runner free. It then cancels the verify job after 15 minutes with
+# no step run, and the run reads as failed. This starts such a run again, up to three times.
+# `Verify loop` stays the required check and still needs a real pass.
+#
+# workflow_run always uses the default branch's copy of this file, so a pull request cannot edit
+# it. The job checks out the default branch's script only. Never check out or run a pull request's
+# code here: the token may start workflow runs.
+on:
+  workflow_run:
+    workflows: [verify]
+    types: [completed]
+
+permissions: {}
+
+concurrency:
+  # Never a group that verify.yml uses, or the run this starts would cancel this one.
+  group: verify-dispatch-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+jobs:
+  retry:
+    name: Retry a verify run that got no runner
+    if: github.event.workflow_run.conclusion != 'success'
+    # Public, so hosted minutes are free. Linux runners were never short.
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      checks: read
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          sparse-checkout: scripts/verify-retry/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      # The image's own Node is enough. The script installs nothing.
+      - run: node scripts/verify-retry/verify-retry.mjs
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
