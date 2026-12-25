@@ -12,9 +12,10 @@ permissions:
   contents: read
 
 concurrency:
-  group: verify-${{ github.event.pull_request.number || github.sha }}
-  # A new push replaces the run before it. A retry of an old run must never replace a newer one.
-  cancel-in-progress: ${{ github.run_attempt == 1 }}
+  # A new push replaces the run before it. A retry has a group of its own, because in a shared one it
+  # would replace the newer run, also one that still waits for its turn.
+  group: verify-${{ github.run_attempt == 1 && (github.event.pull_request.number || github.sha) || format('retry-{0}', github.run_id) }}
+  cancel-in-progress: true
 
 jobs:
   verify:

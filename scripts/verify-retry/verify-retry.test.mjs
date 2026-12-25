@@ -6,7 +6,8 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { MAX_ATTEMPTS } from "./verify-retry.mjs";
+import { fileURLToPath } from "node:url";
+import { MAX_ATTEMPTS, starved } from "./verify-retry.mjs";
 
 const none = { name: "Verify loop", conclusion: "cancelled", runner_id: 0, steps: [] };
 const NO_RUNNER = [
@@ -22,13 +23,13 @@ const cases = {
 };
 
 /** Runs the real script against a local server that answers as GitHub does. */
-async function run({ job, messages }, { attempt = 1, live = {}, event = "pull_request", others = [], broken } = {}) {
+async function run({ job, messages }, { attempt = 1, live = {}, event = "pull_request", others = [], broken, listed = { jobs: [job], total_count: 1 } } = {}) {
   const me = { id: 7, run_number: 202, run_attempt: attempt, status: "completed", event, workflow_id: 5, head_branch: "feat/a b", head_repository: { id: 1 }, ...live };
   const posts = [];
   const server = createServer((request, response) => {
     const path = request.url.replace("/repos/o/fleet/", "");
     const answers = {
-      [`actions/runs/7/attempts/${attempt}/jobs?per_page=100`]: { jobs: [job] },
+      [`actions/runs/7/attempts/${attempt}/jobs?per_page=100`]: listed,
       [`check-runs/${job.id}/annotations`]: messages.map((message) => ({ message })),
       "actions/runs/7": me,
       "actions/workflows/5/runs?event=pull_request&branch=feat%2Fa%20b&per_page=50": { workflow_runs: [me, ...others] },
@@ -44,7 +45,7 @@ async function run({ job, messages }, { attempt = 1, live = {}, event = "pull_re
   writeFileSync(eventPath, JSON.stringify({ workflow_run: { id: 7, run_attempt: attempt } }));
   writeFileSync(summary, "");
   try {
-    const child = spawn(process.execPath, [new URL("./verify-retry.mjs", import.meta.url).pathname], {
+    const child = spawn(process.execPath, [fileURLToPath(new URL("./verify-retry.mjs", import.meta.url))], {
       env: { PATH: process.env.PATH, GITHUB_API_URL: `http://127.0.0.1:${server.address().port}`, GITHUB_REPOSITORY: "o/fleet", GITHUB_TOKEN: "t", GITHUB_EVENT_PATH: eventPath, GITHUB_STEP_SUMMARY: summary },
       stdio: "ignore",
     });
@@ -72,11 +73,18 @@ test("a real failure, a newer push's cancel and a person's cancel are left alone
   }
 });
 
+test("GitHub's message alone is not enough when the job had a runner or a step", () => {
+  assert.equal(starved(none, NO_RUNNER), true);
+  assert.equal(starved({ ...none, runner_id: 1000045732 }, NO_RUNNER), false);
+  assert.equal(starved({ ...none, steps: [{ name: "Set up job" }] }, NO_RUNNER), false);
+  assert.equal(starved({ ...none, conclusion: "failure" }, NO_RUNNER), false);
+});
+
 test("retries stop, stay red and say that no check ran", async () => {
   assert.equal((await run(cases.starved, { attempt: MAX_ATTEMPTS - 1 })).posts.length, 1);
   const last = await run(cases.starved, { attempt: MAX_ATTEMPTS });
   assert.deepEqual([last.code, last.posts], [1, []]);
-  assert.match(last.summary, /NOT RUN\. .*in 4 attempts.*says nothing about the code/);
+  assert.match(last.summary, /NOT RUN\. .*attempt 4.*this attempt checked nothing.*An earlier attempt may\./);
 });
 
 test("it never competes with a newer run or an attempt somebody already started", async () => {
@@ -91,6 +99,10 @@ test("an answer it cannot read is an error, never a quiet pass", async () => {
   for (const broken of ["/jobs", "/annotations", "actions/workflows", "/rerun"]) {
     assert.notEqual((await run(cases.starved, { broken })).code, 0, broken);
   }
+  for (const listed of [{}, { jobs: [], total_count: 0 }, { jobs: [cases.starved.job], total_count: 2 }]) {
+    const result = await run(cases.starved, { listed });
+    assert.deepEqual([result.code, result.posts], [1, []]);
+  }
 });
 
 test("the workflow keeps the token away from pull request code, and a retry never cancels a newer run", () => {
@@ -102,6 +114,17 @@ test("the workflow keeps the token away from pull request code, and a retry neve
   assert.doesNotMatch(retry, /secrets\.|head_sha|head_branch|gh pr checkout/);
   const verify = read("verify.yml");
   assert.match(verify, /^name: verify$/m);
-  assert.match(verify, /cancel-in-progress: \$\{\{ github\.run_attempt == 1 \}\}/);
+  assert.match(verify, /^      - run: sh scripts\/verify\.sh$/m);
+  assert.match(retry, /^    permissions:\n      actions: write\n      checks: read\n      contents: read\n    steps:$/m);
+
+  // GitHub's && and || give back an operand, as JavaScript's do, so the group can be worked out here.
+  const expression = /^  group: verify-\$\{\{ (.*) \}\}$/m.exec(verify)[1];
+  const group = new Function("github", "format", `return ${expression}`);
+  const of = (run_attempt, run_id, number, sha = "abc") => group({ run_attempt: String(run_attempt), run_id, sha, event: { pull_request: { number } } }, (text, value) => text.replace("{0}", value));
+  assert.equal(of(1, 7, 89), of(1, 8, 89)); // A new push replaces the run before it.
+  assert.notEqual(of(1, 7, 89), of(1, 8, 90));
+  assert.notEqual(of(1, 7, undefined, "abc"), of(1, 8, undefined, "def")); // Each push to main keeps its run.
+  assert.notEqual(of(2, 7, 89), of(1, 8, 89)); // A retry never meets the newer run, whenever that one starts.
+  assert.notEqual(of(2, 7, 89), of(2, 8, 89));
   assert.match(verify, /name: Verify loop\n    runs-on: macos-15\n/);
 });

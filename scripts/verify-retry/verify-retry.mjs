@@ -35,7 +35,8 @@ export function decide({ run, attempt, jobs, newer }) {
   if (run.status !== "completed" || run.run_attempt !== attempt) return { retry: false, why: `Attempt ${run.run_attempt} was already started.` };
   if (newer) return { retry: false, why: "A newer push has its own verify run." };
   if (attempt >= MAX_ATTEMPTS) {
-    return { retry: false, exhausted: true, why: `NOT RUN. GitHub had no macOS runner in ${attempt} attempts, so no check ran on this commit. The red result says nothing about the code. Start it again with: gh run rerun ${run.id}` };
+    // Earlier attempts were not read, and one that somebody started again may have run and failed.
+    return { retry: false, exhausted: true, why: `NOT RUN. GitHub had no macOS runner in attempt ${attempt}, the last one this starts, so this attempt checked nothing. Its red result says nothing about the code. An earlier attempt may. Start it again with: gh run rerun ${run.id}` };
   }
   return { retry: true, why: `NOT RUN. GitHub had no macOS runner in attempt ${attempt}. Starting attempt ${attempt + 1} of ${MAX_ATTEMPTS}.` };
 }
@@ -54,7 +55,8 @@ async function main() {
   };
 
   const { id, run_attempt: attempt } = JSON.parse(readFileSync(GITHUB_EVENT_PATH, "utf8")).workflow_run;
-  const { jobs } = await api(`actions/runs/${id}/attempts/${attempt}/jobs?per_page=100`);
+  const { jobs, total_count: total } = await api(`actions/runs/${id}/attempts/${attempt}/jobs?per_page=100`);
+  if (!jobs?.length || jobs.length !== total) throw new Error(`GitHub listed ${jobs?.length} of ${total} jobs, so the result is unknown`);
   for (const job of jobs) {
     const messages = job.conclusion === "cancelled" ? (await api(`check-runs/${job.id}/annotations`)).map((a) => a.message) : [];
     job.starved = starved(job, messages);
