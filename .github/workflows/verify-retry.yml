@@ -15,7 +15,8 @@ on:
 permissions: {}
 
 concurrency:
-  group: verify-retry-${{ github.event.workflow_run.id }}
+  # Never a group that verify.yml uses, or the run this starts would cancel this one.
+  group: verify-dispatch-${{ github.event.workflow_run.id }}
   cancel-in-progress: false
 
 jobs:

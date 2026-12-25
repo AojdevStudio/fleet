@@ -118,13 +118,23 @@ test("the workflow keeps the token away from pull request code, and a retry neve
   assert.match(retry, /^    permissions:\n      actions: write\n      checks: read\n      contents: read\n    steps:$/m);
 
   // GitHub's && and || give back an operand, as JavaScript's do, so the group can be worked out here.
-  const expression = /^  group: verify-\$\{\{ (.*) \}\}$/m.exec(verify)[1];
-  const group = new Function("github", "format", `return ${expression}`);
-  const of = (run_attempt, run_id, number, sha = "abc") => group({ run_attempt: String(run_attempt), run_id, sha, event: { pull_request: { number } } }, (text, value) => text.replace("{0}", value));
+  const groupOf = (text) => {
+    const [, prefix, expression] = /^  group: (.*?)\$\{\{ (.*) \}\}$/m.exec(text);
+    const value = new Function("github", "format", `return ${expression}`);
+    return (github) => prefix + value(github, (pattern, argument) => pattern.replace("{0}", argument));
+  };
+  const of = (run_attempt, run_id, number, sha = "abc") => groupOf(verify)({ run_attempt: String(run_attempt), run_id, sha, event: { pull_request: { number } } });
   assert.equal(of(1, 7, 89), of(1, 8, 89)); // A new push replaces the run before it.
   assert.notEqual(of(1, 7, 89), of(1, 8, 90));
   assert.notEqual(of(1, 7, undefined, "abc"), of(1, 8, undefined, "def")); // Each push to main keeps its run.
   assert.notEqual(of(2, 7, 89), of(1, 8, 89)); // A retry never meets the newer run, whenever that one starts.
   assert.notEqual(of(2, 7, 89), of(2, 8, 89));
+  // The run a retry starts must not cancel the workflow that is still reporting on it.
+  const dispatcher = groupOf(retry)({ event: { workflow_run: { id: 7 } } });
+  for (const attempt of [1, 2, 3, 4]) assert.notEqual(dispatcher, of(attempt, 7, 89));
+  // A run from before this rule repeats its old group, for every attempt.
+  const old = "verify-89";
+  assert.notEqual(old, of(1, 8, 89));
+  assert.notEqual("verify-abc", of(1, 8, undefined, "abc"));
   assert.match(verify, /name: Verify loop\n    runs-on: macos-15\n/);
 });
