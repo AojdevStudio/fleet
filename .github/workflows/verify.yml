@@ -13,7 +13,8 @@ permissions:
 
 concurrency:
   group: verify-${{ github.event.pull_request.number || github.sha }}
-  cancel-in-progress: true
+  # A new push replaces the run before it. A retry of an old run must never replace a newer one.
+  cancel-in-progress: ${{ github.run_attempt == 1 }}
 
 jobs:
   verify:

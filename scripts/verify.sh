@@ -5,6 +5,7 @@ set -eu
 CDPATH='' cd -- "$(dirname "$0")/.."
 
 node scripts/check-vite-advisory.mjs
+node --test scripts/verify-retry/verify-retry.test.mjs
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 # A crate may build the scheduler's pure core alone. A workspace build always adds the rest.
