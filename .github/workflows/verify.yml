@@ -12,9 +12,10 @@ permissions:
   contents: read
 
 concurrency:
-  # A new push replaces the run before it. A retry has a group of its own, because in a shared one it
-  # would replace the newer run, also one that still waits for its turn. A run repeats the workflow it
-  # started with, so `first-` also keeps apart the runs from before this rule, whose group was verify-<number>.
+  # A new push to a pull request replaces the run before it. Each push to main keeps its own run, so
+  # every commit there gets a result. A retry has a group of its own, because in a shared one it would
+  # replace the newer run, also one that still waits for its turn. A run repeats the workflow it started
+  # with, so `first-` also keeps apart the runs from before this rule, whose group was verify-<number>.
   group: verify-${{ github.run_attempt == 1 && format('first-{0}', github.event.pull_request.number || github.sha) || format('retry-{0}', github.run_id) }}
   cancel-in-progress: true
 
