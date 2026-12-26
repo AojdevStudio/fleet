@@ -21,6 +21,8 @@ accepting feature requests, but you're welcome to fork it and make it your own.
   the machines. Nothing is installed on the machines.
 - **Event history and alerts** keep observed connections, reboots and runner service changes
   on this Mac, with offline and low-disk alerts and optional desktop notifications.
+- **Lost pool jobs** show as one issue for a pool when GitHub holds jobs that the runner-up
+  coordinator never listed. A pool that is only full raises nothing.
 
 Monitoring is read-only. Changes go through Runner Fleet's desired-state rules, ported to Rust:
 the app installs, reconciles, retires, decommissions or restarts runners only through reviewed

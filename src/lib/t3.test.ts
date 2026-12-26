@@ -11,7 +11,7 @@ import { issueBrief, issueRepo, issueSendKey, sendKey, stuckJobBrief, t3Title, u
 const started: T3Handoff = { kind: "started", threadId: "thread-1", projectDir: "/projects/web", threadUrl: "https://app.t3.codes/threads/env/thread-1" };
 const sent = { kind: "sent", threadId: "thread-1", projectDir: "/projects/web", threadUrl: "https://app.t3.codes/threads/env/thread-1" };
 
-const CATEGORIES: FleetIssueCategory[] = ["alert", "diagnostic", "inventory", "connection", "runner", "queue", "github", "tailnet", "storage", "operation"];
+const CATEGORIES: FleetIssueCategory[] = ["alert", "diagnostic", "inventory", "connection", "runner", "queue", "pool", "github", "tailnet", "storage", "operation"];
 
 /** Any finding, pointing at a machine or runner the preview fleet has, one it doesn't, or none. */
 function arbitraryIssue(machineIds: string[], runnerKeys: string[]): fc.Arbitrary<FleetIssue> {

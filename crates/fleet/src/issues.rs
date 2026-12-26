@@ -1,14 +1,16 @@
 //! Shared attention findings for the desktop and local HTTP clients.
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+use crate::derive::{JOBS_STALE_AFTER, SSH_STALE_AFTER};
 use crate::desired::model::{CheckStatus, FleetPlanAction};
 use crate::machine_diagnostics::DiagnosticStatus;
-use crate::model::{DataSource, FleetView, MachineConnection, MachineView, count_u32};
+use crate::model::{DataSource, FleetView, MachineConnection, MachineView, QueueStuckReason, count_u32};
 use crate::monitoring::FleetAlertKind;
 use FleetIssueCategory::{
-    Alert, Connection, Diagnostic, Github, Inventory, Operation, Queue, Runner, Storage, Tailnet,
+    Alert, Connection, Diagnostic, Github, Inventory, Operation, Pool, Queue, Runner, Storage, Tailnet,
 };
 use rules::Advice;
 
@@ -29,6 +31,7 @@ pub enum FleetIssueCategory {
     Connection,
     Runner,
     Queue,
+    Pool,
     Github,
     Tailnet,
     Storage,
@@ -102,6 +105,7 @@ pub(crate) fn attach(view: &mut FleetView, is_cleared: impl Fn(&FleetIssue) -> b
         machine_issues(view),
         runner_issues(view),
         queue_issues(view),
+        pool_issues(view),
         github_issues(view),
         control_check_issues(view),
         operation_issues(view),
@@ -395,7 +399,8 @@ fn queue_issues(view: &FleetView) -> Vec<FleetIssue> {
     view.queue
         .jobs
         .iter()
-        .filter(|q| !q.runners_known || q.compatible_online == 0)
+        // A pool starts a runner for each job, so no matching runner is normal there.
+        .filter(|q| q.pool.is_none() && (!q.runners_known || q.compatible_online == 0))
         .map(|job| {
             let summary = if job.runners_known {
                 format!("{}: no compatible online runner observed", job.job.name)
@@ -414,6 +419,55 @@ fn queue_issues(view: &FleetView) -> Vec<FleetIssue> {
             );
             issue.stale = !view.queue.complete || !job.runners_known;
             issue
+        })
+        .collect()
+}
+
+/// One finding for each pool with jobs its coordinator doesn't list.
+fn pool_issues(view: &FleetView) -> Vec<FleetIssue> {
+    let Some(pools) = &view.pools else {
+        return Vec::new();
+    };
+    pools
+        .pools
+        .iter()
+        .filter_map(|pool| {
+            // The queue is oldest first.
+            let held: Vec<_> = view
+                .queue
+                .jobs
+                .iter()
+                .filter(|q| q.pool.as_deref() == Some(pool.name.as_str()))
+                .filter(|q| q.stuck.as_ref().is_some_and(|s| s.reason == QueueStuckReason::Unlisted))
+                .collect();
+            let oldest = held.first()?;
+            let (jobs, them) = match held.len() {
+                1 => ("1 job".to_string(), "it"),
+                n => (format!("{n} jobs"), "them"),
+            };
+            let mut issue = FleetIssue::new(
+                format!("pool:{}", pool.name),
+                Pool,
+                format!("{}: {jobs} the coordinator doesn't list", pool.name),
+                format!(
+                    "{} of {} places are free. GitHub has held {jobs} for over {} min, and the runner-up coordinator \
+                     doesn't list {them}. Oldest: {} \"{}\".",
+                    pool.free,
+                    pool.places,
+                    crate::unlisted::UNLISTED_AFTER.num_minutes(),
+                    oldest.job.repo,
+                    oldest.job.name,
+                ),
+                rules::pool_unlisted(&pools.coordinator),
+            );
+            let old = |at: Option<DateTime<Utc>>, limit| at.is_none_or(|at| view.generated_at - at > limit);
+            issue.stale = pools.error.is_some()
+                || old(pools.checked_at, SSH_STALE_AFTER)
+                || view.orgs.iter().any(|o| {
+                    held.iter().any(|q| q.org.eq_ignore_ascii_case(&o.login))
+                        && (o.jobs_error.is_some() || old(o.jobs_as_of, JOBS_STALE_AFTER))
+                });
+            Some(issue)
         })
         .collect()
 }
@@ -850,9 +904,25 @@ pub(crate) mod rules {
                 "Bring a matching runner online. `compatibleRunners` in /v1/queue names them.",
                 "runners-offline",
             ),
+            Some(Unlisted) => (
+                "Check the runner-up coordinator, as the pool's finding says.",
+                "unlisted",
+            ),
             Some(WaitedPastLimit) => ("Open the job on the board to see why it waits.", "waited-past-limit"),
         };
         advice(action, kind)
+    }
+
+    /// Jobs a pool's coordinator doesn't list. The counts change while the problem lasts, so they
+    /// aren't in the fingerprint.
+    pub(super) fn pool_unlisted(coordinator: &str) -> Advice {
+        advice(
+            format!(
+                "Check on {coordinator} that the runner-up coordinator still logs new jobs. If it does, cancel and \
+                 rerun one of these jobs, then the rest once it is listed. Queued jobs shows them all."
+            ),
+            "unlisted",
+        )
     }
 
     /// One line per warning. The fingerprint is the kind of each warning.

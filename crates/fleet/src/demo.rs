@@ -215,6 +215,29 @@ pub fn dataset(now: DateTime<Utc>) -> (AppConfig, Observations) {
             Some(ago(6 * 60 + 20)),
             ago(7 * 60),
         ),
+        // Two pool jobs the coordinator never heard of, though a place is free.
+        job(
+            9011,
+            0,
+            "package",
+            "Release",
+            "acme-demo/desktop",
+            "queued",
+            &["central-linux"],
+            None,
+            ago(24 * 60),
+        ),
+        job(
+            9012,
+            0,
+            "release notes",
+            "Release",
+            "acme-demo/desktop",
+            "queued",
+            &["central-linux"],
+            None,
+            ago(24 * 60),
+        ),
     ];
     let jobs: Vec<GhJob> = jobs.into_iter().map(on_pull_request).collect();
 
@@ -230,20 +253,20 @@ pub fn dataset(now: DateTime<Utc>) -> (AppConfig, Observations) {
                 peers,
             },
         )),
-        pools: Some(crate::model::PoolsObservation {
-            runner_up: crate::desired::model::RunnerUp {
+        pools: {
+            let mut pools = crate::model::PoolsObservation::new(crate::desired::model::RunnerUp {
                 host: "mac-mini-03".into(),
                 config: "~/.config/runner-up/config.json".into(),
                 program: "runner-up".into(),
                 tart_host: None,
                 pools: Vec::new(),
-            },
-            report: Polled::read(Timed::new(
-                ago(30),
-                crate::runner_up::parse_read(&crate::runner_up::fixture::output(), None)
-                    .expect("the runner-up fixture parses"),
-            )),
-        }),
+            });
+            for at in [ago(90), ago(30)] {
+                let read = crate::runner_up::parse_read(&crate::runner_up::fixture::output(), None);
+                pools.record(Ok(Timed::new(at, read.expect("the runner-up fixture parses"))));
+            }
+            Some(pools)
+        },
         slopalytics: Polled::read(Timed::new(ago(40), pr_evidence(now))),
         broker: {
             let setting =
@@ -257,8 +280,7 @@ pub fn dataset(now: DateTime<Utc>) -> (AppConfig, Observations) {
         },
         ..Default::default()
     };
-    let mut acme = OrgObservation::default();
-    acme.set_jobs(Ok(Timed::new(
+    let scan = Timed::new(
         ago(21),
         JobScan {
             started_at: ago(23),
@@ -274,7 +296,9 @@ pub fn dataset(now: DateTime<Utc>) -> (AppConfig, Observations) {
             issues: Vec::new(),
             jobs,
         },
-    )));
+    );
+    obs.set_jobs(ORG, Ok(scan));
+    let acme = obs.github.entry(ORG.into()).or_default();
     acme.rate_limit = Some(RateLimit {
         limit: 5000,
         remaining: 4712,
@@ -283,7 +307,6 @@ pub fn dataset(now: DateTime<Utc>) -> (AppConfig, Observations) {
     // An earlier runner poll saw the same list, so its idle runners were idle before the job scan.
     acme.set_runners(Ok(Timed::new(ago(29), gh_runners.clone())));
     acme.set_runners(Ok(Timed::new(ago(9), gh_runners)));
-    obs.github.insert(ORG.into(), acme);
 
     let inventory = crate::demo_desired::inventory();
     let snapshot = crate::demo_desired::snapshot();

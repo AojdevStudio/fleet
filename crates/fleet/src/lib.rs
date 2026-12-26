@@ -7,6 +7,7 @@
 //! - `monitoring`: local machine history, alerts and notification requests
 //! - `desired`, `fleet_plan`: the inventory, its checks and reviewed changes
 //! - `runner_up`: runner-up central pools, read over SSH
+//! - `unlisted`: pool jobs GitHub holds that the runner-up coordinator doesn't list
 //! - `rollout`: repositories moving to the central pools, and their old runners
 //! - `this_mac`: the inventory host this app runs on, read without SSH
 //! - `local_api`: the read-only loopback HTTP API
@@ -46,6 +47,7 @@ pub mod sync;
 pub mod t3;
 pub mod tailscale;
 pub mod this_mac;
+pub mod unlisted;
 
 #[cfg(test)]
 mod derive_tests;

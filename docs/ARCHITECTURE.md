@@ -126,8 +126,33 @@ history is fictional, generated separately, and never touches the journal or sen
   already idle and that scan didn't see it working. A job waiting while every match is working is not stuck. Until the first runner
   list arrives, a job waits with matching unknown instead of being stuck. Stuck jobs show on the
   overview's job board and the Queued jobs page, not under Needs attention.
+- A runner-up pool's job is stuck only when the coordinator doesn't list it, as described below.
 - Fresh SSH runner facts update displayed inventory drift. Every change still re-reads the host
   through the desired-state engine before review and again before execution.
+
+### Jobs the coordinator never heard of
+
+Jobs wait in a full pool and in a broken one. The coordinator's list tells them apart: in a full
+pool it lists every waiting job. `unlisted.rs` compares GitHub's queue with that list and raises one
+issue for a pool, with its free places, when all of this holds for a job:
+
+- Two coordinator reads in a row don't list it as waiting, starting or running. Failed reads
+  don't count either way.
+- GitHub had already held it for 10 minutes at each of those reads.
+- A job scan that began after both reads still finds it queued. Without that, a job that ran and
+  finished between a scan and a read would look the same.
+
+So an issue appears 10 to 14 minutes after the job was queued. It goes away when a read lists the
+job or a scan no longer finds it queued. When the latest read or scan failed, the issue stays and is
+marked stale. It shows in the app and the local API, and never as an alert or a notification.
+
+Two cases are not covered. The coordinator prints a job's repository, pool and name but no ID, so
+an old entry with the same three can hide a job. A job the coordinator lists but never places
+raises nothing.
+
+The job scan also reads the repositories in the coordinator's config that the inventory's list or
+the recent repositories leave out, so a pool job is compared wherever it waits. Their runners are
+not listed. Repositories picked in Settings, or none, are read exactly as set.
 
 ## GitHub and local access
 

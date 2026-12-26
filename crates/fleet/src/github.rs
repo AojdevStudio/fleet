@@ -727,6 +727,17 @@ impl GithubClient {
         kind: AccountKind,
         scope: &RepoScope,
     ) -> Result<JobScan, GithubError> {
+        self.scan_jobs_with(org, kind, scope, &[]).await
+    }
+
+    /// [`Self::scan_account_jobs`], and the jobs of the `served` repositories outside the scope.
+    pub async fn scan_jobs_with(
+        &self,
+        org: &str,
+        kind: AccountKind,
+        scope: &RepoScope,
+        served: &[String],
+    ) -> Result<JobScan, GithubError> {
         enum SkipReason {
             None,
             Archived,
@@ -746,9 +757,10 @@ impl GithubClient {
         let listed = matches!(scope, RepoScope::Selected { .. });
         let repos = match scope {
             RepoScope::None => return Ok(JobScan::default()),
-            RepoScope::Selected { repos } => unique_repos(repos),
+            RepoScope::Selected { repos } => repos.clone(),
             RepoScope::Recent { max_repos } => self.account_repos(org, kind, *max_repos as usize).await?,
         };
+        let repos = unique_repos(&[&repos, served].concat());
 
         let results: Vec<(String, Result<RepoScan, GithubError>)> = stream::iter(repos.iter().cloned())
             .map(|repo| async move {

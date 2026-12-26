@@ -36,8 +36,11 @@ import { gzipSync } from "node:zlib";
  * 2026-12-24, Overview page: the page, its rules for saved health and drift results and the top bar, with its
  * demo rows (+2.0 KB), grew the JS from 515,520 to 532,504 and the CSS from 35,094 to 35,439. The JS
  * budget sits at the next round step above that.
+ * 2026-12-26, lost pool jobs: two demo jobs and their issue (+1.8 KB) and the pool text on the job board and
+ * Queued jobs grew the JS from 532,504 to 534,639. No CSS changed. The JS budget sits at the next round
+ * step above that.
  */
-export const BUDGET = { js: 533_000, css: 36_000 };
+export const BUDGET = { js: 535_000, css: 36_000 };
 
 /** Raw and gzip bytes of the JS and CSS files in `<dist>/assets`. */
 export function measureBundle(dist) {

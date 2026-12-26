@@ -3,7 +3,7 @@
 //! Observations are facts with timestamps. The view is a pure function of
 //! (config, observations, now) — see `derive.rs`.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use crate::machine::{DiskStats, MachineReport, OsFamily};
 use chrono::{DateTime, Utc};
@@ -291,7 +291,59 @@ pub struct Observations {
 #[derive(Debug, Clone, PartialEq)]
 pub struct PoolsObservation {
     pub runner_up: crate::desired::model::RunnerUp,
-    pub report: Polled<crate::runner_up::PoolsReport>,
+    report: Polled<crate::runner_up::PoolsReport>,
+    /// The good reads before the last one, oldest first.
+    earlier: VecDeque<Timed<crate::runner_up::PoolsReport>>,
+}
+
+impl PoolsObservation {
+    /// A job scan is compared with the two good reads before it began. This many earlier reads
+    /// leave those two in place while others land during the scan.
+    const EARLIER_READS: usize = 5;
+
+    pub fn new(runner_up: crate::desired::model::RunnerUp) -> Self {
+        Self {
+            runner_up,
+            report: Polled::default(),
+            earlier: VecDeque::new(),
+        }
+    }
+
+    pub fn report(&self) -> &Polled<crate::runner_up::PoolsReport> {
+        &self.report
+    }
+
+    /// Stores a read. A good read moves the last good one to the earlier reads.
+    pub fn record(&mut self, result: Result<Timed<crate::runner_up::PoolsReport>, Timed<String>>) {
+        if result.is_ok() {
+            self.earlier.extend(self.report.last_good().cloned());
+            if self.earlier.len() > Self::EARLIER_READS {
+                self.earlier.pop_front();
+            }
+        }
+        self.report.record(result);
+    }
+
+    /// The good reads, oldest first.
+    fn reads(&self) -> impl DoubleEndedIterator<Item = &Timed<crate::runner_up::PoolsReport>> {
+        self.earlier.iter().chain(self.report.last_good())
+    }
+}
+
+impl Observations {
+    /// Stores an account's job scan, and which of its jobs the coordinator reads before it missed.
+    pub fn set_jobs(&mut self, org: &str, result: Result<Timed<JobScan>, Timed<String>>) {
+        let unlisted = match (&result, &self.pools) {
+            (Ok(scan), Some(pools)) => crate::unlisted::unlisted(&scan.value, pools.reads()),
+            _ => BTreeSet::new(),
+        };
+        let good = result.is_ok();
+        let entry = self.github.entry(org.to_string()).or_default();
+        entry.set_jobs(result);
+        if good {
+            entry.unlisted = unlisted;
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -349,6 +401,8 @@ pub struct OrgObservation {
     /// online and idle with its current labels. Keyed by repository and runner ID,
     /// like GitHub numbers them.
     idle_since: HashMap<(Option<String>, u64), DateTime<Utc>>,
+    /// Queued jobs of the last good scan, by ID, that two coordinator reads in a row missed.
+    unlisted: BTreeSet<u64>,
 }
 
 impl OrgObservation {
@@ -407,6 +461,11 @@ impl OrgObservation {
             }
         }
         self.jobs.record(Ok(jobs));
+    }
+
+    /// The last good scan's queued jobs, by ID, that two coordinator reads in a row missed.
+    pub fn unlisted(&self) -> &BTreeSet<u64> {
+        &self.unlisted
     }
 
     /// When the runner list first showed this runner idle. None while it is busy or offline,
@@ -842,6 +901,10 @@ pub struct QueuedJobView {
     pub compatible_runners: Vec<String>,
     pub compatible_online: u32,
     pub compatible_idle: u32,
+    /// The runner-up pool the job waits for. Its one-job runners start for a job, so none matches
+    /// it beforehand.
+    #[serde(default)]
+    pub pool: Option<String>,
     /// False until GitHub returns a current runner list for the organization
     /// (including after a failed runner poll). While false, the job is never
     /// marked stuck and `compatibleOnline` and `compatibleIdle` are 0, though
@@ -873,6 +936,9 @@ pub enum QueueStuckReason {
     /// A matching runner was already idle when the last job scan began, and the job
     /// had waited past the limit by then.
     WaitedPastLimit,
+    /// GitHub has held the pool job past [`crate::unlisted::UNLISTED_AFTER`], and the runner-up
+    /// coordinator doesn't list it.
+    Unlisted,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS, schemars::JsonSchema)]

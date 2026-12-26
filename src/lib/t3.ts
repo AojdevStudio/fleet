@@ -8,6 +8,7 @@ import type { RunnerView } from "../bindings/RunnerView";
 import type { T3Handoff } from "../bindings/T3Handoff";
 import { shortDuration } from "./format";
 import { findMachine, findRunner } from "./nav";
+import { poolWait } from "./pools";
 
 /** One send per stuck job or finding, shared by every place that shows it. */
 export type T3Send =
@@ -159,8 +160,8 @@ export function stuckJobBrief(view: FleetView, q: QueuedJobView, now: number): s
     q.stuck?.detail ?? "Fleet doesn't mark it stuck right now.",
     "",
     "## Runners that match its labels",
-    ...(matches.length ? matches : ["No runner matches this job's labels for this repository."]),
-    ...(q.runnersKnown ? [] : ["Fleet has no current runner list from GitHub, so these states may be old."]),
+    ...(matches.length ? matches : [q.pool ? `None beforehand. The pool starts a runner for each job. ${poolWait(view, q)}.` : "No runner matches this job's labels for this repository."]),
+    ...(q.runnersKnown || q.pool ? [] : ["Fleet has no current runner list from GitHub, so these states may be old."]),
     "",
     "## Where this comes from",
     `Fleet's last job scan was at ${view.queue.asOf ?? "an unknown time"}${view.queue.complete ? "" : ", and it was partial"}. Fleet sent this brief at ${new Date(now).toISOString()}.`,

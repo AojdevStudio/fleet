@@ -7,6 +7,7 @@ import { useNow } from "../../hooks";
 import { jobBoard } from "../../lib/board";
 import { plural, shortDuration } from "../../lib/format";
 import { allRunners, findMachine } from "../../lib/nav";
+import { poolWait } from "../../lib/pools";
 import { activityCounts, busySince, type Tone } from "../../lib/status";
 import { useUi } from "../../store";
 import { calloutSurface, Card, Elapsed, EmptyLine, StatusDot } from "../ui";
@@ -42,7 +43,7 @@ export function JobBoard({ view }: { view: FleetView }) {
           {board.upNext.map((q) => <QueuedRow key={`${q.org}:${q.job.id}`} q={q} view={view} />)}
         </Column>
         <Column title="Stuck" tone="warn" count={board.stuck.length}
-          note={`No match online, or over ${limit} min with one idle`}
+          note={`No match online, over ${limit} min with one idle, or lost by its pool`}
           empty="Nothing is stuck.">
           {board.stuck.map((q) => <QueuedRow key={`${q.org}:${q.job.id}`} q={q} view={view} />)}
         </Column>
@@ -130,8 +131,10 @@ function RunningRow({ r, view }: { r: RunnerView; view: FleetView }) {
 }
 
 /** Who can take a waiting job, or why nobody can. */
-function takers(q: QueuedJobView): { tone: Tone; text: string } {
+function takers(q: QueuedJobView, view: FleetView): { tone: Tone; text: string } {
   if (q.stuck) return { tone: "warn", text: q.stuck.detail };
+  const pool = poolWait(view, q);
+  if (pool) return { tone: "busy", text: pool };
   if (!q.runnersKnown) return { tone: "muted", text: "Current runner matching isn't available. Waiting for a current runner list from GitHub." };
   return q.compatibleIdle > 0
     ? { tone: "ok", text: `${plural(q.compatibleIdle, "idle runner")} ${q.compatibleIdle === 1 ? "matches" : "match"}` }
@@ -140,7 +143,7 @@ function takers(q: QueuedJobView): { tone: Tone; text: string } {
 
 function QueuedRow({ q, view }: { q: QueuedJobView; view: FleetView }) {
   const now = useNow();
-  const who = takers(q);
+  const who = takers(q, view);
   const wait = q.createdAt ? shortDuration(Math.round((now - Date.parse(q.createdAt)) / 1000)) : null;
   return (
     <div className="flex items-start gap-3 px-4 py-2.5">

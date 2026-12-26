@@ -723,7 +723,6 @@ fn each_pool_place_links_to_the_machine_it_runs_on() {
         .pools
         .as_mut()
         .unwrap()
-        .report
         .record(Err(Timed::new(ago(1), "SSH connection timed out.".to_string())));
     let stale = f.view();
     assert!(

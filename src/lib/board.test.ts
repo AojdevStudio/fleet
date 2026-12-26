@@ -21,6 +21,6 @@ describe("job board", () => {
 
   it("covers every stuck reason in the demo data", () => {
     const reasons = jobBoard(previewFleet()).stuck.map((q) => q.stuck?.reason).sort();
-    expect(reasons).toEqual(["noLabelMatch", "otherRepository", "runnersOffline", "waitedPastLimit"]);
+    expect(reasons).toEqual(["noLabelMatch", "otherRepository", "runnersOffline", "unlisted", "unlisted", "waitedPastLimit"]);
   });
 });

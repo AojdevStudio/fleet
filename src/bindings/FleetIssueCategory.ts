@@ -3,4 +3,4 @@
 /**
  * The observation responsible for a finding.
  */
-export type FleetIssueCategory = "alert" | "diagnostic" | "inventory" | "connection" | "runner" | "queue" | "github" | "tailnet" | "storage" | "operation";
+export type FleetIssueCategory = "alert" | "diagnostic" | "inventory" | "connection" | "runner" | "queue" | "pool" | "github" | "tailnet" | "storage" | "operation";

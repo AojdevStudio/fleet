@@ -11,7 +11,7 @@ use crate::desired::model::Inventory;
 use crate::gh;
 use crate::github::{GithubClient, GithubError};
 use crate::model::{
-    AccountKind, AppConfig, GhRunner, JobPullRequest, OrgAuth, OrgConfig, OrgObservation, RepoScope, Timed,
+    AccountKind, AppConfig, GhRunner, JobPullRequest, Observations, OrgAuth, OrgConfig, RepoScope, Timed,
     default_api_base,
 };
 use crate::sync::{MutexExt, RwLockExt};
@@ -26,9 +26,9 @@ enum GithubAuthError {
     Gh(#[from] gh::GhError),
 }
 
-/// Stores one kind of GitHub data, or the latest error fetching it, in an org's observations.
+/// Stores one kind of GitHub data, or the latest error fetching it, for the org with this key.
 /// New data clears the error, and an error keeps the last good data.
-type ObservationStore<T> = fn(&mut OrgObservation, Result<Timed<T>, Timed<String>>);
+type ObservationStore<T> = fn(&mut Observations, &str, Result<Timed<T>, Timed<String>>);
 
 impl Engine {
     /// Keychain calls can block, so they run off the async runtime.
@@ -109,10 +109,15 @@ impl Engine {
         }
         // No inventory, or one that doesn't parse, leaves each org's own scope.
         let inventory = self.read_inventory().await.ok();
+        let obs = self.obs.read_locked();
+        let coordinator = obs.pools.as_ref().and_then(|p| p.report().last_good());
+        let served = coordinator.map_or(&[][..], |read| &read.value.config.repos);
         orgs.into_iter()
             .map(|config| {
                 let listed = listed_repos(inventory.as_ref(), &config.login);
-                PolledOrg::new(config, listed)
+                let mut polled = PolledOrg::new(config, listed);
+                polled.add_served(served);
+                polled
             })
             .collect()
     }
@@ -150,9 +155,9 @@ impl Engine {
                 Ok(client) => client,
                 Err(reason) => {
                     let mut obs = self.obs.write_locked();
-                    let entry = obs.github.entry(key).or_default();
+                    let entry = obs.github.entry(key.clone()).or_default();
                     entry.missing_token = matches!(reason, GithubAuthError::MissingToken);
-                    store(entry, Err(Timed::new(Utc::now(), reason.to_string())));
+                    store(&mut obs, &key, Err(Timed::new(Utc::now(), reason.to_string())));
                     return;
                 }
             };
@@ -163,7 +168,7 @@ impl Engine {
                 self.drop_github_client(org);
             }
             let mut obs = self.obs.write_locked();
-            let entry = obs.github.entry(key).or_default();
+            let entry = obs.github.entry(key.clone()).or_default();
             entry.missing_token = false;
             entry.rate_limit = client.rate_limit();
             let now = Utc::now();
@@ -175,7 +180,7 @@ impl Engine {
                     deadline::missed(&format!("GitHub's {what} for {}", org.login), limit),
                 )),
             };
-            store(entry, result);
+            store(&mut obs, &key, result);
         }))
         .await;
     }
@@ -196,7 +201,7 @@ impl Engine {
             // A 403 here means the credential can't list runners. Fetching the token
             // again picks up a fix such as `gh auth refresh --scopes admin:org`.
             |e| matches!(e, GithubError::Unauthorized | GithubError::Forbidden(_)),
-            OrgObservation::set_runners,
+            |obs, org, runners| obs.github.entry(org.to_string()).or_default().set_runners(runners),
         )
         .await;
     }
@@ -208,12 +213,14 @@ impl Engine {
             deadline::GITHUB_JOBS,
             async |client, polled| {
                 let org = &polled.config;
-                client.scan_account_jobs(&org.login, org.kind, &org.repo_scope).await
+                client
+                    .scan_jobs_with(&org.login, org.kind, &org.repo_scope, &polled.served)
+                    .await
             },
             // Repositories the token can't read only mark the scan incomplete, so a 403
             // says nothing about the credential. Keeping the client keeps its ETag cache.
             |e| matches!(e, GithubError::Unauthorized),
-            OrgObservation::set_jobs,
+            Observations::set_jobs,
         )
         .await;
     }
@@ -419,9 +426,21 @@ struct PolledOrg {
     config: OrgConfig,
     /// The account's repositories listed in the inventory, if any.
     listed: Option<Vec<String>>,
+    /// The account's repositories the runner-up coordinator takes jobs from, for the job scan.
+    served: Vec<String>,
 }
 
 impl PolledOrg {
+    /// Repositories picked in Settings are read exactly as picked, so they add none.
+    fn add_served(&mut self, repos: &[String]) {
+        if self.listed.is_none() && matches!(self.config.repo_scope, RepoScope::Selected { .. }) {
+            return;
+        }
+        let split = repos.iter().filter_map(|repo| repo.split_once('/'));
+        let own = split.filter(|(owner, _)| owner.eq_ignore_ascii_case(&self.config.login));
+        self.served = own.map(|(_, repo)| repo.to_string()).collect();
+    }
+
     /// Listed repositories replace the saved scope.
     fn new(config: OrgConfig, listed: Option<Vec<String>>) -> Self {
         match listed {
@@ -431,8 +450,13 @@ impl PolledOrg {
                     ..config
                 },
                 listed: Some(repos),
+                served: Vec::new(),
             },
-            None => PolledOrg { config, listed: None },
+            None => PolledOrg {
+                config,
+                listed: None,
+                served: Vec::new(),
+            },
         }
     }
 }

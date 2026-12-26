@@ -12,7 +12,7 @@ the recipe. The harness is `verify.sh` in this skill's `scripts/` folder, called
 - `VRD_RUN=<id> $V doctor` passes every line. It confirms this run's Vite, port, browser session
   and demo data.
 - The page shows the committed demo fixture, `src/fixtures/demo-fleet.json`: organization
-  `acme-demo`, 10 hosts (6 machines, 1 node, 1 VPS, 1 storage, 1 runner VM), 11 runners, 6 queued
+  `acme-demo`, 10 hosts (6 machines, 1 node, 1 VPS, 1 storage, 1 runner VM), 11 runners, 8 queued
   jobs, 2 tailnet devices offered by Add host.
   When a change edits Rust view code, regenerate the fixture first (see `SKILL.md`).
 - The Fleet overview is selected and the sidebar filter is empty. In the sidebar the `Machines`,

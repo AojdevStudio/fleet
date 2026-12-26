@@ -28,7 +28,7 @@ attention` and its alerts inside `Monitoring`.
 Preconditions:
 
 - Baseline from the map README, with doctor passing.
-- The fixture has 4 open findings, 1 cleared finding and 1 low-disk alert on `mac-mini-02`.
+- The fixture has 5 open findings, one of them for the `central-linux` pool, 1 cleared finding and 1 low-disk alert on `mac-mini-02`.
 
 - **Rows and action text.** Run `$V browser click '[data-nav="runners"]'` and
   `$V browser get text '[data-section="Needs attention"]'`. It lists:
