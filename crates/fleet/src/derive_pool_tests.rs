@@ -4,23 +4,18 @@ use super::{Fixture, ago, demo, gh, job, now};
 use crate::model::*;
 
 pub(super) fn coordinator_read(f: &mut Fixture, read: bool) {
-    f.obs.pools = Some(PoolsObservation {
-        runner_up: crate::desired::model::RunnerUp {
-            host: "coordinator".into(),
-            config: "~/.config/runner-up/config.json".into(),
-            program: "runner-up".into(),
-            tart_host: None,
-            pools: Vec::new(),
-        },
-        report: if read {
-            Polled::read(Timed::new(
-                ago(30),
-                crate::runner_up::parse_read(&crate::runner_up::fixture::output(), None).unwrap(),
-            ))
-        } else {
-            Polled::default()
-        },
+    let mut pools = PoolsObservation::new(crate::desired::model::RunnerUp {
+        host: "coordinator".into(),
+        config: "~/.config/runner-up/config.json".into(),
+        program: "runner-up".into(),
+        tart_host: None,
+        pools: Vec::new(),
     });
+    if read {
+        let report = crate::runner_up::parse_read(&crate::runner_up::fixture::output(), None).unwrap();
+        pools.record(Ok(Timed::new(ago(30), report)));
+    }
+    f.obs.pools = Some(pools);
 }
 
 #[test]
@@ -71,4 +66,36 @@ fn the_demo_has_this_mac_and_pool_runners() {
     assert!(matches!(this_mac[0].connection, MachineConnection::Connected { .. }));
     let pool: Vec<_> = view.pool_runners.iter().map(|r| r.place.as_deref()).collect();
     assert_eq!(pool, [Some("ci-kvm-1"), Some("ci-linux-1")]);
+}
+
+/// A failed read says nothing about the jobs, so the pool's issue stays and is marked old. It is
+/// one issue, apart from the queue findings, and never an alert, so nothing notifies.
+#[test]
+fn a_pools_issue_outlives_a_failed_read() {
+    let (config, mut obs, plan) = demo();
+    let issue = |obs: &Observations| {
+        let view = crate::derive::derive(&config, obs, &plan, now(), DataSource::Live);
+        assert!(view.monitoring.alerts.is_empty());
+        let mut issues = view
+            .issues
+            .into_iter()
+            .filter(|i| i.category == crate::issues::FleetIssueCategory::Pool);
+        let issue = issues.next().expect("the demo has a pool that lost jobs");
+        assert!(issues.next().is_none());
+        issue
+    };
+    let fresh = issue(&obs);
+    assert_eq!(fresh.id, "pool:central-linux");
+    assert_eq!(fresh.title, "central-linux: 2 jobs the coordinator doesn't list");
+    assert!(!fresh.stale);
+    let failed = |what: &str| Timed::new(now(), format!("{what} timed out."));
+    obs.pools.as_mut().unwrap().record(Err(failed("SSH")));
+    let old = issue(&obs);
+    assert!(old.stale);
+    assert_eq!(
+        (old.id, old.detail, old.fingerprint),
+        (fresh.id, fresh.detail, fresh.fingerprint)
+    );
+    obs.set_jobs("acme-demo", Err(failed("The job scan")));
+    assert!(issue(&obs).stale);
 }

@@ -84,7 +84,8 @@ not in the app. `slopalyticsUrl` in the app's `config.json` overrides it.
 
 An optional top-level `repositories = ["owner/repo", ...]` key, written before
 `[organization]`, lists the repositories to watch. When an added GitHub account owns entries
-there, the app reads runners and jobs from exactly those repositories. It never lists the
+there, the app reads runners from exactly those repositories, and jobs from those and from the
+ones a [runner-up coordinator](#central-pools-runner-up) takes jobs from. It never lists the
 account's repositories to find them, and there is no cap on how many you list. The dashboard's
 runner and job reads skip a listed repository that GitHub reports as archived: its runners take
 no jobs, so they don't count as fleet runners. The job scan reads whether a repository is
@@ -522,6 +523,10 @@ file over the host's SSH path. On a Mac it also runs `tart list`. The runner ove
 pool's places and how many are free, busy or unavailable, the waiting jobs and the running
 tart VMs. `GET /v1/pools` on the local API returns the same data. Nothing here changes the
 coordinator.
+
+When GitHub holds a pool's jobs that the coordinator never listed, **Needs attention** shows one item
+for that pool with its free places
+([how it is decided](ARCHITECTURE.md#jobs-the-coordinator-never-heard-of)).
 
 runner-up registers each one-job runner on GitHub as `runner-up-<place id>-<number>`. The app
 shows such a runner under its place in the pools section, not under **Not linked to a

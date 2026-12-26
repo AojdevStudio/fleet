@@ -65,6 +65,15 @@ pub struct PlaceStatus {
     pub detail: String,
 }
 
+impl PlaceStatus {
+    /// The repository and name of the job the place holds. `None` for a borrow.
+    pub fn job(&self) -> Option<(&str, String)> {
+        let (repo, rest) = self.detail.strip_prefix("busy (job): ")?.split_once(" \"")?;
+        let (name, _) = rest.rsplit_once('"')?;
+        repo.contains('/').then(|| (repo, unquote(name)))
+    }
+}
+
 /// A waiting or starting job.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PoolJob {
@@ -87,6 +96,8 @@ pub struct StatusReport {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ConfigFacts {
     pub pools: Vec<String>,
+    /// The repositories it takes jobs from, as `owner/name`.
+    pub repos: Vec<String>,
     /// Place id → (machine, provider, pools).
     pub places: BTreeMap<String, (String, String, Vec<String>)>,
     /// runner-up machine name → the words of its `ssh` value. A machine with none is the
@@ -285,9 +296,15 @@ fn parse_job(rest: &str, separator: &str) -> Option<PoolJob> {
     Some(PoolJob {
         repo: (repo != "borrow").then(|| repo.to_string()),
         pool: pool.to_string(),
-        name: name.replace("\\\"", "\""),
+        name: unquote(name),
         place: (separator == " in ").then(|| tail.trim().to_string()),
     })
+}
+
+/// The text of a name runner-up printed in quotes. It escapes like a JSON string for every name
+/// a workflow can hold, except for a few control characters.
+fn unquote(name: &str) -> String {
+    serde_json::from_str(&format!("\"{name}\"")).unwrap_or_else(|_| name.replace("\\\"", "\""))
 }
 
 /// Pools and places from runner-up's JSON config. Other keys are ignored.
@@ -295,9 +312,16 @@ pub fn parse_config(text: &str) -> Result<ConfigFacts, String> {
     #[derive(Deserialize)]
     struct Config {
         #[serde(default)]
+        github: Github,
+        #[serde(default)]
         pools: Vec<Pool>,
         #[serde(default)]
         machines: Vec<Machine>,
+    }
+    #[derive(Default, Deserialize)]
+    struct Github {
+        #[serde(default)]
+        repos: Vec<String>,
     }
     #[derive(Deserialize)]
     struct Pool {
@@ -339,6 +363,7 @@ pub fn parse_config(text: &str) -> Result<ConfigFacts, String> {
     }
     Ok(ConfigFacts {
         pools: config.pools.into_iter().map(|p| p.label).collect(),
+        repos: config.github.repos,
         places,
         machine_ssh,
     })
@@ -495,12 +520,12 @@ pub fn link_places(pools: &mut PoolsView, machine_ssh: &BTreeMap<String, Vec<Str
 /// The pools view from the latest observations, when the inventory names a coordinator.
 pub fn view(obs: &Observations) -> Option<PoolsView> {
     let pools = obs.pools.as_ref()?;
-    let report = pools.report.last_good();
+    let report = pools.report().last_good();
     Some(pools_view(
         &pools.runner_up,
         report.map(|r| &r.value).unwrap_or(&PoolsReport::default()),
         report.map(|r| r.at),
-        pools.report.error().map(|e| e.value.clone()),
+        pools.report().error().map(|e| e.value.clone()),
     ))
 }
 

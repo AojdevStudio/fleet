@@ -48,8 +48,9 @@ Preconditions:
 - **Job board.** Run `$V browser get text '[role=region][aria-label="Running now"]'`. It names
   `CI · test-unit`, `Release · build (macOS)` and `CI · test / linux`. The `Up next` region names
   `CI · integration` and `CI · ui-tests`. The `Stuck` region names `Dependabot`,
-  `migrate-check`, `train-small` and `package (windows)`.
-- **Needs attention.** The pane has `heading "Needs attention"` with count `4` and rows for
+  `migrate-check`, `train-small`, `package`, `release notes` and `package (windows)`.
+- **Needs attention.** The pane has `heading "Needs attention"` with count `5` and rows for
+  `central-linux: 2 jobs the coordinator doesn't list` (`1 of 2 places are free.`),
   `build-linux-01 couldn't be checked`, `mac-mini-02: runner plan needs attention`,
   `mac-mini-03 couldn't be checked` and `studio: runner plan needs attention`, each with its
   action text, `Fix in T3 Code` and `Clear`. Below it, `Active alerts` `1` shows `mac-mini-02`

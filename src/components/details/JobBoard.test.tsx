@@ -29,6 +29,15 @@ describe("job board", () => {
     }
   });
 
+  it("shows a job that waits in a full pool under Up next, with the pool's free places", () => {
+    const view = previewFleet();
+    const lost = view.queue.jobs.find((q) => q.pool)!;
+    view.queue.jobs = [{ ...lost, stuck: null, runnersKnown: false }];
+    const html = board(view);
+    expect(html).toContain("In central-linux, 1 of 2 places free");
+    expect(html).toContain("Nothing is stuck.");
+  });
+
   it("says current matching is unavailable without a current runner list", () => {
     const view = previewFleet();
     const waiting = view.queue.jobs.find((q) => !q.stuck)!;

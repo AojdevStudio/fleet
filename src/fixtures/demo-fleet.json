@@ -10,8 +10,8 @@
     "runnersBusy": 3,
     "runnersOffline": 1,
     "runnersUnknown": 2,
-    "queuedJobs": 6,
-    "attention": 8,
+    "queuedJobs": 8,
+    "attention": 9,
     "hostsByKind": {
       "machine": 6,
       "node": 1,
@@ -146,6 +146,20 @@
       "fix": null,
       "cleared": false,
       "fingerprint": "runners-offline"
+    },
+    {
+      "id": "pool:central-linux",
+      "category": "pool",
+      "title": "central-linux: 2 jobs the coordinator doesn't list",
+      "detail": "1 of 2 places are free. GitHub has held 2 jobs for over 10 min, and the runner-up coordinator doesn't list them. Oldest: acme-demo/desktop \"package\".",
+      "action": "Check on mac-mini-03 that the runner-up coordinator still logs new jobs. If it does, cancel and rerun one of these jobs, then the rest once it is listed. Queued jobs shows them all.",
+      "machineId": null,
+      "runnerKey": null,
+      "stale": false,
+      "muted": false,
+      "fix": null,
+      "cleared": false,
+      "fingerprint": "unlisted"
     }
   ],
   "machines": [
@@ -3089,6 +3103,7 @@
         "compatibleRunners": [],
         "compatibleOnline": 0,
         "compatibleIdle": 0,
+        "pool": null,
         "runnersKnown": true,
         "stuck": {
           "reason": "otherRepository",
@@ -3122,6 +3137,7 @@
         ],
         "compatibleOnline": 3,
         "compatibleIdle": 3,
+        "pool": null,
         "runnersKnown": true,
         "stuck": {
           "reason": "waitedPastLimit",
@@ -3151,10 +3167,71 @@
         "compatibleRunners": [],
         "compatibleOnline": 0,
         "compatibleIdle": 0,
+        "pool": null,
         "runnersKnown": true,
         "stuck": {
           "reason": "noLabelMatch",
           "detail": "No runner has the labels self-hosted, gpu, a100."
+        }
+      },
+      {
+        "org": "acme-demo",
+        "job": {
+          "id": 9011,
+          "name": "package",
+          "workflowName": "Release",
+          "repo": "acme-demo/desktop",
+          "branch": "main",
+          "startedAt": null,
+          "htmlUrl": "https://github.com/acme-demo/desktop/actions/runs/90110/job/9011",
+          "labels": [
+            "central-linux"
+          ],
+          "pullRequest": {
+            "kind": "none"
+          }
+        },
+        "createdAt": "2026-10-03T11:36:00Z",
+        "compatibleRunners": [
+          "gh:acme-demo:601"
+        ],
+        "compatibleOnline": 1,
+        "compatibleIdle": 0,
+        "pool": "central-linux",
+        "runnersKnown": true,
+        "stuck": {
+          "reason": "unlisted",
+          "detail": "GitHub has held it for over 10 min, and the runner-up coordinator doesn't list it."
+        }
+      },
+      {
+        "org": "acme-demo",
+        "job": {
+          "id": 9012,
+          "name": "release notes",
+          "workflowName": "Release",
+          "repo": "acme-demo/desktop",
+          "branch": "main",
+          "startedAt": null,
+          "htmlUrl": "https://github.com/acme-demo/desktop/actions/runs/90120/job/9012",
+          "labels": [
+            "central-linux"
+          ],
+          "pullRequest": {
+            "kind": "none"
+          }
+        },
+        "createdAt": "2026-10-03T11:36:00Z",
+        "compatibleRunners": [
+          "gh:acme-demo:601"
+        ],
+        "compatibleOnline": 1,
+        "compatibleIdle": 0,
+        "pool": "central-linux",
+        "runnersKnown": true,
+        "stuck": {
+          "reason": "unlisted",
+          "detail": "GitHub has held it for over 10 min, and the runner-up coordinator doesn't list it."
         }
       },
       {
@@ -3181,6 +3258,7 @@
         ],
         "compatibleOnline": 0,
         "compatibleIdle": 0,
+        "pool": null,
         "runnersKnown": true,
         "stuck": {
           "reason": "runnersOffline",
@@ -3215,6 +3293,7 @@
         ],
         "compatibleOnline": 2,
         "compatibleIdle": 2,
+        "pool": null,
         "runnersKnown": true,
         "stuck": null
       },
@@ -3246,6 +3325,7 @@
         ],
         "compatibleOnline": 2,
         "compatibleIdle": 1,
+        "pool": null,
         "runnersKnown": true,
         "stuck": null
       }

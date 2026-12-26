@@ -486,6 +486,7 @@ fn the_board_counts_each_runner_and_job_once() {
     assert_eq!(reason(9007), Some(QueueStuckReason::OtherRepository));
     assert_eq!(reason(9008), Some(QueueStuckReason::RunnersOffline));
     assert_eq!(reason(9009), Some(QueueStuckReason::WaitedPastLimit));
+    assert_eq!(reason(9011), Some(QueueStuckReason::Unlisted));
 
     // Queue findings stay in the API, and the desktop hides that one category.
     let queue_findings = view
@@ -788,7 +789,7 @@ fn discovery_and_demo_cover_current_stale_offline_and_failed_ssh() {
     assert!(kinds.iter().any(|c| matches!(c, MachineConnection::Offline { .. })));
     assert!(kinds.iter().any(|c| matches!(c, MachineConnection::Error { .. })));
     assert_eq!(view.unmatched_runners.len(), 1);
-    assert_eq!(view.queue.jobs.len(), 6);
+    assert_eq!(view.queue.jobs.len(), 8);
     assert!(view.machines.iter().all(|m| m.desired.is_some()));
     let names: Vec<_> = view.machines.iter().map(|m| m.display_name.as_str()).collect();
     assert_eq!(
@@ -1107,7 +1108,9 @@ fn successful_job_scan_with_failed_runner_refresh_marks_queue_issues_unavailable
         .iter()
         .filter(|i| i.category == crate::issues::FleetIssueCategory::Queue)
         .collect();
-    assert_eq!(queue_issues.len(), view.queue.jobs.len());
+    // A pool job needs no runner list: its pool starts a runner for it.
+    let registered = view.queue.jobs.iter().filter(|q| q.pool.is_none()).count();
+    assert_eq!(queue_issues.len(), registered);
     for issue in queue_issues {
         assert!(issue.stale, "unavailable runner matching must be marked stale");
         assert!(

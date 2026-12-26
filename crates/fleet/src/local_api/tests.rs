@@ -73,7 +73,7 @@ async fn index_and_reads() {
     assert_eq!(body["currentJob"]["name"], "build (macOS)");
 
     let (_, body) = call(&e, get("/v1/queue")).await;
-    assert_eq!(body["queue"]["jobs"].as_array().unwrap().len(), 6);
+    assert_eq!(body["queue"]["jobs"].as_array().unwrap().len(), 8);
     // v1 scripts still read queued jobs no online runner can take as queue findings.
     let (s, body) = call(&e, get("/v1/issues?category=queue")).await;
     assert_eq!(s, StatusCode::OK);

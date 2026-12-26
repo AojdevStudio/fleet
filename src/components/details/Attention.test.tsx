@@ -35,6 +35,14 @@ describe("attention rows", () => {
     expect(html).toContain("Add organization");
   });
 
+  it("show a pool whose coordinator lost jobs", () => {
+    const lost = view.issues.filter((i) => i.category === "pool");
+    expect(lost).toHaveLength(1);
+    const html = render(<Attention view={view} issues={lost} />);
+    expect(html).toContain("central-linux");
+    expect(html).toContain("1 of 2 places are free");
+  });
+
   it("leave alerts, stuck jobs, history storage, the running change and cleared items to their own sections", () => {
     const issues = [issue("alert", "Offline", null, "alert"), issue("queue", "No runner", null, "queue"), issue("storage", "Can't save", null, "storage"),
       issue("operation", "Failed", null, "operation"), issue("gone", "Cleared", null, "inventory", true)];

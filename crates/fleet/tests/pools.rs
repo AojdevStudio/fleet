@@ -127,3 +127,89 @@ async fn disabled_hosts_are_never_read() {
     assert_eq!(hosts, vec!["coordinator"]);
     assert!(!reads[0].1.contains("tart list"), "tart lives on the disabled Mac");
 }
+
+/// A pool job can wait in a repository that isn't among the recent or listed ones, so the job scan reads
+/// every repository the coordinator serves. The runner lists stay as they are.
+#[tokio::test]
+async fn the_job_scan_adds_the_repositories_the_coordinator_serves() {
+    use axum::extract::{Path, State};
+    use axum::{Json, Router, routing::get};
+    use fleet::engine::SecretStore;
+    use fleet::model::{AccountKind, AppConfig, OrgAuth, OrgConfig, RepoScope};
+    use serde_json::json;
+
+    type Seen = Arc<Mutex<Vec<String>>>;
+    async fn read(
+        State(seen): State<Seen>,
+        Path((org, repo, what)): Path<(String, String, String)>,
+    ) -> Json<serde_json::Value> {
+        seen.lock().unwrap().push(format!("{what} {org}/{repo}"));
+        // A repository without workflows would be skipped.
+        let count = u32::from(what == "workflows");
+        Json(json!({"total_count": count, "workflow_runs": [], "runners": []}))
+    }
+    let seen = Seen::default();
+    let github = Router::new()
+        .route(
+            "/user/repos",
+            get(|| async {
+                Json(json!([{"name": "site", "full_name": "example/site", "owner": {"login": "example"}}]))
+            }),
+        )
+        .route("/repos/{org}/{repo}/actions/{what}", get(read))
+        .with_state(seen.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, github).await.unwrap() });
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = AppConfig {
+        orgs: vec![OrgConfig {
+            login: "Example".into(),
+            api_base: base,
+            repo_scope: RepoScope::Recent { max_repos: 1 },
+            added_at: chrono::Utc::now(),
+            auth: OrgAuth::Token,
+            kind: AccountKind::User,
+        }],
+        inventory_path: Some(dir.path().join("fleet.toml").display().to_string()),
+        ..Default::default()
+    };
+    std::fs::write(dir.path().join("fleet.toml"), INVENTORY).unwrap();
+    std::fs::write(dir.path().join("config.json"), serde_json::to_vec(&config).unwrap()).unwrap();
+    let secrets = Arc::new(MemorySecrets::default());
+    secrets.set("example", "fake").unwrap();
+    let engine = Engine::load(dir.path().join("config.json"), secrets)
+        .unwrap()
+        .with_pool_source(Arc::new(FakeCoordinator::default()));
+    let scanned = |what: &str| {
+        let mut repos: Vec<String> = seen.lock().unwrap().drain(..).filter(|r| r.starts_with(what)).collect();
+        repos.sort();
+        repos.dedup();
+        repos
+    };
+
+    engine.poll_github_jobs().await;
+    assert_eq!(
+        scanned("runs"),
+        ["runs Example/site"],
+        "before the first coordinator read"
+    );
+    engine.poll_pools().await;
+    engine.poll_github_jobs().await;
+    assert_eq!(
+        scanned("runs"),
+        ["runs Example/app", "runs Example/ios", "runs Example/site"]
+    );
+    engine.poll_github_runners().await;
+    assert_eq!(scanned("runners"), ["runners Example/site"]);
+
+    // The same with the inventory's own list in place of the recent ones.
+    let listed = format!("repositories = [\"example/tool\"]\n{INVENTORY}");
+    std::fs::write(dir.path().join("fleet.toml"), listed).unwrap();
+    engine.poll_github_jobs().await;
+    let expected = ["app", "ios", "site", "tool"].map(|repo| format!("runs Example/{repo}"));
+    assert_eq!(scanned("runs"), expected);
+    engine.poll_github_runners().await;
+    assert_eq!(scanned("runners"), ["runners Example/tool"]);
+}

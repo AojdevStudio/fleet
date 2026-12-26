@@ -105,6 +105,7 @@ after a failed runner poll). While false, the job is never marked stuck and `com
 | `noLabelMatch` | No observed runner has every label the job asks for |
 | `runnersOffline` | Every matching runner is offline or has no recent status |
 | `waitedPastLimit` | A matching runner was already idle when the last job scan began, and the job had waited over `stuckAfterSecs` (30 minutes) by then |
+| `unlisted` | GitHub has held a runner-up pool's job for 10 minutes and the coordinator doesn't list it |
 
 A job waiting while every matching runner is working is not stuck. A runner that went idle after
 the scan began may have taken the job since, so it counts only after the next scan still sees
@@ -113,11 +114,16 @@ shows it idle. A runner's idle time starts again when its labels change or when 
 failed long enough for the list to go stale. A job without a creation time is never
 `waitedPastLimit`. Runner-group access isn't in the API, so a job can still wait on a runner the
 group doesn't allow. `otherQueued` counts jobs that match no observed runner by label and don't
-ask for `self-hosted`, such as `ubuntu-latest`. A job that matches only another repository's
+ask for `self-hosted` or a runner-up pool, such as `ubuntu-latest`. A job that matches only another repository's
 runner stays in `jobs` as `otherRepository`.
 
+A job that asks for one of the coordinator's pools has the pool's name in `pool`. The pool starts a
+runner for each job, so no runner matches it beforehand, and its only stuck reason is `unlisted`.
+`/v1/issues?category=pool` has one issue for each pool with such jobs
+([how it is decided](ARCHITECTURE.md#jobs-the-coordinator-never-heard-of)).
+
 `/v1/issues?category=queue` still lists each self-hosted job with no matching runner online, as
-before. Its `detail` is the job's `stuck.detail`, or says a current runner list isn't available. A
+before, except pool jobs. Its `detail` is the job's `stuck.detail`, or says a current runner list isn't available. A
 job that matches only another repository's runners is now a queue finding too. The desktop leaves that category out of Needs attention, because the job board already
 shows every stuck job with its reason.
 

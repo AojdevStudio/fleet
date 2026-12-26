@@ -8,7 +8,8 @@
 //! - Elapsed time alone never marks a running job as stuck. A queued job is
 //!   stuck when no runner matches it, when every match is offline or has no
 //!   fresh status, or when it had waited past [`STUCK_AFTER`] when the last
-//!   job scan began while a matching runner is idle.
+//!   job scan began while a matching runner is idle. A runner-up pool's job is stuck when the
+//!   coordinator doesn't list it (see [`crate::unlisted`]).
 
 use std::collections::{HashMap, HashSet};
 
@@ -131,7 +132,7 @@ fn link_places(
     fleet: &[MachineView],
 ) {
     // Which machine a place runs on is current state, so a failed read links nothing.
-    let Some(report) = obs.pools.as_ref().and_then(|p| p.report.current()) else {
+    let Some(report) = obs.pools.as_ref().and_then(|p| p.report().current()) else {
         return;
     };
     let hosts: Vec<crate::runner_up::PlaceHost<'_>> = fleet
@@ -461,6 +462,7 @@ fn queue_view(
         stuck_after_secs: STUCK_AFTER_SECS,
         ..Default::default()
     };
+    let coordinator = obs.pools.as_ref().and_then(|p| p.report().last_good());
     let by_key: HashMap<&str, &RunnerView> = runners.iter().map(|r| (r.key.as_str(), *r)).collect();
 
     for org_cfg in &config.orgs {
@@ -490,13 +492,23 @@ fn queue_view(
         view.as_of = Some(view.as_of.map_or(jobs.at, |a: DateTime<Utc>| a.min(jobs.at)));
         let runners_known = obs.github.get(&org).is_some_and(|o| o.runners.current().is_some());
 
+        // Unlisted until the coordinator lists it, even before the next scan.
+        let missed = coordinator.map(|read| crate::unlisted::missed(&jobs.value, read));
+        let unlisted = obs.github.get(&org).map(OrgObservation::unlisted);
+        let is_unlisted = |id: &u64| {
+            [unlisted, missed.as_ref()]
+                .iter()
+                .all(|ids| ids.is_some_and(|ids| ids.contains(id)))
+        };
+
         for job in jobs.value.jobs.iter().filter(|j| j.status == "queued") {
+            let pool = coordinator.and_then(|read| crate::unlisted::pool_of(job, &read.value.config));
             let by_label: Vec<&GhEntry> = gh
                 .runners
                 .iter()
                 .filter(|r| r.org == org && labels::is_compatible(&job.labels, &r.runner.labels))
                 .collect();
-            if by_label.is_empty() && !labels::targets_self_hosted(&job.labels) {
+            if by_label.is_empty() && pool.is_none() && !labels::targets_self_hosted(&job.labels) {
                 view.other_queued += 1;
                 continue;
             }
@@ -525,7 +537,9 @@ fn queue_view(
             let idle_at_scan = idle
                 .iter()
                 .any(|r| r.idle_since.is_some_and(|at| at <= jobs.value.started_at));
-            let reason = if !runners_known {
+            let reason = if pool.is_some() {
+                is_unlisted(&job.id).then_some(QueueStuckReason::Unlisted)
+            } else if !runners_known {
                 None
             } else if by_label.is_empty() {
                 Some(QueueStuckReason::NoLabelMatch)
@@ -549,6 +563,7 @@ fn queue_view(
                 compatible_runners: compatible.iter().map(|r| r.key.clone()).collect(),
                 compatible_online: count_u32(online.len()),
                 compatible_idle: count_u32(idle.len()),
+                pool: pool.map(str::to_string),
                 runners_known,
                 stuck: reason.map(|reason| QueueStuck {
                     reason,
@@ -571,6 +586,10 @@ fn stuck_detail(reason: QueueStuckReason, job: &GhJob) -> String {
         QueueStuckReason::WaitedPastLimit => format!(
             "An idle runner matches it, but it has waited over {} min.",
             STUCK_AFTER.num_minutes()
+        ),
+        QueueStuckReason::Unlisted => format!(
+            "GitHub has held it for over {} min, and the runner-up coordinator doesn't list it.",
+            crate::unlisted::UNLISTED_AFTER.num_minutes()
         ),
     }
 }
